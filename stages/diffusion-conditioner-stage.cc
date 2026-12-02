@@ -10,6 +10,7 @@
 
 #include "apple-silicon/tensor-beat.h"
 #include "common/beat-payload-intf.h"
+#include "common/flex-bag.h"
 #include "common/flex-data.h"
 #include "generative-models/qwen-image/qwen-image21-layout.h"
 #include "generative-models/z-image/z-image-layout.h"
@@ -965,6 +966,38 @@ encoder_config_magi2_(const SessionContextIntf* s, const std::string& enc_dir)
   return c;
 }
 
+// Whether MAGI-2's encoder dir is a model-quantize pack (its layer 0's
+// MLP stored as u32 codes) -- which loads resident, as the slots serve no
+// pack of a Qwen3.5 hybrid.
+bool
+magi2_encoder_packed_(const std::string& enc_dir)
+{
+  const auto w = genai::MetalLlamaWeights::open_model(enc_dir);
+  if (!w.has_value()) { return false; }
+  const auto* ti =
+      w->info("model.language_model.layers.0.mlp.gate_proj.weight");
+  return ti != nullptr && ti->dtype == "U32";
+}
+
+// What such a pack holds loaded resident: every tensor under the language
+// model's prefix as stored -- the layers the backbone load keeps and the
+// embedding table this stage reads beside them -- and none of the head or
+// the vision tower, which a backbone load never reads. The directory's
+// size counted both: 3303 MB over the 27103 MB a w8 pack holds.
+std::size_t
+magi2_encoder_resident_bytes_(const std::string& enc_dir,
+                              const std::string& prefix)
+{
+  const auto w = genai::MetalLlamaWeights::open_model(enc_dir);
+  if (!w.has_value()) { return 0; }
+  std::size_t t = 0;
+  for (const std::string& nm : w->tensor_names()) {
+    if (nm.rfind(prefix, 0) != 0) { continue; }
+    if (const auto* ti = w->info(nm)) { t += (std::size_t)ti->nbytes; }
+  }
+  return t;
+}
+
 genai::MetalQwenModel::Config encoder_config_qie_()
 {
   genai::MetalQwenModel::Config c;
@@ -1623,6 +1656,18 @@ DiffusionConditionerStage::load_encoder_(metal_compute::MetalCompute* mc)
     if (!genai::MetalQwenModel::streams_raw(_enc_ws->src(), ecfg)) {
       ecfg.stream_decode = false;
       ecfg.pin_frac = plan.pin_frac;
+      // MAGI-2's Qwen3.5 hybrid, QUANTIZED (model-quantize target
+      // text_encoder): the slots serve no pack of a hybrid, and the
+      // pinned prefix is retired, so the pack loads RESIDENT -- claimed
+      // at what it holds (magi2_encoder_resident_bytes_).
+      if (_family == "magi2") {
+        ecfg.stream_layers = false;
+        ecfg.pin_frac = 0.0;
+        session()->info(fmt(
+            "DiffusionConditionerStage('{}'): the text encoder is a "
+            "{}-bit pack, which the layer slots cannot stream: it loads "
+            "resident", this->id(), ecfg.quant_bits));
+      }
     }
     // A BATCH is the exception to "one pass per prompt": a dataset's
     // captions prefill hundreds or thousands of times in a row, and a
@@ -1905,11 +1950,25 @@ DiffusionConditionerStage::declare_resources() const
   // counted at. A 48 GB encoder with no floor makes every such graph
   // report a requirement it does not have.
   std::vector<ResourceClaim> out;
-  const std::size_t enc_floor =
-      enc.empty() ? 0
-                  : genai::MiniMaxH3TextEncoder::streaming_floor_bytes(enc);
-  if (!enc.empty()) {
-    out.push_back(model_memory::weight_claim_streamable(enc, enc_floor));
+  // MAGI-2's encoder as a pack loads resident (see init): claimed at what
+  // it holds, its floor the same.
+  const bool magi2_root =
+      !enc.empty() &&
+      genai::magi2::is_root(resolve_model_dir(session(), _hf_dir));
+  const std::size_t magi2_pack =
+      magi2_root && magi2_encoder_packed_(enc)
+          ? magi2_encoder_resident_bytes_(
+                enc, encoder_config_magi2_(session(), enc).weight_prefix)
+          : 0;
+  if (magi2_pack > 0) {
+    ResourceClaim cl = model_memory::weight_claim_streamable(
+        enc, magi2_pack);
+    bag::set_integer(cl.extra, model_memory::kClaimHeldBytes,
+                     (std::int64_t)magi2_pack);
+    out.push_back(std::move(cl));
+  } else if (!enc.empty()) {
+    out.push_back(model_memory::weight_claim_streamable(
+        enc, genai::MiniMaxH3TextEncoder::streaming_floor_bytes(enc)));
   }
   // P-H3-Image's connector, held whole beside the encoder (f32, 256 MB)
   // -- and with it: decide_resources phases it, unload_encoder_ lets go.
@@ -1945,10 +2004,9 @@ DiffusionConditionerStage::declare_resources() const
   // other in one context) -- the activations of the one piece, the K/V
   // of its full-attention layers, the hybrid's recurrent state, the
   // embedded rows, and the tap with the picture's token beside it. Its
-  // weights stream (the floor above); this is what it runs in, booked
-  // in the condition phase.
-  if (!enc.empty() &&
-      genai::magi2::is_root(resolve_model_dir(session(), _hf_dir))) {
+  // weights stream (the floor above) -- a pack's are held resident -- and
+  // this is what it runs in, booked in the condition phase.
+  if (magi2_root) {
     const genai::MetalQwenModel::Config ec =
         encoder_config_magi2_(session(), enc);
     const auto w = genai::MetalLlamaWeights::open_model(enc);
@@ -1989,8 +2047,18 @@ DiffusionConditionerStage::declare_memory() const
   std::string enc, dit;
   resolve_component_dirs_(&enc, &dit);
   if (enc.empty()) { return m; }
-  m.hold(enc, model_memory::dir_weights_bytes(enc),
-         genai::MiniMaxH3TextEncoder::streaming_floor_bytes(enc),
+  // MAGI-2's encoder as a pack: resident, at what it holds.
+  const std::size_t magi2_pack =
+      genai::magi2::is_root(resolve_model_dir(session(), _hf_dir)) &&
+              magi2_encoder_packed_(enc)
+          ? magi2_encoder_resident_bytes_(
+                enc, encoder_config_magi2_(session(), enc).weight_prefix)
+          : 0;
+  m.hold(enc,
+         magi2_pack > 0 ? magi2_pack : model_memory::dir_weights_bytes(enc),
+         magi2_pack > 0
+             ? magi2_pack
+             : genai::MiniMaxH3TextEncoder::streaming_floor_bytes(enc),
          // `destroy` only, for the reason decide_resources gives.
          _unload_cfg == model_memory::UnloadPolicy::kDestroy,
          _unload_cfg == model_memory::UnloadPolicy::kAuto);

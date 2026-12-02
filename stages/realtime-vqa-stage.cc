@@ -35,7 +35,9 @@
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/mistral3/metal-pixtral-vision.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
+#include "generative-models/lm-vision-tower.h"
 #include "generative-models/tokenizer.h"
+#include "generative-models/tokenizer-stream.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/tensor-beat-bridge.h"
 #include "apple-silicon/tensor-beat.h"
@@ -828,10 +830,11 @@ RealtimeVqaStage::initialize(RuntimeContext& ctx)
   _mgvis = _lm->metal_gemma4_vision_encoder();
   _mpix  = _lm->metal_pixtral_vision_encoder();
   _mlfm  = _lm->metal_lfm3_vision();
+  _mtower = _lm->vision_tower();
   _mgaud = _lm->metal_gemma4_audio_encoder();
   _mguni = _lm->gemma4_unified_embedder();
   if (_mguni && !_mguni->has_vision()) { _mguni = nullptr; }
-  if (!_mvis && !_mgvis && !_mpix && !_mlfm && !_mguni) {
+  if (!_mvis && !_mgvis && !_mpix && !_mlfm && !_mtower && !_mguni) {
     session()->warn(fmt(
         "RealtimeVqaStage('{}'): [metal] no metal vision tower "
         "(model has no vision config?); frames will be dropped",
@@ -1251,7 +1254,7 @@ RealtimeVqaStage::m_encode_frame_(const std::uint8_t* rgb, int H, int W,
                                   const metal_compute::SharedBuffer* src_buf)
 {
   if (!_lm || (!_mvis && !_m_coreml && !_mgvis && !_mpix && !_mlfm
-               && !_mguni)) {
+               && !_mtower && !_mguni)) {
     if (!_m_vision_warned) {
       session()->warn(fmt(
           "RealtimeVqaStage('{}'): [metal] vision tower unavailable; "
@@ -1351,6 +1354,18 @@ RealtimeVqaStage::m_encode_frame_(const std::uint8_t* rgb, int H, int W,
       m.n_tokens   = r.n_tokens;
       m.mh         = r.grid_h;
       m.mw         = r.grid_w;
+    } else if (_mtower) {
+      // A tower behind the generic interface, sized as LFM3-VL's below.
+      const std::int64_t cell = _mtower->cell_pixels();
+      const std::int64_t frame_px =
+          _vlm_max_soft_tokens > 0
+              ? (std::int64_t)_vlm_max_soft_tokens * cell * cell
+              : kQwenFramePixels;
+      auto r = _mtower->encode(urgb, uh, uw, frame_px);
+      m.embeddings = std::move(r.embeddings);
+      m.n_tokens   = r.n_tokens;
+      m.mh         = r.grid_h;
+      m.mw         = r.grid_w;
     } else if (_mlfm) {
       // LFM3-VL: a frame at vlm_max_soft_tokens' area when set, else the
       // ~1 MP a live frame gets on the Qwen towers (~980 tokens), within
@@ -1416,6 +1431,7 @@ RealtimeVqaStage::m_encode_frame_(const std::uint8_t* rgb, int H, int W,
                                   : _mgvis ? "metal-gemma4"
                                   : _mpix  ? "metal-pixtral"
                                   : _mlfm  ? "metal-lfm3"
+                                  : _mtower ? _mtower->name()
                                   : _mguni ? "gemma4-unified"
                                            : "metal-tower",
                         eff_w, eff_h, enc_s);
@@ -1489,7 +1505,7 @@ RealtimeVqaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
   const auto t_start = clock::now();
   const auto* tpl = _chat_tpl.get();
   auto& tok = _lm->tokenizer();
-  auto sd = tok.make_stream_decoder();
+  auto sd = genai::make_reasoning_stream(tok);
   std::string out;
   int produced = 0;
   std::int32_t cur = ctx.last_predicted_id();   // prefill's first token
@@ -1515,7 +1531,7 @@ RealtimeVqaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
     auto on_toks =
         [&](std::span<const std::int32_t> toks) -> bool {
           for (std::int32_t id : toks) {
-            out += tok.step(sd, id);
+            out += genai::step(tok, sd, id);
             ++produced;
           }
           return !m_stopping_();   // abort the spec loop on pipeline stop
@@ -1543,7 +1559,7 @@ RealtimeVqaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
     while (produced < _max_new_tokens) {
       if (m_stopping_()) { break; }              // pipeline stop -> abandon
       if (tpl && tpl->is_stop_token(cur)) { break; }
-      out += tok.step(sd, cur);
+      out += genai::step(tok, sd, cur);
       ++produced;
       if (produced >= _max_new_tokens || !committed) { break; }
       cur = _lm->pdecode_next(ctx);              // drain
@@ -1561,7 +1577,7 @@ RealtimeVqaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
     while (cur >= 0 && produced < _max_new_tokens) {
       if (m_stopping_()) { break; }              // pipeline stop -> abandon
       if (tpl && tpl->is_stop_token(cur)) { break; }
-      out += tok.step(sd, cur);
+      out += genai::step(tok, sd, cur);
       ++produced;
       if (produced >= _max_new_tokens) { break; }
       const std::int32_t am = _lm->next_token(ctx, cur);
@@ -1679,7 +1695,7 @@ RealtimeVqaStage::m_decode_batched_sync_(
   // step's input; it begins at the prefill's predicted token.
   struct BState {
     genai::Sampler                  sampler;
-    genai::Tokenizer::StreamDecoder sd;
+    genai::ReasoningStream sd;
     std::string                   out;
     std::int32_t                  cur = -1;
     int                           produced = 0;
@@ -1693,7 +1709,7 @@ RealtimeVqaStage::m_decode_batched_sync_(
   for (std::size_t k = 0; k < N; ++k) {
     genai::SamplerParams p = _sampler_params;
     if (p.seed != 0) { p.seed += static_cast<std::uint64_t>(k); }
-    BState b{genai::Sampler(p), tok.make_stream_decoder(), {},
+    BState b{genai::Sampler(p), genai::make_reasoning_stream(tok), {},
              children[k].last_predicted_id(), 0, false};
     if (b.cur >= 0) {
       b.sampler.prime(std::span<const std::int32_t>(&b.cur, 1));
@@ -1719,7 +1735,7 @@ RealtimeVqaStage::m_decode_batched_sync_(
         b.done = true;
         continue;
       }
-      b.out += tok.step(b.sd, b.cur);
+      b.out += genai::step(tok, b.sd, b.cur);
       ++b.produced;
       b.ids.push_back(b.cur);
       if (b.produced >= _max_new_tokens) { b.done = true; continue; }
@@ -1763,7 +1779,7 @@ RealtimeVqaStage::m_decode_batched_sync_(
           ++tail_steps;
           b.cur = nx;
           if (tpl && tpl->is_stop_token(nx)) { break; }
-          b.out += tok.step(b.sd, nx);
+          b.out += genai::step(tok, b.sd, nx);
           ++b.produced;
           b.ids.push_back(nx);
           if (b.produced >= _max_new_tokens) { break; }
@@ -1836,7 +1852,7 @@ RealtimeVqaStage::m_decode_batched_pipelined_(
   // every step's forward carries all N branches (the weight read is
   // amortised across N, so a finished branch costs only its cheap
   // per-branch attention); a finished branch is just not collected.
-  std::vector<genai::Tokenizer::StreamDecoder> sd;
+  std::vector<genai::ReasoningStream> sd;
   std::vector<std::string>                   out((std::size_t)N);
   std::vector<std::int32_t>                  cur((std::size_t)N);
   std::vector<int>                           produced((std::size_t)N, 0);
@@ -1844,7 +1860,7 @@ RealtimeVqaStage::m_decode_batched_pipelined_(
   sd.reserve((std::size_t)N);
   std::vector<genai::LoadedLanguageModel::Context*> ptrs((std::size_t)N);
   for (int i = 0; i < N; ++i) {
-    sd.push_back(tok.make_stream_decoder());
+    sd.push_back(genai::make_reasoning_stream(tok));
     cur[(std::size_t)i] = children[(std::size_t)i].last_predicted_id();
     ptrs[(std::size_t)i] = &children[(std::size_t)i];
   }
@@ -1885,7 +1901,7 @@ RealtimeVqaStage::m_decode_batched_pipelined_(
         done[(std::size_t)i] = 1;
         continue;
       }
-      out[(std::size_t)i] += tok.step(sd[(std::size_t)i], c);
+      out[(std::size_t)i] += genai::step(tok, sd[(std::size_t)i], c);
       ++produced[(std::size_t)i];
       if (produced[(std::size_t)i] >= _max_new_tokens) {
         done[(std::size_t)i] = 1;

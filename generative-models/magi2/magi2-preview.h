@@ -53,6 +53,14 @@ struct PreviewRequest {
   // Called after each step with (step, steps), one-based; false stops
   // the run (returns false with an empty error).
   std::function<bool(int step, int total)> progress;
+  // A LIVE PREVIEW: asked after each step's guided velocity (one-based
+  // `step` of `steps`), and only on a yes handed the step's CLEAN
+  // ESTIMATE x0 = x - sigma v -- [48, T, h, w] f32, the latent space the
+  // result is in (whitened Wan2.2) -- borrowed for the call. Either unset:
+  // nothing is built.
+  std::function<bool(int step, int total)> preview_wanted;
+  std::function<void(int step, int total, const std::vector<float>& x0)>
+      preview;
   // TESTS: the initial latents given instead of drawn ([48, T, h, w],
   // [L, 64]).
   const float* video_noise = nullptr;
@@ -74,6 +82,16 @@ using BatchForward = std::function<bool(
 bool run_preview(const BatchForward& forward, int video_c, int audio_c,
                  const PreviewRequest& r, std::vector<float>* video,
                  std::vector<float>* audio, std::string* err);
+
+// The step a preview of the base pass is ASKED for at, of `total` steps
+// in all (the base's `steps` and a refine's after them): its own, but
+// the base's last as `total`. A "render the last step" rule reading the
+// step against the whole count would never fire for the base when a
+// refine follows -- and its last clip stays up through the refine.
+inline int preview_step_asked(int step, int steps, int total)
+{
+  return step == steps ? total : step;
+}
 
 // The CFG combination as the release computes it in float32: uncond +
 // g * (cond - uncond), no fused multiply-add. In place on `cond`.

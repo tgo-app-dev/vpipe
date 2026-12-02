@@ -255,6 +255,13 @@ inline constexpr ToolkitKernel kToolkitKernels[] = {
   {"sol_attn_mma", "sol_approx_mma"},
   {"sol_attn_mma", "sol_merge_mma"},
   {"sol_attn_mma", "sol_merge_ml_mma"},
+  // ...and its sink twin (a learned per-head softmax sink, MAGI-2's).
+  // Optional: a toolkit on a host older than it refuses a sink by name
+  // (MetalSolAttention::sinks_available() false). Like every entry here,
+  // its BUFFERS are frozen once listed: a toolkit binds the slots it was
+  // built with, and a slot added later reads whatever the dispatch
+  // before it left bound -- a new slot is a new entry.
+  {"sol_attn_mma", "sol_merge_ml_sinks_mma"},
   // ...and its "exact" threshold: the key centroids' covariance, the
   // thresholds, and the two routes that read them. Optional: a toolkit
   // on a host older than these finds them invalid and refuses "exact" by

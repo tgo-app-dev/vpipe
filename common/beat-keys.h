@@ -199,6 +199,19 @@ inline constexpr std::string_view kContentBlocked = "content_blocked";
 inline constexpr std::string_view kRefusalWidth   = "refusal_width";
 inline constexpr std::string_view kRefusalHeight  = "refusal_height";
 
+// A picture of a BATCH (generate-image `batch_size`): `batch_id` the
+// run's batch number (Uint, from 1), `batch_index` the picture's place in
+// it (Int, from 0), `batch_size` its pictures (Int). On every latent and
+// preview of a batch of more than one. (Not beat::kBatch, a training
+// series' flag.)
+inline constexpr std::string_view kBatchId    = "batch_id";
+inline constexpr std::string_view kBatchIndex = "batch_index";
+inline constexpr std::string_view kBatchSize  = "batch_size";
+// The picture was STOPPED before it finished (Bool): no latent, and a
+// decoder emits an ALL-ZERO picture of kRefusalWidth x kRefusalHeight in
+// its place, so the batch keeps its count and order.
+inline constexpr std::string_view kBatchStopped = "batch_stopped";
+
 // ---- what a picture's samples MEAN --------------------------------------
 //
 // A picture beat ([C,H,W] U8, F16 or F32) says how its samples are encoded,

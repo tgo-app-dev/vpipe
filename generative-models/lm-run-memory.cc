@@ -9,7 +9,10 @@
 #include "generative-models/deepseek-v41/deepseek-v41-config.h"
 #include "generative-models/deepseek-v41/metal-deepseek-v41-model.h"
 #include "generative-models/gemma4/metal-gemma-model.h"
+#include "generative-models/inkling2/metal-inkling2-model.h"
 #include "generative-models/lfm3/metal-lfm3-model.h"
+#include "generative-models/shared/gguf-convert.h"
+#include "generative-models/shared/gguf-file.h"
 #include "generative-models/llama3/metal-llama-model.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/model-loader.h"
@@ -110,6 +113,9 @@ lm_family(const std::string& a)
   if (a == "Lfm3VlForConditionalGeneration" || a == "Lfm3ForCausalLM") {
     return LmFamily::kLfm3;
   }
+  if (a == "Inkling2LoopForConditionalGeneration") {
+    return LmFamily::kInkling2;
+  }
   return LmFamily::kNone;
 }
 
@@ -193,6 +199,22 @@ lm_run_bytes(const SessionContextIntf* session, const std::string& dir,
       }
       return MetalLfm3Model::run_bytes(c, kv_bound_(shape, c.max_seq), ctxs,
                                        i8 && cores);
+    }
+    case LmFamily::kInkling2: {
+      // as LoadedLanguageModel loads it (MetalInkling2ModelExec): `dir`
+      // the GGUF file
+      MetalInkling2Model::Config c;
+      auto g = GgufFile::open(find_gguf_in_dir(dir));
+      if (!g || !MetalInkling2Model::Config::from_gguf(*g, &c, nullptr)) {
+        return 0;
+      }
+      c.page_tokens = shape.page_tokens;
+      c.max_pages = (int)shape.max_pages;
+      const std::int64_t kv = kv_bound_(shape, c.max_seq);
+      // with its DSpark drafter, what that runs in too
+      return MetalInkling2Model::run_bytes(c, kv, ctxs) +
+             (shape.draft_head
+                  ? MetalInkling2Model::dspark_run_bytes(c, kv, ctxs) : 0);
     }
     case LmFamily::kNone:
       break;

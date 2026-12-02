@@ -788,6 +788,14 @@ TEST(minimax_h3_comfy, a_told_partition_beats_the_filename)
                   "minimax-h3-ref2va") == "ref2va");
   EXPECT_TRUE(MetalMiniMaxH3Transformer::partition_of_model_type(
                   "minimax-h3-fl2va") == "fl2va");
+  // A partition's DiT fetched apart is that partition: in a root holding
+  // both DiTs its record names it, never the first one found.
+  EXPECT_TRUE(MetalMiniMaxH3Transformer::partition_of_model_type(
+                  "minimax-h3-ref2va-dit") == "ref2va");
+  EXPECT_TRUE(MetalMiniMaxH3Transformer::partition_of_model_type(
+                  "minimax-h3-fl2va-dit") == "fl2va");
+  EXPECT_TRUE(MetalMiniMaxH3Transformer::partition_of_model_type(
+                  "minimax-h3-vae").empty());
   // Anything else is EMPTY, never a guess -- an unknown type must not
   // silently select a partition.
   EXPECT_TRUE(MetalMiniMaxH3Transformer::partition_of_model_type(

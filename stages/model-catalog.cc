@@ -39,6 +39,18 @@ variant_aliases_extra_(std::initializer_list<const char*> aliases)
   return extra;
 }
 
+// An `extra` holding both: the folder a record names (local_subdir) and
+// the handles that select it exactly (variant_aliases).
+FlexData
+local_subdir_aliases_extra_(const char* sub,
+                            std::initializer_list<const char*> aliases)
+{
+  FlexData extra = variant_aliases_extra_(aliases);
+  extra.as_object().insert_or_assign(catalog_extra::kLocalSubdir,
+                                     FlexData::make_string(sub));
+  return extra;
+}
+
 // Whether `w` (lowercased) is one of e's variant_aliases, compared
 // lowercased. Exact only: an alias is a handle, not a description.
 bool
@@ -213,6 +225,37 @@ builtin_catalog_()
     return v;
   }();
 
+  // The partitions in PIECES, for a consumer that keeps one copy of what
+  // the two share. Each partition's text encoder, video VAE and audio VAE
+  // are byte-identical to the other's (and the encoder to the root's
+  // `text_encoder/`, the "MiniMax-H3-text-encoder" record below), so a
+  // box holding both partitions whole holds ~72 GB twice. These records
+  // fetch a partition's OWN files -- its DiT, model_index.json, tokenizer
+  // and processor (the last two 11 MB each, kept so the partition stays
+  // a pipeline root) -- and the two VAEs once, under `FL2VA/`, where a
+  // whole FL2VA fetch would put them. Whoever fetches the pieces lays
+  // the shared folders into each partition (links or copies): vpipe reads
+  // a partition root as it always has.
+  static const auto kMiniMaxH3PieceOf =
+      [](const std::vector<std::string>& files, bool vae) {
+        std::vector<std::string> v;
+        for (const std::string& f : files) {
+          const std::size_t slash = f.find('/');
+          const std::string rest = f.substr(slash + 1);
+          const bool is_vae = rest.starts_with("video_vae/") ||
+                              rest.starts_with("audio_vae/");
+          const bool shared = is_vae || rest.starts_with("text_encoder/");
+          if (vae ? is_vae : !shared) { v.push_back(f); }
+        }
+        return v;
+      };
+  static const std::vector<std::string> kMiniMaxH3FL2VADiTFiles =
+      kMiniMaxH3PieceOf(kMiniMaxH3FL2VAFiles, false);
+  static const std::vector<std::string> kMiniMaxH3Ref2VADiTFiles =
+      kMiniMaxH3PieceOf(kMiniMaxH3Ref2VAFiles, false);
+  static const std::vector<std::string> kMiniMaxH3VAEFiles =
+      kMiniMaxH3PieceOf(kMiniMaxH3FL2VAFiles, true);
+
   // All four Boogu-Image-0.1 repos are byte-identical in layout, so one pinned
   // list serves them. It SKIPS the assets/ showcase images and the two
   // `trust_remote_code` .py shims (compatibility re-exports that only point
@@ -367,6 +410,49 @@ builtin_catalog_()
      .files = {"Qwen3.8-27B-Q8_0.gguf",    // main quant
                "mmproj-F16.gguf"},         // F16 multimodal projector
      .needs_tokenizer_json = false},
+    // ---- Inkling 2 Mini (Thinking Machines, Apache-2.0) -------------------
+    //
+    // A 24-layer MoE (256 experts top-8, a sigmoid router) whose middle 12
+    // layers run three passes (48 layer visits a token), with no RoPE --
+    // a learned relative bias over the last 1024 positions, sliding and
+    // full layers, short convolutions on K / V -- and depth attention over
+    // its block states (generative-models/inkling2/). Unsloth's llama.cpp
+    // GGUFs, read in their own blocks (the routed experts NVFP4); a
+    // variant is its file (`local_subdir`), fetched with the vision
+    // mmproj (a 23-layer ViT, a token a 40 x 40 cell) and the DSpark
+    // drafter beside it (text-chat's `mtp`: speculative decode, the same
+    // greedy tokens).
+    {.family = "Inkling", .version = "2", .param_class = "Mini",
+     .variant = "GGUF UD-Q4_K_M + mmproj + DSpark (unsloth)",
+     .hf_path = "unsloth/Inkling-2-Mini-GGUF", .model_type = "inkling2",
+     .files = {"Inkling-2-Mini-UD-Q4_K_M.gguf", "mmproj-F16.gguf",
+               "dspark-Inkling-2-Mini-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     // "UD-Q4_K_M" this one exactly: the BF16 projector's entry below
+     // names the quant too
+     .extra = local_subdir_aliases_extra_("Inkling-2-Mini-UD-Q4_K_M.gguf",
+                                          {"ud-q4_k_m"}),
+     .name = "unsloth/Inkling-2-Mini-GGUF-UD-Q4_K_M"},
+    // The same quant with the BF16 projector twin (its matrices BF16, the
+    // patch embedding F32): narrowed to F16 by the tower at load. In the
+    // same folder as the F16 one's; with both there the tower reads the
+    // first by name (mmproj-BF16).
+    {.family = "Inkling", .version = "2", .param_class = "Mini",
+     .variant = "GGUF UD-Q4_K_M + mmproj BF16 + DSpark (unsloth)",
+     .hf_path = "unsloth/Inkling-2-Mini-GGUF", .model_type = "inkling2",
+     .files = {"Inkling-2-Mini-UD-Q4_K_M.gguf", "mmproj-BF16.gguf",
+               "dspark-Inkling-2-Mini-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("Inkling-2-Mini-UD-Q4_K_M.gguf"),
+     .name = "unsloth/Inkling-2-Mini-GGUF-UD-Q4_K_M-mmproj-BF16"},
+    {.family = "Inkling", .version = "2", .param_class = "Mini",
+     .variant = "GGUF UD-IQ4_XS + mmproj + DSpark (unsloth)",
+     .hf_path = "unsloth/Inkling-2-Mini-GGUF", .model_type = "inkling2",
+     .files = {"Inkling-2-Mini-UD-IQ4_XS.gguf", "mmproj-F16.gguf",
+               "dspark-Inkling-2-Mini-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("Inkling-2-Mini-UD-IQ4_XS.gguf"),
+     .name = "unsloth/Inkling-2-Mini-GGUF-UD-IQ4_XS"},
     // ---- LFM3-VL (Liquid AI, LFM Open License v1.0) ---------------------
     //
     // A 1.73B LFM3 language model -- 13 gated short convolutions, 5
@@ -2718,6 +2804,46 @@ builtin_catalog_()
      // The other half of the shared-repo pair -- see the FL2VA entry
      // above for why both are named. One directory, two records.
      .name = "MiniMaxAI/MiniMax-H3-Ref2VA"},
+    // The partitions in pieces (kMiniMaxH3PieceOf): each one's own files,
+    // and the VAEs the two share, fetched once. With the text encoder
+    // (the root's, "MiniMax-H3-text-encoder") the four make both
+    // partitions whole once the shared folders are laid into them. No
+    // alias: "fl2va" and "ref2va" stay the whole partitions' handles, and
+    // the names here only CONTAIN theirs, which an exact name outranks.
+    // Their versions, model types and labels are their own, so a pick by
+    // any value of a whole partition's or the encoder's ("H3-FL2VA",
+    // "minimax-h3-fl2va", "text encoder") still names that one alone --
+    // which is why they sit outside the H3-FL2VA / H3-Ref2VA groups of
+    // the version menu: an exact version is a handle. And NO parent: a
+    // record with one is a supplement, which model-fetch lists as
+    // missing after its parent's fetch -- a whole partition needs none
+    // of these.
+    {.family = "MiniMax", .version = "H3-FL2VA-DiT", .param_class = "33B",
+     .variant = "DiT, model index, tokenizer and processor only; the "
+                "shared components fetched apart (MiniMaxAI)",
+     .hf_path = "MiniMaxAI/MiniMax-H3",
+     .model_type = "minimax-h3-fl2va-dit",
+     .files = kMiniMaxH3FL2VADiTFiles,
+     .needs_tokenizer_json = false,
+     .name = "MiniMaxAI/MiniMax-H3-FL2VA-DiT"},
+    {.family = "MiniMax", .version = "H3-Ref2VA-DiT", .param_class = "33B",
+     .variant = "DiT, model index, tokenizer and processor only; the "
+                "shared components fetched apart (MiniMaxAI)",
+     .hf_path = "MiniMaxAI/MiniMax-H3",
+     .model_type = "minimax-h3-ref2va-dit",
+     .files = kMiniMaxH3Ref2VADiTFiles,
+     .needs_tokenizer_json = false,
+     .name = "MiniMaxAI/MiniMax-H3-Ref2VA-DiT"},
+    // "H3-VAE", not "H3": a version equal to a bare "h3" would be the one
+    // exact hit, and that handle must keep choosing nothing.
+    {.family = "MiniMax", .version = "H3-VAE", .param_class = "VAE",
+     .variant = "video VAE and audio VAE only, shared by both "
+                "partitions (MiniMaxAI)",
+     .hf_path = "MiniMaxAI/MiniMax-H3",
+     .model_type = "minimax-h3-vae",
+     .files = kMiniMaxH3VAEFiles,
+     .needs_tokenizer_json = false,
+     .name = "MiniMaxAI/MiniMax-H3-VAE"},
     // The same partition from Comfy-Org's repack, the second opinion on
     // the entry above for the same reason the FL2VA pair are two
     // entries: the two publishers disagree about the DiT's fused qkv
@@ -3690,6 +3816,27 @@ builtin_catalog_()
      .parent_model_type = "minimax-h3-fl2va",
      .files = {"vae_approx/taeh3.safetensors"},
      .needs_tokenizer_json = false},
+    // MAGI-2's live-preview TAE: madebyollin's `taew2_2`, trained on Wan
+    // 2.2 5B's latent -- which is MAGI-2's own (48 channels at 16x, 4x in
+    // time, whitened by the same statistics), so the preview DiT's clean
+    // estimate goes straight in. Temporal, its first latent frame one
+    // frame (stages/latent-preview.h's leading trim). Against the
+    // release's turbo decoder on a real 896x512x125 MAGI-2 latent it
+    // MEASURED 36.3 dB (32.5 at worst), the clip in 0.45 s on an M5 Max.
+    // Its `_super` sibling's temporal blocks are not read here. Fetched
+    // by URL into `madebyollin/taehv/`, as `taeh3` is.
+    {.family = "MAGI-2", .version = "preview", .param_class = "TAE",
+     .variant = "taew2_2 temporal preview decoder (madebyollin)",
+     .hf_path = "madebyollin/taehv",
+     .model_type = "magi2-tae",
+     .parent_model_type = "magi2",
+     .files = {"taew2_2.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = catalog_url_files_extra(
+         {{"https://raw.githubusercontent.com/madebyollin/taehv/main/"
+           "safetensors/taew2_2.safetensors",
+           "taew2_2.safetensors"}}),
+     .name = "madebyollin/taew2_2"},
     // ---- Supplementary CoreML models (vpipe-supplement) --------------
     // One pre-converted *.mlpackage per .tar; all share ONE repo, so each
     // entry pins its archive + a distinct `name` (= registration key /
@@ -3883,6 +4030,10 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     set({"text"}, {"text"});
   } else if (mt == "qwen3-asr") {
     set({"audio"}, {"text"});
+  } else if (mt == "inkling2") {
+    // Inkling 2: text and images in (the mmproj's tower), text out;
+    // video as frames.
+    set({"text", "image", "video"}, {"text"});
   } else if (mt == "lfm3-vl") {
     // LFM3-VL: text and images in (its own tower), text out; video as
     // frames.

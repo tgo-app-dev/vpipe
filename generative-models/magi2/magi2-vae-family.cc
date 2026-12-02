@@ -55,11 +55,16 @@ class Magi2VideoDecoder final : public VaeDecoder, public VaeWorkingBytes {
     }
     const int T = s[1], h = s[2], w = s[3];
     std::vector<float> rgb;
-    if (!_d->decode(req.latent, T, h, w, &rgb, err)) {
-      _d->release_scratch();
+    // Counted a window at a time (the stage's bar opens at the first):
+    // a 1080p clip's decode is minutes, one call.
+    _d->set_progress(req.progress);
+    const bool ok = _d->decode(req.latent, T, h, w, &rgb, err);
+    _d->set_progress({});
+    _d->release_scratch();
+    if (!ok) {
+      if (_d->stopped() && err != nullptr) { err->clear(); }
       return false;
     }
-    _d->release_scratch();
     VaeFrameChunk c;
     c.rgb = rgb.data();
     c.channels = 3;

@@ -28,11 +28,13 @@
 #include "stages/latent-preview.h"
 #include "stages/lora-slots.h"
 #endif
+#include "stages/image-pictures.h"
 
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -128,6 +130,39 @@ namespace model_memory { struct StreamPlan; }   // stages/model-memory.h
 //   init_latents (string, optional) -- debug/repro: a raw f32 file of packed
 //                                    initial latents [img_seq, z_dim*4] to use
 //                                    instead of RNG noise (for golden anchoring).
+//   batch_size (int, default 1)   -- pictures made from ONE input beat. Each
+//                                    is the generation a chrono-driven run
+//                                    would make: picture b takes the seed of
+//                                    generation g + b (`seed_sequence`), and
+//                                    the run's next beat starts at g + N.
+//   batch_mode ("serial" | "parallel", default serial) -- serial makes the
+//                                    pictures one after another, each out as
+//                                    soon as it is done; parallel steps them
+//                                    TOGETHER (step i of every picture, then
+//                                    step i + 1), so every picture's live
+//                                    preview moves at once and the pictures
+//                                    come out together at the end.
+//
+// BATCHES AND THE COMMANDS. `stop_images` {images: [b, ...], batch: id}
+// stops pictures of the running batch: a stopped picture's steps are
+// skipped from its next one on, its preview cell goes black, and it comes
+// out as an all-zero picture (a `batch_stopped` marker vae-decode paints).
+// A registered family is never told: false from its progress callbacks
+// still means the pipeline is stopping, so a picture it is making
+// finishes and is replaced. `batch_status` says where the batch is. Both
+// are answered within about one DiT block while a picture denoises, and
+// when the next generation starts otherwise; a tensor-parallel rank
+// refuses `stop_images` (its peers would wait on it). A registered
+// (plugin) family, VOSR and a tensor-parallel rank run a parallel batch
+// serially, said once: their loops are not the stage's to interleave.
+//
+// THE PARALLEL BATCH IN MEMORY. One DiT forward runs at a time, so the
+// DiT's own scratch is one picture's; what grows is each picture's host
+// state (its latent, its sampler's history, its preview estimate and its
+// output), booked in the denoise phase as `batch:<id>` and added to the
+// DiT's residency reserve; the N latents, written together and queued for
+// vae-decode, booked through the decode as `batch-latents:<id>`; and the
+// preview mosaic's cells and mailboxes.
 //
 // OUTPUT SIZE. An explicit width/height always wins. When NEITHER is set and a
 // reference latent is wired on iport5, the size is INFERRED from it:
@@ -373,6 +408,70 @@ private:
   // the ones before it went.
   std::uint64_t _generation = 0;
   std::uint64_t _latents_emitted = 0;
+
+  // ---- BATCHES (`batch_size`, `batch_mode`) -----------------------------
+  //
+  // One input beat makes `_batch_size` pictures, each the generation a
+  // chrono-driven run would make (its own seed), either one process()
+  // call apiece (serial) or stepped together in one (parallel).
+  int  _batch_size = 1;
+  bool _batch_parallel = false;        // as configured
+  // The batch in progress -- or the last one, `running` false. Shared
+  // with the command server, which the DiT's per-block stop hook runs,
+  // so it is read and written under `_batch_mu`.
+  struct Batch {
+    std::uint64_t id = 0;              // this run's batch number, from 1
+    int  size = 0;
+    bool parallel = false;             // as it RUNS (a fallback is serial)
+    bool running = false;
+    std::uint64_t first_generation = 0;   // picture 0's number, from 0
+    std::vector<std::uint64_t> seeds;
+    std::vector<std::uint8_t> stopped;    // asked to stop
+    std::vector<std::uint8_t> out;        // sent on (a latent or a marker)
+    int next = 0;                      // serial: the next picture to start
+    int step = 0, steps = 0;           // the step the batch is on
+  };
+  mutable std::mutex _batch_mu;
+  Batch _batch;
+  // Said once a run: a family whose loop is not the stage's runs a
+  // parallel batch serially.
+  bool _batch_fallback_said = false;
+  // Start the batch this beat makes: its seeds off the run's generation
+  // count, and whether it really runs in parallel (`family_steps`: the
+  // resident family's loop is the stage's to interleave).
+  void start_batch_(bool family_steps);
+  bool picture_live_(int b) const;
+  void note_batch_step_(int step, int steps);
+  void picture_out_(int b);
+  // One generation's inputs, read and paired (process() explains how);
+  // `*ended` when the run is over -- signal_done() already called.
+  Job read_inputs_(RuntimeContext& ctx, bool* ended);
+  // Answer whatever the command inbox holds (stop_images, batch_status).
+  // Never suspends: safe inside a DiT forward's stop hook.
+  void serve_commands_(RuntimeContext& ctx);
+  FlexData batch_status_locked_() const;
+  // The latent beats for a generation's pictures, in picture order,
+  // pictures [first, first + lats.size()) of the batch: a family's latent
+  // [shape] each, or for a picture stopped on the way (an empty latent)
+  // the all-zero picture's `batch_stopped` marker at gen_w x gen_h.
+  std::vector<std::unique_ptr<TensorBeatPayload>>
+  latent_beats_(const std::vector<std::vector<float>>& lats,
+                const std::vector<std::int64_t>& shape, int first,
+                int gen_w, int gen_h) const;
+  // The batch's keys on a beat this stage emits for picture `b`.
+  void tag_batch_(FlexData& sideband, int b) const;
+  // What a parallel batch holds, for the plan, at the configured size
+  // (1024^2 unsized): each picture's host state through the denoise, or
+  // with `latents_only` its latent queued for vae-decode through the
+  // decode. 0 where the batch is not parallel or the family makes it
+  // serially.
+  std::size_t batch_bytes_(const std::string& family,
+                           bool latents_only = false) const;
+  // The batch's host state at the size it runs (0 for one picture), set
+  // at its start and added to each family's residency reserve: a
+  // streamed DiT grows into what is free, and the results and the beats
+  // they go out in are made at the batch's end.
+  std::size_t _batch_reserve = 0;
 
   // The conditioning (iport0) and its paired negative (iport1), HELD
   // across generations: a conditioning beat followed by the end of its
@@ -658,11 +757,11 @@ private:
   std::vector<std::uint8_t> _qi21_slots_neg;
   bool load_qwen_image21_dit_();
   void free_qwen_image21_dit_for_decode_(int gen_w, int gen_h);
-  std::vector<float> generate_qwen_image21_(
+  std::vector<std::vector<float>> generate_qwen_image21_(
       const metal_compute::SharedBuffer& txt_pos, int n_real,
       const metal_compute::SharedBuffer& txt_neg, int n_real_neg,
       int gen_h, int gen_w, const std::vector<RefLatent>& refs,
-      const std::function<void(const std::vector<float>&)>& emit_step) const;
+      const ImagePictures& pics) const;
 
   // ---- Z-Image -------------------------------------------------------
   std::shared_ptr<genai::MetalZImageTransformer> _zi_dit;
@@ -687,11 +786,10 @@ private:
   double _zi_shift = 0.0;
   bool load_z_image_dit_();
   void free_z_image_dit_for_decode_(int gen_w, int gen_h);
-  std::vector<float> generate_z_image_(
+  std::vector<std::vector<float>> generate_z_image_(
       const metal_compute::SharedBuffer& txt_pos, int n_real,
       const metal_compute::SharedBuffer& txt_neg, int n_real_neg,
-      int gen_h, int gen_w,
-      const std::function<void(const std::vector<float>&)>& emit_step) const;
+      int gen_h, int gen_w, const ImagePictures& pics) const;
 
   // ---- FLUX.3 Image Klein ---------------------------------------------
   std::shared_ptr<genai::MetalFlux3Transformer> _flux3_dit;
@@ -737,11 +835,11 @@ private:
   // W/16]: the flow map's own loop -- each step hands the DiT the time
   // it jumps TO, which FlowSampler's denoise callback has no way to
   // pass.
-  std::vector<float> generate_flux3_(
+  std::vector<std::vector<float>> generate_flux3_(
       const metal_compute::SharedBuffer& text, int n_rows, int gen_h,
       int gen_w, const std::vector<RefLatent>& refs,
       const std::vector<float>* init_packed,
-      const std::function<void(const std::vector<float>&)>& emit_step) const;
+      const ImagePictures& pics) const;
 
   // ---- Fibo 2.0 ---------------------------------------------------------
   std::shared_ptr<genai::MetalFibo2Transformer> _fibo2_dit;
@@ -777,12 +875,12 @@ private:
   // loop (linspace sigmas dynamically shifted in f32, torch noise, f32
   // Euler), guided against `neg` (its bundles, n_neg rows) when the
   // guidance is above 1.
-  std::vector<float> generate_fibo2_(
+  std::vector<std::vector<float>> generate_fibo2_(
       const metal_compute::SharedBuffer& text, int n_rows,
       const metal_compute::SharedBuffer& neg, int n_neg, int gen_h,
       int gen_w, const std::vector<RefLatent>& refs,
       const std::vector<float>* init_packed,
-      const std::function<void(const std::vector<float>&)>& emit_step) const;
+      const ImagePictures& pics) const;
 
   // ---- MOSS-Image -------------------------------------------------------
   std::shared_ptr<genai::MetalMossImageTransformer> _moss_dit;
@@ -811,11 +909,11 @@ private:
   // Text (+ the negative) -> [128, H/16, W/16], FLUX.2's VAE's latent:
   // the reference pipeline's own loop (snapped schedule, f32 Euler, CFG
   // against the negative run with its blocks skipped).
-  std::vector<float> generate_moss_image_(
+  std::vector<std::vector<float>> generate_moss_image_(
       const metal_compute::SharedBuffer& txt_pos, int n_real,
       const metal_compute::SharedBuffer& txt_neg, int n_real_neg,
       int gen_h, int gen_w, const std::vector<float>* init_packed,
-      const std::function<void(const std::vector<float>&)>& emit_step) const;
+      const ImagePictures& pics) const;
 
   // The conditioning -> unpacked-latent forward: fuse the tapped text
   // conditioning through the DiT's text tower, sample the FlowMatchEuler turbo
@@ -826,19 +924,23 @@ private:
   // run: scale_noise init, denoising only the tail steps. `init_packed` (when
   // non-null) overrides the packed init (repro / golden). `refs` are optional
   // reference-conditioning latents ([z_dim, h, w] channel-first) packed to DiT
-  // tokens + given per-reference RoPE frame offsets. Returns the unpacked latent
-  // [z, H/8, W/8] (whitened) or empty. When `emit_step` is set it is called with
-  // the unpacked latent AFTER each sampler step (same [z, H/8, W/8] format) so
-  // process() can stream it LIVE to the step_latent oport for a per-step preview.
-  std::vector<float>
+  // tokens + given per-reference RoPE frame offsets.
+  //
+  // EVERY generate_*_ BELOW makes `pics`' pictures (stages/image-pictures.h):
+  // one, or a parallel batch stepped together. It returns one unpacked
+  // latent per picture -- [z, H/8, W/8] (whitened) here -- with an EMPTY one
+  // for a picture stopped on the way, or NOTHING (an empty vector) when the
+  // generation failed or the pipeline stopped. `pics.emit_step` is called
+  // with a picture's latent AFTER each of its sampler steps (the same
+  // format), so process() can stream it LIVE to the step_latent oport.
+  std::vector<std::vector<float>>
   generate_(const metal_compute::SharedBuffer& cond, int n_real,
             const metal_compute::SharedBuffer& cond_neg, int n_real_neg,
             int gen_h, int gen_w,
             const std::vector<float>* init_packed,
             const std::vector<float>* init_latent,
             const std::vector<RefLatent>& refs,
-            const std::function<void(const std::vector<float>&)>& emit_step =
-                {}) const;
+            const ImagePictures& pics) const;
 
   // FLUX.2 forward: `context` is the diffusion-conditioner's flux2 conditioning
   // (f16 [n, 3*enc_hidden] concatenated taps) -> FLUX DiT sampler loop (no
@@ -846,13 +948,12 @@ private:
   // (patchify-packed to DiT tokens + given per-reference RoPE T offsets inside
   // the DiT). Returns the DiT-facing latent [dit_channels, H/16, W/16]
   // (channel-first) or empty.
-  std::vector<float>
+  std::vector<std::vector<float>>
   generate_flux2_(const metal_compute::SharedBuffer& context, int n_real,
                   int gen_h, int gen_w,
                   const std::vector<RefLatent>& refs,
-                  const std::vector<float>* init_packed = nullptr,
-                  const std::function<void(const std::vector<float>&)>&
-                      emit_step = {}) const;
+                  const std::vector<float>* init_packed,
+                  const ImagePictures& pics) const;
 
   // Qwen-Image-Edit forward: `txt` is the diffusion-conditioner's qwen-image-edit
   // conditioning (bf16 [n_real, 3584] image-aware last-hidden, POST final-norm);
@@ -871,23 +972,21 @@ private:
   // vae-encode reference latents ([16, h, w] channel-first), packed 2x2 and
   // embedded by the DiT's own ref_image_patch_embedder. Returns the unpacked,
   // whitened latent [16, H/8, W/8] (channel-first) or empty.
-  std::vector<float>
+  std::vector<std::vector<float>>
   generate_boogu_(const metal_compute::SharedBuffer& txt, int n_real,
                   const metal_compute::SharedBuffer& txt_neg, int n_real_neg,
                   int gen_h, int gen_w,
                   const std::vector<float>* init_packed,
                   const std::vector<RefLatent>& refs,
-                  const std::function<void(const std::vector<float>&)>&
-                      emit_step = {}) const;
+                  const ImagePictures& pics) const;
 
-  std::vector<float>
+  std::vector<std::vector<float>>
   generate_qie_(const metal_compute::SharedBuffer& txt, int n_real,
                 const metal_compute::SharedBuffer& txt_neg, int n_real_neg,
                 int gen_h, int gen_w,
                 const std::vector<float>* init_packed,
                 const std::vector<RefLatent>& refs,
-                const std::function<void(const std::vector<float>&)>&
-                    emit_step = {}) const;
+                const ImagePictures& pics) const;
 #endif
 };
 

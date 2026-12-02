@@ -358,6 +358,27 @@ in place.
   (optionally one prompt, other steps, guidance or seed), emitted on the
   previews port.
 
+**`generate-image`** — a batch's pictures (`batch_size`), one by one.
+Answered within about one DiT block while a picture denoises, and when the
+next generation starts otherwise -- so a stop meant for a batch that has
+ended is refused rather than applied to the next one.
+
+- `stop_images`: `{"images": [b, ...], "batch": id}` stops pictures of the
+  running batch, by their place in it (the preview mosaic's cells in
+  reading order). Each is passed over from its next step on -- the step
+  under way finishes -- its preview cell goes black, and it comes out as an
+  all-zero picture, so the batch keeps its count and order. A registered
+  (plugin) family is not cancelled -- its `progress` still answers true,
+  as its contract says false only when the pipeline stops -- so the
+  picture it is making finishes before it is replaced; one not yet started
+  is skipped. `batch` (0, the
+  default: whichever is running) guards against stopping the wrong batch.
+  Replies with the status below plus `refused`: places not in the batch or
+  already sent on.
+- `batch_status`: the running (or last) batch -- `batch`, `running`,
+  `mode`, `batch_size`, `step` / `steps`, each picture's `seeds`, and which
+  are `stopped` and `done`.
+
 ### From the web UI
 
 A running stage's commands that need no buffers and no required argument

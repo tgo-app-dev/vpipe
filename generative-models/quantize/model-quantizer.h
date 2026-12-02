@@ -60,6 +60,23 @@ struct QuantizeOptions {
   // CONVOLUTION (5D) stays out without being named.
   std::vector<std::string> quant_extra_scopes;
 
+  // STACKED tensors quantized along their LAST axis, by leaf: a tensor
+  // whose name's last dotted segment is listed here (no `.weight` suffix
+  // -- MAGI-2-preview's routed experts, `...moe_mlp.W_gate` [E, 256,
+  // 1280]) is read as one [rows, last] matrix (rows the product of the
+  // other axes), group-affine quantized at the pass's bits and group, and
+  // written UNDER ITS OWN NAME as the codes (U32 [..., last * bits / 32])
+  // beside `<name>.scales` / `<name>.biases` ([..., last / group]). Any
+  // rank >= 2; a last axis the group does not divide passes through,
+  // counted with the leaf set's misses.
+  std::vector<std::string> quant_stacks;
+
+  // A source directory with no config.json (MAGI-2-preview's preview/ and
+  // refiner/: their shapes are read off the tensors) is written one
+  // holding only the `quantization` block (and `_vpipe_component`), not
+  // refused.
+  bool config_optional = false;
+
   // Stamped into the OUTPUT config.json as `_vpipe_component` when set.
   // A quantized sub-model is a bare directory: it has left the pipeline
   // that gave it meaning, and its own config says only what

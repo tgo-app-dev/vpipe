@@ -27,10 +27,14 @@
 #define VPIPE_GENERATIVE_MODELS_GGUF_QWEN4EXP_H
 
 #include "generative-models/shared/gguf-convert.h"
+#include "generative-models/shared/gguf-read.h"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace vpipe::genai {
@@ -46,7 +50,7 @@ bool gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out);
 class GgufQwen4ExpConverter : public GgufConverterBase {
 public:
   explicit GgufQwen4ExpConverter(const GgufFile* gguf);
-  ~GgufQwen4ExpConverter() override = default;
+  ~GgufQwen4ExpConverter() override;
   GgufQwen4ExpConverter(const GgufQwen4ExpConverter&) = delete;
   GgufQwen4ExpConverter& operator=(const GgufQwen4ExpConverter&) = delete;
 
@@ -54,6 +58,7 @@ public:
     return _specs;
   }
   bool convert(const ConvertedTensorSpec& spec, std::uint8_t* dst) override;
+  std::size_t staged_bytes() const override;
 
   // The routed experts' widths (gate|up, down) and group.
   int gate_bits() const { return _gb; }
@@ -88,19 +93,58 @@ private:
   void add_expert_(const std::string& hf, const std::string& gguf, int bits);
   // HF v-head h's GGUF head (llama.cpp strides them).
   int v_src_(int h) const;
-  // One projection's scales and biases (bf16), kept from its codes'
-  // build until all three parts are served.
+  // One projection's products from its one pass: its scales and biases
+  // (bf16), and its codes where a scale or bias was asked for first --
+  // mapped, kept until each part is served, the sources dropped as the
+  // pass ends. At most kHeldW8 projections' (a load that never asks a
+  // part rebuilds rather than holds).
   struct W8 {
-    std::vector<std::uint16_t> scales, biases;
+    MappedBytes scales, biases, codes;
+    bool built = false;
     int served = 0;
+    std::uint64_t used = 0;   // the last call that touched it (LRU)
   };
-  // The codes into `codes` (nullptr: a scratch) and the groups into `out`.
+  std::uint64_t _w8tick = 0;
+  static constexpr std::size_t kHeldW8 = 3;
+  // The codes into `codes` (nullptr: kept in `out`) and the groups into
+  // `out`; the sources let go after.
   bool build_w8_(const Src& s, W8& out, std::uint8_t* codes) const;
 
   const GgufFile* _g;
+  // The blocks READ uncached (gguf-read.h), not faulted through the
+  // mapping: the routed experts and the w8 projections' sources.
+  std::unique_ptr<GgufReader> _rd;
+  // convert() one call at a time (the WeightSet's lock serializes its
+  // callers already: this keeps the contract here).
+  std::mutex _mu;
   std::vector<ConvertedTensorSpec> _specs;
   std::unordered_map<std::string, Src> _src;
   std::unordered_map<std::string, W8> _w8;    // by projection base name
+  // A routed-expert stack's parts not yet served (codes, scales, biases):
+  // the first part asked for converts the stack once -- its source read
+  // once -- and keeps the other two here until they are asked for.
+  // The stacks' parts not yet served, at most kHeldStacks stacks' -- the
+  // least recently used let go when a fourth begins (its parts reconverted
+  // if asked later). The loader asks a layer's gate and up parts
+  // interleaved (gate's codes, up's codes, gate's scales, ...): ONE stack
+  // held reconverted each three times, a cold Flash-Next load 18 -> 25 s
+  // (MEASURED). Each slot's bytes are mapped and REUSED from layer to
+  // layer. Load-time memory no plan books: a slot's two kept parts
+  // (scales and biases, ~1/4 of a stack's codes, in the loader's order).
+  static constexpr int kHeldStacks = 3;   // a layer's gate, up, down
+  struct XParts {
+    std::string base;
+    bool kept[3] = {false, false, false};
+    std::uint64_t used = 0;               // the last call that touched it
+    MappedBytes buf[3];
+  };
+  XParts _xp[kHeldStacks];
+  std::uint64_t _xtick = 0;
+  // Every routed-expert part not yet served, by name: empty, the slots
+  // and the reader's pool are let go -- whatever order the parts came in,
+  // however often a stack was converted.
+  std::unordered_set<std::string> _xparts_left;
+  void release_experts_();
   int _nk = 16, _nv = 48;                     // GDN key / value heads
   int _gb = 0, _db = 0;                       // the experts' widths
 };

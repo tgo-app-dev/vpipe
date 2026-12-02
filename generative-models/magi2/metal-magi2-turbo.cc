@@ -1,12 +1,15 @@
 #include "generative-models/magi2/metal-magi2-turbo.h"
+#include "generative-models/magi2/magi2-accel.h"
 #include "generative-models/magi2/magi2-latent.h"
 
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/weight-set.h"
+#include "stages/model-memory.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <chrono>
 #include <cmath>
@@ -47,9 +50,10 @@ constexpr std::size_t kColBudget = 256u << 20;
 }  // namespace
 
 struct MetalMagi2Turbo::Kernels {
-  ComputeLibrary lib, gemm;
+  ComputeLibrary lib, gemm, conv;
+  ComputeFunction hw64, hw32, hw64w, hw32w;   // ...w: whole tiles
   ComputeFunction im2col, im2col4, rms_act, up2, time_split, unpatch,
-      latent_in, add,
+      latent_in, add, add64, bias_add,
       dgemm, dgemm_bn64;
 };
 
@@ -153,23 +157,47 @@ MetalMagi2Turbo::conv_(const std::string& name, Conv* c, std::string* err)
     if (err != nullptr) { *err = "MAGI-2 turbo decoder: read " + p; }
     return false;
   }
-  // [Cout, Cin, taps] -> [Cout, taps, Cin], bf16.
-  c->w = _mc->make_shared_buffer((std::size_t)c->cout * taps * c->cin * 2);
-  c->b = _mc->make_shared_buffer((std::size_t)c->cout * 2);
   const float* src = (const float*)raw.contents();
-  auto* dst = (std::uint16_t*)c->w.contents();
-  for (int o = 0; o < c->cout; ++o) {
-    for (int i = 0; i < c->cin; ++i) {
-      for (int k = 0; k < taps; ++k) {
-        dst[((std::size_t)o * taps + k) * c->cin + i] =
-            to_bf16(src[((std::size_t)o * c->cin + i) * taps + k]);
+  c->b = _mc->make_shared_buffer((std::size_t)c->cout * 2);
+  if (_hw && hw_shape_(c->kt, c->kh, c->kw, c->cout)) {
+    // [Cout, Cin, kt, 3, 3] -> per temporal tap [3, 3, Cin, Cout] (hwio:
+    // the channel out innermost), bf16 -- the hardware op's.
+    c->whwio =
+        _mc->make_shared_buffer((std::size_t)c->cout * taps * c->cin * 2);
+    auto* dst = (std::uint16_t*)c->whwio.contents();
+    const std::size_t blk = (std::size_t)9 * c->cin * c->cout;
+    for (int o = 0; o < c->cout; ++o) {
+      for (int i = 0; i < c->cin; ++i) {
+        for (int t = 0; t < c->kt; ++t) {
+          for (int y = 0; y < 3; ++y) {
+            for (int x = 0; x < 3; ++x) {
+              const int k = (t * 3 + y) * 3 + x;
+              dst[t * blk + (((std::size_t)y * 3 + x) * c->cin + i) *
+                                c->cout + o] =
+                  to_bf16(src[((std::size_t)o * c->cin + i) * taps + k]);
+            }
+          }
+        }
+      }
+    }
+  } else {
+    // [Cout, Cin, taps] -> [Cout, taps, Cin], bf16.
+    c->w = _mc->make_shared_buffer((std::size_t)c->cout * taps * c->cin * 2);
+    auto* dst = (std::uint16_t*)c->w.contents();
+    for (int o = 0; o < c->cout; ++o) {
+      for (int i = 0; i < c->cin; ++i) {
+        for (int k = 0; k < taps; ++k) {
+          dst[((std::size_t)o * taps + k) * c->cin + i] =
+              to_bf16(src[((std::size_t)o * c->cin + i) * taps + k]);
+        }
       }
     }
   }
   const float* bs = (const float*)rb.contents();
   auto* bd = (std::uint16_t*)c->b.contents();
   for (int o = 0; o < c->cout; ++o) { bd[o] = to_bf16(bs[o]); }
-  _weight_bytes += c->w.byte_size() + c->b.byte_size();
+  _weight_bytes += (std::uint64_t)c->cout * taps * c->cin * 2 +
+                   c->b.byte_size();
   return true;
 }
 
@@ -180,6 +208,18 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
     if (err != nullptr && err->empty()) { *err = "MAGI-2 turbo decoder: " + m; }
     return false;
   };
+  // THE HARDWARE CONV OP for the 3x3 convs, chosen before they load (a
+  // conv holds one layout): matrix cores, both its tiles' kernels.
+  if (_mc != nullptr && _mc->supports_matrix_cores() &&
+      std::getenv("VPIPE_MAGI2_TURBO_STEEL") == nullptr) {
+    _k = std::make_unique<Kernels>();
+    _k->conv = _mc->load_library("conv2d_mma_bf16");
+    _k->hw64 = _k->conv.function("conv3d_hw_3x3x3_bias_f16");
+    _k->hw32 = _k->conv.function("conv3d_hw_3x3x3_bias_c32_f16");
+    _k->hw64w = _k->conv.function("conv3d_hw_3x3x3_bias_whole_f16");
+    _k->hw32w = _k->conv.function("conv3d_hw_3x3x3_bias_whole_c32_f16");
+    _hw = _k->hw64.valid() && _k->hw32.valid();
+  }
   // The config: the release's file name, or any one JSON beside the ckpt.
   fs::path cfgp;
   std::error_code ec;
@@ -283,7 +323,7 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
   if (!conv_("conv_out.conv", &_conv_out, err)) { return fail(""); }
   if (_mc == nullptr) { return true; }   // the plan stops at the shapes
 
-  _k = std::make_unique<Kernels>();
+  if (!_k) { _k = std::make_unique<Kernels>(); }
   Kernels& k = *_k;
   k.lib = _mc->load_library("magi2_bf16");
   k.gemm = _mc->load_library("dense_gemm_bf16");
@@ -301,6 +341,8 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
       {&k.unpatch, &k.lib, "magi2_unpatch"},
       {&k.latent_in, &k.lib, "magi2_latent_in"},
       {&k.add, &k.lib, "magi2_add"},
+      {&k.add64, &k.lib, "magi2_add64"},
+      {&k.bias_add, &k.lib, "magi2_bias_add"},
       {&k.dgemm, &k.gemm, "dense_gemm_t_bm64_f16"},
       {&k.dgemm_bn64, &k.gemm, "dense_gemm_t_bm64bn64_f16"},
   };
@@ -309,6 +351,15 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
     if (!n.fn->valid()) {
       return fail(fmt("kernel '{}' did not load", n.name)());
     }
+  }
+  // THE CONVS' GEMMS on the matrix cores where they are
+  // (VPIPE_MAGI2_TURBO_STEEL=1 keeps the steel tiles: an A/B).
+  if (_mc->supports_matrix_cores() &&
+      std::getenv("VPIPE_MAGI2_TURBO_STEEL") == nullptr) {
+    _g = std::make_unique<magi2::Gemms>();
+    _g->set_flops(&_flops);
+    std::string ge;
+    if (!_g->load(_mc, &ge) || !_g->matrix_cores()) { _g.reset(); }
   }
   _mean = _mc->make_shared_buffer(sizeof kLatentMean);
   _std = _mc->make_shared_buffer(sizeof kLatentStd);
@@ -369,6 +420,38 @@ clip_bytes(int F, int h, int w)
 // window) or an interior one (step + 2) -- the im2col band, the latent,
 // the clip on the GPU and its copy handed back.
 std::size_t
+MetalMagi2Turbo::frame_plane_elems_(int h, int w) const
+{
+  // act_elems_'s walk for one frame: the widest H x W x C a conv reads or
+  // writes -- the hardware op's per-frame operand.
+  std::size_t peak = 0;
+  int C = _conv_in.cout, H = h, W = w;
+  auto at = [&](int c) {
+    peak = std::max(peak, (std::size_t)H * W * (std::size_t)c);
+  };
+  at(48);
+  at(C);
+  auto resnet = [&](const Resnet& r) {
+    at(std::max({C, r.c1.cout, r.c2.cout}));
+    C = r.c2.cout;
+  };
+  for (const Resnet& r : _mid) { resnet(r); }
+  for (const Up& u : _up) {
+    if (u.has_in) { resnet(u.in); }
+    if (u.mode == 2) { at(2 * C); at(C); }
+    if (u.mode != 0) {
+      H *= 2;
+      W *= 2;
+      at(std::max(C, u.resample.cout));
+      C = u.resample.cout;
+    }
+    for (const Resnet& r : u.res) { resnet(r); }
+  }
+  at(std::max(C, _conv_out.cout));
+  return peak;
+}
+
+std::size_t
 MetalMagi2Turbo::whole_scratch_(int T, int h, int w) const
 {
   std::size_t act = act_elems_(std::max(T, _first), h, w, true);
@@ -413,6 +496,26 @@ MetalMagi2Turbo::halo_cells() const
   return (int)std::ceil(receptive_cells() - 1e-9);
 }
 
+std::size_t
+MetalMagi2Turbo::tile_budget()
+{
+  // Read per call (a sysctl and a getenv, a few times a decode): a test
+  // that sets VPIPE_RAM_LIMIT_MB mid-process tiles by it.
+  // (capped as the rule is: im2col4's 32-bit read holds below it; not
+  // floored -- tests set small budgets)
+  if (const char* e = std::getenv("VPIPE_MAGI2_TURBO_TILE_GB")) {
+    const double gb = std::atof(e);
+    if (gb > 0) {
+      return std::min<std::size_t>(
+          (std::size_t)(gb * (double)(1ull << 30)), kTileBudgetMax);
+    }
+  }
+  // The box every other figure of the plan believes in (phys_ram honours
+  // VPIPE_RAM_LIMIT_MB: a simulated box tiles and books as that box).
+  return std::clamp<std::size_t>(model_memory::phys_ram() / 4, kTileBudget,
+                                 kTileBudgetMax);
+}
+
 MetalMagi2Turbo::Tiling
 MetalMagi2Turbo::tiling(int T, int h, int w) const
 {
@@ -434,7 +537,19 @@ MetalMagi2Turbo::tiling(int T, int h, int w) const
     };
     // Fewest tiles first: grow the grid along the longer side.
     int ny = 1, nx = 1;
-    while (work((h + ny - 1) / ny, (w + nx - 1) / nx) > kTileBudget) {
+    const std::size_t budget = tile_budget();
+    // ...and a frame's widest plane under 2^31 bytes: the hardware conv op
+    // addresses a frame's operands in int32 bytes. It never binds under
+    // kTileBudgetMax (a window holds 7 latent frames and more, so a frame
+    // is at most budget / 42 elements: ~1.52 GiB at the cap, 1.4x under),
+    // but the op's convs keep no GEMM layout to fall back to.
+    auto plane = [&](int ch, int cw) {
+      return frame_plane_elems_(std::min(h, ch + 2 * t.halo),
+                                std::min(w, cw + 2 * t.halo)) * 2;
+    };
+    while (work((h + ny - 1) / ny, (w + nx - 1) / nx) > budget ||
+           plane((h + ny - 1) / ny, (w + nx - 1) / nx) >=
+               ((std::size_t)1 << 31)) {
       const int ch = (h + ny - 1) / ny, cw = (w + nx - 1) / nx;
       if (ch <= 1 && cw <= 1) { break; }
       if (cw >= ch) { ++nx; } else { ++ny; }
@@ -512,6 +627,39 @@ MetalMagi2Turbo::window_(int t0, int n, bool first, int keep0, int keep_n,
     const bool bn64 = c.cout >= 512;
     auto gemm = [&](const SharedBuffer& a, std::size_t a_off, long rows,
                     std::size_t y_off) {
+      if (_g) {
+        // matmul2d, its bias in the epilogue where Gemms has the tiles
+        // (else a pass after); Gemms counts the FLOPs. IN BANDS OF 64 ROWS
+        // OR MORE: Gemms sends a band under 64 to the steel tiles, which
+        // matmul2d does not match bit for bit, and which voxels fall in a
+        // short band depends on the plane -- the same clip whole or tiled,
+        // or on another Mac's budget, would differ. A short last band is
+        // started 64 rows from the end, recomputing rows already written,
+        // to the same values.
+        const bool fused = _g->fused_bias();
+        const long band = band_rows_(c.cout, K);
+        for (long r0 = 0; r0 < rows; r0 += band) {
+          long b0 = r0, rn = std::min(band, rows - r0);
+          if (rn < 64 && rows >= 64) {
+            b0 = rows - 64;
+            rn = 64;
+          }
+          _g->dense(enc, a, a_off + (std::size_t)b0 * K * 2, c.w, 0, y,
+                    y_off + (std::size_t)b0 * c.cout * 2, (int)rn, c.cout,
+                    K, fused ? &c.b : nullptr);
+        }
+        if (!fused) {
+          enc.set_function(k.bias_add);
+          enc.set_buffer(0, y, y_off);
+          enc.set_buffer(1, c.b);
+          enc.set_constant(2, (unsigned)c.cout);
+          enc.set_constant(3, (unsigned)rows);
+          const unsigned tx = (unsigned)std::min(c.cout, 256);
+          enc.dispatch({(unsigned)c.cout, (unsigned)rows, 1},
+                       {tx, 256 / tx, 1});
+        }
+        return;
+      }
       _flops.gemm(rows, c.cout, K);
       enc.set_function(bn64 ? k.dgemm_bn64 : k.dgemm);
       enc.set_buffer(0, a, a_off);
@@ -526,15 +674,44 @@ MetalMagi2Turbo::window_(int t0, int n, bool first, int keep0, int keep_n,
       enc.dispatch({(unsigned)(((c.cout + bn - 1) / bn) * 32),
                     (unsigned)(((rows + 63) / 64) * 2), 2}, {32, 2, 2});
     };
+    if (c.whwio.byte_size() > 0) {
+      // The hardware op, a temporal tap at a time into one f32 sum, its
+      // bias added before the one rounding (no im2col).
+      _flops.gemm(vox, c.cout, K);
+      const bool t64 = c.cout % 64 == 0;
+      // A plane of whole 8 x 8 tiles takes the twin with no edge guard.
+      const bool whole = H % 8 == 0 && W % 8 == 0 && k.hw64w.valid() &&
+                         k.hw32w.valid() &&
+                         std::getenv("VPIPE_MAGI2_TURBO_TAIL") == nullptr;
+      enc.set_function(t64 ? (whole ? k.hw64w : k.hw64)
+                           : (whole ? k.hw32w : k.hw32));
+      enc.set_buffer(0, x);
+      enc.set_buffer(1, c.whwio);
+      enc.set_buffer(2, y);
+      enc.set_constant(3, W); enc.set_constant(4, H);
+      enc.set_constant(5, c.cin); enc.set_constant(6, c.cout);
+      enc.set_buffer(7, c.b);
+      enc.set_constant(8, Tn); enc.set_constant(9, c.kt);
+      enc.dispatch({(unsigned)(((W + 7) / 8) * 128), (unsigned)((H + 7) / 8),
+                    (unsigned)(Tn * (c.cout / (t64 ? 64 : 32)))},
+                   {128, 1, 1});
+      mark(fmt("hwconv {}x{}x{} {}->{}", c.kt, c.kh, c.kw, c.cin, c.cout)());
+      return;
+    }
     if (taps == 1) {
       gemm(x, 0, vox, 0);
       mark(fmt("gemm 1x1 {}->{}", c.cin, c.cout)());
       return;
     }
-    const long per = std::max<long>(
-        64, (long)(kColBudget / ((std::size_t)K * 2)) / 64 * 64);
+    const long per = col_rows_(K);
     for (long v0 = 0; v0 < vox; v0 += per) {
-      const int nv = (int)std::min<long>(per, vox - v0);
+      int nv = (int)std::min<long>(per, vox - v0);
+      // A short last band 64 voxels from the end (see gemm): its gather
+      // and its GEMM both, the rows recomputed the same.
+      if (_g && nv < 64 && vox >= 64) {
+        v0 = vox - 64;
+        nv = 64;
+      }
       const bool four = c.cin % 4 == 0 && k.im2col4.valid();
       enc.set_function(four ? k.im2col4 : k.im2col);
       enc.set_buffer(0, x);
@@ -567,10 +744,21 @@ MetalMagi2Turbo::window_(int t0, int n, bool first, int keep0, int keep_n,
   };
   auto add = [&](const SharedBuffer& a, const SharedBuffer& b,
                  const SharedBuffer& y, long n) {
-    enc.set_function(k.add);
     enc.set_buffer(0, a); enc.set_buffer(1, b); enc.set_buffer(2, y);
-    enc.set_constant(3, (unsigned)n);
-    enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
+    // Past 32 bits (a whole window at 1080p and larger can be): the 64-bit
+    // twin, on a 2-D grid.
+    if (n >= (long)UINT32_MAX) {
+      constexpr unsigned kRow = 1u << 20;
+      enc.set_function(k.add64);
+      enc.set_constant(3, (std::uint64_t)n);
+      enc.set_constant(4, kRow);
+      enc.dispatch({kRow, (unsigned)((n + kRow - 1) / kRow), 1},
+                   {256, 1, 1});
+    } else {
+      enc.set_function(k.add);
+      enc.set_constant(3, (unsigned)n);
+      enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
+    }
     mark("add");
   };
   // A resnet in place on x (scratch s1, s2): x = conv2(silu(rms(conv1(
@@ -677,6 +865,11 @@ bool
 MetalMagi2Turbo::decode(const float* z, int T, int h, int w,
                         std::vector<float>* out, std::string* err)
 {
+  // A decode's count and stop its own, whatever the last one was (an
+  // empty latent after a stopped decode fails, not stopped).
+  _windows_done = 0;
+  _windows_total = 0;
+  _stopped = false;
   if (T <= 0 || h <= 0 || w <= 0) {
     if (err != nullptr) { *err = "MAGI-2 turbo decoder: an empty latent"; }
     return false;
@@ -684,6 +877,7 @@ MetalMagi2Turbo::decode(const float* z, int T, int h, int w,
   // THE METER: what an aborted decode counted and never flushed goes.
   _flops.begin();
   const Tiling t = tiling(T, h, w);
+  _windows_total = t.ny * t.nx * windows_(T);
   if (t.ny == 1 && t.nx == 1) { return decode_whole_(z, T, h, w, out, err); }
   // Tile by tile: the latent's cells [y0 - halo, y1 + halo) x [x0 - halo,
   // x1 + halo), clipped, decoded whole, and the core's pixels kept.
@@ -727,6 +921,56 @@ MetalMagi2Turbo::decode(const float* z, int T, int h, int w,
   return true;
 }
 
+long
+MetalMagi2Turbo::col_rows_(int K)
+{
+  // VPIPE_MAGI2_TURBO_BAND (tests): the band, whatever the budget -- to
+  // give one decode a short last band and another none. At least 64: a
+  // band under it would be short at every step (the loop never ends).
+  if (const char* e = std::getenv("VPIPE_MAGI2_TURBO_BAND")) {
+    if (const long b = std::atol(e); b > 0) { return std::max(64L, b); }
+  }
+  return std::max<long>(
+      64, (long)(kColBudget / ((std::size_t)K * 2)) / 64 * 64);
+}
+
+long
+MetalMagi2Turbo::band_rows_(int N, int K)
+{
+  if (const char* e = std::getenv("VPIPE_MAGI2_TURBO_BAND")) {
+    if (const long b = std::atol(e); b > 0) { return std::max(64L, b); }
+  }
+  return magi2::Gemms::band_rows(N, K);
+}
+
+int
+MetalMagi2Turbo::windows_(int T) const
+{
+  // decode_whole_'s windows over the padded latent: the first, then one
+  // a step. Each loop window keeps 4 x step frames, so the last starts
+  // inside the clip: every window counted is decoded, and the ticks reach
+  // the total.
+  int n = T;
+  if (n < _first) {
+    n = _first;
+  } else if ((n - _first) % _step != 0) {
+    n += _step - (n - _first) % _step;
+  }
+  return n == _first ? 1 : 1 + (n - _first) / _step;
+}
+
+bool
+MetalMagi2Turbo::tick_()
+{
+  ++_windows_done;
+  if (!_progress) { return true; }
+  if (_progress(std::min(_windows_done, _windows_total), _windows_total)) {
+    return true;
+  }
+  _stopped = true;
+  return false;
+}
+
 bool
 MetalMagi2Turbo::decode_whole_(const float* z, int T, int h, int w,
                                std::vector<float>* out, std::string* err)
@@ -750,11 +994,14 @@ MetalMagi2Turbo::decode_whole_(const float* z, int T, int h, int w,
   n += pad;
   const int ov = 4;
   if (n == _first) {
-    if (!window_(0, n, true, 0, F, 0, T, h, w, err)) { return false; }
+    if (!window_(0, n, true, 0, F, 0, T, h, w, err) || !tick_()) {
+      return false;
+    }
   } else {
     // First: frames [0, first + 1) of the latent, the context's 4 dropped.
     const int f0 = frames_of(_first + 1) - ov;
-    if (!window_(0, _first + 1, true, 0, std::min(f0, F), 0, T, h, w, err)) {
+    if (!window_(0, _first + 1, true, 0, std::min(f0, F), 0, T, h, w, err) ||
+        !tick_()) {
       return false;
     }
     int fo = f0;
@@ -766,7 +1013,8 @@ MetalMagi2Turbo::decode_whole_(const float* z, int T, int h, int w,
       const int keep = last ? frames - ov : frames - 2 * ov;
       if (fo >= F) { break; }
       if (!window_(left, right - left, false, ov, std::min(keep, F - fo), fo,
-                   T, h, w, err)) {
+                   T, h, w, err) ||
+          !tick_()) {
         return false;
       }
       fo += keep;

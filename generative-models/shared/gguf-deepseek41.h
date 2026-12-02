@@ -27,8 +27,11 @@
 #define VPIPE_GENERATIVE_MODELS_GGUF_DEEPSEEK41_H
 
 #include "generative-models/shared/gguf-convert.h"
+#include "generative-models/shared/gguf-read.h"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,7 +64,7 @@ std::string gguf_deepseek41_engram_path(const GgufFile& g,
 class GgufDeepseek41Converter : public GgufConverterBase {
 public:
   explicit GgufDeepseek41Converter(const GgufFile* gguf);
-  ~GgufDeepseek41Converter() override = default;
+  ~GgufDeepseek41Converter() override;
   GgufDeepseek41Converter(const GgufDeepseek41Converter&) = delete;
   GgufDeepseek41Converter& operator=(const GgufDeepseek41Converter&) =
       delete;
@@ -70,6 +73,7 @@ public:
     return _specs;
   }
   bool convert(const ConvertedTensorSpec& spec, std::uint8_t* dst) override;
+  std::size_t staged_bytes() const override;
 
 private:
   enum class Kind {
@@ -104,6 +108,11 @@ private:
   std::vector<ConvertedTensorSpec> _specs;
   std::unordered_map<std::string, Src> _src;
   std::unordered_map<std::string, Built> _built;   // by projection
+  // The non-expert tensors read uncached (gguf-read.h): a raw copy in
+  // pieces at once, a tensor converted staged whole for its one pass and
+  // let go after (its experts already pread through the cache).
+  std::unique_ptr<GgufReader> _rd;
+  std::mutex _mu;   // convert() one call at a time: it keeps state
 };
 
 // One routed expert's three GGUF slabs (w1 = ffn_gate_exps, w3 =

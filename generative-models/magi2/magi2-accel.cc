@@ -3,6 +3,7 @@
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "common/vpipe-format.h"
 #include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/tensor-parallel.h"
 #include "generative-models/shared/dit-flops.h"
 #include "generative-models/shared/accel-settings.h"
 #include "generative-models/shared/i8-gemm.h"
@@ -107,11 +108,90 @@ held_group(int K, int tier)
 }
 
 std::uint64_t
-proj_bytes(int N, int K, int tier)
+proj_bytes(int N, int K, int tier, int bits)
 {
   const std::uint64_t nk = (std::uint64_t)N * (std::uint64_t)K;
   const int gc = held_group(K, tier);
-  return gc > 0 ? nk + I8GemmContext::fast_scale_bytes(N, K, gc) : nk * 2u;
+  if (gc > 0) { return nk + I8GemmContext::fast_scale_bytes(N, K, gc); }
+  if (bits > 0) {
+    return nk * (std::uint64_t)bits / 8u +
+           2u * (std::uint64_t)N * (std::uint64_t)(K / 64) * 2u;
+  }
+  return nk * 2u;
+}
+
+// ---- model-quantize packs --------------------------------------------------
+
+std::string
+pack_part(const std::string& name, const char* part)
+{
+  static const std::string kW = ".weight";
+  if (name.size() > kW.size() &&
+      name.compare(name.size() - kW.size(), kW.size(), kW) == 0) {
+    return name.substr(0, name.size() - kW.size()) + "." + part;
+  }
+  return name + "." + part;
+}
+
+std::int64_t
+logical_cols(const MetalLlamaWeights& src, const std::string& name)
+{
+  const auto* ti = src.info(name);
+  if (ti == nullptr || ti->shape.empty()) { return 0; }
+  if (ti->dtype == "U32") {
+    const auto* s = src.info(pack_part(name, "scales"));
+    if (s != nullptr && s->shape.size() == ti->shape.size()) {
+      return s->shape.back() * 64;
+    }
+  }
+  return ti->shape.back();
+}
+
+bool
+pack_of(const MetalLlamaWeights& src, const std::string& name,
+        std::int64_t cols, PackInfo* out, std::string* err)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = fmt("{}: {}", name, m)(); }
+    return false;
+  };
+  *out = PackInfo{};
+  const auto* q = src.info(name);
+  if (q == nullptr) { return fail("missing"); }
+  if (q->dtype != "U32") { return true; }
+  const auto* s = src.info(pack_part(name, "scales"));
+  const auto* b = src.info(pack_part(name, "biases"));
+  if (s == nullptr || b == nullptr) {
+    return fail("u32 codes with no scales and biases beside them");
+  }
+  if (s->dtype != "BF16" || b->dtype != "BF16") {
+    return fail(fmt("a pack's scales in {} (this port runs bf16 scales: "
+                    "quantize with run_dtype bf16)", s->dtype)());
+  }
+  const auto& qs = q->shape;
+  if (qs.empty() || s->shape.size() != qs.size() || s->shape != b->shape) {
+    return fail("the scales are not the codes' shape");
+  }
+  for (std::size_t i = 0; i + 1 < qs.size(); ++i) {
+    if (s->shape[i] != qs[i]) {
+      return fail("the scales are not the codes' shape");
+    }
+  }
+  const std::int64_t cw = qs.back(), sg = s->shape.back();
+  if (cols <= 0 || sg <= 0 || cols % sg != 0 || cw * 32 % cols != 0) {
+    return fail(fmt("{} code words and {} groups a row for {} columns", cw,
+                    sg, cols)());
+  }
+  const int group = (int)(cols / sg);
+  const int bits = (int)(cw * 32 / cols);
+  if (group != 64 || (bits != 4 && bits != 8)) {
+    return fail(fmt("a {}-bit pack at group {} (this port runs 4 and 8 "
+                    "bits at group 64)", bits, group)());
+  }
+  out->bits = bits;
+  out->group = group;
+  out->bytes = q->nbytes + s->nbytes + b->nbytes;
+  return true;
 }
 
 // ---- SageAttention ---------------------------------------------------------
@@ -157,7 +237,14 @@ Gemms::load(MetalCompute* mc, std::string* err)
     _fn_mma_deep = _lib_mma.function("dense_gemm_mma_t_n128x256_f16");
     _fn_mma_tn2 = _lib_mma.function("dense_gemm_mma_t_n128x256_tn2_f16");
     _mma = _fn_mma_n128.valid() && _fn_mma_deep.valid();
+    _fn_mma_n128_b = _lib_mma.function("dense_gemm_mma_t_n128_bias_f16");
+    _fn_mma_deep_b = _lib_mma.function("dense_gemm_mma_t_n128x256_bias_f16");
+    _mma_bias = _fn_mma_n128_b.valid() && _fn_mma_deep_b.valid();
   }
+  // A pack's per-call widening (affine_dequant.metal, the bf16 twin).
+  _lib_dq = mc->load_library("affine_dequant_bf16");
+  _fn_dq4 = _lib_dq.function("affine_dequant_w4g64");
+  _fn_dq8 = _lib_dq.function("affine_dequant_w8g64");
   return true;
 }
 
@@ -197,8 +284,99 @@ Gemms::load_stacked(WeightSet& ws, const std::string& name, int m, int N,
   out->clear();
   const auto* info = ws.src().info(name);
   if (info == nullptr) { return fail("missing"); }
-  if (info->dtype != "BF16") { return fail("not bf16"); }
   const std::size_t nk = (std::size_t)N * (std::size_t)K;
+  if (info->dtype == "U32") {
+    // A MODEL-QUANTIZE PACK.
+    PackInfo pk;
+    std::string pe;
+    if (!pack_of(ws.src(), name, K, &pk, &pe)) {
+      if (err != nullptr) { *err = pe; }
+      return false;
+    }
+    if (info->shape.size() != 2 || info->shape[0] != (std::int64_t)m * N) {
+      return fail(fmt("a pack of {} rows where {} x {} are asked",
+                      info->shape.empty() ? 0 : info->shape[0], m, N)());
+    }
+    const std::size_t qb = nk * (std::size_t)pk.bits / 8;
+    const std::size_t sb64 = (std::size_t)N * (std::size_t)(K / 64) * 2;
+    const int gc = _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
+    if (gc != 0 && _i8->fast_converts(pk.bits, gc)) {
+      // THE HELD LAYOUT, from the pack: each value dequantized, its group
+      // rotated and requantized (encode_to_fast), rows of the whole stack.
+      const std::size_t sb = I8GemmContext::fast_scale_bytes(N, K, gc);
+      const std::size_t codes = (std::size_t)m * nk;
+      MetalCompute* mc = _mc;
+      I8GemmContext* i8 = _i8.get();
+      const int bits = pk.bits;
+      SharedBuffer both = ws.derived(
+          key + fmt("w{}g64/", bits)() + _i8->layout_tag(gc) + "/" + name,
+          [&]() -> SharedBuffer {
+            // The pack, read uncached and consumed here.
+            const auto R = WeightSet::Residency::Copied;
+            SharedBuffer q = ws.read(name, mc, R);
+            SharedBuffer sc = ws.read(pack_part(name, "scales"), mc, R);
+            SharedBuffer bi = ws.read(pack_part(name, "biases"), mc, R);
+            SharedBuffer o =
+                mc->make_shared_buffer(codes + (std::size_t)m * sb);
+            if (q.empty() || sc.empty() || bi.empty() || o.empty()) {
+              return {};
+            }
+            metal_compute::CommandStream st = mc->make_command_stream();
+            bool ok = false;
+            {
+              ComputeEncoder e = st.begin_compute();
+              ok = i8->encode_to_fast(e, q, sc, bi, o.subview(0, codes),
+                                      o.subview(codes, (std::size_t)m * sb),
+                                      gc, m * N, K, bits);
+            }
+            return ok && st.commit().wait_ok(nullptr) ? std::move(o)
+                                                      : SharedBuffer{};
+          });
+      if (both.empty()) {
+        return fail("the int8 layout did not build from the pack");
+      }
+      for (int i = 0; i < m; ++i) {
+        Proj p;
+        p.n = N;
+        p.k = K;
+        p.gc = gc;
+        p.bits = pk.bits;
+        p.codes = both.subview((std::size_t)i * nk, nk);
+        p.scales = both.subview(codes + (std::size_t)i * sb, sb);
+        out->push_back(std::move(p));
+      }
+      return true;
+    }
+    const ComputeFunction& dq = pk.bits == 8 ? _fn_dq8 : _fn_dq4;
+    if (!dq.valid()) { return fail("the pack's dequant kernel is missing"); }
+    const auto C = WeightSet::Residency::Copied;
+    SharedBuffer q = ws.tensor(name, _mc, C);
+    SharedBuffer sc = ws.tensor(pack_part(name, "scales"), _mc, C);
+    SharedBuffer bi = ws.tensor(pack_part(name, "biases"), _mc, C);
+    if (q.empty() || sc.empty() || bi.empty()) {
+      return fail("the pack did not read");
+    }
+    for (int i = 0; i < m; ++i) {
+      Proj p;
+      p.n = N;
+      p.k = K;
+      p.bits = pk.bits;
+      p.q = q.subview((std::size_t)i * qb, qb);
+      p.qs = sc.subview((std::size_t)i * sb64, sb64);
+      p.qb = bi.subview((std::size_t)i * sb64, sb64);
+      out->push_back(std::move(p));
+    }
+    // The widening scratch, at the widest pack, made now: grown at a call
+    // inside a command buffer, the smaller copy would live to its end.
+    _wdeq_need = std::max<std::uint64_t>(_wdeq_need, (std::uint64_t)nk * 2);
+    if (_wdeq.byte_size() < _wdeq_need) {
+      _wdeq = SharedBuffer{};
+      _wdeq = _mc->make_shared_buffer((std::size_t)_wdeq_need);
+      if (_wdeq.empty()) { return fail("no room for the pack's widening"); }
+    }
+    return true;
+  }
+  if (info->dtype != "BF16") { return fail("not bf16"); }
   if ((std::size_t)info->nbytes != (std::size_t)m * nk * 2) {
     return fail(fmt("{} bytes where [{} x {}, {}] bf16 takes {}",
                     info->nbytes, m, N, K, (std::size_t)m * nk * 2)());
@@ -266,8 +444,52 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
   out->clear();
   const auto* info = ws.src().info(name);
   if (info == nullptr) { return fail("missing"); }
-  if (info->dtype != "BF16") { return fail("not bf16"); }
-  if ((std::size_t)info->nbytes != (std::size_t)m * N * K * 2) {
+  // A MODEL-QUANTIZE PACK: widened whole to bf16 on the GPU -- each value
+  // the dequant every pack GEMM widens to -- and cut as the bf16 is (its
+  // shares' columns fall anywhere in a group of 64). The share is then
+  // held as a bf16 share is: dense, or in the tier's layout.
+  SharedBuffer wide;
+  if (info->dtype == "U32") {
+    PackInfo pk;
+    std::string pe;
+    if (!pack_of(ws.src(), name, K, &pk, &pe)) {
+      if (err != nullptr) { *err = pe; }
+      return false;
+    }
+    if (info->shape.size() != 2 || info->shape[0] != (std::int64_t)m * N) {
+      return fail(fmt("a pack of {} rows where {} x {} are asked",
+                      info->shape.empty() ? 0 : info->shape[0], m, N)());
+    }
+    const ComputeFunction& dq = pk.bits == 8 ? _fn_dq8 : _fn_dq4;
+    if (!dq.valid()) { return fail("the pack's dequant kernel is missing"); }
+    const auto R = WeightSet::Residency::Copied;
+    SharedBuffer q = ws.read(name, _mc, R);
+    SharedBuffer sc = ws.read(pack_part(name, "scales"), _mc, R);
+    SharedBuffer bi = ws.read(pack_part(name, "biases"), _mc, R);
+    wide = _mc->make_shared_buffer((std::size_t)m * N * K * 2);
+    if (q.empty() || sc.empty() || bi.empty() || wide.empty()) {
+      return fail("the pack did not read");
+    }
+    metal_compute::CommandStream& st = cut_stream_();
+    {
+      ComputeEncoder e = st.begin_compute();
+      e.set_function(dq);
+      e.set_buffer(0, q);
+      e.set_buffer(1, sc);
+      e.set_buffer(2, bi);
+      e.set_buffer(3, wide);
+      e.set_constant(4, K);
+      e.set_constant(5, m * N);
+      e.dispatch({(unsigned)(K / (pk.bits == 8 ? 4 : 8)),
+                  (unsigned)(m * N), 1},
+                 {64, 1, 1});
+    }
+    if (!st.commit().wait_ok(nullptr)) {
+      return fail("the pack did not widen");
+    }
+  } else if (info->dtype != "BF16") {
+    return fail("not bf16");
+  } else if ((std::size_t)info->nbytes != (std::size_t)m * N * K * 2) {
     return fail(fmt("{} bytes where [{} x {}, {}] bf16 takes {}",
                     info->nbytes, m, N, K, (std::size_t)m * N * K * 2)());
   }
@@ -287,14 +509,20 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
     for (const auto& [a, b] : rows) { all.emplace_back(i * N + a, i * N + b); }
   }
   SharedBuffer cut;
-  if (c0 == 0 && c1 == K) {
-    cut = tp_read_rows(_mc, ws.src(), name, "BF16", m * N, all);
-  }
-  if (cut.empty()) {
-    SharedBuffer f = ws.read(name, _mc, WeightSet::Residency::Copied);
-    if (f.empty()) { return fail("did not read"); }
-    cut = tp_cut(_mc, f, m * N, all, (std::size_t)c0 * 2,
+  if (!wide.empty()) {
+    cut = tp_cut(_mc, wide, m * N, all, (std::size_t)c0 * 2,
                  (std::size_t)c1 * 2);
+    wide = SharedBuffer{};
+  } else {
+    if (c0 == 0 && c1 == K) {
+      cut = tp_read_rows(_mc, ws.src(), name, "BF16", m * N, all);
+    }
+    if (cut.empty()) {
+      SharedBuffer f = ws.read(name, _mc, WeightSet::Residency::Copied);
+      if (f.empty()) { return fail("did not read"); }
+      cut = tp_cut(_mc, f, m * N, all, (std::size_t)c0 * 2,
+                   (std::size_t)c1 * 2);
+    }
   }
   if (cut.empty()) { return fail("the share did not cut"); }
   const std::size_t nk = (std::size_t)nl * (std::size_t)kl;
@@ -314,7 +542,7 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
   const std::size_t codes = (std::size_t)m * nk;
   SharedBuffer o = _mc->make_shared_buffer(codes + (std::size_t)m * sb);
   if (o.empty()) { return fail("no room for the share's int8 layout"); }
-  metal_compute::CommandStream st = _mc->make_command_stream();
+  metal_compute::CommandStream& st = cut_stream_();
   bool ok = false;
   {
     ComputeEncoder e = st.begin_compute();
@@ -337,6 +565,13 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
   return true;
 }
 
+metal_compute::CommandStream&
+Gemms::cut_stream_()
+{
+  if (!_cut_cs) { _cut_cs = _mc->make_command_stream(); }
+  return *_cut_cs;
+}
+
 int
 Gemms::band_rows(int N, int K)
 {
@@ -348,17 +583,20 @@ Gemms::band_rows(int N, int K)
 void
 Gemms::dense(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
              const SharedBuffer& w, std::size_t w_off, const SharedBuffer& y,
-             std::size_t y_off, int M, int N, int K) const
+             std::size_t y_off, int M, int N, int K,
+             const SharedBuffer* bias) const
 {
   if (M <= 0 || N <= 0) { return; }
   if (_flops != nullptr) { _flops->gemm(M, N, K); }
-  dense_(enc, x, x_off, w, w_off, y, y_off, M, N, K);
+  dense_(enc, x, x_off, w, w_off, y, y_off, M, N, K,
+         fused_bias() ? bias : nullptr);
 }
 
 void
 Gemms::dense_(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
               const SharedBuffer& w, std::size_t w_off, const SharedBuffer& y,
-              std::size_t y_off, int M, int N, int K) const
+              std::size_t y_off, int M, int N, int K,
+              const SharedBuffer* bias) const
 {
   if (M <= 0 || N <= 0) { return; }
   const int band = band_rows(N, K);
@@ -369,7 +607,11 @@ Gemms::dense_(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
     if (_mma && rn >= 64) {
       int RN = 256;
       const ComputeFunction* fn = &_fn_mma_deep;
-      if (K < 6144) {
+      if (bias != nullptr) {
+        // The bias in the epilogue (f32, one rounding): no tn2 twin.
+        fn = K < 6144 ? &_fn_mma_n128_b : &_fn_mma_deep_b;
+        RN = K < 6144 ? 128 : 256;
+      } else if (K < 6144) {
         fn = &_fn_mma_n128;
         RN = 128;
       } else if (K < 12288 && _fn_mma_tn2.valid()) {
@@ -379,7 +621,8 @@ Gemms::dense_(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
       enc.set_function(*fn);
       enc.set_buffer(0, x, xo);
       enc.set_buffer(1, w, w_off);
-      enc.set_buffer(2, w, w_off);
+      enc.set_buffer(2, bias != nullptr ? *bias : w,
+                     bias != nullptr ? 0 : w_off);
       enc.set_buffer(3, y, yo);
       enc.set_constant(4, K);
       enc.set_constant(5, N);
@@ -394,12 +637,13 @@ Gemms::dense_(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
     enc.set_function(bn64 ? _fn_dgemm_bn64 : _fn_dgemm);
     enc.set_buffer(0, x, xo);
     enc.set_buffer(1, w, w_off);
-    enc.set_buffer(2, w, w_off);
+    enc.set_buffer(2, bias != nullptr ? *bias : w,
+                   bias != nullptr ? 0 : w_off);
     enc.set_buffer(3, y, yo);
     enc.set_constant(4, K);
     enc.set_constant(5, N);
     enc.set_constant(6, rn);
-    enc.set_constant(7, 0);
+    enc.set_constant(7, bias != nullptr ? 1 : 0);
     const unsigned gx =
         (unsigned)(((N + (bn64 ? 63 : 31)) / (bn64 ? 64 : 32)) * 32);
     enc.dispatch({gx, (unsigned)(((rn + 63) / 64) * 2), 2}, {32, 2, 2});
@@ -414,9 +658,13 @@ Gemms::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
   if (M <= 0) { return; }
   // Counted once, as asked: every route below does this arithmetic.
   if (_flops != nullptr) { _flops->gemm(M, p.n, p.k); }
+  // A pack kept as stored: widened to bf16 once a call, then the bf16
+  // weight's routes over the widened copy.
+  if (p.packed() && !widen_(enc, p)) { return; }
+  const SharedBuffer& w = p.packed() ? _wdeq : p.w;
   if (!_i8) {
     ++_n_dense;
-    dense_(enc, x, x_off, p.w, 0, y, y_off, M, p.n, p.k);
+    dense_(enc, x, x_off, w, 0, y, y_off, M, p.n, p.k);
     return;
   }
   const SharedBuffer none;
@@ -446,13 +694,32 @@ Gemms::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
     // The bf16 weight: the int8 requant route where the context takes the
     // shape (K >= 1024 and the rows, on any tier -- a depth a held layout
     // cannot take stays accurate), else dense.
-    if (_i8->gemm(enc, x, xo / 2, p.w, y, yo / 2, rn, p.n, p.k)) {
+    if (_i8->gemm(enc, x, xo / 2, w, y, yo / 2, rn, p.n, p.k)) {
       ++_n_i8;
       continue;
     }
     ++_n_dense;
-    dense_(enc, x, xo, p.w, 0, y, yo, rn, p.n, p.k);
+    dense_(enc, x, xo, w, 0, y, yo, rn, p.n, p.k);
   }
+}
+
+bool
+Gemms::widen_(ComputeEncoder& enc, const Proj& p) const
+{
+  const std::size_t need = (std::size_t)p.n * (std::size_t)p.k * 2;
+  const ComputeFunction& fn = p.bits == 8 ? _fn_dq8 : _fn_dq4;
+  if (_wdeq.byte_size() < need || !fn.valid()) { return false; }
+  enc.set_function(fn);
+  enc.set_buffer(0, p.q);
+  enc.set_buffer(1, p.qs);
+  enc.set_buffer(2, p.qb);
+  enc.set_buffer(3, _wdeq);
+  enc.set_constant(4, p.k);
+  enc.set_constant(5, p.n);
+  enc.dispatch({(unsigned)(p.k / (p.bits == 8 ? 4 : 8)), (unsigned)p.n, 1},
+               {64, 1, 1});
+  ++_n_widened;
+  return true;
 }
 
 void
@@ -465,7 +732,8 @@ void
 Gemms::release_scratch()
 {
   if (_i8) { _i8->release_scratch(); }
-  _wdeq = SharedBuffer{};
+  // A pack's widening stays: a generation after this one needs it whole.
+  if (_wdeq_need == 0) { _wdeq = SharedBuffer{}; }
 }
 
 namespace {
@@ -549,6 +817,105 @@ Gemms::i8_scratch_bytes(int tier, bool autotune, int M,
   const std::uint64_t two = 2u * m64 * p.nw * 4u;
   b += p.deep ? budget : std::min(two, budget);    // the split planes
   return b;
+}
+
+std::uint64_t
+checkpoint_id(const MetalLlamaWeights& src)
+{
+  std::uint64_t h = 1469598103934665603ull;
+  auto mix = [&](const void* p, std::size_t n) {
+    const auto* b = static_cast<const std::uint8_t*>(p);
+    for (std::size_t i = 0; i < n; ++i) {
+      h = (h ^ b[i]) * 1099511628211ull;
+    }
+  };
+  std::vector<std::string> names = src.tensor_names();
+  std::sort(names.begin(), names.end());
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    const std::string& nm = names[i];
+    const auto* ti = src.info(nm);
+    if (ti == nullptr) { continue; }
+    mix(nm.data(), nm.size());
+    mix(ti->dtype.data(), ti->dtype.size());
+    for (std::int64_t d : ti->shape) { mix(&d, sizeof d); }
+    // 64 bytes at its start, middle and end: a fine-tune that moved any
+    // projection kind, or some experts of a stack, shows in one of them.
+    const std::uint64_t n = std::min<std::uint64_t>(64, ti->nbytes);
+    if (n == 0) { continue; }
+    for (const std::uint64_t at :
+         {std::uint64_t(0), (ti->nbytes - n) / 2, ti->nbytes - n}) {
+      std::uint8_t b[64] = {};
+      if (src.pread_range_into(nm, at, (std::size_t)n, b)) {
+        mix(b, (std::size_t)n);
+      }
+    }
+  }
+  return h;
+}
+
+bool
+tp_checks_checkpoint(const TpShare& share)
+{
+  return share.active() && share.extra.is_object() &&
+         share.extra.as_object().contains(tp_extra::kCheckpointId) &&
+         share.extra.as_object().at(tp_extra::kCheckpointId).as_bool(false);
+}
+
+bool
+tp_same_checkpoint(MetalCompute* mc, TpChannel& ch, int ranks,
+                   std::uint64_t id, std::uint64_t seq, std::string* err)
+{
+  // The id's four 16-bit pieces, exact in f32; the others' come back
+  // copied (two ranks) or summed (more): (ranks - 1) times each.
+  constexpr std::size_t kN = 8;
+  SharedBuffer mine = mc->make_shared_buffer(kN * 4);
+  SharedBuffer theirs = mc->make_shared_buffer(kN * 4);
+  if (mine.empty() || theirs.empty()) {
+    if (err != nullptr) { *err = "no room for the checkpoint's identity"; }
+    return false;
+  }
+  auto* m = static_cast<float*>(mine.contents());
+  auto* o = static_cast<float*>(theirs.contents());
+  for (std::size_t i = 0; i < kN; ++i) {
+    m[i] = i < 4 ? (float)((id >> (16 * i)) & 0xffffu) : 0.0f;
+    o[i] = 0.0f;
+  }
+  std::string xe;
+  bool ok = false;
+  try {
+    ok = ch.exchange(mine.contents(), theirs.contents(), kN * 4,
+                     TpDType::kF32, seq, &xe);
+  } catch (...) {
+    xe = "the transport threw";
+  }
+  try {
+    ch.forget(mine.contents(), kN * 4);
+    ch.forget(theirs.contents(), kN * 4);
+  } catch (...) {
+  }
+  if (!ok) {
+    if (err != nullptr) { *err = "the checkpoints' exchange: " + xe; }
+    return false;
+  }
+  const float k = (float)std::max(1, ranks - 1);
+  for (std::size_t i = 0; i < kN; ++i) {
+    if (o[i] != m[i] * k) {
+      std::uint64_t peer = 0;
+      for (std::size_t j = 0; j < 4; ++j) {
+        peer |= (std::uint64_t)(o[j] / k) << (16 * j);
+      }
+      if (err != nullptr) {
+        *err = fmt("the ranks run different checkpoints (this one {:016x}, "
+                   "{} {:016x}) -- a compressed copy beside its original, "
+                   "or two models of one shape: run the same on every "
+                   "rank",
+                   id, ranks > 2 ? "the others' about" : "the other's",
+                   peer)();
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace magi2

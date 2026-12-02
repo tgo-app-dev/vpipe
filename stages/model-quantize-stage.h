@@ -2,6 +2,7 @@
 #define VPIPE_STAGES_MODEL_QUANTIZE_STAGE_H
 
 #include "generative-models/quantize-family-registry.h"
+#include "generative-models/quantize/model-quantizer.h"
 
 #include "common/job.h"
 #include "pipeline/runtime-context.h"
@@ -116,6 +117,13 @@ namespace genai { struct QuantArchInfo; }
 // Drives genai::ModelQuantizer (plain group-affine, AWQ, and mixed paths).
 class ModelQuantizeStage final : public TypedStage<ModelQuantizeStage> {
 public:
+
+  // MAGI-2's DiT packs (`which` "preview" or "refiner"): the block
+  // projections by leaf and, in the preview, the routed experts along their
+  // last axis; bf16 scales; a config.json written where the component has
+  // none. What the stage runs, and what a test packs a golden with.
+  static genai::QuantizeOptions magi2_quantize_options(
+      const std::string& which, int bits, int group);
   static constexpr const char* kTypeName = "model-quantize";
 
   ModelQuantizeStage(const SessionContextIntf* session,
@@ -171,6 +179,16 @@ public:
   static std::string resolve_source_dit_dir(const std::string& src_dir,
                                             std::string* family,
                                             const std::string& partition = {});
+
+  // Whether an output component is a finished pass, as skip_existing
+  // reads it: its config.json there, carrying the quantizer's own mark
+  // (`quantization`, or a dense pass's `_vpipe_dense`), and not the
+  // source's own. A pass
+  // links (or copies) every component it does not quantize into the
+  // output, so a later pass on one of those finds the bf16 config --
+  // read as done, it was skipped and the output kept the bf16 weights.
+  static bool output_made(const std::string& out_cfg,
+                          const std::string& src_cfg);
 
   // Test seam: run the quantization once. Returns true on success (or when
   // skipped because the output already exists). Logs + returns false on
@@ -235,6 +253,23 @@ private:
                                const std::string&           family,
                                const std::string&           calib_root,
                                const std::function<bool()>& stop);
+  // MAGI-2-preview (a root of named components: preview/, refiner/,
+  // text_encoder/ and its decoders): link every component but the
+  // target(s) into out_dir, quantize them, register the root as `magi2`.
+  // `target`: "" / dit (both DiTs, one model), preview, refiner,
+  // text_encoder.
+  bool quantize_magi2_pipeline_(const std::string&           root,
+                                const std::string&           out_dir,
+                                const std::function<bool()>& stop);
+  // One MAGI-2 DiT (`which` "preview" or "refiner") -> out_dir: its block
+  // projections and the preview's routed experts (quantized along their
+  // last axis under their own names); norms, the mHC, the router, the
+  // per-head gate and the adapters as they are.
+  bool quantize_magi2_dit_(const std::string& src_dir,
+                           const std::string& out_dir,
+                           const std::string& which,
+                           const std::function<bool()>& stop);
+
   // Quantize the text encoder (a dense Qwen3 / Qwen3-VL backbone) -> out_dir.
   // Keeps embed_tokens bf16 (the generate-image stage host-gathers it). `root`
   // is the pipeline root -- its tokenizer/ feeds AWQ auto-calibration (the

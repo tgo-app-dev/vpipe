@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <cstdio>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace std;
@@ -1263,14 +1265,16 @@ TEST(model_catalog, minimaxai_publishes_both_partitions_too) {
 // can only be told apart by it.
 TEST(model_catalog, several_models_can_share_one_repo) {
   // MiniMaxAI's repo publishes a third: its text encoder alone, which
-  // MiniMax-H3-Image conditions on. Comfy-Org's two more: the PRUNED
-  // FL2VA DiT (int8 ConvRot and bf16) pi-H3's adapters run on -- DiTs
-  // hanging off the FL2VA partition, which is why a partition is selected
-  // by its exact handle (minimax_h3_partitions_resolve_from_their_variant).
+  // MiniMax-H3-Image conditions on -- and the partitions in pieces, each
+  // one's DiT and the VAEs they share (three more). Comfy-Org's two
+  // more: the PRUNED FL2VA DiT (int8 ConvRot and bf16) pi-H3's adapters
+  // run on -- DiTs hanging off the FL2VA partition, which is why a
+  // partition is selected by its exact handle
+  // (minimax_h3_partitions_resolve_from_their_variant).
   for (const char* repo : {"Comfy-Org/MiniMax-H3", "MiniMaxAI/MiniMax-H3"}) {
     const auto h3 = catalog_all_by_path(repo);
     EXPECT_TRUE(h3.size() == (std::string(repo) == "MiniMaxAI/MiniMax-H3"
-                                  ? 3u
+                                  ? 6u
                                   : 4u));
     bool fl = false, ref = false;
     std::vector<std::string> keys;
@@ -1641,6 +1645,113 @@ TEST(model_catalog, minimax_h3_partitions_resolve_from_their_variant)
   // all contain it, so it is refused.
   EXPECT_TRUE(catalog_pick_variant(comfy, "fl2v", &hits) == nullptr);
   EXPECT_TRUE(hits.size() == 3);
+}
+
+// The partitions in PIECES: each one's own files, the VAEs once, and the
+// root's text encoder -- together every file of a whole partition, none
+// twice, and each piece picked by its own name, the whole partitions'
+// "fl2va" / "ref2va" still theirs alone.
+TEST(model_catalog, minimax_h3_pieces_make_both_partitions_whole)
+{
+  const auto cands = catalog_all_by_path("MiniMaxAI/MiniMax-H3");
+  const auto* fl = catalog_by_name("MiniMaxAI/MiniMax-H3-FL2VA");
+  const auto* rf = catalog_by_name("MiniMaxAI/MiniMax-H3-Ref2VA");
+  const auto* fd = catalog_by_name("MiniMaxAI/MiniMax-H3-FL2VA-DiT");
+  const auto* rd = catalog_by_name("MiniMaxAI/MiniMax-H3-Ref2VA-DiT");
+  const auto* va = catalog_by_name("MiniMaxAI/MiniMax-H3-VAE");
+  const auto* te = catalog_by_name("MiniMaxAI/MiniMax-H3-text-encoder");
+  ASSERT_TRUE(fl && rf && fd && rd && va && te);
+  for (const auto* e : {fd, rd, va, te}) {
+    EXPECT_TRUE(catalog_pick_variant(cands, e->name) == e);
+  }
+  EXPECT_TRUE(catalog_pick_variant(cands, "fl2va") == fl);
+  EXPECT_TRUE(catalog_pick_variant(cands, "ref2va") == rf);
+  EXPECT_TRUE(catalog_pick_variant(cands, "MiniMaxAI/MiniMax-H3-FL2VA") ==
+              fl);
+  // What a pipeline or a database from before the pieces says still names
+  // the whole partitions: their names, aliases and model types.
+  EXPECT_TRUE(catalog_pick_variant(cands, "minimax-h3-fl2va") == fl);
+  EXPECT_TRUE(catalog_pick_variant(cands, "minimax-h3-ref2va") == rf);
+  EXPECT_TRUE(catalog_pick_variant(cands, "MiniMaxAI/MiniMax-H3-Ref2VA") ==
+              rf);
+  EXPECT_TRUE(fl->model_type == "minimax-h3-fl2va" &&
+              rf->model_type == "minimax-h3-ref2va");
+  // The pieces are parts, not supplements: a whole partition's fetch
+  // lists none of them as a companion missing.
+  for (const auto* e : {fd, rd, va}) {
+    EXPECT_TRUE(e->parent_model_type.empty());
+    EXPECT_TRUE(catalog_category(*e) == "model");
+  }
+  // A whole partition's files: its own piece, the VAEs (FL2VA's, under
+  // the partition's own prefix for Ref2VA), the root's encoder under it.
+  for (const auto& [whole, own, pfx] :
+       {std::tuple{fl, fd, std::string("FL2VA/")},
+        std::tuple{rf, rd, std::string("Ref2VA/")}}) {
+    std::vector<std::string> pieces = own->files;
+    for (const std::string& f : va->files) {
+      pieces.push_back(pfx + f.substr(sizeof("FL2VA/") - 1));
+    }
+    for (const std::string& f : te->files) { pieces.push_back(pfx + f); }
+    std::vector<std::string> want = whole->files;
+    std::sort(pieces.begin(), pieces.end());
+    std::sort(want.begin(), want.end());
+    EXPECT_TRUE(std::adjacent_find(pieces.begin(), pieces.end()) ==
+                pieces.end());
+    EXPECT_TRUE(pieces == want);
+    for (const std::string& f : own->files) {
+      EXPECT_TRUE(f.find("/text_encoder/") == std::string::npos &&
+                  f.find("_vae/") == std::string::npos);
+    }
+  }
+  for (const std::string& f : va->files) {
+    EXPECT_TRUE(f.starts_with("FL2VA/video_vae/") ||
+                f.starts_with("FL2VA/audio_vae/"));
+  }
+}
+
+// WHAT AN OLD CALLER SENDS STILL NAMES WHAT IT DID. A model_variant is
+// matched against every record's version, variant, name and model type
+// (and aliases), exact before substring -- so a record added to a repo
+// can take a handle away by sharing a value with an old one (the pieces
+// first shared the partitions' versions, "H3-FL2VA" turning ambiguous,
+// and the encoder's "text encoder"). Each value of the repo's records
+// from before the pieces, and the words a person types for them, with
+// the record it picks today ("" -- ambiguous or none, as it was).
+TEST(model_catalog, minimax_h3_old_handles_pick_what_they_did)
+{
+  const auto cands = catalog_all_by_path("MiniMaxAI/MiniMax-H3");
+  const std::string fl = "MiniMaxAI/MiniMax-H3-FL2VA";
+  const std::string rf = "MiniMaxAI/MiniMax-H3-Ref2VA";
+  const std::string te = "MiniMaxAI/MiniMax-H3-text-encoder";
+  const auto* te_rec = catalog_by_name(te);
+  ASSERT_TRUE(te_rec != nullptr);
+  const std::vector<std::pair<std::string, std::string>> want = {
+      {"H3-FL2VA", fl},          {"h3-fl2va", fl},
+      {"H3-Ref2VA", rf},         {"h3-ref2va", rf},
+      {"fl2va", fl},             {"FL2VA", fl},
+      {"ref2va", rf},            {"Ref2VA", rf},
+      {"minimax-h3-fl2va", fl},  {"minimax-h3-ref2va", rf},
+      {fl, fl},                  {rf, rf},
+      {te, te},                  {"minimax-h3-text-encoder", te},
+      {"H3-Image", te},          {te_rec->variant, te},
+      {"encoder", te},           {"text encoder", te},
+      {"text", te},              {"alone", te},
+      {"Qwen3-VL", te},          {"32B", te},
+      // Ambiguous before the pieces, and still.
+      {"h3", ""},                {"H3", ""},
+      {"minimax-h3", ""},        {"MiniMaxAI", ""},
+      {"diffusers", ""},         {"omni", ""},
+      {"bf16 omni video+audio (MiniMaxAI, diffusers)", ""},
+  };
+  for (const auto& [handle, name] : want) {
+    const ModelCatalogEntry* e = catalog_pick_variant(cands, handle);
+    const std::string got = e != nullptr ? e->name : "";
+    if (got != name) {
+      std::printf("[old_handles] '%s' picks '%s', wanted '%s'\n",
+                  handle.c_str(), got.c_str(), name.c_str());
+    }
+    EXPECT_TRUE(got == name);
+  }
 }
 
 // The MiniMax-H3 single-image VAE, which is what makes a still out of a

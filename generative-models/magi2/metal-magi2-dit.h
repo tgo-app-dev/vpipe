@@ -29,12 +29,16 @@
 //   [video | image tokens] [audio] [text | special tokens]
 // -- three contiguous modality spans.
 
+#include <optional>
+#include <span>
+
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
 #include "generative-models/shared/dit-flops.h"
 #include "generative-models/shared/sage-attention.h"
+#include "generative-models/shared/sol-attention.h"
 #include "generative-models/tensor-parallel.h"
 
 #include <cstdint>
@@ -47,6 +51,7 @@ namespace vpipe {
 namespace genai {
 
 class MetalSageAttention;
+class MetalSolAttention;
 class TpOverlap;
 class WeightSet;
 class WiredPool;
@@ -70,6 +75,11 @@ class MetalMagi2Dit {
     int moe_heads = 12, moe_experts = 256, top_k = 6;
     float route_scale = 4.9f;
     int expert_inter = 1280, shared_inter = 1280, ms_inter = 1280;
+    // The routed experts as a MODEL-QUANTIZE PACK stores them (magi2::
+    // pack_of: affine codes along each tensor's last axis, bf16 scales and
+    // biases at group 64): 0 bf16, 4 or 8 -- run by the expert kernels'
+    // packed twins, which widen each weight to bf16 as they read it.
+    int expert_bits = 0;
     int mlp_inter = 8192;
     // The layers this model runs, in order -- the checkpoint's indices
     // (all of them, or a subset a test names) -- and their kinds.
@@ -96,6 +106,17 @@ class MetalMagi2Dit {
     int i8_tier = -1;
     bool autotune = true;
     sage::Config sage;
+    // SOL-ATTN (sol-attention.h) on the preview's attention: its key
+    // blocks routed exact or summarised, the audio and text rows exact
+    // (its kv sink), the per-head sinks taken at its merge; Sage on its
+    // exact half where both are on. Disabled: dense, as before.
+    sol::Config sol;
+    // ...its threshold a STEP (accel::kSolTauSteps): entry i for preview
+    // step i (Sample::step), the last past the list; empty, sol.tau.
+    std::vector<float> sol_tau_steps;
+    // ...and its leading preview STEPS left dense (accel::kSolDenseSteps;
+    // the steps that settle a clip's layout).
+    int sol_dense_steps = 0;
     // TENSOR PARALLEL (tensor-parallel.h): this model as one RANK of a DiT
     // split across hosts. Its heads are the attention's (n_heads n_q), its
     // feed-forward rows count EXPERTS (n_ffn moe_experts): the rank holds
@@ -133,8 +154,24 @@ class MetalMagi2Dit {
   // empty, or a query-head range splits a kv group.
   static bool share_of(const Config& c, Share* out, std::string* err);
 
-  // The routed experts of one MoE layer, in bytes (all three tensors).
+  // The routed experts of one MoE layer, in bytes (all three tensors --
+  // a pack's scales and biases with its codes).
   std::uint64_t expert_layer_bytes() const noexcept { return _expert_bytes; }
+  // ...off the headers, for MoE layer `idx` of `ws` (0 if it has none);
+  // with `c`, as its rank holds them (Config::tp: its run of each head's
+  // experts, each part -- a pack's codes, scales, biases -- that share).
+  static std::uint64_t expert_layer_bytes(WeightSet& ws, int idx);
+  static std::uint64_t expert_layer_bytes(WeightSet& ws, int idx,
+                                          const Config& c);
+  // Whether `c` holds its routed experts in INT8 (the lossy int8 tiers,
+  // bf16 or 8-bit experts, a hidden width of 128s, not a rank;
+  // VPIPE_MAGI2_I8_EXPERTS=0 / 1 the A/B), and a held layer's bytes so:
+  // the codes transposed and a float scale an output column.
+  // matrix_cores: the Mac's (a plan from its effective tier: >= 0).
+  static bool i8_experts(const Config& c, bool matrix_cores);
+  // ...and whether they rotate x and the gate / up inputs (fast, token).
+  static bool i8_rotated(const Config& c);
+  static std::uint64_t i8_expert_layer_bytes(const Config& c);
   // What the model holds: every weight buffer -- the trunk, the held
   // experts, the two expert slots -- the scratch apart.
   std::size_t resident_bytes() const;
@@ -176,16 +213,41 @@ class MetalMagi2Dit {
   long i8_gemms() const noexcept;
   long dense_gemms() const noexcept;
   bool sage_on() const noexcept { return _sage != nullptr; }
+  // Sol-Attn loaded, its routed calls since load, and the share of the
+  // routed key blocks kept exact by the last forward (0 before one).
+  bool sol_on() const noexcept { return _sol != nullptr; }
+  long sol_calls() const noexcept { return _n_sol; }
+  double sol_kept() const noexcept { return _sol_kept; }
+  // ...the query block Sol routes at (64 on the matrix cores, 32 on steel).
+  int sol_query_block() const;
+  // ...and the exact kernel's key tile its kept count is in (32 / 16).
+  int sol_key_unit() const;
   long sage_calls() const noexcept { return _n_sage; }
   long sage_pv8_calls() const noexcept { return _n_sage_pv8; }
   // The routed experts on the matrix cores (magi2_nax.metal; M5 and an
   // expert width of whole 64s; VPIPE_MAGI2_NO_NAX_MOE=1 the A/B), and its
   // dispatches since load.
   bool uses_nax_experts() const noexcept { return _nax_moe; }
+  bool uses_i8_experts() const noexcept { return _i8_moe; }
+  bool i8_experts_rotated() const noexcept { return _i8_moe && _i8_rot; }
   long nax_expert_dispatches() const noexcept { return _n_moe_nax; }
+  long i8_expert_dispatches() const noexcept { return _n_moe_i8; }
+  // The f32 GEMMs (phi, the router's gate) on the matrix cores
+  // (magi2_g32_nax.metal; VPIPE_MAGI2_G32_F32=1 the A/B), and their
+  // dispatches since load.
+  bool uses_nax_f32_gemms() const noexcept { return _g3; }
+  long nax_f32_gemm_dispatches() const noexcept { return _n_g3; }
+  // A held MoE layer's expert bytes as held (int8, or as read).
+  std::uint64_t held_expert_layer_bytes() const noexcept
+  {
+    return _i8_moe ? i8_expert_layer_bytes(_cfg) : _expert_bytes;
+  }
   // ...and without matrix cores the STAGED simdgroup kernel (the weights
   // through threadgroup memory; VPIPE_MAGI2_MOE_SG=1 the first one).
   bool uses_staged_experts() const noexcept { return _tg_moe; }
+  // A model-quantize pack's block projections widened to bf16 per call
+  // (those no int8 tier holds), since load.
+  long widened_projections() const noexcept;
 
   // The GPU arithmetic forward() credits to the achieved-FLOP/s meter
   // (common/perf-flops.h), counted as it is encoded and credited as each
@@ -320,13 +382,29 @@ class MetalMagi2Dit {
   std::unique_ptr<Kernels> _k;
   std::unique_ptr<magi2::Gemms> _g;
   std::unique_ptr<MetalSageAttention> _sage;
+  std::unique_ptr<MetalSolAttention> _sol;
+  SolFlops _sol_flops;
+  long _n_sol = 0;
+  long long _sol_routed = 0;   // the forward's routed key blocks, summed
+  double _sol_kept = 0.0;
   bool _nax = false, _sage_wanted = false, _nax_moe = false;
+  bool _g3 = false;   // the f32 GEMMs on the matrix cores (three parts)
   bool _tg_moe = false;
-  long _n_sage = 0, _n_sage_pv8 = 0, _n_moe_nax = 0;
+  bool _i8_moe = false;   // the held experts in int8
+  bool _i8_rot = false;   // ...x and gate / up turned (i8_rotated)
+  long _n_sage = 0, _n_sage_pv8 = 0, _n_moe_nax = 0, _n_moe_i8 = 0;
+  long _n_g3 = 0;
+  // The int8 conversion's staging set and stream, during the load only.
+  metal_compute::SharedBuffer _xstage[3];
+  std::optional<metal_compute::CommandStream> _xcs;
   metal_compute::CommandStream _stream;
   GpuFlopsTally _flops;   // see gpu_flops()
   // The streamed experts' two slots: [slot][W_gate, W_up, W_down].
   metal_compute::SharedBuffer _slot[2][3];
+  // Where an expert tensor's parts lie in its buffer (and slot): its codes
+  // at 0, a pack's scales and biases at sc_at / bi_at -- the same for
+  // every MoE layer (their shapes are checked equal).
+  std::uint64_t _x_sc[3] = {0, 0, 0}, _x_bi[3] = {0, 0, 0};
   std::vector<std::pair<int, metal_compute::SharedBuffer>> _forced;
   bool _keep_routes = false;
   std::vector<std::pair<int, std::vector<int>>> _kept;
@@ -342,9 +420,6 @@ class MetalMagi2Dit {
   // A rank's reads of its experts: of each of the three tensors, the
   // share's run of every head's experts, into `dst` (a layer's three).
   bool read_experts_(int idx, metal_compute::SharedBuffer dst[3]) const;
-  // A tensor of every MoE head's experts, `whole` bytes, as the share
-  // holds it.
-  std::uint64_t expert_share_(std::uint64_t whole) const noexcept;
   // ...the clip's channel and its exchanges: a partial and the others'
   // sum a lane, one lane a sample of the batch (kTpLanes at most), kept
   // at one address until forgotten (TpChannel::forget).
@@ -352,6 +427,10 @@ class MetalMagi2Dit {
   std::shared_ptr<TpChannel> _tp_ch;
   std::unique_ptr<TpOverlap> _tp_pipe;
   std::uint64_t _tp_seq = 0;
+  // The generation's ranks agreed they run one checkpoint (its first
+  // forward's first exchange), and this one's identity (0: not yet read).
+  bool _tp_agreed = false;
+  std::uint64_t _ckpt_id = 0;
   std::uint64_t _tp_exchanges = 0;
   bool _tp_lagged = false;
   metal_compute::SharedBuffer _tp_part[kTpLanes], _tp_recv[kTpLanes];

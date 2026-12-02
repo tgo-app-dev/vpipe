@@ -681,10 +681,15 @@ struct PairChannel final : TpChannel {
   PairChannel(std::shared_ptr<PairLink> l, int r) : link(std::move(l)), me(r)
   {
   }
+  // Rank 1 handing exchange `stall_at` over `stall_ms` late.
+  int stall_at = -1, stall_ms = 0;
   bool exchange(const void* partial, void* others, std::size_t bytes,
                 TpDType, std::uint64_t seq, std::string* err) override
   {
     if (seq != next.fetch_add(1)) { out_of_step.fetch_add(1); }
+    if (me == 1 && (int)seq == stall_at) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+    }
     const auto* p = static_cast<const std::uint8_t*>(partial);
     std::unique_lock<std::mutex> lk(link->mu);
     PairLink::Entry& e = link->at[seq];
@@ -773,7 +778,8 @@ bool
 split_forward_(MetalCompute* mc, BlockRun& run, const T::Config& cfg,
                int h, int f, TwoRanks* out,
                const std::vector<T::LoraSpec>& loras = {},
-               int drop_ane = -1, bool prompt_bands = false)
+               int drop_ane = -1, bool prompt_bands = false,
+               int stall_at = -1, int stall_ms = 0)
 {
   auto link = std::make_shared<PairLink>();
   std::shared_ptr<PairChannel> ch[2];
@@ -802,6 +808,8 @@ split_forward_(MetalCompute* mc, BlockRun& run, const T::Config& cfg,
     // without them.
     if (r == drop_ane) { m[r]->disable_ane(); }
     ch[r] = std::make_shared<PairChannel>(link, r);
+    ch[r]->stall_at = stall_at;
+    ch[r]->stall_ms = stall_ms;
     std::string err;
     if (!m[r]->begin_tp_generation(ch[r], &err)) {
       std::printf("  begin: %s\n", err.c_str());
@@ -1032,6 +1040,140 @@ TEST(tensor_parallel, a_split_forward_is_the_unsplit_one)
     arm("affine pack", pack, true, true, false);
   } else {
     std::printf("  (VPIPE_MINIMAX_H3_QUANT_DIT unset: no affine arm)\n");
+  }
+}
+
+// A RANK THAT FALLS BEHIND IS WAITED OUT, ON THE CPU. Two ranks of two
+// real blocks, banded (their exchanges overlapped), rank 1 handing a
+// band's exchange over VPIPE_H3_TP_STALL_MS late (12 s, past the GPU's
+// watchdog, by default): the first main block's band 0 attention
+// partial, awaited in B(0) after A(1) is committed -- the token
+// refiner's exchanges come first (two a refiner block, unbanded, on a
+// drained GPU) and are skipped. The forward ends and both ranks'
+// velocities are the unstalled split's, bit for bit. A sum awaited by
+// a committed command buffer -- the GPU parked on the peer's progress --
+// was killed by the watchdog on two Macs over a slow link ("GPU
+// Timeout" on both, step 0). Under VPIPE_MC_GPU_TIME=2 it also holds
+// that no command buffer's GPU span covers the stall: a GPU-side wait
+// keeps the whole stall inside one buffer.
+// Env: VPIPE_MINIMAX_H3_TEST_MODEL_PATH (FL2VA).
+TEST(tensor_parallel, a_rank_that_falls_behind_is_waited_out)
+{
+  const std::string root = env_("VPIPE_MINIMAX_H3_TEST_MODEL_PATH");
+  if (root.empty()) {
+    std::printf("  SKIP: VPIPE_MINIMAX_H3_TEST_MODEL_PATH unset\n");
+    return;
+  }
+  const std::string sms = env_("VPIPE_H3_TP_STALL_MS");
+  const int stall_ms = sms.empty() ? 12000 : std::atoi(sms.c_str());
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  BlockRun run;
+  ASSERT_TRUE(run.setup(mc, root, 2, 9, 24, 40, 8, 8));
+  run.cfg.autotune = false;
+  TwoRanks ref;
+  ASSERT_TRUE(split_forward_(mc, run, run.cfg, 11, 2816, &ref));
+  // The refiner's exchanges, then the main blocks' bands: the stalled
+  // one a band pipeline's (the refiner unbanded at 8 rows).
+  const int stall_at = 2 * run.cfg.n_refiner;
+  ASSERT_TRUE(ref.band > 0 && ref.tband == 0);
+  ASSERT_TRUE(ref.exchanges > (std::uint64_t)stall_at);
+  (void)metal_compute::CommandStream::take_gpu_spans();
+  TwoRanks s;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = split_forward_(mc, run, run.cfg, 11, 2816, &s, {}, -1,
+                                 false, stall_at, stall_ms);
+  const double sec = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - t0).count();
+  const auto spans = metal_compute::CommandStream::take_gpu_spans();
+  double widest = 0.0;
+  for (const auto& sp : spans) {
+    widest = std::max(widest, sp.end - sp.start);
+  }
+  std::printf("  rank 1 %d ms late at exchange %d of %llu (band %d): "
+              "forward %s in %.1f s, velocities %s the unstalled split's; "
+              "%zu command buffers timed, the widest %.2f s\n",
+              stall_ms, stall_at, (unsigned long long)ref.exchanges,
+              ref.band, ok ? "ended" : "FAILED", sec,
+              ok && same_bits_(s.v[0], ref.v[0]) &&
+                      same_bits_(s.v[1], ref.v[1])
+                  ? "IDENTICAL to"
+                  : "NOT",
+              spans.size(), widest);
+  ASSERT_TRUE(ok);
+  EXPECT_TRUE(s.out_of_step == 0 && s.mismatched == 0);
+  EXPECT_TRUE(same_bits_(s.v[0], ref.v[0]));
+  EXPECT_TRUE(same_bits_(s.v[1], ref.v[1]));
+  EXPECT_TRUE(sec * 1000.0 >= stall_ms);   // the stall was waited out
+  // No buffer parked on the peer (VPIPE_MC_GPU_TIME=2 only).
+  if (!spans.empty()) { EXPECT_TRUE(widest * 1000.0 < 0.5 * stall_ms); }
+}
+
+// A STREAMED RANK'S NEXT READ GOES UNDER ITS BLOCK. With every sum
+// awaited on the CPU, the block's own commit comes only once its GPU
+// work is all but done; the next block's read and the previous one's
+// promotion are issued at the block's first sum instead -- a band's, or
+// an unbanded block's first drained exchange (VPIPE_H3_TP_BANDS=1: a
+// short clip, a training sample). Two ranks of
+// VPIPE_H3_TP_PREFETCH_BENCH real blocks, STREAMING every forward
+// (nothing kept), three forwards an arm, banded and unbanded: at the
+// first sum (as shipped) and at the block's commit
+// (VPIPE_H3_TP_LATE_PREFETCH=1, the old order), each with the slots and
+// under VPIPE_H3_NO_SLOTS=1. Timed, printed; the velocities the same in
+// every arm of a banding, bit for bit.
+// Env: VPIPE_MINIMAX_H3_TEST_MODEL_PATH (FL2VA), VPIPE_H3_TP_PREFETCH_BENCH.
+TEST(tensor_parallel, a_streamed_ranks_next_read_goes_under_its_block)
+{
+  const std::string root = env_("VPIPE_MINIMAX_H3_TEST_MODEL_PATH");
+  const std::string nb = env_("VPIPE_H3_TP_PREFETCH_BENCH");
+  if (root.empty() || nb.empty()) {
+    std::printf("  SKIP: VPIPE_MINIMAX_H3_TEST_MODEL_PATH or "
+                "VPIPE_H3_TP_PREFETCH_BENCH unset\n");
+    return;
+  }
+  const int layers = std::max(2, std::atoi(nb.c_str()));
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  BlockRun run;
+  ASSERT_TRUE(run.setup(mc, root, layers, 9, 24, 40, 8, 8));
+  run.cfg.autotune = false;
+  for (const bool whole : {false, true}) {
+    std::unique_ptr<EnvScope> ws;
+    if (whole) { ws = std::make_unique<EnvScope>("VPIPE_H3_TP_BANDS", "1"); }
+    std::vector<float> first;
+    for (const bool no_slots : {false, true}) {
+      for (const bool late : {false, true}) {
+        std::unique_ptr<EnvScope> ns, ls;
+        if (no_slots) {
+          ns = std::make_unique<EnvScope>("VPIPE_H3_NO_SLOTS", "1");
+        }
+        if (late) {
+          ls = std::make_unique<EnvScope>("VPIPE_H3_TP_LATE_PREFETCH", "1");
+        }
+        StreamedRanks s;
+        const auto t0 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(split_streamed_(mc, run, run.cfg, 11, 2816, false, 3,
+                                    &s));
+        const double sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (first.empty()) { first = s.v[0]; }
+        std::printf("  %d blocks %s, %s, read at %s: 3 forwards %.2f s "
+                    "(%.0f ms a block), blocks kept %d / %d, velocity %s\n",
+                    layers, whole ? "unbanded" : "banded",
+                    no_slots ? "no slots" : "slots",
+                    late ? "the block's commit" : "the first sum", sec,
+                    sec * 1000.0 / (3.0 * layers), s.kept[0], s.kept[1],
+                    same_bits_(s.v[0], first) && same_bits_(s.v[1], first)
+                        ? "the same"
+                        : "DIFFERS");
+        EXPECT_TRUE(s.kept[0] == 0 && s.kept[1] == 0);
+        EXPECT_TRUE(same_bits_(s.v[0], first));
+        EXPECT_TRUE(same_bits_(s.v[1], first));
+        EXPECT_TRUE(s.out_of_step == 0 && s.mismatched == 0);
+      }
+    }
   }
 }
 
@@ -1929,8 +2071,8 @@ TEST(tensor_parallel, a_clip_after_a_stopped_one_starts_afresh)
   ch1->delay_us = 0;
   ASSERT_TRUE(m->begin_tp_generation(ch1, &err));
   ASSERT_TRUE(run.forward_on(*m, &clean, &ms, baked_step_));
-  // Stopped at block 1's check: block 0's band exchanges were posted and
-  // never committed.
+  // Stopped at block 1's check: block 0's band exchanges are answered
+  // (awaited on the CPU), and the stop abandons the generation itself.
   int calls = 0;
   m->set_stream_stop([&calls]() { return ++calls >= 2; });
   EXPECT_TRUE(!run.forward_on(*m, &none, &ms, baked_step_));

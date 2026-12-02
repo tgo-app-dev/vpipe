@@ -655,6 +655,12 @@ AudioVaeDecodeStage::process(RuntimeContext& ctx)
           "exception decoding; skipping", this->id(), _family));
       co_return;
     }
+    // Stopped as asked (its progress said stop): a stop, not a failure.
+    if (!aok && aerr.empty() && ctx.stop_requested()) {
+      session()->log_debug(fmt(
+          "AudioVaeDecodeStage('{}'): stopped mid-decode", this->id()));
+      co_return;
+    }
     if (!aok || ashape.size() != 2) {
       session()->warn(fmt(
           "AudioVaeDecodeStage('{}'): decode failed ({}); skipping",

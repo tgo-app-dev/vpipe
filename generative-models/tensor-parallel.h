@@ -71,6 +71,15 @@ inline constexpr std::string_view kChannelDecode = "decode";
 // "tensor-parallel-prompt-bands/1". Unsaid, a prompt longer than a band
 // runs every block whole, as an older rank's does.
 inline constexpr std::string_view kPromptBands = "prompt_bands";
+// A MAGI-2 rank checks that every rank runs ONE CHECKPOINT: each
+// generation's first exchange (seq 0 for its preview DiT, the refiner's
+// first after the preview's) carries its checkpoint's identity, 32 bytes
+// of f32, before any partial; ranks of different checkpoints fail by
+// name. It adds that exchange, so a host states it (true) for every
+// rank, and only where every peer lists
+// "tensor-parallel-checkpoint-id/1". Unsaid, no identity crosses and the
+// exchanges are numbered as an older rank's.
+inline constexpr std::string_view kCheckpointId = "checkpoint_id";
 }  // namespace tp_extra
 
 // One rank's share: [head0, head1) of the model's `n_heads` attention

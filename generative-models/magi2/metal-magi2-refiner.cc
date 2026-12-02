@@ -17,6 +17,7 @@
 namespace vpipe {
 namespace genai {
 
+using metal_compute::CommandStream;
 using metal_compute::ComputeEncoder;
 using metal_compute::ComputeFunction;
 using metal_compute::ComputeLibrary;
@@ -207,6 +208,7 @@ MetalMagi2Refiner::begin_tp_generation(std::shared_ptr<TpChannel> ch,
   _tp_ch = std::move(ch);
   _tp_pipe = std::move(pipe);
   _tp_seq = first_seq;
+  _tp_agreed = false;
   try {
     _tp_ch->set_stop(std::move(stop));
   } catch (...) {
@@ -410,11 +412,15 @@ MetalMagi2Refiner::config_from_weights(WeightSet& ws, Config* out,
         (nq + 2 * nkv) * c.head_dim != rows) {
       return fail(fmt("layer {}: the attention's heads", li)());
     }
+    // The down projection's depth as the model reads it (a pack's codes
+    // are narrower than it).
+    const std::int64_t dk =
+        magi2::logical_cols(src, p + "mlp.down_proj.weight");
     if (li == c.layers.front()) {
       c.n_q = nq;
       c.n_kv = nkv;
-      c.mlp_inter = (int)dn[1];
-    } else if (nq != c.n_q || nkv != c.n_kv || dn[1] != c.mlp_inter) {
+      c.mlp_inter = (int)dk;
+    } else if (nq != c.n_q || nkv != c.n_kv || dk != c.mlp_inter) {
       return fail(fmt("layer {}: a different shape", li)());
     }
   }
@@ -608,11 +614,15 @@ MetalMagi2Refiner::load_(std::string* err)
         return fail(fmt("layer {}: {} is not f32", L.idx, f32n)());
       }
     }
+    // The projections bf16, or a model-quantize pack's codes (u32; the
+    // GEMM helper checks its scales); the gate bf16 always.
     for (const char* bfn :
          {"attention.linear_qkv.weight", "attention.linear_g.weight",
           "attention.linear_proj.weight", "mlp.up_gate_proj.weight",
           "mlp.down_proj.weight"}) {
-      if (!dtype_is(p + bfn, "BF16")) {
+      const bool gate = std::strstr(bfn, "linear_g") != nullptr;
+      if (!dtype_is(p + bfn, "BF16") &&
+          (gate || !dtype_is(p + bfn, "U32"))) {
         return fail(fmt("layer {}: {} is not bf16", L.idx, bfn)());
       }
     }
@@ -857,6 +867,12 @@ MetalMagi2Refiner::dense_gemms() const noexcept
   return _g ? _g->dense_gemms() : 0;
 }
 
+long
+MetalMagi2Refiner::widened_projections() const noexcept
+{
+  return _g ? _g->widened() : 0;
+}
+
 std::size_t
 MetalMagi2Refiner::weight_bytes(WeightSet& ws, const Config& c)
 {
@@ -876,6 +892,7 @@ MetalMagi2Refiner::weight_bytes(WeightSet& ws, const Config& c)
   const int H = c.hidden, I = w.rows();
   const int qs = w.heads() * c.head_dim;
   const int ldqkv = qs + 2 * w.kv() * c.head_dim;
+  std::uint64_t widen = 0;
   for (std::size_t li = 0; li < c.layers.size(); ++li) {
     const std::string p = fmt("block.layers.{}.", c.layers[li])();
     const int m = li < c.mm.size() && c.mm[li] ? 3 : 1;
@@ -885,13 +902,25 @@ MetalMagi2Refiner::weight_bytes(WeightSet& ws, const Config& c)
       add(p + n);
     }
     t += (std::size_t)m * w.heads() * H * 2;
-    // The projections at the layout the tier holds them in.
-    t += (std::size_t)m * (magi2::proj_bytes(ldqkv, H, c.i8_tier) +
-                           magi2::proj_bytes(H, qs, c.i8_tier) +
-                           magi2::proj_bytes(2 * I, H, c.i8_tier) +
-                           magi2::proj_bytes(H, I, c.i8_tier));
+    // The projections at the layout the tier holds them in -- a
+    // model-quantize pack's as stored where the tier holds none, widened
+    // per call into one scratch at the widest (kept with the model).
+    auto proj = [&](const char* n, int N, int K) {
+      magi2::PackInfo pk;
+      if (!magi2::pack_of(src, p + n, K, &pk, nullptr)) { pk = {}; }
+      // A rank's share of a pack: widened and cut, held as bf16's is.
+      if (c.tp.active()) { pk = {}; }
+      t += (std::size_t)m * magi2::proj_bytes(N, K, c.i8_tier, pk.bits);
+      if (pk.bits != 0 && magi2::held_group(K, c.i8_tier) == 0) {
+        widen = std::max<std::uint64_t>(widen, (std::uint64_t)N * K * 2);
+      }
+    };
+    proj("attention.linear_qkv.weight", ldqkv, H);
+    proj("attention.linear_proj.weight", H, qs);
+    proj("mlp.up_gate_proj.weight", 2 * I, H);
+    proj("mlp.down_proj.weight", H, I);
   }
-  return t;
+  return t + (std::size_t)widen;
 }
 
 std::size_t
@@ -910,6 +939,8 @@ MetalMagi2Refiner::resident_bytes() const
   for (int i = 0; i < 2; ++i) {
     t += _emb_w[i].byte_size() + _emb_b[i].byte_size();
   }
+  // A pack's per-call widening, made at load and kept with the model.
+  if (_g) { t += (std::size_t)_g->pack_scratch_bytes(); }
   return t + _out_w.byte_size();
 }
 
@@ -974,6 +1005,18 @@ MetalMagi2Refiner::forward(const Sample& smp, std::vector<float>* vel,
   if (rank && _tp_pipe == nullptr) {
     return fail("tensor parallel: no channel to the other ranks (a "
                 "generation opens one: begin_tp_generation)");
+  }
+  // A generation's first forward: every rank runs one checkpoint
+  // (magi2::tp_same_checkpoint), its identity the generation's first
+  // exchange -- where the share asks for it (tp_extra::kCheckpointId).
+  if (rank && !_tp_agreed && magi2::tp_checks_checkpoint(c.tp)) {
+    if (_ckpt_id == 0) { _ckpt_id = magi2::checkpoint_id(_ws->src()); }
+    std::string ce;
+    if (!magi2::tp_same_checkpoint(_mc, *_tp_ch, c.tp.ranks, _ckpt_id,
+                                   _tp_seq++, &ce)) {
+      return fail("tensor parallel: " + ce);
+    }
+    _tp_agreed = true;
   }
   const int nq = sh.heads(), nkv = sh.kv();
   const int qs = nq * c.head_dim, kvs = nkv * c.head_dim;
@@ -1168,8 +1211,29 @@ MetalMagi2Refiner::forward(const Sample& smp, std::vector<float>* vel,
   };
   // The others' sum awaited and added to this rank's, into the lane's
   // sum buffer: both ranks add the same two, so their streams agree.
+  //
+  // AWAITED ON THE CPU, as the preview DiT's (metal-magi2-dit.cc's
+  // tp_sum says why): what is encoded is committed, the sum waited for,
+  // and only then the buffer that reads it opened -- no committed buffer
+  // ever waits on the peer, whom the GPU's watchdog would not wait out.
+  CommandStream::Fence tp_fence;  // the newest buffer committed at a sum
   auto tp_sum = [&](int lane, std::uint64_t done_at, int rows) {
     enc.end();
+    _flops.flush(_stream);
+    if (CommandStream::Fence f = _stream.commit(); f.valid()) {
+      tp_fence = std::move(f);
+    }
+    // A faulted buffer never signals its partial: watched, the overlap
+    // abandoned; a failure is read at the layer's end. An earlier buffer
+    // the auto-split committed reports only to the stream's latch, read
+    // by wait_ok() once the newest has completed (the preview DiT's
+    // tp_sum says more).
+    (void)_tp_pipe->wait_done(done_at,
+                              [&tp_fence]() {
+                                return tp_fence.errored() ||
+                                       (tp_fence.completed() &&
+                                        !tp_fence.wait_ok());
+                              });
     _stream.encode_wait(_tp_pipe->done(), done_at);
     enc = _stream.begin_compute();
     enc.set_function(k.add);

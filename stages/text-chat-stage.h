@@ -405,6 +405,7 @@ private:
   genai::MetalPixtralVisionEncoder* _mpix    = nullptr;
   genai::MetalDeepseekV41Vision*    _mds     = nullptr;
   genai::MetalLfm3VisionEncoder*    _mlfm    = nullptr;
+  genai::LmVisionTower*             _mtower  = nullptr;
   genai::Gemma4UnifiedEmbedder*    _mguni    = nullptr;
   genai::MetalAudioEncoder*        _m_audio  = nullptr;
   genai::MetalGemma4AudioEncoder*  _mg_audio = nullptr;

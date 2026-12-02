@@ -1699,9 +1699,119 @@ CV_HW_I8(conv2d_hw_3x3_s2_c32_i8, 32, 2)
 CV_HW_I8(conv2d_hw_3x3_s2_c16_i8, 16, 2)
 
 
+// A 3x3x3 conv (or a 1x3x3: KT 1) over a clip's frames as the hardware
+// 3x3 op run once a TEMPORAL TAP into ONE float accumulator -- the first
+// tap in mode::multiply, the rest mode::multiply_accumulate on the same
+// cooperative tensor -- then its bias added in f32 and rounded ONCE on
+// the way out: the im2col + GEMM's contract (one rounding), without the
+// [voxels, 27 * Cin] gather in DRAM. MAGI-2's turbo decoder: frames
+// CENTRED and CLAMPED in time (frame f reads clamp(f - 1), f, clamp(f + 1)
+// within the window), zero-padded in space.
+//   0:in[T,H,W,Cin] 1:W[KT][3,3,Cin,Cout] (a tap's [3,3,Cin,Cout] block
+//   after the other) 2:out[T,H,W,Cout] 3:W 4:H 5:Cin 6:Cout 7:bias 8:T
+//   9:KT (1 or 3). dispatch {ceil(W/8)*CV_THREADS, ceil(H/8),
+//   T*(Cout/TILE_C)}, tg {CV_THREADS,1,1}. A partial edge tile is fine
+//   (the epilogue writes the destination and drops what is past it), so H
+//   and W need not be multiples of 8 (the turbo's 68-row 1080p plane); the
+//   _whole twins, for planes that are, leave the guard out;
+//   Cout a multiple of TILE_C. A frame's operands addressed in int32
+//   bytes (the op's): H * W * C * 2 under 2^31 -- ~1.52 GiB at most under
+//   the turbo decoder's 32 GiB budget (1.4x under), its tiling() keeping
+//   it so past that.
+#define CV_HW_T3_BIAS(NAME, TILE_C, TAIL)                                   \
+kernel void NAME(                                                          \
+    const device VPIPE_ELT* inp  [[buffer(0)]],                            \
+    const device VPIPE_ELT* wt   [[buffer(1)]],                            \
+    device VPIPE_ELT*       out  [[buffer(2)]],                            \
+    const constant int& img_w [[buffer(3)]],                               \
+    const constant int& img_h [[buffer(4)]],                               \
+    const constant int& cin   [[buffer(5)]],                               \
+    const constant int& cout  [[buffer(6)]],                               \
+    const device VPIPE_ELT* bias [[buffer(7)]],                            \
+    const constant int& frames [[buffer(8)]],                              \
+    const constant int& kt    [[buffer(9)]],                               \
+    uint3 tgid [[threadgroup_position_in_grid]],                           \
+    uint  lid  [[thread_index_in_threadgroup]])                            \
+{                                                                          \
+  threadgroup float Ys[CV_TH * CV_TW * TILE_C];                            \
+  using T4 = tensor<device VPIPE_ELT, dextents<int32_t, 4>, tensor_inline>; \
+  constexpr auto dmul = convolution2d_descriptor(                          \
+      int4(TILE_C, CV_TW, CV_TH, 1), int4(CV_CIN, CV_HW, CV_HW, 1),        \
+      int2(3, 3), convolution2d_activation_layout::nhwc,                   \
+      convolution2d_weights_layout::hwio, int2(1, 1), int2(1, 1), 1,       \
+      false, convolution2d_descriptor::mode::multiply);                    \
+  constexpr auto dacc = convolution2d_descriptor(                          \
+      int4(TILE_C, CV_TW, CV_TH, 1), int4(CV_CIN, CV_HW, CV_HW, 1),        \
+      int2(3, 3), convolution2d_activation_layout::nhwc,                   \
+      convolution2d_weights_layout::hwio, int2(1, 1), int2(1, 1), 1,       \
+      false, convolution2d_descriptor::mode::multiply_accumulate);         \
+  convolution2d<dmul, execution_simdgroups<CV_SG>> op;                     \
+  const int ntc = cout / TILE_C;                                           \
+  const int f = (int)tgid.z / ntc;                                         \
+  const int oc0 = ((int)tgid.z % ntc) * TILE_C;                            \
+  const int ox0 = (int)tgid.x * CV_TW;                                     \
+  const int oy0 = (int)tgid.y * CV_TH;                                     \
+  const int64_t plane_in = (int64_t)img_h * img_w * cin;                   \
+  const int64_t blk = (int64_t)9 * cin * cout;                             \
+  T4 tA0(const_cast<device VPIPE_ELT*>(inp),                               \
+         dextents<int32_t, 4>(cin, img_w, img_h, 1));                      \
+  T4 tW0(const_cast<device VPIPE_ELT*>(wt),                                \
+         dextents<int32_t, 4>(cout, cin, 3, 3));                           \
+  auto sW0 = tW0.slice(oc0, 0, 0, 0);                                      \
+  auto cT = op.template get_destination_cooperative_tensor<                \
+      decltype(tA0), decltype(sW0), float>();                              \
+  const int2 off = int2(ox0, oy0);                                         \
+  for (int tap = 0; tap < kt; ++tap) {                                     \
+    const int dt = kt == 3 ? tap - 1 : 0;                                  \
+    const int src = clamp(f + dt, 0, frames - 1);                          \
+    T4 tA(const_cast<device VPIPE_ELT*>(inp) + src * plane_in,             \
+          dextents<int32_t, 4>(cin, img_w, img_h, 1));                     \
+    T4 tW(const_cast<device VPIPE_ELT*>(wt) + tap * blk,                   \
+          dextents<int32_t, 4>(cout, cin, 3, 3));                          \
+    auto sW = tW.slice(oc0, 0, 0, 0);                                      \
+    convolution2d_descriptor rd = tap == 0 ? dmul : dacc;                  \
+    rd.source_dimensions = int4(cin, img_w, img_h, 1);                     \
+    __convolution2d_detail::__run<execution_simdgroups<CV_SG>,             \
+                                  decltype(tA), decltype(sW),              \
+                                  decltype(cT)>(tA, sW, cT, rd, off);      \
+  }                                                                        \
+  using TS = tensor<threadgroup float, dextents<int32_t, 4>,              \
+                    tensor_inline>;                                       \
+  TS tYs(Ys, dextents<int32_t, 4>(TILE_C, CV_TW, CV_TH, 1));              \
+  cT.store(tYs);                                                           \
+  threadgroup_barrier(mem_flags::mem_threadgroup);                         \
+  const int64_t plane_out = (int64_t)img_h * img_w * cout;                 \
+  for (int e = (int)lid; e < CV_TH * CV_TW * TILE_C; e += CV_THREADS) {    \
+    const int oc = e % TILE_C;                                             \
+    const int px = (e / TILE_C) % CV_TW;                                   \
+    const int py = e / (TILE_C * CV_TW);                                   \
+    if (TAIL && (oy0 + py >= img_h || ox0 + px >= img_w)) { continue; }    \
+    const int64_t o = f * plane_out +                                      \
+        ((int64_t)(oy0 + py) * img_w + (ox0 + px)) * cout + (oc0 + oc);    \
+    out[o] = (VPIPE_ELT)(Ys[e] + (float)bias[oc0 + oc]);                   \
+  }                                                                        \
+}
+CV_HW_T3_BIAS(conv3d_hw_3x3x3_bias_f16, 64, true)
+CV_HW_T3_BIAS(conv3d_hw_3x3x3_bias_c32_f16, 32, true)
+// Whole tiles only (H, W multiples of 8): no edge guard in the epilogue.
+CV_HW_T3_BIAS(conv3d_hw_3x3x3_bias_whole_f16, 64, false)
+CV_HW_T3_BIAS(conv3d_hw_3x3x3_bias_whole_c32_f16, 32, false)
+
 #else
 // Tensor ops unavailable for this target: emit stubs so the metallib still
 // builds. The loader never binds these on a non-tensor GPU.
+kernel void conv3d_hw_3x3x3_bias_f16(device VPIPE_ELT* out [[buffer(2)]],
+                                     uint tid [[thread_position_in_grid]])
+{ if (tid == 0) { out[0] = (VPIPE_ELT)0; } }
+kernel void conv3d_hw_3x3x3_bias_c32_f16(
+    device VPIPE_ELT* out [[buffer(2)]], uint tid [[thread_position_in_grid]])
+{ if (tid == 0) { out[0] = (VPIPE_ELT)0; } }
+kernel void conv3d_hw_3x3x3_bias_whole_f16(
+    device VPIPE_ELT* out [[buffer(2)]], uint tid [[thread_position_in_grid]])
+{ if (tid == 0) { out[0] = (VPIPE_ELT)0; } }
+kernel void conv3d_hw_3x3x3_bias_whole_c32_f16(
+    device VPIPE_ELT* out [[buffer(2)]], uint tid [[thread_position_in_grid]])
+{ if (tid == 0) { out[0] = (VPIPE_ELT)0; } }
 kernel void conv2d_mma_3x3_s1_f16(device VPIPE_ELT* out [[buffer(2)]],
                                   uint tid [[thread_position_in_grid]])
 { if (tid == 0) { out[0] = (VPIPE_ELT)0; } }

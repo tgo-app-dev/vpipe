@@ -44,6 +44,10 @@ accel_of(const FlexData* bag, bool matrix_cores)
   a.autotune = accel::flag(bag, accel::kAutotune, true);
   a.sage = sage::config_from_flex(bag);
   a.sage.enabled = sage_runs(a.sage, matrix_cores);
+  a.sol = sol::config_from_flex(bag);
+  a.sol_tau_steps = sol::tau_steps_from_flex(bag);
+  a.sol_dense_steps =
+      (int)accel::integer(bag, accel::kSolDenseSteps, 0);
   return a;
 }
 
@@ -96,12 +100,11 @@ dit_plan(const std::string& preview_dir, DitPlan* out)
     if (!p.cfg.moe[i]) { continue; }
     ++p.moe_layers;
     if (p.expert_layer != 0) { continue; }
-    for (const char* w : {"W_gate", "W_up", "W_down"}) {
-      const auto* ti = ws->src().info(fmt("block.layers.{}.mlp.moe_mlp.{}",
-                                          p.cfg.layers[i], w)());
-      if (ti == nullptr) { return false; }
-      p.expert_layer += ti->nbytes;
-    }
+    // A pack's scales and biases with its codes, each part from a 256-byte
+    // boundary, as the load lays a layer's three buffers out.
+    p.expert_layer =
+        MetalMagi2Dit::expert_layer_bytes(*ws, p.cfg.layers[i]);
+    if (p.expert_layer == 0) { return false; }
   }
   std::lock_guard<std::mutex> lk(mu);
   memo[preview_dir] = p;
@@ -150,15 +153,30 @@ dit_plan(const std::string& preview_dir, const TpShare& share,
     ct.i8_tier = t;
     p.trunk_at[t + 1] = MetalMagi2Dit::trunk_bytes(*ws, ct);
   }
-  // A layer's three expert tensors at the share's run of every head's.
-  const std::size_t n = (std::size_t)c.moe_heads * c.moe_experts;
-  p.expert_layer = n == 0 ? 0
-                          : whole.expert_layer / n *
-                                (std::size_t)c.moe_heads * sh.experts();
+  // A layer's three expert tensors at the share's run of every head's --
+  // each part of a pack apart, as the load lays the share out.
+  for (std::size_t i = 0; i < c.layers.size(); ++i) {
+    if (!c.moe[i]) { continue; }
+    p.expert_layer = MetalMagi2Dit::expert_layer_bytes(*ws, c.layers[i], c);
+    break;
+  }
+  if (whole.moe_layers > 0 && p.expert_layer == 0) { return false; }
   std::lock_guard<std::mutex> lk(mu);
   memo[key] = p;
   if (out != nullptr) { *out = p; }
   return true;
+}
+
+std::size_t
+DitPlan::held_expert(int tier) const
+{
+  MetalMagi2Dit::Config c = cfg;
+  c.i8_tier = tier;
+  // The effective tier is -1 without matrix cores: >= 0, they are here
+  // (VPIPE_MAGI2_I8_EXPERTS=1 at tier -1 is plan-blind: booked as read).
+  return MetalMagi2Dit::i8_experts(c, tier >= 0)
+             ? (std::size_t)MetalMagi2Dit::i8_expert_layer_bytes(c)
+             : expert_layer;
 }
 
 std::size_t
@@ -170,7 +188,7 @@ dit_floor_bytes(const DitPlan& p, int tier)
 std::size_t
 dit_preload_bytes(const DitPlan& p, int tier)
 {
-  return p.trunk(tier) + (std::size_t)p.moe_layers * p.expert_layer;
+  return p.trunk(tier) + (std::size_t)p.moe_layers * p.held_expert(tier);
 }
 
 std::size_t
@@ -185,6 +203,9 @@ denoise_scratch_bytes(const DitPlan& p, int width, int height, int frames,
   c.i8_tier = a.i8_tier;
   c.autotune = a.autotune;
   c.sage = a.sage;
+  c.sol = a.sol;
+  c.sol_tau_steps = a.sol_tau_steps;
+  c.sol_dense_steps = a.sol_dense_steps;
   const int text = kMaxTextTokens + 1;
   // Image-to-video's picture: at most the clip's long edge on either side
   // (generate() refuses a larger one), so its tokens at that square.
@@ -201,14 +222,19 @@ denoise_scratch_bytes(const DitPlan& p, int width, int height, int frames,
 }
 
 int
-resident_moe_for(const DitPlan& p, std::size_t room)
+resident_moe_for(const DitPlan& p, std::size_t room, int tier)
 {
   if (p.moe_layers <= 0 || p.expert_layer == 0) { return -1; }
-  const std::size_t all = (std::size_t)p.moe_layers * p.expert_layer;
-  if (room >= all) { return -1; }
+  // Each held layer at what it holds at the tier (int8 or as read); the
+  // two slots a streamed one is read into as read.
+  const std::size_t held = p.held_expert(tier);
+  const std::size_t all = (std::size_t)p.moe_layers * held;
+  // Held in int8, every layer is read through one staging set as read.
+  const std::size_t stage = held != p.expert_layer ? p.expert_layer : 0;
+  if (room >= all + stage) { return -1; }
   // The two slots come out of the room first.
   if (room <= 2 * p.expert_layer) { return 0; }
-  const int n = (int)((room - 2 * p.expert_layer) / p.expert_layer);
+  const int n = (int)((room - 2 * p.expert_layer) / held);
   return std::min(n, p.moe_layers - 1);
 }
 
@@ -528,6 +554,25 @@ class Magi2Generator final : public VideoGenerator,
     if (req.progress) {
       r.progress = [&req, total_steps](int s, int) {
         return req.progress(s, total_steps);
+      };
+    }
+    // The live preview: the host's output seam, asked before each clean
+    // estimate is built; the preview's steps alone (the refine's clip is
+    // another size and rate, and its steps leave the last preview shown:
+    // the base's last step asked as the whole count's, so it is drawn).
+    if (req.output_wanted && req.output) {
+      r.preview_wanted = [&req, steps, total_steps](int s, int) {
+        return req.output_wanted(
+            kOutputPreviewX0, preview_step_asked(s, steps, total_steps),
+            total_steps);
+      };
+      r.preview = [&req, total_steps, T, h, w](int s, int,
+                                               const std::vector<float>& x0) {
+        NamedTensor t;
+        t.data = x0.data();
+        t.shape = {kVideoChannels, T, h, w};
+        t.set_dtype(named_tensor::kF32);
+        req.output(kOutputPreviewX0, s, total_steps, t);
       };
     }
     _dit->set_block_progress(req.block_progress);
@@ -1107,11 +1152,15 @@ class Magi2VideoFamily final : public VideoModelFamily,
     cfg.i8_tier = acc.i8_tier;
     cfg.autotune = acc.autotune;
     cfg.sage = acc.sage;
+    cfg.sol = acc.sol;
+    cfg.sol_tau_steps = acc.sol_tau_steps;
+    cfg.sol_dense_steps = acc.sol_dense_steps;
     cfg.resident_moe =
         ram == 0 ? -1
                  : resident_moe_for(
                        p, retention_room_(args, p, acc, W, H, Fr, ram,
-                                          &share));
+                                          &share),
+                       acc.i8_tier);
     if (const char* e = std::getenv("VPIPE_MAGI2_RESIDENT_MOE")) {
       if (*e != '\0') { cfg.resident_moe = std::atoi(e); }
     }
@@ -1124,7 +1173,7 @@ class Magi2VideoFamily final : public VideoModelFamily,
       args.session->log_normal(fmt(
           "magi2: preview DiT, {} layers at {} wide; {} of {} MoE layers' "
           "experts held, {} streamed ({} MB a layer, read once a step for "
-          "both guidance passes); {} MB held; {}, {}, {}",
+          "both guidance passes); {} MB held; {}, {}, {}, {}",
           cfg.layers.size(), cfg.hidden, dit->moe_held(), p.moe_layers,
           dit->moe_streamed(), p.expert_layer >> 20,
           dit->resident_bytes() >> 20,
@@ -1133,7 +1182,9 @@ class Magi2VideoFamily final : public VideoModelFamily,
                                     : "steel attention",
           dit->uses_nax_experts()      ? "matrix-core experts"
           : dit->uses_staged_experts() ? "staged simdgroup experts"
-                                       : "simdgroup experts"));
+                                       : "simdgroup experts",
+          dit->uses_nax_f32_gemms() ? "f32 GEMMs on the matrix cores"
+                                    : "f32 GEMMs in f32"));
       // The tiers asked for, as they run -- and the ones not taken here.
       if (accel::flag(args.accel, accel::kI8Gemm, false)) {
         args.session->log_normal(fmt(
@@ -1150,8 +1201,29 @@ class Magi2VideoFamily final : public VideoModelFamily,
                            : "off -- it runs on the matrix-core attention "
                              "alone"));
       }
+      if (accel::flag(args.accel, accel::kSolAttn, false)) {
+        std::string tau = fmt("{:.2f}", acc.sol.tau)();
+        if (!acc.sol_tau_steps.empty()) {
+          tau = "a step:";
+          for (std::size_t i = 0; i < acc.sol_tau_steps.size(); ++i) {
+            tau += fmt("{}{:.2f}", i == 0 ? " " : ", ",
+                       acc.sol_tau_steps[i])();
+          }
+          tau += " (the last on)";
+        }
+        // (a Sol that did not load failed the DiT's load)
+        args.session->log_normal(fmt(
+            "magi2: Sol-Attn on the preview's attention (tau {}, {}; its "
+            "first {} layers and {} steps dense; the refiner's window as "
+            "is)",
+            tau, sol::threshold_name(acc.sol.thresh), acc.sol.dense_layers,
+            acc.sol_dense_steps));
+      }
       for (std::string_view t : accel::tiers_on(args.accel)) {
-        if (t == accel::kI8Gemm || t == accel::kSageAttn) { continue; }
+        if (t == accel::kI8Gemm || t == accel::kSageAttn ||
+            t == accel::kSolAttn) {
+          continue;
+        }
         args.session->log_normal(
             fmt("magi2: {} is not implemented here", t));
       }

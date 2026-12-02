@@ -489,6 +489,26 @@ template <
     }                                                                     \
   }
 
+  // vpipe: with the int8 P*V too, the int8 Q tile held for the whole key
+  // loop (TQ is 1: a simdgroup's 16 rows by the head's TD fragments, 8
+  // bytes a lane each) -- read from device memory again for every key
+  // block otherwise. Not with the f16 P*V: beside its f32 O tile the
+  // held tile cost more than the loads (MAGI-2-preview on an M5 Ultra:
+  // 459 ms a layer -> 486 held, where the int8 P*V's went 381 -> 353).
+  NAXTile<int8_t, 1, TD> Q8t;
+  if (qk_int8 && pv_int8) {
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TD; id++) {
+      NAXTile<int8_t, 1, 1> Qt;
+      if (!align_Q && is_last_q) {
+        Qt.load_rows(Q8b + id * kU, BD, lim_rows_q);
+      } else {
+        Qt.load(Q8b + id * kU, BD);
+      }
+      Q8t.frag_at(0, id) = Qt.frag_at(0, 0);
+    }
+  }
+
   // Loop over KV seq length
   for (int vi = 0; vi < nvis; vi++) {
     const int kb = has_spans ? qb_blocks[vis_base + vi] : vi;
@@ -536,12 +556,14 @@ template <
           for (short id = 0; id < TD; id++) {
             NAXTile<int8_t, 1, 1> Qt;
             NAXTile<int8_t, 2, 1> Kt;
-            const int qoff = iq * kU * BD + id * kU;
             const int koff = ik * kU * BD + id * kU;
-            if (!align_Q && is_last_q) {
-              Qt.load_rows(Q8b + qoff, BD, lim_rows_q - iq * kU);
-            } else {
-              Qt.load(Q8b + qoff, BD);
+            if (!pv_int8) {
+              const int qoff = iq * kU * BD + id * kU;
+              if (!align_Q && is_last_q) {
+                Qt.load_rows(Q8b + qoff, BD, lim_rows_q - iq * kU);
+              } else {
+                Qt.load(Q8b + qoff, BD);
+              }
             }
             if (!align_K && is_last_k) {
               Kt.load_rows(K8t + koff, BD, lim_rows_k - ik * kU);
@@ -551,7 +573,7 @@ template <
             itile_t::NAXFrag_t::template mma<int32_t, int8_t, int8_t>(
                 Si.frag_at(iq, ik),
                 Si.frag_at(iq, ik + 1),
-                Qt.frag_at(0, 0),
+                pv_int8 ? Q8t.frag_at(0, id) : Qt.frag_at(0, 0),
                 metal::false_type{},
                 Kt.frag_at(0, 0),
                 Kt.frag_at(1, 0),

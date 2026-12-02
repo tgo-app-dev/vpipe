@@ -2,6 +2,8 @@
 
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "stages/latent-preview.h"
+#include "stages/model-registry.h"
 
 #include <string>
 #include <utility>
@@ -50,6 +52,21 @@ const ConfigKey kAttrs[] = {
    .doc = "classifier-free guidance of the refine against the negative "
           "prompt (the release's 2 when unset; 1 runs one forward a step)",
    .def_real = 2.0},
+  // The live-preview keys every family's config source shares; see
+  // stages/latent-preview.h. MAGI-2's latent is Wan2.2's (48 channels,
+  // whitened by its statistics), so madebyollin's taew2_2 previews it:
+  // a 125-frame 512p clip decoded in under half a second, 36 dB from the
+  // release's turbo decoder. The preview's steps only: the refine's clip
+  // is another size and rate.
+  {.key = latent_preview::kVaeKey, .type = ConfigType::String,
+   .required = false, .doc = latent_preview::kVaeDoc,
+   .suggest_db = kModelRegistryDb, .suggest_db_type = "magi2-tae"},
+  {.key = latent_preview::kEveryKey, .type = ConfigType::Int,
+   .required = false, .doc = latent_preview::kEveryDoc, .def_int = 1},
+  {.key = latent_preview::kMaxEdgeKey, .type = ConfigType::Int,
+   .required = false, .doc = latent_preview::kMaxEdgeDoc, .def_int = 512},
+  {.key = latent_preview::kFramesKey, .type = ConfigType::Int,
+   .required = false, .doc = latent_preview::kFramesDoc, .def_int = 0},
 };
 
 const PortSpec kIports[] = {
@@ -65,7 +82,8 @@ const PortSpec kOports[] = {
    .doc = "MAGI-2 parameters as one FlexData object {model_family: magi2, "
           "+steps, +shift, +video_guidance, +audio_guidance, "
           "+refine_width, +refine_height, +refine_steps, +refine_shift, "
-          "+refine_guidance}, for a generate-video model_config iport",
+          "+refine_guidance, +preview_vae and its knobs}, for a "
+          "generate-video model_config iport",
    .type = &typeid(FlexDataPayload),
    .tags = "model-config", .clock_group = 0},
 };
@@ -131,6 +149,16 @@ Magi2ModelConfigStage::Magi2ModelConfigStage(const SessionContextIntf* s,
     fail_config(fmt("Magi2ModelConfigStage('{}'): refine_shift must be > 0",
                     this->id()));
   }
+  _preview.vae        = attr_str(latent_preview::kVaeKey);
+  _preview.every      = (int)attr_int(latent_preview::kEveryKey);
+  _preview.max_edge   = (int)attr_int(latent_preview::kMaxEdgeKey);
+  _preview.max_frames = (int)attr_int(latent_preview::kFramesKey);
+  if (_preview.every < 0 || _preview.max_edge < 0 ||
+      _preview.max_frames < 0) {
+    fail_config(fmt("Magi2ModelConfigStage('{}'): preview_every, "
+                    "preview_max_edge and preview_frames must be >= 0",
+                    this->id()));
+  }
 }
 
 const StageSpec&
@@ -154,6 +182,7 @@ Magi2ModelConfigStage::resolved_config() const
       if (in.contains(k)) { out.insert_or_assign(k, in.at(k)); }
     }
   }
+  _preview.emit(fd);
   return fd;
 }
 

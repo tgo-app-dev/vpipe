@@ -157,7 +157,7 @@ TEST(model_source_live, pinned_files_resolve_on_modelscope) {
   Session sess;
 
   const char* kRepos[] = {
-      "MiniMaxAI/MiniMax-H3",              // FL2VA, Ref2VA, the encoder
+      "MiniMaxAI/MiniMax-H3",              // partitions, pieces, encoder
       "MiniMaxAI/MiniMax-H3-Image",        // renamed on ModelScope
       "MiniMaxAI/MiniMax-Music3",          // renamed on ModelScope
       "Comfy-Org/MiniMax-H3",              // the repack, both partitions

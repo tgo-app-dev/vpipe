@@ -2279,3 +2279,128 @@ TEST(sol_attention_mma, the_kept_count_carries_past_32_bits)
   EXPECT_TRUE(plain > 256 && carried == seed + plain);
   EXPECT_TRUE(carried > 0xffffffffLL);
 }
+
+// A SINK LOGIT A HEAD (set_sinks; MAGI-2's learned `sinks`) is a softmax
+// column with no value, taken at the merge. Two checks, bf16:
+//
+//   * EVERY BLOCK EXACT (a local band reaching the whole sequence) and
+//     sinks taking a real share of each row: Sol is the dense softmax
+//     with the sink in its denominator, against f64 on the CPU.
+//   * the routing LIVE and a sink of -30000 (exp2 underflows to 0): the
+//     output bit for bit Sol's without sinks -- the term costs nothing
+//     where it is nothing, and the approximate half's merge is the same.
+TEST(sol_attention_mma, a_sink_logit_is_a_column_of_the_softmax)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  if (std::getenv("VPIPE_SOL_NO_MASKED_APPROX") != nullptr) { return; }
+  const int H = 4, T = 512, BLK = 64;
+  const float scale = 1.0f / std::sqrt((float)kD);
+  std::string err;
+  std::unique_ptr<MetalSolAttention> sol =
+      MetalSolAttention::load(mc, /*bf16=*/true, &err);
+  ASSERT_TRUE(sol != nullptr);
+  std::vector<float> q, k, v;
+  clustered_(q, k, v, H, T, 8, 0.35f, 0x51a4c0deu);
+  // bf16 values, so the CPU reads what the GPU does.
+  auto round_bf16 = [](std::vector<float>& x) {
+    for (float& f : x) {
+      std::uint32_t u;
+      std::memcpy(&u, &f, 4);
+      u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+      std::memcpy(&f, &u, 4);
+    }
+  };
+  round_bf16(q); round_bf16(k); round_bf16(v);
+  const SharedBuffer bq = up_(mc, q, true), bk = up_(mc, k, true),
+                     bv = up_(mc, v, true);
+  const std::size_t hs = (std::size_t)T * kD;
+  SharedBuffer o0 = mc->make_shared_buffer((std::size_t)H * hs * 2);
+  SharedBuffer o1 = mc->make_shared_buffer((std::size_t)H * hs * 2);
+  ASSERT_TRUE(!bq.empty() && !o0.empty() && !o1.empty());
+  auto sinks_of = [&](const std::vector<float>& s) {
+    return up_(mc, s, true);
+  };
+  auto run = [&](SharedBuffer& o, const sol::Config& cfg,
+                 const SharedBuffer* sinks) {
+    sol->set_sinks(sinks);
+    CommandStream st = mc->make_command_stream();
+    bool ok = false;
+    {
+      ComputeEncoder e = st.begin_compute();
+      ok = sol->encode(e, bq, bk, bv, o, H, T, kD, scale, cfg, &err);
+    }
+    sol->set_sinks(nullptr);
+    return ok && st.commit().wait_ok(&err);
+  };
+  auto read = [&](const SharedBuffer& b) {
+    std::vector<float> o((std::size_t)H * hs);
+    const auto* p = static_cast<const std::uint16_t*>(b.contents());
+    for (std::size_t i = 0; i < o.size(); ++i) {
+      const std::uint32_t u = (std::uint32_t)p[i] << 16;
+      std::memcpy(&o[i], &u, 4);
+    }
+    return o;
+  };
+  // 1. Every block exact, sinks near each row's top score.
+  sol::Config all;
+  all.enabled = true;
+  all.tau = 1.0f;
+  all.key_block = BLK;
+  all.local_radius = T / BLK;
+  const std::vector<float> sk = {4.0f, 5.0f, 6.0f, 7.0f};
+  const SharedBuffer bs = sinks_of(sk);
+  ASSERT_TRUE(run(o0, all, &bs));
+  std::vector<float> ref((std::size_t)H * hs);
+  double share = 0.0;
+  for (int h = 0; h < H; ++h) {
+    for (int t = 0; t < T; ++t) {
+      const float* qr = &q[((std::size_t)h * T + t) * kD];
+      std::vector<double> s(T);
+      double mx = sk[(std::size_t)h];
+      for (int j = 0; j < T; ++j) {
+        const float* kr = &k[((std::size_t)h * T + j) * kD];
+        double dot = 0.0;
+        for (int c = 0; c < kD; ++c) { dot += (double)qr[c] * kr[c]; }
+        s[(std::size_t)j] = dot * scale;
+        mx = std::max(mx, s[(std::size_t)j]);
+      }
+      double den = std::exp((double)sk[(std::size_t)h] - mx);
+      const double sink_w = den;
+      std::vector<double> acc(kD, 0.0);
+      for (int j = 0; j < T; ++j) {
+        const double w = std::exp(s[(std::size_t)j] - mx);
+        den += w;
+        const float* vr = &v[((std::size_t)h * T + j) * kD];
+        for (int c = 0; c < kD; ++c) { acc[(std::size_t)c] += w * vr[c]; }
+      }
+      share += sink_w / den;
+      for (int c = 0; c < kD; ++c) {
+        ref[((std::size_t)h * T + t) * kD + c] =
+            (float)(acc[(std::size_t)c] / den);
+      }
+    }
+  }
+  share /= (double)H * T;
+  const double e_all = rel_(read(o0), ref);
+  // 2. The routing live: a sink of -30000 changes no bit.
+  sol::Config live = all;
+  live.local_radius = 1;
+  const SharedBuffer bn = sinks_of(std::vector<float>(H, -30000.0f));
+  sol->reset_counts();
+  ASSERT_TRUE(run(o0, live, nullptr));
+  const long long kept = sol->exact_blocks(), of = sol->total_blocks();
+  ASSERT_TRUE(run(o1, live, &bn));
+  const bool same = std::memcmp(o0.contents(), o1.contents(),
+                                (std::size_t)H * hs * 2) == 0;
+  std::printf("[sol-mma] sinks: all exact rel-L2 %.3e from f64 (the sinks' "
+              "share of a row %.1f%%); live (%lld of %lld blocks exact) "
+              "with a -30000 sink %s\n",
+              e_all, 100.0 * share, kept, of,
+              same ? "the same bits" : "DIFFERS");
+  EXPECT_TRUE(e_all >= 0.0 && e_all < 5e-3);
+  EXPECT_TRUE(share > 0.05);
+  EXPECT_TRUE(kept < of);
+  EXPECT_TRUE(same);
+}

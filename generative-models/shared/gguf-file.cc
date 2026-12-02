@@ -72,6 +72,12 @@ blk_geom_(std::uint32_t type)
     case GgufFile::kQ6_K: return {256, 210};
     case GgufFile::kPQ2_0:  return {128, 34};
     case GgufFile::kPTQ1_0: return {128, 28};
+    // sized, so a tensor of them cut short is refused at open as any is
+    case GgufFile::kGgmlI8:  return {1, 1};
+    case GgufFile::kGgmlI16: return {1, 2};
+    case GgufFile::kGgmlI32: return {1, 4};
+    case GgufFile::kGgmlI64: return {1, 8};
+    case GgufFile::kGgmlF64: return {1, 8};
     default: {
       // Every other ggml block format this tree reads (the IQ codebooks,
       // Q3_K, Q5_0 / Q5_1, IQ4_NL): ggml-blocks.h.
@@ -727,6 +733,19 @@ GgufFile::dequant_row_f32(const Tensor& t, std::int64_t row,
   const std::int64_t stride = row_stride_bytes_(t.type, in);
   if (stride == 0) { return false; }
   return dequant_span_(t.type, t.data + row * stride, in, out);
+}
+
+bool
+GgufFile::dequant_row_f32(const Tensor& t, const std::uint8_t* data,
+                          std::int64_t row, float* out) const
+{
+  if (t.dims.size() != 2 || data == nullptr) { return false; }
+  const std::int64_t in = t.dims[0];
+  const std::int64_t outn = t.dims[1];
+  if (row < 0 || row >= outn) { return false; }
+  const std::int64_t stride = row_stride_bytes_(t.type, in);
+  if (stride == 0) { return false; }
+  return dequant_span_(t.type, data + row * stride, in, out);
 }
 
 bool

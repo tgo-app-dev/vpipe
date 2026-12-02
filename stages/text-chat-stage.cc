@@ -26,7 +26,10 @@
 #include "generative-models/deepseek-v41/deepseek-v41-config.h"
 #include "generative-models/deepseek-v41/metal-deepseek-v41-model-exec.h"
 #include "generative-models/deepseek-v41/metal-deepseek-v41-vision.h"
+#include "generative-models/inkling2/metal-inkling2-model.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
+#include "generative-models/lm-vision-tower.h"
+#include "generative-models/shared/gguf-convert.h"
 #include "generative-models/model-loader.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/qwen3/metal-audio-encoder.h"
@@ -37,6 +40,7 @@
 #include "generative-models/shared/mcp/shell-tool.h"
 #include "generative-models/token-muxer.h"
 #include "generative-models/tokenizer.h"
+#include "generative-models/tokenizer-stream.h"
 #endif
 #ifdef VPIPE_BUILD_APPLE_SILICON
 #include <cstdlib>   // setenv (metal backend selection)
@@ -335,13 +339,21 @@ encode_image_item_(genai::MetalQwenVisionEncoder*    mvis,
                    genai::MetalPixtralVisionEncoder* mpix,
                    genai::MetalDeepseekV41Vision*    mds,
                    genai::MetalLfm3VisionEncoder*    mlfm,
+                   genai::LmVisionTower*             tower,
                    const uint8_t*                    rgb,
                    int                               H,
                    int                               W)
 {
   MediaItem m;
   m.kind = genai::MediaChunk::Kind::Image;
-  if (mlfm) {
+  if (tower) {
+    // A tower behind the generic interface: one f16 row a placeholder.
+    auto r       = tower->encode(rgb, H, W);
+    m.embeddings = std::move(r.embeddings);
+    m.n_tokens   = r.n_tokens;
+    m.mh         = r.grid_h;
+    m.mw         = r.grid_w;
+  } else if (mlfm) {
     // LFM3-VL: one row an <|image|> placeholder (f16), 1-D positions;
     // the processor's own pixel bounds.
     auto r       = mlfm->encode(rgb, H, W);
@@ -978,6 +990,11 @@ TextChatStage::own_draft_head_(const std::string& dir) const
   if (!_mtp_enabled || !_mtp_model.empty() || !_draft_model.empty()) {
     return false;
   }
+  // Inkling 2's DSpark: a dspark-*.gguf beside the model's GGUF
+  if (const std::string g = genai::find_gguf_in_dir(dir); !g.empty() &&
+      !genai::MetalInkling2Model::find_dspark(g).empty()) {
+    return true;
+  }
   genai::DeepseekV41Config dc;
   std::string err;
   if (!genai::DeepseekV41Config::from_dir(dir, &dc, &err) || dc.n_mtp <= 0 ||
@@ -1198,6 +1215,7 @@ TextChatStage::initialize(RuntimeContext& ctx)
   _mpix     = _lm->metal_pixtral_vision_encoder();
   _mds      = _lm->metal_deepseek_v41_vision();
   _mlfm     = _lm->metal_lfm3_vision();
+  _mtower   = _lm->vision_tower();
   _mguni    = _lm->gemma4_unified_embedder();
   _m_audio  = _lm->metal_audio_encoder();
   _mg_audio = _lm->metal_gemma4_audio_encoder();
@@ -1669,7 +1687,7 @@ TextChatStage::process(RuntimeContext& ctx)
       session()->warn(fmt("TextChatStage('{}'): {}", this->id(), e));
     }
     const bool image_ok = tpl->image_pad_token_id() >= 0
-        && (_mvis || _mgvis || _mpix || _mds || _mlfm ||
+        && (_mvis || _mgvis || _mpix || _mds || _mlfm || _mtower ||
             (_mguni && _mguni->has_vision()));
     const bool audio_ok = tpl->audio_pad_token_id() >= 0
         && (_m_audio || _mg_audio || (_mguni && _mguni->has_audio()));
@@ -1706,7 +1724,7 @@ TextChatStage::process(RuntimeContext& ctx)
                   &derr);
         if (img) {
           item = encode_image_item_(_mvis, _mgvis, _mguni, _mpix, _mds,
-                                    _mlfm,
+                                    _mlfm, _mtower,
                                     img->rgb.data(), img->height,
                                     img->width);
           if (!item) { derr = "vision encode failed"; }
@@ -2054,7 +2072,7 @@ TextChatStage::process(RuntimeContext& ctx)
           if (decoded) { speed_heartbeat(); }
         };
 
-    auto sd = tok.make_stream_decoder();
+    auto sd = genai::make_reasoning_stream(tok);
     // Thinking-ON templates (Qwen3/Qwen3-VL) open the reasoning block in
     // the PROMPT (`<think>\n` in the assistant extras), so its start
     // token never streams; emit the unified thinking-start marker
@@ -2084,7 +2102,7 @@ TextChatStage::process(RuntimeContext& ctx)
       }
     }
     if (next >= 0 && !is_stop(next)) {
-      emit_chunk(tok.step(sd, next), /*decoded=*/false);
+      emit_chunk(genai::step(tok, sd, next), /*decoded=*/false);
       sampler.prime(std::span<const int32_t>(&next, 1));
     }
     reason = StopReason::StopToken;
@@ -2115,7 +2133,7 @@ TextChatStage::process(RuntimeContext& ctx)
           [&](std::span<const int32_t> toks) -> bool {
             for (int32_t id : toks) {
               if (first_echo) { first_echo = false; continue; }
-              emit_chunk(tok.step(sd, id));
+              emit_chunk(genai::step(tok, sd, id));
               ++decode_calls;
             }
             return !ctx.stop_requested() && !interrupted();
@@ -2192,7 +2210,7 @@ TextChatStage::process(RuntimeContext& ctx)
             && !ctx.stop_requested() && !interrupted();
         committed = cont ? _lm->pdecode_commit(_chat_ctx) : false;
         if (!is_stop(next)) {
-          emit_chunk(tok.step(sd, next));
+          emit_chunk(genai::step(tok, sd, next));
         } else {
           reason = StopReason::StopToken;
         }
@@ -2237,7 +2255,7 @@ TextChatStage::process(RuntimeContext& ctx)
         break;
       }
       if (!is_stop(next)) {
-        emit_chunk(tok.step(sd, next));
+        emit_chunk(genai::step(tok, sd, next));
       } else {
         reason = StopReason::StopToken;
       }

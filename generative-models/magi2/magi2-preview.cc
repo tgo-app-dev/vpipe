@@ -95,6 +95,7 @@ run_preview(const BatchForward& forward, int video_c, int audio_c,
   if (guided) { batch.push_back(&us); }
 
   std::vector<std::vector<float>> vv, va;
+  std::vector<float> x0;   // a preview's clean estimate, when asked
   for (int i = 0; i < r.steps; ++i) {
     const float t = model_t(sig[(std::size_t)i]);
     for (MetalMagi2Dit::Sample* s : {&cs, &us}) {
@@ -109,6 +110,14 @@ run_preview(const BatchForward& forward, int video_c, int audio_c,
     }
     if (guided_a) {
       guide(va[0], va[1], (float)r.audio_guidance);
+    }
+    if (r.preview && r.preview_wanted && r.preview_wanted(i + 1, r.steps)) {
+      const float s = (float)sig[(std::size_t)i];
+      x0.resize(video->size());
+      for (std::size_t k = 0; k < video->size(); ++k) {
+        x0[k] = (*video)[k] - s * vv[0][k];
+      }
+      r.preview(i + 1, r.steps, x0);
     }
     // UniPC asks for the velocity once a step, at the step's own sample;
     // the batch above computed it.

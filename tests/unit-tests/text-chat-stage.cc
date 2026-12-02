@@ -1796,6 +1796,49 @@ TEST(text_chat_stage, metal_chat_lfm3_answers) {
   EXPECT_TRUE(has_391);
 }
 
+// Inkling 2 Mini (a GGUF; VPIPE_INKLING2_TEST_MODEL_PATH the file): a
+// picture through the mmproj's tower beside it, a text turn, and with
+// `mtp` (on by default) the DSpark drafter beside it decoding the same
+// greedy reply as without it.
+TEST(text_chat_stage, metal_chat_inkling2_answers) {
+  const char* path = std::getenv("VPIPE_INKLING2_TEST_MODEL_PATH");
+  if (!path || !*path) {
+    return;
+  }
+  FlexData off = FlexData::make_object();
+  off.as_object().insert("disable_thinking", FlexData::make_bool(true));
+  const std::string img = write_red_ppm_();
+  auto texts = run_chat_turn_(
+      path, "Look at this image: " +
+                vpipe::media_line::make_fs_marker(
+                    vpipe::media_line::Modality::Image, img) +
+                " What is the dominant color of the image? Answer in one "
+                "word.", off);
+  bool has_red = false;
+  for (const auto& t : texts) {
+    std::printf("[text_chat_stage.inkling2] picture: '%s'\n", t.c_str());
+    has_red = has_red || lower_(t).find("red") != std::string::npos;
+  }
+  EXPECT_TRUE(has_red);
+  const std::string prompt =
+      "Name the planets of the solar system in order, one a line.";
+  FlexData plain_cfg = off;
+  plain_cfg.as_object().insert("mtp", FlexData::make_bool(false));
+  plain_cfg.as_object().insert("max_new_tokens", FlexData::make_int(120));
+  const auto plain = run_chat_turn_(path, prompt, plain_cfg);
+  FlexData spec_cfg = off;
+  spec_cfg.as_object().insert("mtp", FlexData::make_bool(true));
+  spec_cfg.as_object().insert("max_new_tokens", FlexData::make_int(120));
+  const auto spec = run_chat_turn_(path, prompt, spec_cfg);
+  ASSERT_TRUE(!plain.empty() && !spec.empty());
+  std::printf("[text_chat_stage.inkling2] dspark reply %s the plain one: "
+              "'%s'\n", plain == spec ? "is" : "DIFFERS from",
+              spec.empty() ? "" : spec[0].c_str());
+  EXPECT_TRUE(plain == spec);
+  EXPECT_TRUE(!spec.empty() &&
+              lower_(spec[0]).find("jupiter") != std::string::npos);
+}
+
 // DeepSeek-V4.1 with `mtp`: the stage loads the DSpark head (the model's
 // own directory named as its drafter) and decodes speculatively -- a
 // greedy reply the same text as without it.

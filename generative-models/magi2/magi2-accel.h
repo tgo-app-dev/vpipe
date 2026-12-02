@@ -22,6 +22,7 @@
 // `sage_pv8` the P*V too -- over the preview's sinks and the refiner's
 // block-sparse window alike.
 
+#include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
@@ -30,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +42,9 @@ namespace genai {
 
 class GpuFlopsTally;
 class I8GemmContext;
+class MetalLlamaWeights;
+class TpChannel;
+struct TpShare;
 class WeightSet;
 
 namespace magi2 {
@@ -58,8 +63,10 @@ const char* tier_name(int tier);
 // I8GemmContext::fast_group picks it; 0 where the tier holds nothing or its
 // layout does not take K -- that projection stays bf16.
 int held_group(int K, int tier);
-// What such a projection holds: its codes and scales, or its bf16 weight.
-std::uint64_t proj_bytes(int N, int K, int tier);
+// What such a projection holds: its codes and scales, or its bf16 weight
+// -- or, from a pack of `bits` (4 or 8, group 64) the tier does not hold,
+// the pack.
+std::uint64_t proj_bytes(int N, int K, int tier, int bits = 0);
 
 // ---- SageAttention -------------------------------------------------------
 
@@ -74,24 +81,57 @@ bool sage_pv8_at(const sage::Config& cfg, int step);
 
 // ---- one block projection -------------------------------------------------
 
+// ---- model-quantize packs --------------------------------------------------
+
+// A MODEL-QUANTIZE PACK of a tensor: its affine codes under the tensor's
+// own name (U32 [..., cols * bits / 32], a row's values a little-endian
+// bit stream, as MLX packs them), its bf16 scales and biases [...,
+// cols / group] under pack_part(name, "scales" / "biases") -- `.weight`
+// replaced for a linear, appended for an N-D stack (the routed experts).
+// Quantized along the LAST axis; each value scale * code + bias.
+std::string pack_part(const std::string& name, const char* part);
+struct PackInfo {
+  int bits = 0;                   // 0: the tensor is not a pack
+  int group = 0;
+  std::uint64_t bytes = 0;        // codes, scales and biases as stored
+};
+// A tensor's last axis as a model reads it: a pack's at its group of 64
+// (pack_of checks the rest at load), else as stored. 0 if missing.
+std::int64_t logical_cols(const MetalLlamaWeights& src,
+                          const std::string& name);
+// `name`'s pack at `cols` logical columns. False with `err` for a pack
+// this port cannot run: bits other than 4 or 8, a group other than 64,
+// scales or biases missing, not bf16, or not the codes' shape; true with
+// bits 0 for a tensor that is not a pack.
+bool pack_of(const MetalLlamaWeights& src, const std::string& name,
+             std::int64_t cols, PackInfo* out, std::string* err);
+
 // One [N, K] projection as a model holds it: a bf16 weight (a window into
 // the checkpoint's tensor, which stacks a per-modality layer's three), or
 // -- on a tier that holds the layout and a K it takes -- its int8 codes
-// [N, K] and scales at group `gc`.
+// [N, K] and scales at group `gc`, or a MODEL-QUANTIZE PACK kept as stored
+// (codes `q`, bf16 scales / biases [N, K / 64]), widened to bf16 per call.
 struct Proj {
   metal_compute::SharedBuffer w;
   metal_compute::SharedBuffer codes, scales;
-  int gc = 0;                     // 0: the bf16 weight
+  int gc = 0;                     // 0: not the int8 layout
+  metal_compute::SharedBuffer q, qs, qb;
+  int bits = 0;                   // 0: not a pack
   int n = 0, k = 0;
   bool held() const noexcept { return gc != 0; }
+  bool packed() const noexcept { return bits != 0 && gc == 0; }
   bool valid() const noexcept
   {
     return n > 0 && k > 0 &&
-           (held() ? !codes.empty() && !scales.empty() : !w.empty());
+           (held()     ? !codes.empty() && !scales.empty()
+            : packed() ? !q.empty() && !qs.empty() && !qb.empty()
+                       : !w.empty());
   }
   std::uint64_t bytes() const noexcept
   {
-    return held() ? codes.byte_size() + scales.byte_size() : w.byte_size();
+    return held()     ? codes.byte_size() + scales.byte_size()
+           : packed() ? q.byte_size() + qs.byte_size() + qb.byte_size()
+                      : w.byte_size();
   }
 };
 
@@ -124,10 +164,17 @@ class Gemms {
   // A [m * N, K] bf16 tensor -- a per-modality layer's three stacked, or
   // one -- as its m projections: windows into the cached tensor, or on a
   // holding tier the layout, converted once into a derived entry of the
-  // set (the bf16 read uncached and dropped) under `key`. False with `err`.
+  // set (the bf16 read uncached and dropped) under `key`. A PACK (pack_of)
+  // likewise: converted into the held layout where the tier holds one and
+  // takes its width, else windows into its cached codes, scales and
+  // biases, widened per call (into one scratch, made here at the widest
+  // pack's [N, K] bf16 -- pack_scratch_bytes). False with `err`.
   bool load_stacked(WeightSet& ws, const std::string& name, int m, int N,
                     int K, const std::string& key, std::vector<Proj>* out,
                     std::string* err);
+  // The widening scratch the packs kept as stored need: their widest [N, K]
+  // at bf16 (0: none).
+  std::uint64_t pack_scratch_bytes() const noexcept { return _wdeq_need; }
   // A RANK'S SHARE of the same tensor (tensor parallel): of each slab, its
   // `rows` [first, end) of N in order -- an output cut -- and of every
   // row its columns [c0, c1) of K (c1 0: all) -- an input cut. Read
@@ -144,11 +191,19 @@ class Gemms {
   // rows on matrix cores, else the steel tiles, in row bands that keep each
   // operand under 2^30 elements (matmul2d's 2 GB line; the steel kernel's
   // int indices).
+  // `bias` [N], where given: added in f32 before the one rounding, on
+  // both routes (matmul2d's _bias tiles -- n128 to K 6144, n128x256 past
+  // it: no tn2 twin -- the steel tiles' has_bias), where fused_bias();
+  // without it, nothing is added.
   void dense(metal_compute::ComputeEncoder& enc,
              const metal_compute::SharedBuffer& x, std::size_t x_off,
              const metal_compute::SharedBuffer& w, std::size_t w_off,
              const metal_compute::SharedBuffer& y, std::size_t y_off, int M,
-             int N, int K) const;
+             int N, int K,
+             const metal_compute::SharedBuffer* bias = nullptr) const;
+  // dense() takes a bias on every route (the matmul2d _bias tiles loaded,
+  // or no matrix-core route): false, a caller adds its own.
+  bool fused_bias() const noexcept { return !_mma || _mma_bias; }
   // ...through the projection's route: a held layout's tier GEMM, the
   // accurate tier's per-call quantization where it takes the shape, else
   // dense -- in the same row bands.
@@ -171,6 +226,8 @@ class Gemms {
   // GEMMs on the int8 route / dense, since load (engagement checks).
   long i8_gemms() const noexcept { return _n_i8; }
   long dense_gemms() const noexcept { return _n_dense; }
+  // Packs widened per call, since load.
+  long widened() const noexcept { return _n_widened; }
 
   // The rows a band of an [N, K] GEMM takes (see dense()).
   static int band_rows(int N, int K);
@@ -199,21 +256,53 @@ class Gemms {
               const metal_compute::SharedBuffer& x, std::size_t x_off,
               const metal_compute::SharedBuffer& w, std::size_t w_off,
               const metal_compute::SharedBuffer& y, std::size_t y_off, int M,
-              int N, int K) const;
+              int N, int K,
+              const metal_compute::SharedBuffer* bias = nullptr) const;
 
   metal_compute::MetalCompute* _mc = nullptr;
   GpuFlopsTally* _flops = nullptr;
   bool _mma = false;
+  bool _mma_bias = false;   // the matmul2d _bias tiles loaded
   std::unique_ptr<I8GemmContext> _i8;
   int _i8_tier = -1;
-  metal_compute::ComputeLibrary _lib_gemm, _lib_mma;
+  // A pack's codes widened to bf16 into _wdeq (its [N, K]).
+  bool widen_(metal_compute::ComputeEncoder& enc, const Proj& p) const;
+
+  metal_compute::ComputeLibrary _lib_gemm, _lib_mma, _lib_dq;
+  metal_compute::ComputeFunction _fn_dq4, _fn_dq8;
+  std::uint64_t _wdeq_need = 0;
   metal_compute::ComputeFunction _fn_dgemm, _fn_dgemm_bn64, _fn_mma_n128,
-      _fn_mma_deep, _fn_mma_tn2;
+      _fn_mma_deep, _fn_mma_tn2, _fn_mma_n128_b, _fn_mma_deep_b;
   // A held layout widened back to bf16, for a GEMM its tier declines
-  // (none at this model's shapes: grown only if one does).
+  // (none at this model's shapes: grown only if one does) -- and a pack's
+  // per-call widening (made at load, at the widest).
   mutable metal_compute::SharedBuffer _wdeq;
-  mutable long _n_i8 = 0, _n_dense = 0;
+  // A rank's cuts' GPU work (a pack widened, a share's layout built), one
+  // stream for the load: a fresh queue's first commit costs 1-2 ms.
+  std::optional<metal_compute::CommandStream> _cut_cs;
+  metal_compute::CommandStream& cut_stream_();
+  mutable long _n_i8 = 0, _n_dense = 0, _n_widened = 0;
 };
+
+// ---- the ranks run one checkpoint ---------------------------------------
+//
+// A split's ranks must run the same weights: MAGI-2's routes on its own
+// split projection and router on every rank, so a compressed copy beside
+// its original (or two fine-tunes of one shape) would pick other experts
+// on each and sum a silent mix. A checkpoint's IDENTITY: a digest of
+// every tensor's name, dtype and shape and of 64 bytes of each at three
+// places (its start, middle and end).
+std::uint64_t checkpoint_id(const MetalLlamaWeights& src);
+// Whether a rank's share asks for it (tp_extra::kCheckpointId, stated
+// alike to every rank where all list tensor-parallel-checkpoint-id/1).
+bool tp_checks_checkpoint(const TpShare& share);
+// ...exchanged as a generation's first exchange (`seq`), before its
+// first partial: false, with `err` naming both, where any rank's differs.
+// Sent as small integers in f32, so a transport that copies (two ranks)
+// and one that sums (more) both hand back what it can be checked against.
+bool tp_same_checkpoint(metal_compute::MetalCompute* mc, TpChannel& ch,
+                        int ranks, std::uint64_t id, std::uint64_t seq,
+                        std::string* err);
 
 }  // namespace magi2
 }  // namespace genai

@@ -12,6 +12,7 @@ as the `magi2` family.
 | `magi2-text-to-video-272p` | the same at 448 x 256 (its 272p preset) |
 | `magi2-image-to-video` | prompt and picture to a clip with sound |
 | `magi2-text-to-video-1080p` | the 540p preview refined to 1920 x 1088 at 25 fps (its 1080p preset) |
+| `prepare-magi2-preview-8bit` | fetches the release and writes an 8-bit copy of it (below) |
 
 ## What runs
 
@@ -72,6 +73,7 @@ as the `magi2` family.
 | `refine_steps` | 5 | the refine's steps |
 | `refine_shift` | 5 | the refine grid's flow shift |
 | `refine_guidance` | 2 | 1 runs one forward a step and no negative |
+| `preview_vae` (+ `preview_every`, `preview_max_edge`, `preview_frames`) | unset | a LIVE PREVIEW on `generate-video`'s `preview` port: each step's clean estimate decoded by a tiny autoencoder -- madebyollin's `taew2_2` (catalogued, `madebyollin/taew2_2`), Wan 2.2's latent being MAGI-2's; the preview's steps alone, not the refine's |
 
 The preview runs at **12.5 fps**: set `generate-video`'s and
 `rgb-to-video`'s `fps` to 12.5 (a refined clip carries its own 25 fps;
@@ -81,6 +83,11 @@ other length, so other lengths are generated but are off its training.
 The noise is drawn on the CPU (torch's generator, bit for bit), not on
 CUDA as the release draws it, so a seed does not reproduce the
 release's clip. The refine's re-noise is drawn from the seed + 1.
+
+`taew2_2` against the release's turbo decoder, on a real 896 x 512 x 125
+latent: 36.3 dB mean, 32.5 at worst (the fastest motion), every frame,
+no seam at its 4-frame groups; the clip decoded in 0.45 s on an M5 Max.
+Its `taew2_2_super` sibling is not read (its temporal blocks).
 
 ## Memory and speed
 
@@ -175,6 +182,33 @@ Each host runs the same graph -- conditioner, generate-video, decoders --
 its own rank in the bag. `heads` and `ffn` (each `[first, end]`) give an
 uneven share, for a slower Mac to take less; unsaid, an even split.
 
+A MODEL-QUANTIZE PACK (an 8- or 4-bit compressed copy, "Compressed
+copies" below) splits too where both hosts list
+`tensor-parallel-magi2-packs/1`: its projections widened and cut, its
+experts each part's run.
+
+ONE CHECKPOINT. Every rank must run the same weights: each routes every
+token on its own split projection and router, so ranks of two
+checkpoints of one shape -- a pack beside its original, two fine-tunes --
+would pick other experts and sum a silent mix. A host may have the ranks
+CHECK it: `checkpoint_id: true` in the `tensor_parallel` bag, stated
+alike to every rank, and only where every peer lists
+`tensor-parallel-checkpoint-id/1` --
+
+```json
+"tensor_parallel": {"rank": 0, "ranks": 2, "checkpoint_id": true,
+                    "transport": "<the plugin's name>", "params": {}}
+```
+
+-- and a generation's first forward then exchanges each rank's checkpoint
+identity (a digest of every tensor's name, dtype and shape and of 64
+bytes of each at its start, middle and end) before its first partial,
+failing on every rank, naming both, where they differ. That exchange is
+the generation's first (`seq` 0 for the preview DiT; the refiner's first
+after the preview's). Unsaid, no identity crosses and the exchanges are
+numbered as before -- as a peer before the feature numbers them -- and a
+pair of two checkpoints runs unchecked.
+
 WHAT A RANK HOLDS. The preview DiT is split by its 24 query HEADS -- their
 rows of every q | k | v and gate, their sinks, their columns of the
 attention's output projection -- and by EXPERTS: `ffn` counts each MoE
@@ -195,6 +229,24 @@ samples (the prompt and its negative) run interleaved, so each sample's
 exchange crosses while the GPU works on the other; the last MLP's of a
 layer alone waits. `VPIPE_MAGI2_TP_LAG=0` runs them in line (the same
 arithmetic, bit for bit).
+
+THE SUMS ARE AWAITED ON THE CPU. At each sum the rank commits what it has
+encoded -- the partial's signal and the work that hides the exchange --
+waits for the other's partial on the CPU, and only then opens the command
+buffer that reads it: no committed buffer ever waits on the peer. A GPU
+parked on the peer's progress is killed by the watchdog once the peer is
+a few seconds behind (`GPU Timeout`, then every later buffer `Ignored`),
+and a MAGI-2 rank falls that far behind as a matter of course: its experts
+stream wherever its share does not fit (most of a 64 GB Mac's, some of a
+256 GB one's, and all but a few layers of a 480B release's anywhere),
+each streamed layer waiting on the CPU for its read, and the two ranks
+stream unlike amounts. The overlap is kept: the work between a post and
+its sum is committed before the wait and runs under it. A failed exchange
+fails the forward at the end of that layer. The refiner waits alike.
+Tested by `magi2.a_rank_that_falls_behind_is_waited_out` (rank 1
+streaming, rank 0 holding, one exchange handed over 12 s late --
+`VPIPE_MAGI2_TP_STALL_MS` -- the velocities the unstalled ranks' bit for
+bit; GPU Timeout before) and the refiner's split test.
 
 A REFINE splits its refiner at the same fractions -- its 32 heads in whole
 groups of four (12 of the preview's 24 is 16 of its 32), its 10,920 MLP
@@ -233,6 +285,7 @@ are declined with a log line and the DiTs run bf16.
 |---|---|
 | `i8_gemm` + `i8_gemm_tier` | the block projections -- q\|k\|v, the attention's output, the MLPs, the preview's split / merge / shared experts -- in int8. `accurate` quantizes the bf16 weight per call (from 1024 rows and 1024 deep); `fast`, `token` and `token_plain` HOLD the projections in their int8 layout, converted at load (the preview's trunk 10.7 -> 5.6 GB, the refiner 13.5 -> 8.5 GB). The refiner's MLP down projection (10920 deep) fits no held layout and runs `accurate` on every tier. |
 | `sage_attn` (+ `sage_pv8`) | the attention's QK^T in int8 (and its P*V), inside the matrix-core flash kernel: the preview's full attention with its per-head sinks, the refiner's block-sparse window. Every query row. `sage_pv8_from_step` counts each stage's own steps; `sage_dense_layers` leaves leading layers bf16. |
+| `sol_attn` (+ `sol_tau`, `sol_tau_steps`, `sol_threshold`, `sol_dense_layers`, `sol_dense_steps`) | THE PREVIEW's attention (the refiner's window as it is) through Sol-Attn: each query block's key blocks exact or summarised by their centroid, the audio and text rows always exact (its kv sink), the per-head sinks taken at Sol's merge, Sage on its exact half where both are on. q\|k\|v go head-major into the MLP's buffers, dead through the attention (no memory of their own). `sol_tau_steps` gives a threshold a STEP ("0,0.25,0.5": entry i for preview step i, the last past the list). `sol_dense_steps` leaves the leading preview steps dense. The preview attends the whole clip, so it keeps more than H3 would at one tau: MEASURED on the release's MoE layer (a 25 x 32 x 58 sample, an M5 Max) tau 0 keeps ~51% of the key blocks, 0.25 ~41%, 0.5 ~32%, 1.0 ~16%; that layer's forward 1.33 s dense, 1.01 at tau 0, 0.64 at 1.0. A 1920 x 1088 clip at tau 0 (20 steps, token + Sage int8 P*V) clean. On a rank, its share's heads. |
 
 Left in bf16 whatever the tier: the per-head gate (24 or 32 outputs a
 row), the f32 embedders, routers and heads, and the preview's routed
@@ -298,3 +351,73 @@ them the preview read 13x and 3.7x the bar. A host whose kernel predates
 the fix cannot take an attention with sinks under Sage, so there the
 preview declines it -- "attention stays dense", said in the log -- and
 the refiner, which has no sinks, keeps it.
+
+## Quantized
+
+`model-quantize` takes the release ROOT (`src_model` the root or its
+registered name) and writes a whole root beside it, the components it
+does not quantize linked in (hard links; copied across volumes), so the
+output is used as `hf_dir` exactly as the release is. Registered under a
+bare `output_name`, it is detected as `magi2`.
+
+| `target` | what is packed |
+|---|---|
+| `dit` (or empty) | the preview and the refiner |
+| `preview` | the preview DiT: every block projection (q\|k\|v, the attention's output, the mm layers' MLPs, the split / merge projections, the shared and modality experts) and the routed experts, each along its last axis under its own name |
+| `refiner` | the refiner's block projections; its MLP down projection (10920 deep, which no group of 64 divides) stays bf16 |
+| `text_encoder` | the Qwen3.5-27B's 64 layers (attention, gated-DeltaNet and MLP projections); the token table and the vision tower stay bf16 |
+
+`bits` 4 or 8 at `group_size` 64, MLX's affine layout with bf16 scales
+(the models run bf16); `awq`, `mixed` and `run_dtype: f16` are refused.
+Run the stage twice to pack both halves (the 8-bit graph does: the DiTs,
+then the encoder on that output). The turbo decoder, Stable Audio Open
+and the Wan2.2 VAE are conv nets and stay as they are.
+
+How the packs run:
+
+- **The DiTs' projections** are widened to bf16 per call into one
+  scratch at the widest projection (kept with the model), then take the
+  bf16 weight's routes, so a pack computes exactly what its dequantized
+  weights would -- bit for bit (`magi2.a_pack_runs_as_its_dequantized_weights`,
+  `magi2.a_refiner_pack_runs_as_its_dequantized_weights`). On an M5 a
+  holding int8 tier (`fast`, `token`, `token_plain`) converts the pack
+  into its layout at load instead.
+- **The routed experts** run on the packed twins of their kernels (on the
+  matrix cores, or the staged simdgroup kernel on an M4), which widen
+  each weight as they read it -- the same products as the bf16 kernel
+  over the dequantized weights, to the bit. A streamed MoE layer is read
+  at the pack's size: an 8-bit layer is ~53% of a bf16 one, a 4-bit
+  ~28%.
+- **The text encoder's pack loads RESIDENT**: the layer slots that stream
+  the bf16 encoder serve no pack of a Qwen3.5 hybrid, so the pack is held
+  whole through the conditioning, and booked at what that holds -- its
+  layers and its embedding table, not the head and the vision tower the
+  directory also carries (26.5 GiB of an 8-bit pack's 29.7). Its
+  zero-centred norms are written with their +1 folded, as an MLX pack
+  carries them.
+- **Split** (feature `tensor-parallel-magi2-packs/1`): a rank of a pack
+  widens each projection to bf16 as it loads and cuts it as the bf16 is
+  (held as a bf16 share: dense, or in the tier's layout), and reads its
+  run of each head's experts from each part of the pack -- codes, scales,
+  biases -- running the packed expert kernels on its share. Every rank
+  must run the SAME checkpoint (above: "One checkpoint"); a pack beside
+  its bf16 original is refused where the host states `checkpoint_id`,
+  and runs unchecked where it does not.
+
+MEASURED (M4 Pro, the release on a Thunderbolt 5 SSD), 8 bits:
+
+| component | bf16 | 8-bit | against the reference's fp32, x its own bf16 distance |
+|---|---|---|---|
+| preview DiT | 228 GB (an expert layer 5760 MB) | 117 GB (3060 MB) | 1.4-1.5x video, 0.8-1.1x audio (five of its layers) |
+| refiner | 13 GB | 8.2 GB (its down projections bf16) | 4.4x (five of its layers) |
+| text encoder | 52 GiB | 29.7 GiB (26.5 held: layers + embedding) | 0.7-0.9x at its tap |
+
+Each weight is ~0.56% (rel-L2) from its bf16 value at 8 bits -- about
+five times bf16's own rounding -- and that is the whole of the
+difference: the packs compute what their dequantized weights would, to
+the bit. Writing the 8-bit root took 30 minutes. The 448 x 256, 13-frame,
+4-step clip from it took 1 m 57 s against the bf16 release's 3 m 59 s
+(9 of 36 MoE layers held where bf16 held none; the encoder resident):
+the same scene, ~22 dB apart -- at 4 steps any change of arithmetic moves
+the composition, so judge the pack by eye.
+

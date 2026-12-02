@@ -467,8 +467,9 @@ class MetalMiniMaxH3Transformer {
   static std::string partition_of(const std::string& path,
                                   const std::string& hint = {});
 
-  // "minimax-h3-fl2va" / "minimax-h3-ref2va" -> "fl2va" / "ref2va";
-  // anything else -> empty. The models DB speaks in model_type and this
+  // "minimax-h3-fl2va" / "minimax-h3-ref2va" -> "fl2va" / "ref2va", and
+  // the partitions' DiT-only records ("...-dit") likewise; anything else
+  // -> empty. The models DB speaks in model_type and this
   // class in partitions, and one spelling of the mapping keeps the two
   // from drifting.
   static std::string partition_of_model_type(const std::string& model_type);

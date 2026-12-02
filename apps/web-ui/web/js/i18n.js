@@ -2987,6 +2987,40 @@ const STRINGS = {
       + '……，任何一張都能單獨重跑，只要把它的號碼填回 `seed`。「randomize」：'
       + '忽略 `seed`，每張都由時鐘取一個；用過的每個種子都會記入日誌，且都能填'
       + '回 `seed` 重跑。「keep」：每張都用 `seed`，適合在同一份雜訊上比較提示詞'],
+  'cfg.generate-image.batch_size': ['',
+      '一个输入节拍生成的图片张数（1-64；默认 1）。每一张都等同于由 '
+      + 'chrono 驱动时会生成的那一次：第 b 张按 '
+      + '`seed_sequence` 取第 g + b 次生成的种子，下一个节'
+      + '拍的图片接着从 g + N 继续。每一张都按顺序从 latent 端口输'
+      + '出——被停止的（`stop_images` 命令）输出为全零图片——并带'
+      + '有 batch_id / batch_index / '
+      + 'batch_size 标签',
+      '一個輸入節拍產生的影像張數（1-64；預設 1）。每一張都等同於由 '
+      + 'chrono 驅動時會產生的那一次：第 b 張按 '
+      + '`seed_sequence` 取第 g + b 次產生的種子，下一個節'
+      + '拍的影像接著從 g + N 繼續。每一張都按順序從 latent 埠輸出'
+      + '——被停止的（`stop_images` 指令）輸出為全零影像——並帶有'
+      + ' batch_id / batch_index / batch_size'
+      + ' 標籤'],
+  'cfg.generate-image.batch_mode': ['',
+      '一个批次的图片怎样生成。“serial”（默认）：一张接一张，每张做完立'
+      + '即输出，与 chrono 驱动时完全一样。“parallel”：一起逐步'
+      + '推进——所有图片的第 i 步，然后第 i + 1 步——因此实时预览同时'
+      + '显示所有图片（一张拼图，按图片顺序），并且可以用 '
+      + '`stop_images` 停止其中任意几张而其余继续；它们在最后一起输'
+      + '出。每次前向仍只算一张图片，所以一步要跑 N 次前向；并行批次比一张图片'
+      + '多占用的只是每张图片的潜变量和采样器状态，资源计划会把它算进去。已注册（'
+      + '插件）模型族、VOSR 和 tensor_parallel 的一个 '
+      + 'rank 会按串行生成',
+      '一個批次的影像怎樣產生。「serial」（預設）：一張接一張，每張做完立'
+      + '即輸出，與 chrono 驅動時完全一樣。「parallel」：一起逐步'
+      + '推進——所有影像的第 i 步，然後第 i + 1 步——因此即時預覽同時'
+      + '顯示所有影像（一張拼圖，按影像順序），並且可以用 '
+      + '`stop_images` 停止其中任意幾張而其餘繼續；它們在最後一起輸'
+      + '出。每次前向仍只算一張影像，所以一步要跑 N 次前向；平行批次比一張影像'
+      + '多佔用的只是每張影像的潛變數和取樣器狀態，資源計畫會把它算進去。已註冊（'
+      + '外掛）模型族、VOSR 和 tensor_parallel 的一個 '
+      + 'rank 會依序列產生'],
   'cfg.generate-image.guidance_scale': ['',
       '无分类器引导强度；1（默认）表示关闭 CFG。大于 1 且 1 号输入端口接了'
       + '负向提示词时，每一步会多跑一次 DiT 前向',
@@ -3340,6 +3374,18 @@ const STRINGS = {
       + '資料夾）。「latch」即使來源一直不結束，也在整段執行中保持第一張參考影像'
       + '——例如永遠不會結束資料流的即時輸入。「per_beat」要求每次產生都有一張'
       + '新的參考影像，參考影像一停就結束執行，哪怕只來過一張'],
+  'cmd.generate-image.stop_images': ['Stop pictures', '停止图片', '停止影像'],
+  'cmd.generate-image.stop_images.doc': ['',
+      '停止正在运行的批次中的若干图片：每张从它的下一步起被跳过，其预览格变黑，'
+      + '并以全零图片输出。约一个 DiT 块之内答复',
+      '停止正在執行的批次中的若干影像：每張從它的下一步起被略過，其預覽格變黑，'
+      + '並以全零影像輸出。約一個 DiT 區塊之內答覆'],
+  'cmd.generate-image.batch_status': ['Batch status', '批次状态', '批次狀態'],
+  'cmd.generate-image.batch_status.doc': ['',
+      '正在运行（或上一个）批次的情况：图片张数、各自的种子、当前步数，以及哪些'
+      + '已停止或已输出',
+      '正在執行（或上一個）批次的情況：影像張數、各自的種子、目前步數，以及哪些'
+      + '已停止或已輸出'],
   'port.generate-image.conditioning': ['',
       '来自 diffusion-conditioner 阶段的条件张量（形状与类型随模型族而定）',
       '來自 diffusion-conditioner 階段的條件張量（形狀與型別隨模型族而定）'],
@@ -5763,6 +5809,42 @@ const STRINGS = {
       + '跑一次前向）',
       '精修相對負向提示詞的無分類器引導（不填時取參考實作的 2；取 1 時每步只'
       + '跑一次前向）'],
+  'cfg.magi2-model-config.preview_vae': ['',
+      '可选：用于实时预览的小型自编码器（TAE）。每走完一个去噪步，模型对'
+      + '成片的干净估计会由它解码，写到去噪阶段的 `preview` 输出端口，`preview`'
+      + ' 阶段可直接播放。可以是已注册的模型、只含一个 .safetensors 的目录，'
+      + '或指向它的路径。它必须是为「这个」模型的潜空间训练的。留空（默认）'
+      + '即关闭预览，端口不接也一样——那时什么都不加载、不解码',
+      '可選：用於即時預覽的小型自編碼器（TAE）。每走完一個去噪步，模型對'
+      + '成片的乾淨估計會由它解碼，寫到去噪階段的 `preview` 輸出埠，`preview`'
+      + ' 階段可直接播放。可以是已註冊的模型、只含一個 .safetensors 的目錄，'
+      + '或指向它的路徑。它必須是為「這個」模型的潛空間訓練的。留空（預設）'
+      + '即關閉預覽，埠不接也一樣——那時什麼都不載入、不解碼'],
+  'cfg.magi2-model-config.preview_every': ['',
+      '每 N 个去噪步渲染一次预览；最后一步总会渲染。解码在单独的线程上进'
+      + '行，绝不让生成等待：下一次到期时仍在排队的预览会被「替换」而不是'
+      + '保留。它确实与去噪共用 GPU，所以 N 越大，还给去噪的 GPU 时间越多。'
+      + '填 0 即关闭预览',
+      '每 N 個去噪步渲染一次預覽；最後一步總會渲染。解碼在單獨的執行緒上進'
+      + '行，絕不讓生成等待：下一次到期時仍在排隊的預覽會被「替換」而不是'
+      + '保留。它確實與去噪共用 GPU，所以 N 越大，還給去噪的 GPU 時間越多。'
+      + '填 0 即關閉預覽'],
+  'cfg.magi2-model-config.preview_max_edge': ['',
+      '预览画面的最长边（像素）；解码出的画面会按整数倍做盒式缩小，直到放'
+      + '得下（所以 512 会把 960x576 变成 480x288）。解码本身总以 TAE 自己的'
+      + '尺寸进行：改为先缩小潜变量会让画面变糊并偏色。填 0 即按解码原样发'
+      + '送',
+      '預覽畫面的最長邊（像素）；解碼出的畫面會按整數倍做盒式縮小，直到放'
+      + '得下（所以 512 會把 960x576 變成 480x288）。解碼本身總以 TAE 自己的'
+      + '尺寸進行：改為先縮小潛變數會讓畫面變糊並偏色。填 0 即按解碼原樣傳'
+      + '送'],
+  'cfg.magi2-model-config.preview_frames': ['',
+      '可选：视频预览的长度上限（帧）。0（默认）预览整段，N 只解码前 N '
+      + '帧。这是精确结果而非近似——视频 TAE 的记忆只向前传递——也是唯一能'
+      + '让预览变「便宜」的选项',
+      '可選：影片預覽的長度上限（影格）。0（預設）預覽整段，N 只解碼前 N '
+      + '格。這是精確結果而非近似——影片 TAE 的記憶只向前傳遞——也是唯一能'
+      + '讓預覽變「便宜」的選項'],
   'port.magi2-model-config.trigger': ['',
       '可选：用于触发重新发出配置的节拍（chrono 计时、提示词源、反馈回路都'
       + '行）。任何载荷都可以——收到本身就是信号。不接线时，本阶段在整段运行中'
@@ -5773,12 +5855,14 @@ const STRINGS = {
   'port.magi2-model-config.model_config': ['',
       'MAGI-2 参数，作为一个 FlexData 对象 {model_family: magi2, +steps, '
       + '+shift, +video_guidance, +audio_guidance, +refine_width, '
-      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance}，供 '
-      + 'generate-video 的 model_config 输入端口使用',
+      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance, '
+      + '+preview_vae 及其参数}，供 generate-video 的 model_config 输入端口使'
+      + '用',
       'MAGI-2 參數，作為一個 FlexData 物件 {model_family: magi2, +steps, '
       + '+shift, +video_guidance, +audio_guidance, +refine_width, '
-      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance}，供 '
-      + 'generate-video 的 model_config 輸入埠使用'],
+      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance, '
+      + '+preview_vae 及其參數}，供 generate-video 的 model_config 輸入埠使'
+      + '用'],
 
   // ---- FlashVSR Source Encoder (model-specific-config) ----
   'stage.flashvsr-src-encoder.name': ['',

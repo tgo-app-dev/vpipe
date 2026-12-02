@@ -45,7 +45,9 @@ set(LOCAL_SOURCES
   shared/gguf-convert.cc
   shared/gguf-file.cc
   shared/gguf-qwen4exp.cc
+  shared/gguf-read.cc
   shared/gguf-deepseek41.cc
+  shared/gguf-inkling2.cc
   shared/ggml-blocks.cc
   shared/nvfp4.cc
   shared/grounded-encode-params.cc
@@ -158,6 +160,10 @@ set(LOCAL_SOURCES
   lfm3/metal-lfm3-model.cc
   lfm3/metal-lfm3-model-exec.cc
   lfm3/metal-lfm3-vision.cc
+  inkling2/metal-inkling2-model.cc
+  inkling2/metal-inkling2-dspark.cc
+  inkling2/metal-inkling2-model-exec.cc
+  inkling2/metal-inkling2-vision.cc
   drama3/metal-drama3-model.cc
   drama3/metal-fish-codec.cc
   flux2/metal-flux2-transformer.cc
@@ -235,6 +241,7 @@ set(LOCAL_HEADERS
   sampler.h
   token-muxer.h
   tokenizer.h
+  tokenizer-stream.h
   video-turn.h
   shared/comfy-checkpoint.h
   shared/comfy-output-config.h
@@ -242,7 +249,9 @@ set(LOCAL_HEADERS
   shared/gguf-convert.h
   shared/gguf-file.h
   shared/gguf-qwen4exp.h
+  shared/gguf-read.h
   shared/gguf-deepseek41.h
+  shared/gguf-inkling2.h
   shared/ggml-blocks.h
   shared/grounded-encode-params.h
   shared/torch-zip.h
@@ -288,6 +297,11 @@ set(LOCAL_HEADERS
   lfm3/metal-lfm3-model.h
   lfm3/metal-lfm3-model-exec.h
   lfm3/metal-lfm3-vision.h
+  inkling2/metal-inkling2-model.h
+  inkling2/metal-inkling2-model-exec.h
+  inkling2/metal-inkling2-vision.h
+  inkling2/inkling2-types.h
+  lm-vision-tower.h
   drama3/metal-drama3-model.h
   drama3/metal-fish-codec.h
   gemma4/gemma4-audio-feature-extractor.h

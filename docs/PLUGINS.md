@@ -1763,7 +1763,19 @@ experts. TWO partials a layer a sample, a guided step's two samples
 interleaved so each one's exchange crosses under the other's work. A
 refine splits its refiner at the preview share's fractions (its heads in
 whole kv groups) on the clip's one channel after the preview, its output
-projection and MLP in row bands whose partials cross under the next band.
+projection and MLP in row bands whose partials cross under the next band. A
+MODEL-QUANTIZE PACK of it (an 8- or 4-bit compressed copy) splits where
+every host lists `"tensor-parallel-magi2-packs/1"`: each rank's
+projections widened to bf16 and cut, its experts its run of each part
+of the pack. Every rank must run ONE checkpoint (each routes on its own
+split projection and router): stated `checkpoint_id: true` alike to
+every rank where all list `"tensor-parallel-checkpoint-id/1"`, a
+generation's FIRST exchange -- seq 0 for the preview DiT, the refiner's
+first after the preview's, before any partial -- is each rank's
+checkpoint identity, 32 bytes of TpDType::kF32 (exact whether the
+transport copies or sums), and ranks of different checkpoints fail by
+name. Unsaid, no identity crosses and the exchanges are numbered as an
+older rank's.
 
 An image rank's EXCHANGE BUFFERS are its picture's, in all six families:
 made at the picture's first forward at its widest band, and freed -- after
@@ -2204,7 +2216,14 @@ samples shared between hosts, the gradients summed) and
 Qwen-Image-2.1 and MiniMax-H3-Image too) and `"tensor-parallel-magi2/1"`
 (generate-video's `tensor_parallel` for MAGI-2-preview: its preview DiT by
 heads and experts, its refiner at the same fractions; a host asks a peer
-for it before handing it a MAGI-2 rank) and `"tensor-parallel-flash/1"`
+for it before handing it a MAGI-2 rank) and
+`"tensor-parallel-magi2-packs/1"` (the same over a model-quantize pack of
+it, an 8- or 4-bit compressed copy; a host asks a peer for it before
+handing it a pack's rank) and
+`"tensor-parallel-checkpoint-id/1"` (a MAGI-2 rank reads `checkpoint_id`:
+its generation's first exchange its checkpoint's identity, ranks of
+different checkpoints failing; a host states it to every rank, and only
+where every peer lists this) and `"tensor-parallel-flash/1"`
 (generate-video's `tensor_parallel` over HyperFlow H3 Flash's DiT: each
 rank reads its low-rank pairs whole and cuts them as an adapter's factors
 are -- q|k|v's and fc1's ups by the share's rows, the out projection's and

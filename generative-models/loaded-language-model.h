@@ -38,6 +38,7 @@ class MetalGemma4VisionEncoder;
 class MetalPixtralVisionEncoder;
 class MetalDeepseekV41Vision;
 class MetalLfm3VisionEncoder;
+class LmVisionTower;
 class Gemma4UnifiedEmbedder;
 class MetalQwenVisionEncoder;
 class TokenMuxer;
@@ -206,6 +207,11 @@ public:
   // 1-D positions. Host-only (hidden), as metal_deepseek_v41_vision.
   __attribute__((visibility("hidden"))) MetalLfm3VisionEncoder*
   metal_lfm3_vision() const noexcept;
+  // A tower behind the generic LmVisionTower interface (Inkling 2's),
+  // or null: the stages' one branch for every such tower. Host-only
+  // (hidden), as metal_lfm3_vision.
+  __attribute__((visibility("hidden"))) LmVisionTower*
+  vision_tower() const noexcept;
 
   // Host-float logits ([vocab]) of the last position predicted by the
   // metal backend's prefill/next_token. The MLX-free sampling source

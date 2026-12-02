@@ -198,6 +198,7 @@ family_version_(const std::string& mt, std::string& family,
       {"gemma4-vision-encoder",  "Gemma",       "4"},
       {"llama3",                 "Llama",       "3"},
       {"mistral3",               "Ministral",   "3"},
+      {"inkling2",               "Inkling",     "2"},
       {"lfm3-vl",                "LFM",         "3-VL"},
       {"lfm3",                   "LFM",         "3"},
       {"krea2",                  "Krea",        "2"},
@@ -686,8 +687,13 @@ const ModelCatalogEntry*
 catalog_pick_present_(const std::vector<const ModelCatalogEntry*>& cands,
                       const fs::path& root)
 {
+  // Most files present wins; at as many, the entry with ALL of its own
+  // there -- a piece of a larger entry (MiniMax-H3's DiT-only partition
+  // records) matches that one's files as far as it goes, and is the one
+  // the folder holds whole.
   const ModelCatalogEntry* best = nullptr;
   std::size_t best_n = 0;
+  bool best_whole = false;
   bool tied = false;
   for (const ModelCatalogEntry* e : cands) {
     if (e == nullptr || e->files.empty()) { continue; }
@@ -697,8 +703,12 @@ catalog_pick_present_(const std::vector<const ModelCatalogEntry*>& cands,
       if (fs::exists(root / f, ec) && !ec) { ++n; }
     }
     if (n == 0) { continue; }
-    if (n > best_n) { best = e; best_n = n; tied = false; }
-    else if (n == best_n) { tied = true; }
+    const bool whole = n == e->files.size();
+    if (n > best_n || (n == best_n && whole && !best_whole)) {
+      best = e; best_n = n; best_whole = whole; tied = false;
+    } else if (n == best_n && whole == best_whole) {
+      tied = true;
+    }
   }
   return tied ? nullptr : best;
 }
@@ -1163,13 +1173,16 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
         const auto g = genai::GgufFile::open(f.string());
         const auto a = g ? g->get_string("general.architecture")
                          : std::nullopt;
-        if (!a || *a == "clip") { continue; }
+        // a projector ("clip") or a drafter ("dflash") is not the model
+        if (!a || *a == "clip" || *a == "dflash") { continue; }
         if (*a == "qwen35" || *a == "qwen35moe") { d.model_type = "qwen3.5"; }
         // Qwen3.8-Flash-Next as llama.cpp writes it.
         if (*a == "qwen4exp") { d.model_type = "qwen3.8-flash"; }
         // DeepSeek-V4.1-Flash as its GGUFs write it (the engram table's
         // own file names no architecture and is passed over).
         if (*a == "deepseek41") { d.model_type = "deepseek-v4.1"; }
+        // Inkling 2 (Thinking Machines' looped MoE).
+        if (*a == "inkling2_loop") { d.model_type = "inkling2"; }
         break;
       }
     }

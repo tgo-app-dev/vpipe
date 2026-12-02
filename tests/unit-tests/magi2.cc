@@ -28,6 +28,7 @@
 #include "generative-models/magi2/magi2-family.h"
 #include "generative-models/magi2/magi2-accel.h"
 #include "generative-models/magi2/magi2-image-encoder.h"
+#include "generative-models/shared/metal-tae-decoder.h"
 #include "generative-models/vae-host-ext.h"
 #include "generative-models/video-host-ext.h"
 #include "generative-models/shared/accel-settings.h"
@@ -44,10 +45,16 @@
 #include "generative-models/weight-set.h"
 #include "pipeline/memory-plan.h"
 #include "pipeline/resource-plan.h"
+#include "stages/diffusion-conditioner-stage.h"
 #include "stages/generate-video-stage.h"
 #include "stages/magi2-model-config-stage.h"
 #include "stages/model-memory.h"
 #include "stages/model-memory-host.h"
+#include "stages/model-detect.h"
+#include "stages/model-quantize-stage.h"
+#include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/quantize/model-quantizer.h"
+#include "generative-models/quantize/safetensors-writer.h"
 
 #include <algorithm>
 #include <malloc/malloc.h>
@@ -66,6 +73,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 using namespace vpipe;
 namespace fs = std::filesystem;
@@ -389,6 +397,14 @@ TEST(magi2, preview_dit_matches_reference)
   if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
   ASSERT_TRUE(dit != nullptr);
   EXPECT_TRUE(check_cases(*dit, g, {"t2v", "i2v", "text1"}, 1.5));
+  // On matrix cores the f32 GEMMs ran there (unless the A/B keeps them).
+  if (mc->supports_matrix_cores() &&
+      std::getenv("VPIPE_MAGI2_G32_F32") == nullptr) {
+    std::printf("[magi2] f32 GEMMs on the matrix cores: %ld dispatches\n",
+                dit->nax_f32_gemm_dispatches());
+    EXPECT_TRUE(dit->uses_nax_f32_gemms());
+    EXPECT_TRUE(dit->nax_f32_gemm_dispatches() > 0);
+  }
 }
 
 // THE RELEASE'S WEIGHTS, a subset of the layers (the golden's).
@@ -598,8 +614,12 @@ TEST(magi2, a_batch_is_its_samples)
 
 // FREE ROUTING. With no picks given, the share of (token, head) rows whose
 // six experts are fp32's -- held to the release's own bf16 run's share
-// less 3 points (its routes split at the same near ties). False on a
-// failure; `model` "" reads the weights from the golden dir.
+// less 3 points or four rows, whichever is more (its routes split at the
+// same near ties; on the small golden's few rows -- 130 a layer for i2v
+// -- an f32 GEMM summed in another order, the matrix cores' three-part
+// one, resolves a tie the other way and the rows after it follow: four;
+// the golden's share is a float32's). False on a failure; `model` ""
+// reads the weights from the golden dir.
 bool
 free_routes_agree(const char* g, const char* model,
                   const std::vector<std::string>& names)
@@ -637,7 +657,7 @@ free_routes_agree(const char* g, const char* model,
     const int n = (int)ours.size();
     const FlexData ml = c.meta.as_object().at("moe_layers");
     auto la = ml.as_array();
-    double worst = 1.0;
+    double worst = 1.0, row = 0.0;
     for (std::size_t i = 0; i < la.size(); ++i) {
       const int li = (int)la.at(i).as_int(0);
       const std::vector<int> mine = dit->routes(li);
@@ -662,12 +682,14 @@ free_routes_agree(const char* g, const char* model,
         }
       }
       worst = std::min(worst, (double)same / (cfg.moe_heads * n));
+      row = 1.0 / (cfg.moe_heads * n);
     }
     const double base =
         c.meta.as_object().at("bf16_route_agree").as_real(1.0);
-    std::printf("[magi2] %s: free picks as fp32's %.4f (ref bf16 %.4f)\n",
-                nm.c_str(), worst, base);
-    ok = ok && worst >= base - 0.03;
+    std::printf("[magi2] %s: free picks as fp32's %.4f (ref bf16 %.4f; "
+                "%.0f rows a layer)\n", nm.c_str(), worst, base,
+                row > 0.0 ? 1.0 / row : 0.0);
+    ok = ok && worst >= base - std::max(0.03, 4.0 * row) - 1e-6;
   }
   return ok;
 }
@@ -775,69 +797,144 @@ TEST(magi2, prompts_tokenize_as_the_release)
 TEST(magi2, text_condition_matches_reference)
 {
   const char* g = std::getenv("VPIPE_MAGI2_TEXT_GOLDEN");
-  const char* te = std::getenv("VPIPE_MAGI2_TEXT_ENCODER");
-  if (g == nullptr || te == nullptr) { return; }
+  if (g == nullptr) { return; }
+  // The release's encoder (streamed through the layer slots) and, where
+  // VPIPE_MAGI2_TEXT_ENCODER_PACK names one, a model-quantize pack of it
+  // (a Qwen3.5 hybrid's pack: the slots serve none, so it loads
+  // resident, as the conditioner loads it).
+  struct Enc {
+    const char* dir;
+    bool pack;
+  };
+  std::vector<Enc> encs;
+  if (const char* te = std::getenv("VPIPE_MAGI2_TEXT_ENCODER")) {
+    encs.push_back({te, false});
+  }
+  if (const char* tp = std::getenv("VPIPE_MAGI2_TEXT_ENCODER_PACK")) {
+    encs.push_back({tp, true});
+  }
+  if (encs.empty()) { return; }
   Session sess;
   metal_compute::MetalCompute* mc = sess.metal_compute();
   if (mc == nullptr) { return; }
   const FlexData meta = read_json(fs::path(g) / "meta.json");
   auto mo = meta.as_object();
   const int tap = (int)mo.at("tap_layer").as_int(0);
-  genai::ModelLoader loader(&sess);
-  const auto mcfg = loader.load_config(te);
-  ASSERT_TRUE(mcfg.has_value());
-  genai::MetalQwenModel::Config c = genai::MetalQwenModel::config_from(*mcfg);
-  c.use_bf16 = true;
-  c.backbone_only = true;
-  c.weight_prefix = "model.language_model.";
-  c.model_seg = "";
-  c.zero_centered_norm = true;
-  c.max_seq = genai::magi2::kMaxTextTokens + 256;
-  c.page_tokens = 256;
-  c.stream_layers = true;
-  c.stream_decode = true;
-  auto ws = genai::WeightSet::open(te, nullptr);
-  ASSERT_TRUE(ws != nullptr);
-  auto m = genai::MetalQwenModel::load(ws, mc, c);
-  ASSERT_TRUE(m != nullptr);
-  std::printf("[magi2] encoder: %d layers, hidden %d, streams %d\n",
-              m->config().n_layers, m->config().hidden,
-              m->streams_decode() ? 1 : 0);
-  const int H = m->config().hidden;
-  const auto table = ws->tensor("model.language_model.embed_tokens.weight",
-                                mc, genai::WeightSet::Residency::Mapped);
-  ASSERT_TRUE(!table.empty());
   int bad = 0;
-  for (const char* nm : {"fox", "cjk", "figure"}) {
-    const FlexData e = mo.at(nm);
-    auto eo = e.as_object();
-    const FlexData idf = eo.at("ids");
-    auto ia = idf.as_array();
-    const int n = (int)ia.size();
-    SharedBuffer x = mc->make_shared_buffer((std::size_t)n * H * 2);
-    for (int i = 0; i < n; ++i) {
-      std::memcpy((char*)x.contents() + (std::size_t)i * H * 2,
-                  (const char*)table.contents() +
-                      (std::size_t)ia.at((std::size_t)i).as_int(0) * H * 2,
-                  (std::size_t)H * 2);
+  for (const Enc& en : encs) {
+    const char* te = en.dir;
+    genai::ModelLoader loader(&sess);
+    const auto mcfg = loader.load_config(te);
+    ASSERT_TRUE(mcfg.has_value());
+    genai::MetalQwenModel::Config c =
+        genai::MetalQwenModel::config_from(*mcfg);
+    c.use_bf16 = true;
+    c.backbone_only = true;
+    c.weight_prefix = "model.language_model.";
+    c.model_seg = "";
+    c.zero_centered_norm = true;
+    c.max_seq = genai::magi2::kMaxTextTokens + 256;
+    c.page_tokens = 256;
+    c.stream_layers = !en.pack;
+    c.stream_decode = !en.pack;
+    int qbits = 0;
+    {
+      const FlexData cj = read_json(fs::path(te) / "config.json");
+      if (cj.is_object() && cj.as_object().contains("quantization")) {
+        const FlexData q = cj.as_object().at("quantization");
+        qbits = (int)q.as_object().at("bits").as_int(0);
+      }
     }
-    genai::ContextManager* cm = m->context_manager();
-    const genai::ContextId cid = cm->acquire_root();
-    SharedBuffer t = m->forward_embeddings_taps(cid, x, n, {tap});
-    cm->release(cid);
-    ASSERT_TRUE(t.byte_size() == (std::size_t)n * H * 2);
-    std::vector<float> got((std::size_t)n * H);
-    const auto* p = (const std::uint16_t*)t.contents();
-    for (std::size_t i = 0; i < got.size(); ++i) {
-      const std::uint32_t u = (std::uint32_t)p[i] << 16;
-      std::memcpy(&got[i], &u, 4);
+    if (en.pack) {
+      ASSERT_TRUE(qbits == 4 || qbits == 8);
+      c.quant_bits = qbits;
     }
-    const auto f32 = read_f32(fs::path(g) / (std::string(nm) + "_fp32.bin"));
-    const auto b16 = read_f32(fs::path(g) / (std::string(nm) + "_bf16.bin"));
-    const double d = rel(got, f32), bar = rel(b16, f32);
-    std::printf("[magi2] %s: %d rows at layer %d: %.5f (ref bf16 %.5f)\n",
-                nm, n, tap, d, bar);
-    bad += !(d <= 1.5 * bar);
+    auto ws = genai::WeightSet::open(te, nullptr);
+    ASSERT_TRUE(ws != nullptr);
+    if (en.pack) {
+      EXPECT_TRUE(!genai::MetalQwenModel::streams_raw(ws->src(), [&] {
+        genai::MetalQwenModel::Config sc = c;
+        sc.stream_layers = sc.stream_decode = true;
+        return sc;
+      }()));
+    }
+    auto m = genai::MetalQwenModel::load(ws, mc, c);
+    ASSERT_TRUE(m != nullptr);
+    std::printf("[magi2] encoder%s: %d layers, hidden %d, streams %d, "
+                "%zu MB held\n",
+                en.pack ? fmt(" (w{} pack)", qbits)().c_str() : "",
+                m->config().n_layers, m->config().hidden,
+                m->streams_decode() ? 1 : 0,
+                (std::size_t)(m->resident_bytes() >> 20));
+    const int H = m->config().hidden;
+    const auto table =
+        ws->tensor("model.language_model.embed_tokens.weight", mc,
+                   genai::WeightSet::Residency::Mapped);
+    ASSERT_TRUE(!table.empty());
+    // THE CONDITIONER BOOKS WHAT A PACK'S LOAD HOLDS: over the pack's root
+    // it claims the encoder at the model's layers and the embedding table
+    // it reads beside them -- not at the directory, whose head and vision
+    // tower a backbone load never reads.
+    const fs::path root = fs::path(te).parent_path();
+    if (en.pack && genai::magi2::is_root(root.string())) {
+      FlexData sc = FlexData::make_object();
+      sc.as_object().insert("hf_dir", FlexData::make_string(root.string()));
+      DiffusionConditionerStage cond(&sess, "cond", std::vector<InEdge>{},
+                                     sc);
+      std::size_t claimed = 0, floor = 0;
+      for (const ResourceClaim& r : cond.declare_resources()) {
+        std::error_code e2;
+        if (r.kind == model_memory::kWeightsKind &&
+            fs::equivalent(r.key, te, e2)) {
+          claimed = (std::size_t)bag::integer(
+              r.extra, model_memory::kClaimHeldBytes, 0);
+          floor = r.floor_bytes;
+        }
+      }
+      const std::size_t holds =
+          (std::size_t)m->resident_bytes() + table.byte_size();
+      std::printf("[magi2] encoder pack: claimed %zu B (floor %zu), the "
+                  "load holds %zu B; the directory %zu B\n", claimed, floor,
+                  holds, model_memory::dir_weights_bytes(te));
+      EXPECT_TRUE(claimed >= holds && claimed - holds <= holds / 100 &&
+                  floor == claimed);
+    }
+    for (const char* nm : {"fox", "cjk", "figure"}) {
+      const FlexData e = mo.at(nm);
+      auto eo = e.as_object();
+      const FlexData idf = eo.at("ids");
+      auto ia = idf.as_array();
+      const int n = (int)ia.size();
+      SharedBuffer x = mc->make_shared_buffer((std::size_t)n * H * 2);
+      for (int i = 0; i < n; ++i) {
+        std::memcpy((char*)x.contents() + (std::size_t)i * H * 2,
+                    (const char*)table.contents() +
+                        (std::size_t)ia.at((std::size_t)i).as_int(0) * H * 2,
+                    (std::size_t)H * 2);
+      }
+      genai::ContextManager* cm = m->context_manager();
+      const genai::ContextId cid = cm->acquire_root();
+      SharedBuffer t = m->forward_embeddings_taps(cid, x, n, {tap});
+      cm->release(cid);
+      ASSERT_TRUE(t.byte_size() == (std::size_t)n * H * 2);
+      std::vector<float> got((std::size_t)n * H);
+      const auto* p = (const std::uint16_t*)t.contents();
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        const std::uint32_t u = (std::uint32_t)p[i] << 16;
+        std::memcpy(&got[i], &u, 4);
+      }
+      const auto f32 =
+          read_f32(fs::path(g) / (std::string(nm) + "_fp32.bin"));
+      const auto b16 =
+          read_f32(fs::path(g) / (std::string(nm) + "_bf16.bin"));
+      const double d = rel(got, f32), bar = rel(b16, f32);
+      std::printf("[magi2] %s%s: %d rows at layer %d: %.5f (ref bf16 "
+                  "%.5f)\n", nm, en.pack ? " (pack)" : "", n, tap, d, bar);
+      // A w8 pack within 2x the reference's own bf16 distance; a w4 one
+      // reported, held to a gross bar.
+      const double lim = !en.pack ? 1.5 : qbits == 8 ? 2.0 : 10.0;
+      bad += !(d <= lim * bar);
+    }
   }
   EXPECT_TRUE(bad == 0);
 }
@@ -865,10 +962,27 @@ TEST(magi2, turbo_decoder_matches_reference)
   const auto z = read_f32(fs::path(g) / "latent.bin");
   std::vector<float> out;
   bool ok = false;
+  // Counted a window at a time, to its total, never backwards.
+  int last = 0, of = 0;
+  bool forward = true;
+  dec->set_progress([&](int done, int total) {
+    forward = forward && done >= last && total > 0;
+    last = done;
+    of = total;
+    return true;
+  });
   const std::size_t grew = device_peak_of_(mc, [&] {
     ok = dec->decode(z.data(), T, H, W, &out, &err);
   });
   ASSERT_TRUE(ok);
+  EXPECT_TRUE(forward && of > 1 && last == of);
+  // A stop at the first window: false, nothing said.
+  dec->set_progress([](int, int) { return false; });
+  std::vector<float> stopped_out;
+  std::string stop_err;
+  EXPECT_TRUE(!dec->decode(z.data(), T, H, W, &stopped_out, &stop_err) &&
+              dec->stopped() && stop_err.empty());
+  dec->set_progress({});
   // What the decode allocated against what it says it will -- and the
   // plan, off the checkpoint's shapes alone, the same figures.
   const std::size_t booked = dec->scratch_bytes(T, H, W);
@@ -1144,6 +1258,135 @@ TEST(magi2, the_preview_loop_runs_as_the_release)
     EXPECT_TRUE(batches == r.steps && pairs == r.steps && dv < 1e-5 &&
                 da < 1e-5);
   }
+}
+
+// A LIVE PREVIEW IS THE STEP'S CLEAN ESTIMATE, BUILT ONLY WHEN ASKED.
+// A toy velocity that points every sample at one target c from wherever
+// it is -- v = (x - c) / sigma at the step's sigma -- has c as its clean
+// estimate at every step: what preview() is handed is x - sigma v. Asked
+// on steps 2 and 4 of 4 it is built twice, and the clip it rides along
+// is the one made without it, to the bit.
+TEST(magi2, a_preview_is_the_steps_clean_estimate_when_asked)
+{
+  using Sample = genai::MetalMagi2Dit::Sample;
+  genai::magi2::PreviewRequest r;
+  r.T = 2;
+  r.h = 3;
+  r.w = 4;
+  r.steps = 4;
+  r.video_guidance = 1.0;
+  r.audio_guidance = 1.0;
+  r.seed = 5;
+  const std::vector<float> text(8 * 2, 0.5f);
+  r.cond = text.data();
+  r.cond_rows = 2;
+  const std::size_t n = (std::size_t)48 * r.T * r.h * r.w;
+  std::vector<float> c(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    c[i] = 0.3f * std::sin(0.7f * (float)i);
+  }
+  const auto sig = genai::magi2::sigma_grid(r.steps, r.shift);
+  auto toy = [&](const std::vector<const Sample*>& b,
+                 std::vector<std::vector<float>>* vv,
+                 std::vector<std::vector<float>>* va, std::string*) {
+    vv->assign(b.size(), {});
+    va->assign(b.size(), {});
+    for (std::size_t k = 0; k < b.size(); ++k) {
+      const float s = (float)sig[(std::size_t)b[k]->step];
+      std::vector<float>& v = (*vv)[k];
+      v.resize(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        v[i] = (b[k]->video[i] - c[i]) / s;
+      }
+    }
+    return true;
+  };
+  std::vector<float> plain, a;
+  std::string err;
+  ASSERT_TRUE(genai::magi2::run_preview(toy, 48, 64, r, &plain, &a, &err));
+  std::vector<int> asked, built;
+  double worst = 0.0;
+  r.preview_wanted = [&](int s, int total) {
+    EXPECT_TRUE(total == 4);
+    asked.push_back(s);
+    return s % 2 == 0;
+  };
+  r.preview = [&](int s, int, const std::vector<float>& x0) {
+    built.push_back(s);
+    EXPECT_TRUE(x0.size() == n);
+    for (std::size_t i = 0; i < n && i < x0.size(); ++i) {
+      worst = std::max(worst, (double)std::fabs(x0[i] - c[i]));
+    }
+  };
+  std::vector<float> seen;
+  ASSERT_TRUE(genai::magi2::run_preview(toy, 48, 64, r, &seen, &a, &err));
+  std::printf("[magi2] preview asked on steps %zu, built on %zu; worst "
+              "|x0 - c| %.2e\n", asked.size(), built.size(), worst);
+  EXPECT_TRUE((asked == std::vector<int>{1, 2, 3, 4}));
+  EXPECT_TRUE((built == std::vector<int>{2, 4}));
+  EXPECT_TRUE(worst < 1e-5);
+  EXPECT_TRUE(seen == plain);
+
+  // GUIDED: the preview is built from the GUIDED velocity, not the
+  // conditional one. The condition's rows aim the field at c, the
+  // negative's at c2; at guidance 5 only the guided velocity's estimate
+  // is c2 + 5 (c - c2) (a conditional one would read c).
+  std::vector<float> c2(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    c2[i] = 0.2f * std::cos(0.3f * (float)i);
+  }
+  const std::vector<float> negt(8 * 2, -0.5f);
+  r.neg = negt.data();
+  r.neg_rows = 2;
+  r.video_guidance = 5.0;
+  auto toy2 = [&](const std::vector<const Sample*>& b,
+                  std::vector<std::vector<float>>* vv,
+                  std::vector<std::vector<float>>* va, std::string*) {
+    vv->assign(b.size(), {});
+    va->assign(b.size(), {});
+    for (std::size_t k = 0; k < b.size(); ++k) {
+      const float s = (float)sig[(std::size_t)b[k]->step];
+      const std::vector<float>& to = b[k]->text == r.neg ? c2 : c;
+      std::vector<float>& v = (*vv)[k];
+      v.resize(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        v[i] = (b[k]->video[i] - to[i]) / s;
+      }
+    }
+    return true;
+  };
+  double gworst = 0.0, cworst = 0.0;
+  int gbuilt = 0;
+  r.preview_wanted = [&](int, int) { return true; };
+  r.preview = [&](int, int, const std::vector<float>& x0) {
+    ++gbuilt;
+    for (std::size_t i = 0; i < n && i < x0.size(); ++i) {
+      const float want = c2[i] + 5.0f * (c[i] - c2[i]);
+      gworst = std::max(gworst, (double)std::fabs(x0[i] - want));
+      cworst = std::max(cworst, (double)std::fabs(x0[i] - c[i]));
+    }
+  };
+  ASSERT_TRUE(genai::magi2::run_preview(toy2, 48, 64, r, &seen, &a, &err));
+  std::printf("[magi2] guided preview: worst |x0 - (c2 + 5(c - c2))| "
+              "%.2e, |x0 - c| %.2e\n", gworst, cworst);
+  EXPECT_TRUE(gbuilt == 4);
+  EXPECT_TRUE(gworst < 1e-4);
+  EXPECT_TRUE(cworst > 0.1);
+}
+
+// THE BASE PASS'S LAST STEP IS ASKED AS THE WHOLE COUNT'S: a refine's
+// steps after it would otherwise keep "the last step always renders"
+// from ever firing for the base (100 steps, a preview every 3, a refine
+// after: step 99 the last shown through the whole refine).
+TEST(magi2, the_base_pass_last_preview_is_asked_as_the_last)
+{
+  using genai::magi2::preview_step_asked;
+  EXPECT_TRUE(preview_step_asked(1, 100, 117) == 1);
+  EXPECT_TRUE(preview_step_asked(99, 100, 117) == 99);
+  EXPECT_TRUE(preview_step_asked(100, 100, 117) == 117);
+  // no refine: the same as asked
+  EXPECT_TRUE(preview_step_asked(20, 20, 20) == 20);
+  EXPECT_TRUE(preview_step_asked(7, 20, 20) == 7);
 }
 
 // THE PLAN BOOKS WHAT THE DiT HOLDS. resident_bytes() -- every weight
@@ -1636,6 +1879,124 @@ TEST(magi2, the_turbo_decoder_plans_both_presets)
   }
 }
 
+// THE 64-BIT ADD (magi2_add64): the turbo decoder's residual add past
+// 2^32 elements, a 64-bit count over rows of `row` -- here several rows
+// and a ragged last one, against the 32-bit add's sums, element by
+// element. (Past 2^32 itself: the whole 2560 x 1440 decode, which runs
+// it, against its tiled twin -- a bench, not here.)
+TEST(magi2, the_64_bit_add_is_the_32_bit_one)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  metal_compute::ComputeLibrary lib = mc->load_library("magi2_bf16");
+  metal_compute::ComputeFunction a32 = lib.function("magi2_add");
+  metal_compute::ComputeFunction a64 = lib.function("magi2_add64");
+  ASSERT_TRUE(a32.valid() && a64.valid());
+  const unsigned row = 1u << 12;
+  const std::uint64_t n = 5ull * row + 37;
+  SharedBuffer a = mc->make_shared_buffer(n * 2);
+  SharedBuffer b = mc->make_shared_buffer(n * 2);
+  SharedBuffer y32 = mc->make_shared_buffer(n * 2);
+  SharedBuffer y64 = mc->make_shared_buffer((n + row) * 2);
+  auto* pa = (std::uint16_t*)a.contents();
+  auto* pb = (std::uint16_t*)b.contents();
+  std::uint32_t st = 99;
+  for (std::uint64_t i = 0; i < n; ++i) {
+    st = st * 1664525u + 1013904223u;
+    pa[i] = (std::uint16_t)(0x3c00 + (st >> 24));
+    pb[i] = (std::uint16_t)(0xbc00 + ((st >> 16) & 0xff));
+  }
+  // Past n: left as it was (a guard, not written).
+  auto* p64 = (std::uint16_t*)y64.contents();
+  for (std::uint64_t i = 0; i < n + row; ++i) { p64[i] = 0x7777; }
+  metal_compute::CommandStream cs = mc->make_command_stream();
+  {
+    metal_compute::ComputeEncoder enc = cs.begin_compute();
+    enc.set_function(a32);
+    enc.set_buffer(0, a); enc.set_buffer(1, b); enc.set_buffer(2, y32);
+    enc.set_constant(3, (unsigned)n);
+    enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
+    enc.set_function(a64);
+    enc.set_buffer(0, a); enc.set_buffer(1, b); enc.set_buffer(2, y64);
+    enc.set_constant(3, n);
+    enc.set_constant(4, row);
+    enc.dispatch({row, (unsigned)((n + row - 1) / row), 1}, {256, 1, 1});
+  }
+  cs.commit().wait();
+  const auto* p32 = (const std::uint16_t*)y32.contents();
+  std::uint64_t diff = 0, past = 0;
+  for (std::uint64_t i = 0; i < n; ++i) { diff += p32[i] != p64[i]; }
+  for (std::uint64_t i = n; i < n + row; ++i) { past += p64[i] != 0x7777; }
+  EXPECT_TRUE(diff == 0 && past == 0);
+}
+
+// ...and PAST 2^32 itself (VPIPE_MAGI2_BIG_ADD=1, ~26 GB: three bf16
+// buffers of 2^32 + 37 elements): the last 512 elements, past 2^32 --
+// which an index computed in 32 bits leaves unwritten, wrapping onto the
+// start -- against the CPU's sums; the start its own sums.
+TEST(magi2, the_64_bit_add_adds_past_2_32)
+{
+  if (std::getenv("VPIPE_MAGI2_BIG_ADD") == nullptr) {
+    std::printf("[ SKIP     ] set VPIPE_MAGI2_BIG_ADD=1 (allocates ~26 GB)\n");
+    return;
+  }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  metal_compute::ComputeLibrary lib = mc->load_library("magi2_bf16");
+  metal_compute::ComputeFunction a64 = lib.function("magi2_add64");
+  ASSERT_TRUE(a64.valid());
+  const unsigned row = 1u << 20;
+  const std::uint64_t n = (1ull << 32) + 37;
+  SharedBuffer a = mc->make_shared_buffer(n * 2);
+  SharedBuffer b = mc->make_shared_buffer(n * 2);
+  SharedBuffer y = mc->make_shared_buffer(n * 2);
+  ASSERT_TRUE(!a.empty() && !b.empty() && !y.empty());
+  auto* pa = (std::uint16_t*)a.contents();
+  auto* pb = (std::uint16_t*)b.contents();
+  auto* py = (std::uint16_t*)y.contents();
+  // 1.0 everywhere in a, 2.0 in b; a distinct pair at the tail. y starts
+  // at a sentinel: a wrapped write lands on its first elements.
+  std::fill(pa, pa + n, (std::uint16_t)0x3f80);
+  std::fill(pb, pb + n, (std::uint16_t)0x4000);
+  std::fill(py, py + n, (std::uint16_t)0x7777);
+  const std::uint64_t tail = 512;
+  for (std::uint64_t i = n - tail; i < n; ++i) {
+    pa[i] = (std::uint16_t)(0x4080 + (i & 7));   // 4.0 and up
+  }
+  metal_compute::CommandStream cs = mc->make_command_stream();
+  {
+    metal_compute::ComputeEncoder enc = cs.begin_compute();
+    enc.set_function(a64);
+    // The whole, from 0: the tail past 2^32 at its own index (an index
+    // wrapped in 32 bits writes the start instead, leaving the tail at
+    // its sentinel).
+    enc.set_buffer(0, a);
+    enc.set_buffer(1, b);
+    enc.set_buffer(2, y);
+    enc.set_constant(3, n);
+    enc.set_constant(4, row);
+    enc.dispatch({row, (unsigned)((n + row - 1) / row), 1}, {256, 1, 1});
+  }
+  cs.commit().wait();
+  auto bf = [](std::uint16_t h) {
+    const std::uint32_t u = (std::uint32_t)h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  std::uint64_t bad = 0;
+  for (std::uint64_t i = n - tail; i < n; ++i) {
+    bad += bf(py[i]) != bf(pa[i]) + bf(pb[i]);
+  }
+  // The start: 1 + 2 = 3 (0x4040).
+  for (std::uint64_t i = 0; i < tail; ++i) { bad += py[i] != 0x4040; }
+  std::printf("[magi2] add64 past 2^32: n %llu, %llu wrong\n",
+              (unsigned long long)n, (unsigned long long)bad);
+  EXPECT_TRUE(bad == 0);
+}
+
 // THE TILED DECODE IS THE WHOLE ONE. Every op of the turbo decoder is
 // local, so tiles with a halo of its receptive field (halo_cells(), off
 // its structure) decode the whole plane's pixels bit for bit -- and two
@@ -1687,6 +2048,55 @@ TEST(magi2, the_tiled_decode_is_the_whole_one)
                 "differ (rel %.2e)\n", hl, diff, whole.size(),
                 rel(tiled, whole));
     EXPECT_TRUE(hl == halo ? diff == 0 : diff > 0);
+  }
+  // A SHORT LAST BAND (VPIPE_MAGI2_TURBO_BAND 7596): the whole decode's
+  // 7616-voxel latent stage would end in a band of 20 rows -- the steel
+  // tiles' under Gemms' 64-row floor -- where no tile (6944 voxels at
+  // most) has one. Started 64 rows from the end instead, the whole is the
+  // tiled bit for bit still, and the whole at its own bands.
+  {
+    ::setenv("VPIPE_MAGI2_TURBO_BAND", "7596", 1);
+    std::vector<float> wb, tb;
+    dec->set_tiles(0, 0, -1);
+    ASSERT_TRUE(dec->decode(z.data(), T, h, w, &wb, &err));
+    dec->set_tiles(16, 17, halo);
+    ASSERT_TRUE(dec->decode(z.data(), T, h, w, &tb, &err));
+    ::unsetenv("VPIPE_MAGI2_TURBO_BAND");
+    std::size_t vs_tiled = 0, vs_whole = 0;
+    for (std::size_t i = 0; i < whole.size(); ++i) {
+      vs_tiled += wb[i] != tb[i] ? 1 : 0;
+      vs_whole += wb[i] != whole[i] ? 1 : 0;
+    }
+    std::printf("[magi2] turbo a short last band: %zu of %zu values off "
+                "the tiled, %zu off the whole\n", vs_tiled, whole.size(),
+                vs_whole);
+    EXPECT_TRUE(vs_tiled == 0 && vs_whole == 0);
+  }
+  // The tiles' count: a window a tile here (7 latent frames), 4 in all,
+  // forward to the total; a stop on the third call -- inside the third
+  // tile -- false, stopped, nothing said. Then an empty latent after it:
+  // a failure, not a stop.
+  {
+    dec->set_tiles(16, 17, halo);
+    int calls = 0, last = 0, of = 0;
+    dec->set_progress([&](int done, int total) {
+      ++calls;
+      last = done;
+      of = total;
+      return true;
+    });
+    std::vector<float> tiled;
+    ASSERT_TRUE(dec->decode(z.data(), T, h, w, &tiled, &err));
+    EXPECT_TRUE(calls == 4 && last == 4 && of == 4);
+    int n = 0;
+    dec->set_progress([&](int, int) { return ++n < 3; });
+    std::string stop_err;
+    EXPECT_TRUE(!dec->decode(z.data(), T, h, w, &tiled, &stop_err) &&
+                dec->stopped() && stop_err.empty() && n == 3);
+    std::string empty_err;
+    EXPECT_TRUE(!dec->decode(z.data(), 0, h, w, &tiled, &empty_err) &&
+                !dec->stopped() && !empty_err.empty());
+    dec->set_progress({});
   }
   dec->set_tiles(0, 0, -1);
 }
@@ -1790,13 +2200,16 @@ TEST(magi2, the_refine_is_in_the_plan)
 namespace {
 
 // A bench's acceleration arms, VPIPE_MAGI2_BENCH_ARMS: a comma list of
-// "<tier>[+sage|+pv8]", the tier off / accurate / fast / token /
-// token_plain ("off" alone by default) -- run in order, then in reverse,
-// each arm's best forward of the two rounds kept.
+// "<tier>[+sage|+pv8][+sol<tau>]", the tier off / accurate / fast /
+// token / token_plain ("off" alone by default), +sol1.5 Sol-Attn at that
+// tau (VPIPE_MAGI2_BENCH_SOL_EXACT=1: its exact threshold) -- run in
+// order, then in reverse, each arm's best forward of the two rounds kept.
 struct BenchArm {
   std::string name;
   int tier = -1;
   bool sage = false, pv8 = false;
+  bool sol = false;
+  float sol_tau = 1.0f;
   double best = 1e30;
 };
 
@@ -1818,9 +2231,19 @@ bench_arms_()
     const std::string t = a.substr(0, plus);
     b.tier = t == "accurate" ? 0 : t == "fast" ? 1 : t == "token" ? 2
              : t == "token_plain" ? 3 : -1;
-    const std::string sg = plus == std::string::npos ? "" : a.substr(plus + 1);
-    b.sage = sg == "sage" || sg == "pv8";
-    b.pv8 = sg == "pv8";
+    std::string rest = plus == std::string::npos ? "" : a.substr(plus + 1);
+    while (!rest.empty()) {
+      const std::size_t pl = rest.find('+');
+      const std::string sg = rest.substr(0, pl);
+      rest = pl == std::string::npos ? "" : rest.substr(pl + 1);
+      if (sg == "sage" || sg == "pv8") {
+        b.sage = true;
+        b.pv8 = b.pv8 || sg == "pv8";
+      } else if (sg.rfind("sol", 0) == 0) {
+        b.sol = true;
+        if (sg.size() > 3) { b.sol_tau = std::stof(sg.substr(3)); }
+      }
+    }
     out.push_back(b);
   }
   return out;
@@ -1980,8 +2403,24 @@ TEST(magi2, preview_bench)
   }
   cs.text_len = 300;
   us.text_len = 200;
+  // VPIPE_MAGI2_PREVIEW_BENCH_DIGEST: each forward's velocities digested
+  // (FNV-1a of their bytes), the tuners off -- two builds compared to the
+  // bit.
+  const bool digest =
+      std::getenv("VPIPE_MAGI2_PREVIEW_BENCH_DIGEST") != nullptr;
+  auto fnv_ = [](const std::vector<std::vector<float>>& vs) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (const std::vector<float>& v : vs) {
+      const auto* b = reinterpret_cast<const unsigned char*>(v.data());
+      for (std::size_t i = 0; i < v.size() * sizeof(float); ++i) {
+        h = (h ^ b[i]) * 1099511628211ull;
+      }
+    }
+    return h;
+  };
   std::unique_ptr<genai::MetalMagi2Dit> m;
   std::vector<BenchArm> arms = bench_arms_();
+  std::vector<std::vector<float>> first_v, first_a;
   bench_rounds_(
       arms,
       [&](const BenchArm& a) {
@@ -1991,6 +2430,18 @@ TEST(magi2, preview_bench)
             a.tier, mc->supports_matrix_cores());
         c.sage.enabled = a.sage;
         c.sage.pv8 = a.pv8;
+        c.sol.enabled = a.sol;
+        c.sol.tau = a.sol_tau;
+        // Every benched layer routed (a bench runs a layer or a few; its
+        // default leaves the first dense).
+        c.sol.dense_layers = 0;
+        if (const char* r = std::getenv("VPIPE_MAGI2_BENCH_SOL_RADIUS")) {
+          c.sol.local_radius = std::atoi(r);
+        }
+        if (std::getenv("VPIPE_MAGI2_BENCH_SOL_EXACT") != nullptr) {
+          c.sol.thresh = genai::sol::Threshold::kExact;
+        }
+        if (digest) { c.autotune = false; }
         m = genai::MetalMagi2Dit::load(ws, mc, c, &err);
         return m != nullptr;
       },
@@ -2001,6 +2452,29 @@ TEST(magi2, preview_bench)
                             &cs, &us},
                         &vv, &va, &err)) {
           return 1e30;
+        }
+        // Each forward's velocities against the first one's (the first
+        // arm's: run first), the cond / uncond video and audio worst.
+        double far = 0.0;
+        if (first_v.empty()) {
+          first_v = vv;
+          first_a = va;
+        } else {
+          for (std::size_t i = 0; i < vv.size() && i < first_v.size(); ++i) {
+            far = std::max({far, rel(vv[i], first_v[i]),
+                            rel(va[i], first_a[i])});
+          }
+        }
+        std::printf("[magi2] preview bench forward: rel-L2 %.4f from the "
+                    "first%s", far, m->sol_on() ? "" : "\n");
+        if (m->sol_on()) {
+          std::printf("; Sol %ld calls, %.1f%% of the key blocks exact\n",
+                      m->sol_calls(), 100.0 * m->sol_kept());
+        }
+        if (digest) {
+          std::printf("[magi2] preview bench digest: video %016llx audio "
+                      "%016llx\n", (unsigned long long)fnv_(vv),
+                      (unsigned long long)fnv_(va));
         }
         return std::chrono::duration<double>(
                    std::chrono::steady_clock::now() - t0).count();
@@ -2020,6 +2494,612 @@ TEST(magi2, preview_bench)
                 a.name.c_str(), a.best, attn * 1e-12, arms[0].best / a.best);
   }
   m->release_scratch();
+}
+
+// The routed experts' sort setup in one threadgroup (magi2_moe_sort_setup)
+// against the shared kernels it replaces -- moe_sort_setup_i32, then
+// moe_tile_items_i32 -- on the preview's 3072 bins (empty, small and
+// large), every output the same: offsets, cursors, the tile -> expert map,
+// the tile count and the work items; and with a rank's dropped bin (items
+// for the bins below it alone).
+TEST(magi2, the_sort_setup_is_the_shared_kernels)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  metal_compute::ComputeLibrary lib = mc->load_library("magi2_bf16");
+  metal_compute::ComputeLibrary elt = mc->load_library("llm_elementwise_bf16");
+  metal_compute::ComputeFunction fm = lib.function("magi2_moe_sort_setup");
+  metal_compute::ComputeFunction fs = elt.function("moe_sort_setup_i32");
+  metal_compute::ComputeFunction ft = elt.function("moe_tile_items_i32");
+  ASSERT_TRUE(fm.valid() && fs.valid() && ft.valid());
+  ASSERT_TRUE(fm.max_total_threads_per_threadgroup() >= 1024);
+  constexpr int M = 32, kPer = 2;
+  auto buf = [&](int n, int v) {
+    SharedBuffer b = mc->make_shared_buffer((std::size_t)n * 4);
+    for (int i = 0; i < n; ++i) { ((int*)b.contents())[i] = v; }
+    return b;
+  };
+  // The preview's bins (3072: three a thread), a rank's at an even split
+  // (12 x 128 + its dropped bin), and counts that leave the last threads
+  // a short run or none (1000, 257); each with every bin's items and with
+  // the last bin's left out, and once with the items' bound reached.
+  struct Case { int E, ibins; bool capped; };
+  const Case cases[] = {
+    {3072, 3072, false}, {3072, 3071, false}, {1537, 1536, false},
+    {1537, 1537, false}, {1000, 1000, false}, {1000, 999, false},
+    {257, 256, false}, {3072, 3071, true},
+  };
+  for (const Case& c : cases) {
+    const int E = c.E;
+    std::uint32_t st = 17u + (std::uint32_t)E;
+    std::vector<int> h(E);
+    long tiles = 0, nitems = 0;
+    for (int e = 0; e < E; ++e) {
+      st = st * 1664525u + 1013904223u;
+      const int r = (int)(st >> 24);
+      h[e] = r < 40 ? 0 : r < 200 ? (int)(st >> 8) % 70
+                                  : (int)(st >> 8) % 900;
+      const int k = (h[e] + M - 1) / M;
+      tiles += k;
+      if (e < c.ibins) { nitems += (k + kPer - 1) / kPer; }
+    }
+    const int maxtiles = (int)tiles + 8;
+    const int maxitems = c.capped ? (int)(nitems / 2) : maxtiles;
+    SharedBuffer hist = buf(E, 0);
+    std::memcpy(hist.contents(), h.data(), (std::size_t)E * 4);
+    SharedBuffer b0 = buf(E, 7), c0 = buf(E, 7), t0 = buf(maxtiles, -1),
+                 n0 = buf(1, 7), i0 = buf(maxtiles, 7);
+    SharedBuffer b1 = buf(E, 7), c1 = buf(E, 7), t1 = buf(maxtiles, -1),
+                 n1 = buf(1, 7), i1 = buf(maxtiles, 7);
+    metal_compute::CommandStream cs = mc->make_command_stream();
+    {
+      metal_compute::ComputeEncoder enc = cs.begin_compute();
+      enc.set_function(fs);
+      enc.set_buffer(0, hist); enc.set_buffer(1, b0); enc.set_buffer(2, t0);
+      enc.set_buffer(3, c0); enc.set_buffer(4, n0);
+      enc.set_constant(5, E); enc.set_constant(6, M);
+      enc.set_constant(7, maxtiles);
+      enc.dispatch({1, 1, 1}, {1, 1, 1});
+      enc.set_function(ft);
+      enc.set_buffer(0, hist); enc.set_buffer(1, b0); enc.set_buffer(2, i0);
+      enc.set_constant(3, c.ibins); enc.set_constant(4, M);
+      enc.set_constant(5, maxitems); enc.set_constant(6, kPer);
+      enc.dispatch({1, 1, 1}, {1, 1, 1});
+      enc.set_function(fm);
+      enc.set_buffer(0, hist); enc.set_buffer(1, b1); enc.set_buffer(2, t1);
+      enc.set_buffer(3, c1); enc.set_buffer(4, n1); enc.set_buffer(5, i1);
+      enc.set_constant(6, E); enc.set_constant(7, M);
+      enc.set_constant(8, maxtiles); enc.set_constant(9, maxitems);
+      enc.set_constant(10, kPer); enc.set_constant(11, c.ibins);
+      enc.dispatch({1024, 1, 1}, {1024, 1, 1});
+    }
+    cs.commit().wait();
+    auto same = [](const SharedBuffer& a, const SharedBuffer& b, int n) {
+      return std::memcmp(a.contents(), b.contents(), (std::size_t)n * 4) == 0;
+    };
+    const bool ok = same(b0, b1, E) && same(c0, c1, E) &&
+                    same(t0, t1, maxtiles) && same(n0, n1, 1) &&
+                    same(i0, i1, maxtiles);
+    std::printf("[magi2] sort setup, %d bins (%d with items), %ld tiles, "
+                "%ld items of %d: %s the shared kernels'\n", E, c.ibins,
+                tiles, nitems, maxitems, ok ? "the same as" : "NOT");
+    EXPECT_TRUE(ok);
+  }
+}
+
+// The f32 GEMMs on the matrix cores (magi2_gemm32_nax3: each f32 weight
+// split into three bf16 parts) against the f32 kernel they replace: each
+// against the f64 products at the hyper-connections' shape (24 of 12288,
+// rows of the streams' scale, a few large; rows past the last tile) and
+// the router's (a batch of heads, 256 of 256, strided rows), the error a
+// share of the sum of |a b|.
+TEST(magi2, the_three_part_gemm_is_an_f32_gemm)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->supports_matrix_cores()) { return; }
+  metal_compute::ComputeLibrary lib = mc->load_library("magi2_bf16");
+  metal_compute::ComputeLibrary nax = mc->load_library("magi2_g32_nax_bf16");
+  metal_compute::ComputeFunction f32 = lib.function("magi2_gemm32_a16");
+  metal_compute::ComputeFunction f3 = nax.function("magi2_gemm32_nax3");
+  ASSERT_TRUE(f32.valid() && f3.valid());
+  auto bf = [](float v) {
+    std::uint32_t u;
+    std::memcpy(&u, &v, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (std::uint16_t)(u >> 16);
+  };
+  auto fb = [](std::uint16_t h) {
+    const std::uint32_t u = (std::uint32_t)h << 16;
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+  };
+  struct Case { int M, N, K, Z, lda; };
+  for (const Case& c : {Case{200, 24, 12288, 1, 12288},
+                        Case{130, 256, 256, 3, 768}}) {
+    std::uint32_t st = 7u + (std::uint32_t)c.N;
+    auto rnd = [&] {
+      st = st * 1664525u + 1013904223u;
+      return ((float)(st >> 8) / 16777216.0f - 0.5f) * 2.0f;
+    };
+    std::vector<std::uint16_t> a((std::size_t)c.M * c.lda);
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      const float big = (i % 977) == 3 ? 40.0f : 1.0f;
+      a[i] = bf(rnd() * big);
+    }
+    std::vector<float> b((std::size_t)c.Z * c.N * c.K);
+    for (float& v : b) { v = rnd() * 0.02f; }
+    auto up = [&](const void* p, std::size_t n) {
+      SharedBuffer x = mc->make_shared_buffer(n);
+      std::memcpy(x.contents(), p, n);
+      return x;
+    };
+    SharedBuffer A = up(a.data(), a.size() * 2);
+    SharedBuffer B = up(b.data(), b.size() * 4);
+    const int ldc = c.Z * c.N;
+    const std::size_t cn = (std::size_t)c.M * ldc;
+    SharedBuffer C0 = mc->make_shared_buffer(cn * 4);
+    SharedBuffer C1 = mc->make_shared_buffer(cn * 4);
+    const long az = c.Z == 1 ? 0 : 256, bz = (long)c.N * c.K, cz = c.N;
+    struct G { int M, N, K, lda, ldb, ldc; long az, bz, cz; int hb, hr; };
+    const G g{c.M, c.N, c.K, c.lda, c.K, ldc, az, bz, cz, 0, 0};
+    metal_compute::CommandStream cs = mc->make_command_stream();
+    {
+      metal_compute::ComputeEncoder enc = cs.begin_compute();
+      enc.set_function(f32);
+      enc.set_buffer(0, A); enc.set_buffer(1, B); enc.set_buffer(2, B);
+      enc.set_buffer(3, B); enc.set_buffer(4, C0);
+      enc.set_constant_bytes(5, &g, sizeof g);
+      enc.dispatch({(unsigned)((c.N + 31) / 32 * 128),
+                    (unsigned)((c.M + 31) / 32), (unsigned)c.Z},
+                   {128, 1, 1});
+      enc.set_function(f3);
+      enc.set_buffer(0, A); enc.set_buffer(1, B); enc.set_buffer(2, C1);
+      enc.set_constant(3, c.M); enc.set_constant(4, c.N);
+      enc.set_constant(5, c.K); enc.set_constant(6, c.lda);
+      enc.set_constant(7, c.K); enc.set_constant(8, ldc);
+      enc.set_constant(9, az); enc.set_constant(10, bz);
+      enc.set_constant(11, cz);
+      enc.dispatch({(unsigned)((c.N + 31) / 32 * 128),
+                    (unsigned)((c.M + 127) / 128), (unsigned)c.Z},
+                   {128, 1, 1});
+    }
+    cs.commit().wait();
+    const float* c0 = (const float*)C0.contents();
+    const float* c1 = (const float*)C1.contents();
+    double e0 = 0.0, e1 = 0.0, m0 = 0.0, m1 = 0.0;
+    for (int z = 0; z < c.Z; ++z) {
+      for (int m = 0; m < c.M; ++m) {
+        for (int n = 0; n < c.N; ++n) {
+          double ref = 0.0, mag = 0.0;
+          for (int k = 0; k < c.K; ++k) {
+            const double x = fb(a[(std::size_t)m * c.lda + z * az + k]);
+            const double w = b[((std::size_t)z * c.N + n) * c.K + k];
+            ref += x * w;
+            mag += std::fabs(x * w);
+          }
+          const std::size_t o = (std::size_t)m * ldc + z * cz + n;
+          const double d0 = std::fabs(c0[o] - ref) / mag;
+          const double d1 = std::fabs(c1[o] - ref) / mag;
+          e0 += d0; e1 += d1;
+          m0 = std::max(m0, d0); m1 = std::max(m1, d1);
+        }
+      }
+    }
+    const double cnt = (double)c.Z * c.M * c.N;
+    std::printf("[magi2] f32 GEMM %d x %d x %d (x %d): error of sum|ab| "
+                "f32 kernel %.2e mean %.2e max, three parts %.2e mean "
+                "%.2e max\n", c.M, c.N, c.K, c.Z, e0 / cnt, m0, e1 / cnt,
+                m1);
+    EXPECT_TRUE(e1 / cnt <= 2.0 * e0 / cnt + 1e-9);
+    EXPECT_TRUE(m1 < 1e-5);
+  }
+}
+
+// The int8 experts' kernels alone (magi2_nax_i8.metal), unturned and
+// turned (the rotated tiers' Walsh-Hadamard transform): an expert's bf16
+// weights converted -- each output column's codes against the CPU's --
+// then one work item of 64 rows (two sorted tiles of one expert, padded
+// slots inside them, rows from 0.05x to 4x the others) through x's
+// prepass and magi2_moe_expert_nax_i8 over three down passes (I = 384),
+// against the CPU's f32 products of the unturned weights: the whole and
+// every row within W8A8's rounding, the padded slots left unwritten. And
+// an 8-bit pack's codes converted as its dequantized bf16 twin's, turned
+// and not.
+TEST(magi2, the_int8_expert_kernel_is_the_f32_products)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->supports_matrix_cores()) { return; }
+  metal_compute::ComputeLibrary lib = mc->load_library("magi2_nax_i8_bf16");
+  metal_compute::ComputeFunction fw = lib.function("magi2_expert_w_i8");
+  metal_compute::ComputeFunction fr = lib.function("magi2_expert_w_i8_rot");
+  metal_compute::ComputeFunction fx = lib.function("magi2_expert_x_i8");
+  metal_compute::ComputeFunction fe = lib.function("magi2_moe_expert_nax_i8");
+  ASSERT_TRUE(fw.valid() && fr.valid() && fx.valid() && fe.valid());
+  const int E = 2, I = 384, D = 256, R = 64, e = 1;   // three down passes
+  std::uint32_t st = 5;
+  auto rnd = [&](float a) {
+    st = st * 1664525u + 1013904223u;
+    return ((float)(st >> 8) / 16777216.0f - 0.5f) * 2.0f * a;
+  };
+  auto bf = [](float f) {
+    std::uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (std::uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+  };
+  auto fl = [](std::uint16_t h) {
+    const std::uint32_t u = (std::uint32_t)h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  // A 16 x 16 tile's element (row, col) in fragment order (BaseNAXFrag's
+  // lane layout), and the orthonormal 256-point transform in natural
+  // order, as the kernels lay and turn them.
+  auto frag_pos = [](int row, int col) {
+    const int fm = row % 8, i = row / 8, f4 = col / 4, c = col % 4;
+    const int lane = (f4 & 1) | ((fm & 1) << 1) | (((fm >> 1) & 1) << 2) |
+                     ((f4 >> 1) << 3) | ((fm >> 2) << 4);
+    return lane * 8 + i * 4 + c;
+  };
+  auto fwht = [](float* v) {
+    for (int h = 1; h < 256; h *= 2) {
+      for (int i = 0; i < 256; ++i) {
+        if ((i & h) == 0) {
+          const float a = v[i], b = v[i + h];
+          v[i] = a + b;
+          v[i + h] = a - b;
+        }
+      }
+    }
+    for (int i = 0; i < 256; ++i) { v[i] *= 0.0625f; }
+  };
+  // Wg / Wu [E, 256, I], Wd [E, I, 256]; X [R, 256].
+  const int Rs[3] = {D, D, I}, Cs[3] = {I, I, D};
+  SharedBuffer w[3], w8[3], ws[3];
+  std::vector<float> wf[3];
+  for (int j = 0; j < 3; ++j) {
+    const std::size_t n = (std::size_t)E * Rs[j] * Cs[j];
+    w[j] = mc->make_shared_buffer(n * 2);
+    w8[j] = mc->make_shared_buffer(n);
+    ws[j] = mc->make_shared_buffer((std::size_t)E * Cs[j] * 4);
+    wf[j].resize(n);
+    auto* p = (std::uint16_t*)w[j].contents();
+    for (std::size_t i = 0; i < n; ++i) {
+      p[i] = bf(rnd(0.08f));
+      wf[j][i] = fl(p[i]);
+    }
+  }
+  SharedBuffer x = mc->make_shared_buffer((std::size_t)R * D * 2);
+  std::vector<float> xf((std::size_t)R * D);
+  for (int r = 0; r < R; ++r) {
+    // rows of very different sizes: a row's scale swapped shows
+    const float g = 0.05f * std::pow(80.0f, (float)r / (float)(R - 1));
+    auto* p = (std::uint16_t*)x.contents() + (std::size_t)r * D;
+    for (int k = 0; k < D; ++k) {
+      p[k] = bf(rnd(2.0f) * g);
+      xf[(std::size_t)r * D + k] = fl(p[k]);
+    }
+  }
+  SharedBuffer x8 = mc->make_shared_buffer((std::size_t)R * D);
+  SharedBuffer xs = mc->make_shared_buffer((std::size_t)R * 4);
+  SharedBuffer srow = mc->make_shared_buffer(R * 4);
+  SharedBuffer sdst = mc->make_shared_buffer(R * 4);
+  SharedBuffer prob = mc->make_shared_buffer(R * 4);
+  SharedBuffer t2e = mc->make_shared_buffer(2 * 4);
+  // The item 512 times over (each writes the same values): the threadgroups
+  // contend, so a missing barrier's race shows in some of them.
+  const int kCopies = 512;
+  SharedBuffer items = mc->make_shared_buffer(kCopies * 4);
+  SharedBuffer y = mc->make_shared_buffer((std::size_t)R * D * 4);
+  // Padded slots inside both tiles, as the sort leaves an expert's last.
+  auto padded = [](int sl) { return (sl >= 40 && sl < 48) || sl >= 60; };
+  for (int sl = 0; sl < R; ++sl) {
+    ((int*)srow.contents())[sl] = padded(sl) ? -1 : (sl * 37) % R;
+    ((int*)sdst.contents())[sl] = padded(sl) ? -1 : sl;
+    ((float*)prob.contents())[sl] = 0.5f + 0.01f * sl;
+  }
+  ((int*)t2e.contents())[0] = ((int*)t2e.contents())[1] = e;
+  for (int i = 0; i < kCopies; ++i) {
+    ((int*)items.contents())[i] = 4 * 0 + 1;    // tiles 0 and 1, 64 rows
+  }
+  auto sw7 = [](float g, float u) {
+    g = std::min(g, 7.0f);
+    u = std::clamp(u, -7.0f, 7.0f);
+    return g / (1.0f + std::exp(-1.702f * g)) * (u + 1.0f);
+  };
+  // The f32 products of the unturned weights, a slot's row.
+  std::vector<double> want((std::size_t)R * D, 0.0);
+  for (int sl = 0; sl < R; ++sl) {
+    if (padded(sl)) { continue; }
+    const int xr = ((int*)srow.contents())[sl];
+    std::vector<float> h(I);
+    for (int i = 0; i < I; ++i) {
+      double g = 0, u = 0;
+      for (int k = 0; k < D; ++k) {
+        const float xv = xf[(std::size_t)xr * D + k];
+        g += xv * wf[0][((std::size_t)e * D + k) * I + i];
+        u += xv * wf[1][((std::size_t)e * D + k) * I + i];
+      }
+      h[i] = sw7((float)g, (float)u);
+    }
+    for (int o = 0; o < D; ++o) {
+      double a = 0;
+      for (int i = 0; i < I; ++i) {
+        a += h[i] * wf[2][((std::size_t)e * I + i) * D + o];
+      }
+      want[(std::size_t)sl * D + o] = a * ((float*)prob.contents())[sl];
+    }
+  }
+  for (const int rot : {0, 1}) {
+    const float kSent = 12345.0f;
+    for (int i = 0; i < R * D; ++i) { ((float*)y.contents())[i] = kSent; }
+    metal_compute::CommandStream cs = mc->make_command_stream();
+    {
+      metal_compute::ComputeEncoder enc = cs.begin_compute();
+      for (int j = 0; j < 3; ++j) {
+        const bool turn = rot != 0 && j < 2;
+        enc.set_function(turn ? fr : fw);
+        enc.set_buffer(0, w[j]); enc.set_buffer(1, w8[j]);
+        enc.set_buffer(2, ws[j]);
+        enc.set_constant(3, E); enc.set_constant(4, Rs[j]);
+        enc.set_constant(5, Cs[j]);
+        enc.set_buffer(6, w[j]); enc.set_buffer(7, w[j]);
+        if (turn) {
+          enc.dispatch({(unsigned)(Cs[j] / 16 * 256), (unsigned)E, 1},
+                       {256, 1, 1});
+        } else {
+          enc.dispatch({(unsigned)Cs[j], (unsigned)E, 1},
+                       {(unsigned)std::min(Cs[j], 256), 1, 1});
+        }
+      }
+      enc.set_function(fx);
+      enc.set_buffer(0, x); enc.set_buffer(1, x8); enc.set_buffer(2, xs);
+      enc.set_constant(3, R);
+      enc.set_constant(4, rot);
+      enc.dispatch({32, (unsigned)R, 1}, {32, 1, 1});
+      enc.set_function(fe);
+      enc.set_buffer(0, x8); enc.set_buffer(1, srow); enc.set_buffer(2, sdst);
+      enc.set_buffer(3, prob); enc.set_buffer(4, t2e);
+      enc.set_buffer(5, w8[0]); enc.set_buffer(6, w8[1]);
+      enc.set_buffer(7, w8[2]); enc.set_buffer(8, y);
+      enc.set_constant(9, I); enc.set_buffer(10, items);
+      enc.set_buffer(11, xs); enc.set_buffer(12, ws[0]);
+      enc.set_buffer(13, ws[1]); enc.set_buffer(14, ws[2]);
+      enc.dispatch({256 * kCopies, 1, 1}, {256, 1, 1});
+    }
+    cs.commit().wait();
+    // The converted codes: transposed, a scale an output column, in
+    // 16 x 16 tiles of fragment order; gate and up turned when rot. The
+    // CPU's turn sums in the kernel's order: the same codes, a turned
+    // weight's rounding aside (a step, rarely).
+    long bad = 0, step = 0, total = 0;
+    for (int j = 0; j < 3; ++j) {
+      const bool turn = rot != 0 && j < 2;
+      const auto* q = (const std::int8_t*)w8[j].contents();
+      const auto* sc = (const float*)ws[j].contents();
+      std::vector<float> col(Rs[j]);
+      for (int ee = 0; ee < E; ++ee) {
+        for (int c = 0; c < Cs[j]; ++c) {
+          for (int r = 0; r < Rs[j]; ++r) {
+            col[r] = wf[j][((std::size_t)ee * Rs[j] + r) * Cs[j] + c];
+          }
+          if (turn) { fwht(col.data()); }
+          float m = 0.0f;
+          for (float v : col) { m = std::max(m, std::fabs(v)); }
+          const float s0 = m / 127.0f;
+          bad += std::fabs(sc[ee * Cs[j] + c] - s0) > 1e-5f * s0;
+          for (int r = 0; r < Rs[j]; ++r) {
+            const int want_c = (int)std::nearbyint(col[r] / s0);
+            const int code =
+                q[(std::size_t)ee * Cs[j] * Rs[j] +
+                  ((std::size_t)(c / 16) * (Rs[j] / 16) + r / 16) * 256 +
+                  frag_pos(c % 16, r % 16)];
+            const int d = std::abs(code - want_c);
+            bad += d > 1 || (!turn && d != 0);
+            step += d == 1;
+            ++total;
+          }
+        }
+      }
+    }
+    // The products: the whole, every row, and the padding untouched.
+    const auto* yo = (const float*)y.contents();
+    double num = 0, den = 0, worst = 0;
+    long touched = 0;
+    for (int sl = 0; sl < R; ++sl) {
+      if (padded(sl)) {
+        for (int o = 0; o < D; ++o) {
+          touched += yo[(std::size_t)sl * D + o] != kSent;
+        }
+        continue;
+      }
+      double rn = 0, rd = 0;
+      for (int o = 0; o < D; ++o) {
+        const double a = want[(std::size_t)sl * D + o];
+        const double dlt = yo[(std::size_t)sl * D + o] - a;
+        rn += dlt * dlt;
+        rd += a * a;
+      }
+      num += rn;
+      den += rd;
+      worst = std::max(worst, std::sqrt(rn / std::max(rd, 1e-30)));
+    }
+    const double r = std::sqrt(num / std::max(den, 1e-30));
+    std::printf("[magi2] int8 expert kernel%s: %ld codes off (%ld of %ld "
+                "a step); %.2e from the f32 products, its worst row %.2e; "
+                "%ld padded values written\n", rot ? " (turned)" : "", bad,
+                step, total, r, worst, touched);
+    EXPECT_TRUE(bad == 0 && step <= total / 1000 && r < 2e-2 &&
+                worst < 4e-2 && touched == 0);
+  }
+  // An 8-bit pack's codes (groups of 64 along the columns) converted as
+  // its dequantized bf16 twin is: the same codes, a step at most.
+  metal_compute::ComputeFunction fq = lib.function("magi2_expert_w_i8_q8");
+  metal_compute::ComputeFunction frq =
+      lib.function("magi2_expert_w_i8_rot_q8");
+  ASSERT_TRUE(fq.valid() && frq.valid());
+  const int PR = E * D, PC = I;
+  SharedBuffer pq = mc->make_shared_buffer((std::size_t)PR * PC);
+  SharedBuffer psc = mc->make_shared_buffer((std::size_t)PR * PC / 64 * 2);
+  SharedBuffer pbi = mc->make_shared_buffer((std::size_t)PR * PC / 64 * 2);
+  SharedBuffer tw = mc->make_shared_buffer((std::size_t)PR * PC * 2);
+  SharedBuffer q8a = mc->make_shared_buffer((std::size_t)PR * PC);
+  SharedBuffer q8b = mc->make_shared_buffer((std::size_t)PR * PC);
+  SharedBuffer qsa = mc->make_shared_buffer((std::size_t)E * PC * 4);
+  SharedBuffer qsb = mc->make_shared_buffer((std::size_t)E * PC * 4);
+  for (int r0 = 0; r0 < PR; ++r0) {
+    for (int g = 0; g < PC / 64; ++g) {
+      const std::uint16_t sc = bf(0.0005f + 0.0001f * (float)(g % 3));
+      const std::uint16_t zb = bf(-0.06f + 0.001f * (float)(r0 % 5));
+      ((std::uint16_t*)psc.contents())[r0 * (PC / 64) + g] = sc;
+      ((std::uint16_t*)pbi.contents())[r0 * (PC / 64) + g] = zb;
+      for (int c = 0; c < 64; ++c) {
+        st = st * 1664525u + 1013904223u;
+        const std::uint8_t code = (std::uint8_t)(st >> 24);
+        const int col = g * 64 + c;
+        ((std::uint8_t*)pq.contents())[(std::size_t)r0 * PC + col] = code;
+        ((std::uint16_t*)tw.contents())[(std::size_t)r0 * PC + col] =
+            bf(fl(sc) * (float)code + fl(zb));
+      }
+    }
+  }
+  {
+    metal_compute::CommandStream cq = mc->make_command_stream();
+    metal_compute::ComputeEncoder enc = cq.begin_compute();
+    enc.set_function(fq);
+    enc.set_buffer(0, pq); enc.set_buffer(1, q8a); enc.set_buffer(2, qsa);
+    enc.set_constant(3, E); enc.set_constant(4, D); enc.set_constant(5, PC);
+    enc.set_buffer(6, psc); enc.set_buffer(7, pbi);
+    enc.dispatch({(unsigned)PC, (unsigned)E, 1}, {(unsigned)PC, 1, 1});
+    enc.set_function(fw);
+    enc.set_buffer(0, tw); enc.set_buffer(1, q8b); enc.set_buffer(2, qsb);
+    enc.set_constant(3, E); enc.set_constant(4, D); enc.set_constant(5, PC);
+    enc.set_buffer(6, tw); enc.set_buffer(7, tw);
+    enc.dispatch({(unsigned)PC, (unsigned)E, 1}, {(unsigned)PC, 1, 1});
+    enc.end();
+    cq.commit().wait();
+  }
+  long qoff = 0;
+  double sdev = 0;
+  auto compare = [&] {
+    for (std::size_t i = 0; i < (std::size_t)PR * PC; ++i) {
+      qoff += ((std::int8_t*)q8a.contents())[i] !=
+              ((std::int8_t*)q8b.contents())[i];
+    }
+    for (int i = 0; i < E * PC; ++i) {
+      const float a = ((float*)qsa.contents())[i];
+      const float b = ((float*)qsb.contents())[i];
+      sdev = std::max(sdev, (double)std::fabs(a - b) / b);
+    }
+  };
+  compare();
+  // ...and turned (the rotated tiers' gate / up): the same codes too.
+  {
+    metal_compute::CommandStream cq = mc->make_command_stream();
+    metal_compute::ComputeEncoder enc = cq.begin_compute();
+    enc.set_function(frq);
+    enc.set_buffer(0, pq); enc.set_buffer(1, q8a); enc.set_buffer(2, qsa);
+    enc.set_constant(3, E); enc.set_constant(4, D); enc.set_constant(5, PC);
+    enc.set_buffer(6, psc); enc.set_buffer(7, pbi);
+    enc.dispatch({(unsigned)(PC / 16 * 256), (unsigned)E, 1}, {256, 1, 1});
+    enc.set_function(fr);
+    enc.set_buffer(0, tw); enc.set_buffer(1, q8b); enc.set_buffer(2, qsb);
+    enc.set_constant(3, E); enc.set_constant(4, D); enc.set_constant(5, PC);
+    enc.set_buffer(6, tw); enc.set_buffer(7, tw);
+    enc.dispatch({(unsigned)(PC / 16 * 256), (unsigned)E, 1}, {256, 1, 1});
+    enc.end();
+    cq.commit().wait();
+  }
+  compare();
+  std::printf("[magi2] int8 expert kernel: a pack's 8-bit codes %ld off "
+              "its twin's, turned and not, scales %.1e apart\n", qoff,
+              sdev);
+  EXPECT_TRUE(qoff == 0 && sdev == 0);
+}
+
+// THE ROUTED EXPERTS IN INT8 (VPIPE_MAGI2_I8_EXPERTS): the release-width
+// bench DiT's MoE layer (VPIPE_MAGI2_PREVIEW_BENCH, random weights) run
+// with its held experts in bf16 and in int8, the two outputs within a
+// W8A8 product's rounding of each other (h scaled a row every 128 of the
+// hidden: ~2e-2 here).
+TEST(magi2, the_int8_experts_are_the_bf16_ones)
+{
+  const char* dir = std::getenv("VPIPE_MAGI2_PREVIEW_BENCH");
+  if (dir == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->supports_matrix_cores()) { return; }
+  auto ws = genai::WeightSet::open(dir, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err,
+                                                        {1}));
+  const int T = 5, H = 16, W = 24;
+  const int L = genai::magi2::audio_latents_of(4 * (T - 1) + 1);
+  std::vector<float> video((std::size_t)cfg.video_c * T * H * W);
+  std::vector<float> audio((std::size_t)L * cfg.audio_c);
+  std::vector<float> rows((std::size_t)64 * cfg.text_c);
+  std::uint32_t st = 7;
+  for (std::vector<float>* v : {&video, &audio, &rows}) {
+    for (float& x : *v) {
+      st = st * 1664525u + 1013904223u;
+      x = ((float)(st >> 8) / 16777216.0f - 0.5f) * 2.0f;
+    }
+  }
+  genai::MetalMagi2Dit::Sample s;
+  s.T = T; s.H = H; s.W = W;
+  s.video = video.data();
+  s.audio_len = L;
+  s.audio = audio.data();
+  s.text = rows.data();
+  s.text_len = 64;
+  s.t = 0.5f;
+  int moe = 0;
+  for (bool b : cfg.moe) { moe += b ? 1 : 0; }
+  ASSERT_TRUE(moe > 0);
+  // Each run engaged as asked: every MoE layer held, in int8 or not, and
+  // (int8) its own kernel dispatched -- else the two are one route.
+  auto run = [&](const char* i8, const char* rot, std::vector<float>* vv,
+                 std::vector<float>* va) {
+    setenv("VPIPE_MAGI2_I8_EXPERTS", i8, 1);
+    setenv("VPIPE_MAGI2_I8_ROT", rot, 1);
+    auto m = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+    unsetenv("VPIPE_MAGI2_I8_EXPERTS");
+    unsetenv("VPIPE_MAGI2_I8_ROT");
+    if (!m) { return false; }
+    std::vector<std::vector<float>> v, a;
+    if (!m->forward(std::vector<const genai::MetalMagi2Dit::Sample*>{&s}, &v,
+                    &a, &err)) {
+      return false;
+    }
+    const bool on = *i8 == '1';
+    const bool engaged =
+        m->uses_i8_experts() == on && m->moe_held() == moe &&
+        (m->i8_expert_dispatches() > 0) == on &&
+        m->i8_experts_rotated() == (on && *rot == '1');
+    if (!engaged) {
+      std::printf("[magi2] int8 experts %s: not engaged as asked\n", i8);
+      return false;
+    }
+    *vv = std::move(v[0]);
+    *va = std::move(a[0]);
+    return true;
+  };
+  std::vector<float> bv, ba, qv, qa, rv, ra;
+  ASSERT_TRUE(run("0", "0", &bv, &ba));
+  ASSERT_TRUE(run("1", "0", &qv, &qa));
+  ASSERT_TRUE(run("1", "1", &rv, &ra));
+  const double dv = rel(qv, bv), da = rel(qa, ba);
+  const double tv = rel(rv, bv), ta = rel(ra, ba);
+  std::printf("[magi2] int8 experts: %.2e / %.2e from bf16's (video / "
+              "audio), turned %.2e / %.2e\n", dv, da, tv, ta);
+  EXPECT_TRUE(dv > 0 && dv < 3e-2 && da < 3e-2 && tv > 0 && tv < 3e-2 &&
+              ta < 3e-2);
 }
 
 // magi2-model-config hands the refine keys on when set, none when not,
@@ -2189,9 +3269,14 @@ check_preview_arm(metal_compute::MetalCompute* mc,
     std::printf("[magi2] preview %s: %s\n", a.name, err.c_str());
     return false;
   }
+  // The experts as held (int8 on a lossy tier), as the plan books them.
+  genai::magi2::DitPlan dp;
+  const bool planned = genai::magi2::dit_plan(g.string(), &dp) &&
+                       dp.held_expert(cfg.i8_tier) ==
+                           dit->held_expert_layer_bytes();
   const std::size_t want =
       genai::MetalMagi2Dit::trunk_bytes(*ws, cfg) +
-      (std::size_t)dit->moe_held() * dit->expert_layer_bytes();
+      (std::size_t)dit->moe_held() * dit->held_expert_layer_bytes();
   const std::size_t held = dit->resident_bytes();
   const double r = preview_worst_ratio(*dit, g);
   PreviewBatch pb;
@@ -2215,15 +3300,20 @@ check_preview_arm(metal_compute::MetalCompute* mc,
       dit->i8_tier() == cfg.i8_tier && (a.tier < 0 || dit->i8_gemms() > 0) &&
       dit->sage_on() == a.sage && (!a.sage || dit->sage_calls() > 0) &&
       (dit->sage_pv8_calls() > 0) == (a.sage && a.pv8);
-  const bool pass = ok && engaged && held <= want &&
-                    want - held <= want / 50 && r <= a.bar &&
+  // Where the routed experts run in int8 too the gross bar is 6: they add
+  // a W8A8 product's rounding to the tier's own (token_plain read 4.95x
+  // against 4.57x with bf16 experts on an M5 Ultra); a broken route still
+  // reads 10x and more.
+  const double bar = dit->uses_i8_experts() ? std::max(a.bar, 6.0) : a.bar;
+  const bool pass = ok && engaged && planned && held <= want &&
+                    want - held <= want / 50 && r <= bar &&
                     grew <= booked;
   std::printf("[magi2] preview %-16s tier %-11s %3ld int8 / %3ld dense "
               "GEMMs, sage %ld (pv8 %ld): %.2fx ref bf16 (bar %.1f); held "
               "%.1f MB (planned %.1f); %.2f MB grew, %.2f booked %s\n",
               a.name, genai::magi2::tier_name(dit->i8_tier()),
               dit->i8_gemms(), dit->dense_gemms(), dit->sage_calls(),
-              dit->sage_pv8_calls(), r, a.bar, held / 1048576.0,
+              dit->sage_pv8_calls(), r, bar, held / 1048576.0,
               want / 1048576.0, grew / 1048576.0, booked / 1048576.0,
               pass ? "ok" : "FAIL");
   return pass;
@@ -2603,6 +3693,11 @@ struct Magi2PairChannel final : genai::TpChannel {
   std::atomic<std::uint64_t>     next{0};
   std::atomic<int>               out_of_step{0};
   std::atomic<std::uint64_t>     exchanges{0};
+  // A rank FALLING BEHIND: its exchange `stall_at` handed over that much
+  // later -- as a rank's CPU waiting on its streamed experts' read, or
+  // paging, holds its partial back from the other.
+  std::uint64_t                  stall_at = ~std::uint64_t(0);
+  int                            stall_ms = 0;
   Magi2PairChannel(std::shared_ptr<Magi2PairLink> l, int r)
       : link(std::move(l)), me(r)
   {
@@ -2611,6 +3706,9 @@ struct Magi2PairChannel final : genai::TpChannel {
                 genai::TpDType, std::uint64_t seq, std::string* err) override
   {
     if (seq != next.fetch_add(1)) { out_of_step.fetch_add(1); }
+    if (seq == stall_at && stall_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+    }
     const auto* p = static_cast<const std::uint8_t*>(partial);
     std::unique_lock<std::mutex> lk(link->mu);
     Magi2PairLink::Entry& e = link->at[seq];
@@ -2648,6 +3746,11 @@ magi2_rank_(const genai::MetalMagi2Dit::Config& base, int r, int h, int f)
   c.tp.head1 = r == 0 ? h : base.n_q;
   c.tp.ffn0 = r == 0 ? 0 : f;
   c.tp.ffn1 = r == 0 ? f : base.moe_experts;
+  // Every rank checks the others run its checkpoint (the identity the
+  // generation's first exchange).
+  c.tp.extra = FlexData::make_object();
+  c.tp.extra.as_object().insert_or_assign(genai::tp_extra::kCheckpointId,
+                                          FlexData::make_bool(true));
   return c;
 }
 
@@ -2690,13 +3793,18 @@ namespace {
 // `release` -- the release's weights, its layer subset -- one even share
 // with its experts streamed, the holding unchecked (trunk_bytes books the
 // whole checkpoint, which a subset does not hold); else both shares, held
-// and streamed, and the acceleration arm on matrix cores.
+// and streamed, and the acceleration arm on matrix cores. `model`: where
+// the weights are, if not the golden's own (a pack made of it: the plan
+// read there); `pack`: the bar is the unsplit model's own distance (a
+// pack's sits past the bf16 bar) plus a quarter, at least the bf16 bar.
 bool
 check_preview_split_(metal_compute::MetalCompute* mc,
                      const std::shared_ptr<genai::WeightSet>& ws,
                      const char* g, const genai::MetalMagi2Dit::Config& cfg,
-                     bool release)
+                     bool release, const char* model = nullptr,
+                     bool pack = false)
 {
+  const char* plan_dir = model != nullptr ? model : g;
   std::string err;
   bool pass = true;
   auto check = [&](bool c, const char* what) {
@@ -2778,6 +3886,8 @@ check_preview_split_(metal_compute::MetalCompute* mc,
   } else if (mc->supports_matrix_cores()) {
     shares.push_back({"accel", cfg.n_q / 2, cfg.moe_experts / 2, true});
   }
+  const double plain_bar =
+      pack ? std::max(1.5, 1.25 * whole_worst) : 1.5;
   for (const ShareArm& sa : shares) {
     for (int resident : {-1, 0}) {
       if (release && resident != 0) { continue; }
@@ -2819,7 +3929,7 @@ check_preview_split_(metal_compute::MetalCompute* mc,
           // tier the rank holds.
           genai::magi2::DitPlan dp;
           const bool planned =
-              genai::magi2::dit_plan(g, m[r]->config().tp, &dp) &&
+              genai::magi2::dit_plan(plan_dir, m[r]->config().tp, &dp) &&
               dp.trunk(m[r]->config().i8_tier) ==
                   genai::MetalMagi2Dit::trunk_bytes(*ws, m[r]->config()) &&
               dp.expert_layer == m[r]->expert_layer_bytes();
@@ -2878,8 +3988,9 @@ check_preview_split_(metal_compute::MetalCompute* mc,
         }
         std::uint64_t samples = 0;
         for (const Run& rr : runs) { samples += rr.batch.size(); }
+        // ...and the generation's first: the checkpoints' identity.
         const std::uint64_t want_x =
-            (std::uint64_t)(2 * cfg.layers.size()) * samples;
+            (std::uint64_t)(2 * cfg.layers.size()) * samples + 1;
         const std::uint64_t got_x = ch[0]->exchanges.load();
         const int oos = ch[0]->out_of_step.load() + ch[1]->out_of_step.load();
         std::printf("[magi2] split %-6s experts %-8s %-8s: heads %d/%d, "
@@ -2890,7 +4001,7 @@ check_preview_split_(metal_compute::MetalCompute* mc,
                     sa.name, resident == 0 ? "streamed" : "held",
                     lag ? "lagged" : "in line", sa.h, cfg.n_q - sa.h, sa.f,
                     cfg.moe_experts - sa.f, same ? "IDENTICAL" : "DIFFER",
-                    worst, sa.accel ? 5.0 : 1.5, whole_worst,
+                    worst, sa.accel ? 5.0 : plain_bar, whole_worst,
                     lag == 0 ? (lag_same ? "; = overlapped" : "; != OVERLAPPED")
                              : "",
                     (unsigned long long)got_x, (unsigned long long)want_x,
@@ -2910,7 +4021,7 @@ check_preview_split_(metal_compute::MetalCompute* mc,
         }
         check(same, "ranks identical");
         check(engaged, "the tiers engaged");
-        check(worst <= (sa.accel ? 5.0 : 1.5), "within the bar");
+        check(worst <= (sa.accel ? 5.0 : plain_bar), "within the bar");
         check(lag_same, "overlapped == in line");
         check(got_x == want_x, "the exchanges");
         check(oos == 0 && link->mismatched.load() == 0, "in step");
@@ -2938,6 +4049,88 @@ TEST(magi2, a_split_forward_is_the_unsplit_one)
   std::string err;
   ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
   EXPECT_TRUE(check_preview_split_(mc, ws, g, cfg, false));
+}
+
+// A RANK THAT FALLS BEHIND IS WAITED OUT, ON THE CPU. Rank 1 streams its
+// experts, rank 0 holds them, and rank 1 hands one exchange over seconds
+// late -- past the GPU's watchdog (VPIPE_MAGI2_TP_STALL_MS, 12 s) -- in a
+// guided pair (the sums overlapped across the batch) and a single sample
+// (in line): both forwards end, the velocities those of the same ranks
+// unstalled, bit for bit. A sum awaited by a committed command buffer was
+// killed there ("GPU Timeout", then every later buffer "Ignored"): two
+// Macs whose ranks stream unlike amounts of MAGI-2's experts.
+TEST(magi2, a_rank_that_falls_behind_is_waited_out)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  const char* se = std::getenv("VPIPE_MAGI2_TP_STALL_MS");
+  const int stall_ms = se != nullptr ? std::atoi(se) : 12000;
+  Case cs;
+  ASSERT_TRUE(load_case(fs::path(g) / "t2v", &cs));
+  const genai::MetalMagi2Dit::Sample smp = sample_of(cs, cfg);
+  const std::vector<std::vector<const genai::MetalMagi2Dit::Sample*>>
+      batches = {{&smp, &smp}, {&smp}};
+  std::unique_ptr<genai::MetalMagi2Dit> m[2];
+  for (int r = 0; r < 2; ++r) {
+    genai::MetalMagi2Dit::Config c =
+        magi2_rank_(cfg, r, cfg.n_q / 2, cfg.moe_experts / 2);
+    c.resident_moe = r == 0 ? -1 : 0;   // rank 0 holds, rank 1 streams
+    m[r] = genai::MetalMagi2Dit::load(ws, mc, c, &err);
+    ASSERT_TRUE(m[r] != nullptr);
+    ASSERT_TRUE(r == 0 ? m[r]->moe_streamed() == 0
+                       : m[r]->moe_streamed() > 0);
+  }
+  // Each batch on both ranks, rank 1 late at `stall` ms (0: in step).
+  auto pair = [&](const std::vector<const genai::MetalMagi2Dit::Sample*>& b,
+                  int stall, Magi2Out* o, std::string* e) {
+    auto link = std::make_shared<Magi2PairLink>();
+    std::shared_ptr<Magi2PairChannel> ch[2];
+    for (int r = 0; r < 2; ++r) {
+      ch[r] = std::make_shared<Magi2PairChannel>(link, r);
+      std::string be;
+      if (!m[r]->begin_tp_generation(ch[r], {}, &be)) {
+        *e = be;
+        return false;
+      }
+    }
+    // A MoE layer's: past the identity and the first layer's exchanges.
+    ch[1]->stall_at = 2 * b.size() + 2;
+    ch[1]->stall_ms = stall;
+    Magi2Out o1;
+    std::string e1;
+    bool ok1 = false;
+    std::thread t([&]() { ok1 = magi2_batch_(*m[1], b, fs::path(g) / "t2v",
+                                             &o1, &e1); });
+    const bool ok0 = magi2_batch_(*m[0], b, fs::path(g) / "t2v", o, e);
+    t.join();
+    for (int r = 0; r < 2; ++r) { m[r]->end_tp_generation(); }
+    if (!ok1) { *e += " | rank 1: " + e1; }
+    return ok0 && ok1 && o1.v == o->v && o1.a == o->a;
+  };
+  for (const auto& b : batches) {
+    Magi2Out ref, late;
+    std::string e;
+    ASSERT_TRUE(pair(b, 0, &ref, &e));
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = pair(b, stall_ms, &late, &e);
+    const double s = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - t0).count();
+    std::printf("[magi2] a rank %d ms behind, %zu sample(s), %s: %.1f s, "
+                "%s%s\n", stall_ms, b.size(),
+                m[0]->tp_overlapped() ? "overlapped" : "in line", s,
+                ok ? "ended" : "FAILED ", ok ? "" : e.c_str());
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(late.v == ref.v && late.a == ref.a);
+    EXPECT_TRUE(s >= stall_ms / 1000.0);
+  }
 }
 
 // ...ON THE RELEASE'S WEIGHTS: its layer subset (the golden's: dense and
@@ -3102,6 +4295,34 @@ TEST(magi2, a_split_refiner_is_the_unsplit_one)
       EXPECT_TRUE(oos == 0 && link->mismatched.load() == 0);
       EXPECT_TRUE(m[0]->tp_overlapped() == (lag == 1));
       EXPECT_TRUE(booked);
+      // A RANK FALLING BEHIND, waited out on the CPU (as the preview's,
+      // a_rank_that_falls_behind_is_waited_out): rank 1 hands a band's
+      // exchange over past the GPU's watchdog -- the same velocities.
+      if (lag == 1 && !ra.accel && ra.f == cfg.mlp_inter / 2) {
+        const char* se = std::getenv("VPIPE_MAGI2_TP_STALL_MS");
+        const int stall_ms = se != nullptr ? std::atoi(se) : 12000;
+        auto slink = std::make_shared<Magi2PairLink>();
+        for (int q = 0; q < 2; ++q) {
+          ch[q] = std::make_shared<Magi2PairChannel>(slink, q);
+          std::string be;
+          ASSERT_TRUE(m[q]->begin_tp_generation(ch[q], {}, 0, &be));
+        }
+        ch[1]->stall_at = 3;
+        ch[1]->stall_ms = stall_ms;
+        std::vector<float> w[2];
+        std::string f1;
+        bool s1 = false;
+        std::thread st([&]() { s1 = m[1]->forward(rc.s, &w[1], &f1); });
+        std::string f0;
+        const bool s0 = m[0]->forward(rc.s, &w[0], &f0);
+        st.join();
+        for (int q = 0; q < 2; ++q) { m[q]->end_tp_generation(); }
+        std::printf("[magi2] split refiner, a rank %d ms behind: %s%s%s\n",
+                    stall_ms, s0 && s1 ? "ended" : "FAILED ",
+                    s0 ? "" : f0.c_str(), s1 ? "" : f1.c_str());
+        EXPECT_TRUE(s0 && s1);
+        EXPECT_TRUE(w[0] == v[0] && w[1] == v[1]);
+      }
     }
   }
   ::unsetenv("VPIPE_MAGI2_TP_LAG");
@@ -3464,4 +4685,1179 @@ TEST(magi2, the_soundtrack_decoder_credits_what_it_counts)
               "%.4f\n", L, f / 1e9, gc / 1e9);
   EXPECT_TRUE(f > 0 && gc == f);
   EXPECT_TRUE(dec->gpu_flops().pending() == 0);
+}
+
+// ---- model-quantize packs ---------------------------------------------------
+
+namespace {
+
+std::uint16_t
+bf16_rne_(float f)
+{
+  std::uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return (std::uint16_t)(u >> 16);
+}
+
+float
+bf16_f_(std::uint16_t h)
+{
+  const std::uint32_t u = (std::uint32_t)h << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+// `src` (a DiT's weights) packed as the stage packs MAGI-2's `which`
+// ("preview" / "refiner") at `bits`, group 64, into `out`.
+bool
+pack_dir_(metal_compute::MetalCompute* mc, const fs::path& src,
+          const fs::path& out, const std::string& which, int bits)
+{
+  std::error_code ec;
+  fs::remove_all(out, ec);
+  genai::ModelQuantizer mq(mc);
+  std::string err;
+  const genai::QuantizeOptions opt =
+      ModelQuantizeStage::magi2_quantize_options(which, bits, 64);
+  if (!mq.run(src.string(), out.string(), opt, &err, [] { return false; })) {
+    std::printf("[magi2] quantize: %s\n", err.c_str());
+    return false;
+  }
+  return true;
+}
+
+// A pack's DEQUANTIZED TWIN: every packed tensor written as the bf16
+// values its codes stand for -- scale * code + bias in f32 (the product of
+// a bf16 scale and a code of at most 8 bits is exact: one rounding, as an
+// fma is), rounded once -- under its own name at its logical shape; every
+// other tensor as stored. A pack runs as its twin to the bit.
+bool
+dequant_twin_(const fs::path& pack, const fs::path& out)
+{
+  std::error_code ec;
+  fs::remove_all(out, ec);
+  fs::create_directories(out, ec);
+  auto w = genai::MetalLlamaWeights::open_model(pack.string());
+  if (!w.has_value()) { return false; }
+  genai::SafetensorsWriter wr(out.string());
+  auto read = [&](const std::string& n, std::vector<std::uint8_t>* v) {
+    const auto* ti = w->info(n);
+    if (ti == nullptr) { return false; }
+    v->resize((std::size_t)ti->nbytes);
+    return w->read_into(n, v->data(), v->size());
+  };
+  int packed = 0;
+  for (const std::string& n : w->tensor_names()) {
+    const auto* ti = w->info(n);
+    auto ends = [&](const char* suf) {
+      const std::size_t k = std::strlen(suf);
+      return n.size() > k && n.compare(n.size() - k, k, suf) == 0;
+    };
+    // A pack's scales and biases go with its codes.
+    if ((ends(".scales") || ends(".biases")) &&
+        (w->info(n.substr(0, n.size() - 7)) != nullptr ||
+         w->info(n.substr(0, n.size() - 7) + ".weight") != nullptr)) {
+      continue;
+    }
+    std::vector<std::uint8_t> b;
+    if (!read(n, &b)) { return false; }
+    if (ti->dtype != "U32") {
+      if (!wr.add(n, ti->dtype, ti->shape, b.data(), b.size())) {
+        return false;
+      }
+      continue;
+    }
+    std::vector<std::uint8_t> sb, bb;
+    if (!read(genai::magi2::pack_part(n, "scales"), &sb) ||
+        !read(genai::magi2::pack_part(n, "biases"), &bb)) {
+      return false;
+    }
+    const auto* si = w->info(genai::magi2::pack_part(n, "scales"));
+    const std::int64_t cols = si->shape.back() * 64;
+    const int bits = (int)(ti->shape.back() * 32 / cols);
+    std::int64_t rows = 1;
+    for (std::size_t i = 0; i + 1 < ti->shape.size(); ++i) {
+      rows *= ti->shape[i];
+    }
+    const auto* q = (const std::uint32_t*)b.data();
+    const auto* s = (const std::uint16_t*)sb.data();
+    const auto* z = (const std::uint16_t*)bb.data();
+    const std::int64_t wpr = ti->shape.back(), gpr = si->shape.back();
+    std::vector<std::uint16_t> v((std::size_t)(rows * cols));
+    for (std::int64_t r = 0; r < rows; ++r) {
+      for (std::int64_t c = 0; c < cols; ++c) {
+        const std::uint32_t wd = bits == 8 ? q[r * wpr + c / 4]
+                                           : q[r * wpr + c / 8];
+        const std::uint32_t code =
+            bits == 8 ? (wd >> (8 * (c % 4))) & 0xFFu
+                      : (wd >> (4 * (c % 8))) & 0xFu;
+        const float sv = bf16_f_(s[r * gpr + c / 64]);
+        const float zv = bf16_f_(z[r * gpr + c / 64]);
+        v[(std::size_t)(r * cols + c)] =
+            bf16_rne_(std::fma(sv, (float)code, zv));
+      }
+    }
+    std::vector<std::int64_t> shape = ti->shape;
+    shape.back() = cols;
+    if (!wr.add(n, "BF16", shape, v.data(), v.size() * 2)) { return false; }
+    ++packed;
+  }
+  return wr.close() && packed > 0;
+}
+
+// A temp dir of the test's own.
+fs::path
+scratch_dir_(const std::string& leaf)
+{
+  return fs::temp_directory_path() /
+         fmt("vpipe-magi2-{}-{}", leaf, (int)::getpid())();
+}
+
+}  // namespace
+
+// SOL-ATTN ON THE PREVIEW'S ATTENTION, over the small golden's weights at
+// a sample long enough to route (5 x 16 x 24 latent cells, ~2,200 rows:
+// 34 key blocks), every layer routed:
+//   * every block exact (a local band over the whole sequence): the dense
+//     model's velocities to bf16 rounding -- the head-major copies, the
+//     per-head sinks at Sol's merge and the audio and text as its sink
+//     range all as the dense kernel has them;
+//   * a THRESHOLD A STEP (sol_tau_steps "-0.5, 2"): step 0 the constant
+//     -0.5 model's to the bit, step 1 -- and step 5, past the list -- the
+//     constant 2's, keeping fewer blocks there;
+//   * the bag: sol_tau_steps read as written, a step's tau the list's.
+TEST(magi2, sol_routes_the_preview_attention_a_step_at_a_time)
+{
+  {
+    FlexData bag = FlexData::make_object();
+    genai::accel::set_text(&bag, genai::accel::kSolTauSteps, "1,1.5,1.75");
+    const std::vector<float> st = genai::sol::tau_steps_from_flex(&bag);
+    EXPECT_TRUE(st == std::vector<float>({1.0f, 1.5f, 1.75f}));
+    EXPECT_TRUE(genai::sol::tau_at(0.3f, st, 0) == 1.0f &&
+                genai::sol::tau_at(0.3f, st, 2) == 1.75f &&
+                genai::sol::tau_at(0.3f, st, 9) == 1.75f &&
+                genai::sol::tau_at(0.3f, st, -1) == 0.3f &&
+                genai::sol::tau_at(0.3f, {}, 4) == 0.3f);
+  }
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  const int T = 5, H = 16, W = 24;
+  const int L = genai::magi2::audio_latents_of(4 * (T - 1) + 1);
+  std::vector<float> video((std::size_t)cfg.video_c * T * H * W);
+  std::vector<float> audio((std::size_t)L * cfg.audio_c);
+  std::vector<float> rows((std::size_t)64 * cfg.text_c);
+  std::uint32_t st = 23;
+  for (std::vector<float>* v : {&video, &audio, &rows}) {
+    for (float& x : *v) {
+      st = st * 1664525u + 1013904223u;
+      x = ((float)(st >> 8) / 16777216.0f - 0.5f) * 2.0f;
+    }
+  }
+  genai::MetalMagi2Dit::Sample smp;
+  smp.T = T; smp.H = H; smp.W = W;
+  smp.video = video.data();
+  smp.audio_len = L;
+  smp.audio = audio.data();
+  smp.text = rows.data();
+  smp.text_len = 64;
+  smp.t = 0.5f;
+  struct Out {
+    std::vector<float> v, a;
+    double kept = 0.0;
+    long calls = 0;
+    int qb = 0, ku = 0;   // Sol's query block, its exact kernel's tile
+    std::vector<std::pair<int, std::vector<int>>> picks;   // kept routes
+  };
+  std::vector<int> moe_idx;
+  for (std::size_t i = 0; i < cfg.layers.size(); ++i) {
+    if (cfg.moe[i]) { moe_idx.push_back(cfg.layers[i]); }
+  }
+  // `pin`: every MoE layer's picks forced to these (a dense run's kept).
+  auto run = [&](const genai::MetalMagi2Dit::Config& c, int step, Out* o,
+                 const Out* pin = nullptr) {
+    auto m = genai::MetalMagi2Dit::load(ws, mc, c, &err);
+    if (m == nullptr) {
+      std::printf("[magi2] %s\n", err.c_str());
+      return false;
+    }
+    m->keep_routes(true);
+    if (pin != nullptr) {
+      for (const auto& [idx, p] : pin->picks) { m->force_routes(idx, p); }
+    }
+    genai::MetalMagi2Dit::Sample s = smp;
+    s.step = step;
+    std::vector<std::vector<float>> vv, va;
+    if (!m->forward({&s}, &vv, &va, &err)) {
+      std::printf("[magi2] %s\n", err.c_str());
+      return false;
+    }
+    o->v = vv[0];
+    o->a = va[0];
+    o->kept = m->sol_kept();
+    o->calls = m->sol_calls();
+    o->qb = m->sol_query_block();
+    o->ku = m->sol_key_unit();
+    for (int idx : moe_idx) { o->picks.emplace_back(idx, m->routes(idx)); }
+    return true;
+  };
+  genai::MetalMagi2Dit::Config sol = cfg;
+  sol.sol.enabled = true;
+  sol.sol.dense_layers = 0;
+  Out dense, all, pinned;
+  ASSERT_TRUE(run(cfg, 0, &dense));
+  genai::MetalMagi2Dit::Config every = sol;
+  every.sol.local_radius = 1000;
+  ASSERT_TRUE(run(every, 0, &all));
+  const double e_all =
+      std::max(rel(all.v, dense.v), rel(all.a, dense.a));
+  // ...and with every MoE pick pinned to the dense run's: what is left is
+  // the attention's own rounding (Sol's partials and merge in bf16, where
+  // dense rounds once) -- its sinks and its exact rows wrong would show.
+  ASSERT_TRUE(run(every, 0, &pinned, &dense));
+  const double e_pin =
+      std::max(rel(pinned.v, dense.v), rel(pinned.a, dense.a));
+  // ...the last layer alone routed (the others dense), pinned: one
+  // attention's rounding, not compounded through the stack.
+  genai::MetalMagi2Dit::Config last = every;
+  last.sol.dense_layers = (int)cfg.layers.size() - 1;
+  Out one;
+  ASSERT_TRUE(run(last, 0, &one, &dense));
+  const double e_one = std::max(rel(one.v, dense.v), rel(one.a, dense.a));
+  genai::MetalMagi2Dit::Config low = sol, high = sol, sched = sol;
+  low.sol.tau = -0.5f;
+  high.sol.tau = 2.0f;
+  sched.sol.tau = 7.0f;   // unread: the list has every step
+  sched.sol_tau_steps = {-0.5f, 2.0f};
+  Out l0, h1, s0, s1, s5;
+  ASSERT_TRUE(run(low, 0, &l0));
+  ASSERT_TRUE(run(high, 1, &h1));
+  ASSERT_TRUE(run(sched, 0, &s0));
+  ASSERT_TRUE(run(sched, 1, &s1));
+  ASSERT_TRUE(run(sched, 5, &s5));
+  // Leading steps dense (sol_dense_steps 2): step 1 the dense model's
+  // bits with no Sol call, step 2 the constant 2's.
+  genai::MetalMagi2Dit::Config lead = high;
+  lead.sol_dense_steps = 2;
+  Out d1, d2, h2, plain1;
+  ASSERT_TRUE(run(cfg, 1, &plain1));
+  ASSERT_TRUE(run(lead, 1, &d1));
+  ASSERT_TRUE(run(lead, 2, &d2));
+  ASSERT_TRUE(run(high, 2, &h2));
+  // THE EXACT FLOOR: at a tau that keeps nothing it need not (100), each
+  // query block's local band (radius 1 key block either side of its own),
+  // the audio and text tail (the kv sink, rounded outward to whole
+  // 64-key blocks) and the last block stay exact -- the kept share at
+  // least theirs, counted as Sol counts it: at its query block (64 on the
+  // matrix cores, 32 on steel), in its exact kernel's key tiles (32 /
+  // 16), the short last block's tiles that exist.
+  genai::MetalMagi2Dit::Config none = sol;
+  none.sol.tau = 100.0f;
+  Out f0;
+  ASSERT_TRUE(run(none, 0, &f0));
+  const int nvid = T * H * W, ntok = nvid + L + 64, blk = 64;
+  const int bq = std::max(1, f0.qb), ku = std::max(1, f0.ku);
+  const int nkb = (ntok + blk - 1) / blk, sink_lo = nvid / blk;
+  const int nqb = (ntok + bq - 1) / bq, nks = (ntok + ku - 1) / ku;
+  const int per = blk / ku;
+  long long floor_kept = 0;
+  for (int q = 0; q < nqb; ++q) {
+    const int own = q * bq / blk;
+    for (int k = 0; k < nkb; ++k) {
+      if (std::abs(k - own) <= 1 || k >= sink_lo || k == nkb - 1) {
+        floor_kept += std::min(k * per + per, nks) - k * per;
+      }
+    }
+  }
+  const double floor_share = (double)floor_kept / ((double)nqb * nks);
+  std::printf("[magi2] Sol on the preview: every block exact %.2e from "
+              "dense, %.2e with the dense run's picks pinned (%.2e the "
+              "last layer alone routed); tau 100 "
+              "keeps %.1f%% (the local band and the tail alone %.1f%%); "
+              "dense steps: step 1 %s (%ld calls), step 2 %s\n",
+              e_all, e_pin, e_one, 100.0 * f0.kept, 100.0 * floor_share,
+              d1.v == plain1.v ? "the dense bits" : "DIFFERS", d1.calls,
+              d2.v == h2.v ? "the routed bits" : "DIFFERS");
+  std::printf("[magi2] Sol on the preview: every block exact %.2e from "
+              "dense (%ld calls, %.0f%% exact); a step's tau: step 0 "
+              "%.1f%% kept (-0.5's %.1f%%) %s, step 1 %.1f%% (2's %.1f%%) "
+              "%s, step 5 %s\n",
+              e_all, all.calls, 100.0 * all.kept, 100.0 * s0.kept,
+              100.0 * l0.kept, s0.v == l0.v ? "the same bits" : "DIFFERS",
+              100.0 * s1.kept, 100.0 * h1.kept,
+              s1.v == h1.v ? "the same bits" : "DIFFERS",
+              s5.v == h1.v ? "as step 1" : "DIFFERS");
+  EXPECT_TRUE(all.calls > 0 && all.kept > 0.99);
+  // Against the golden's fp32 reference, as the dense model is held: Sol
+  // with every block exact within the same bar (its own bf16 roundings,
+  // the partials' and the merge's, are not the dense kernel's -- and a
+  // MoE pick that flips on them moves the whole row, so the two are
+  // compared each against fp32, not against each other).
+  {
+    auto m = genai::MetalMagi2Dit::load(ws, mc, every, &err);
+    ASSERT_TRUE(m != nullptr);
+    EXPECT_TRUE(check_cases(*m, g, {"t2v", "i2v", "text1"}, 1.5));
+    EXPECT_TRUE(m->sol_calls() > 0);
+  }
+  EXPECT_TRUE(s0.v == l0.v && s0.a == l0.a && s0.kept == l0.kept);
+  EXPECT_TRUE(s1.v == h1.v && s1.a == h1.a && s1.kept == h1.kept);
+  EXPECT_TRUE(s5.v == h1.v);
+  EXPECT_TRUE(s1.kept < s0.kept);
+  // One routed attention's own rounding (measured 1.6e-3), compounded
+  // by the four layers it feeds (1.2e-2).
+  EXPECT_TRUE(e_one < 5e-3);
+  EXPECT_TRUE(e_pin < 3e-2);
+  EXPECT_TRUE(f0.kept >= floor_share - 1e-9);
+  EXPECT_TRUE(d1.v == plain1.v && d1.a == plain1.a && d1.calls == 0);
+  EXPECT_TRUE(d2.v == h2.v && d2.a == h2.a);
+}
+
+// A TINY AUTOENCODER FOR MAGI-2's LATENT (its live preview): a real
+// picture -- VPIPE_MAGI2_TAE_PICTURE=<raw RGB24 file>,<W>,<H> -- through
+// the release's Wan2.2 encoder (the latent its DiT works in, whitened),
+// then decoded by the release's turbo decoder and by the TAE file
+// VPIPE_MAGI2_TAE (madebyollin's taew2_2: Wan 2.2's latent), each against
+// the picture and against each other (PSNR, 8-bit). The release root:
+// VPIPE_MAGI2_TEST_MODEL_PATH's parent, as the release tests take it.
+TEST(magi2, a_tae_decodes_the_release_latent)
+{
+  const char* m = std::getenv("VPIPE_MAGI2_TEST_MODEL_PATH");
+  const char* tae = std::getenv("VPIPE_MAGI2_TAE");
+  const char* pic = std::getenv("VPIPE_MAGI2_TAE_PICTURE");
+  if (m == nullptr || tae == nullptr || pic == nullptr) { return; }
+  std::string path = pic;
+  int W = 0, H = 0;
+  {
+    const std::size_t c1 = path.find(','), c2 = path.find(',', c1 + 1);
+    ASSERT_TRUE(c1 != std::string::npos && c2 != std::string::npos);
+    W = std::atoi(path.substr(c1 + 1, c2 - c1 - 1).c_str());
+    H = std::atoi(path.substr(c2 + 1).c_str());
+    path = path.substr(0, c1);
+  }
+  std::ifstream in(path, std::ios::binary);
+  std::vector<std::uint8_t> rgb((std::size_t)W * H * 3);
+  in.read(reinterpret_cast<char*>(rgb.data()), (std::streamsize)rgb.size());
+  ASSERT_TRUE(in.gcount() == (std::streamsize)rgb.size());
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const std::string root = fs::path(m).parent_path().string();
+  genai::magi2::Layout l;
+  ASSERT_TRUE(genai::magi2::resolve_layout(root, &l));
+  std::string err;
+  // planar [3, H, W] in [-1, 1]
+  std::vector<float> x((std::size_t)3 * W * H);
+  for (int c = 0; c < 3; ++c) {
+    for (int i = 0; i < W * H; ++i) {
+      x[(std::size_t)c * W * H + i] = rgb[(std::size_t)i * 3 + c] / 127.5f
+                                      - 1.0f;
+    }
+  }
+  std::vector<float> z;
+  int h = 0, w = 0;
+  {
+    auto enc = genai::Magi2ImageEncoder::load(
+        genai::WeightSet::open(l.wan_vae, nullptr), mc, &err);
+    ASSERT_TRUE(enc != nullptr);
+    ASSERT_TRUE(enc->encode(x.data(), H, W, &z, &h, &w, &err));
+  }
+  const int ow = 16 * w, oh = 16 * h;   // the 32-pixel floor's picture
+  // [3, oh, ow] in [-1, 1] -> 8-bit, against the picture's top-left crop.
+  auto psnr = [&](const std::vector<std::uint8_t>& a,
+                  const std::vector<std::uint8_t>& b) {
+    double se = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      const double d = (double)a[i] - (double)b[i];
+      se += d * d;
+    }
+    const double mse = se / (double)a.size();
+    return mse <= 0.0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
+  };
+  std::vector<std::uint8_t> ref((std::size_t)3 * oh * ow);
+  for (int c = 0; c < 3; ++c) {
+    for (int y = 0; y < oh; ++y) {
+      for (int xx = 0; xx < ow; ++xx) {
+        ref[((std::size_t)c * oh + y) * ow + xx] =
+            rgb[((std::size_t)y * W + xx) * 3 + c];
+      }
+    }
+  }
+  std::vector<std::uint8_t> turbo8(ref.size());
+  {
+    auto dec = genai::MetalMagi2Turbo::load(l.turbo, mc, &err);
+    ASSERT_TRUE(dec != nullptr);
+    std::vector<float> out;
+    ASSERT_TRUE(dec->decode(z.data(), 1, h, w, &out, &err));
+    ASSERT_TRUE(out.size() >= ref.size());
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      const float v = std::clamp((out[i] + 1.0f) * 127.5f, 0.0f, 255.0f);
+      turbo8[i] = (std::uint8_t)std::lround(v);
+    }
+  }
+  std::vector<std::uint8_t> tae8;
+  genai::MetalTaeDecoder::Frames fr;
+  {
+    auto dec = genai::MetalTaeDecoder::load(
+        genai::open_weight_set(tae, &sess), mc, &err);
+    if (dec == nullptr) { std::printf("[magi2] %s\n", err.c_str()); }
+    ASSERT_TRUE(dec != nullptr);
+    const auto& inf = dec->info();
+    std::printf("[magi2] TAE %s: %d latent channels, %dx spatial, %d "
+                "frames a latent frame, patch %d, %s\n", tae,
+                inf.latent_channels, inf.spatial, inf.time_upscale,
+                inf.patch, inf.temporal ? "temporal" : "2D");
+    ASSERT_TRUE(inf.latent_channels == 48 && inf.spatial == 16);
+    ASSERT_TRUE(dec->decode(z.data(), 48, 1, h, w,
+                            genai::MetalTaeDecoder::Trim::kLeading, 0, 1,
+                            &fr, &err));
+    ASSERT_TRUE(fr.frames >= 1 && fr.height == oh && fr.width == ow);
+    // planar U8 RGB a frame: the first
+    tae8.assign(fr.rgb.begin(), fr.rgb.begin() + (long)ref.size());
+  }
+  const double p_turbo = psnr(turbo8, ref), p_tae = psnr(tae8, ref),
+               p_tt = psnr(tae8, turbo8);
+  std::printf("[magi2] a %dx%d picture through the Wan2.2 encoder (%dx%d "
+              "latent): the turbo decoder %.2f dB, the TAE %.2f dB from it; "
+              "the TAE %.2f dB from the turbo decoder\n",
+              ow, oh, w, h, p_turbo, p_tae, p_tt);
+  EXPECT_TRUE(p_tae > 20.0);
+}
+
+// ...and a CLIP's latent, as generate-video wrote it (save-tensor's
+// VPTENSOR file, VPIPE_MAGI2_TAE_LATENT: [48, T, h, w] f32, a leading 1
+// allowed): decoded by the turbo decoder and by the TAE, frame against
+// frame (PSNR, 8-bit) -- the TAE's temporal blocks against the release's
+// own decode of the same latent. VPIPE_MAGI2_TAE_OUT=<dir>: both written
+// there as raw RGB24 frames (turbo.rgb, tae.rgb), for a look.
+TEST(magi2, a_tae_decodes_a_release_clip_latent)
+{
+  const char* m = std::getenv("VPIPE_MAGI2_TEST_MODEL_PATH");
+  const char* tae = std::getenv("VPIPE_MAGI2_TAE");
+  const char* lat = std::getenv("VPIPE_MAGI2_TAE_LATENT");
+  if (m == nullptr || tae == nullptr || lat == nullptr) { return; }
+  std::ifstream in(lat, std::ios::binary);
+  char magic[8];
+  std::uint32_t ver = 0, dt = 0, rank = 0, pad = 0;
+  std::uint64_t count = 0;
+  in.read(magic, 8);
+  in.read(reinterpret_cast<char*>(&ver), 4);
+  in.read(reinterpret_cast<char*>(&dt), 4);
+  in.read(reinterpret_cast<char*>(&rank), 4);
+  in.read(reinterpret_cast<char*>(&pad), 4);
+  in.read(reinterpret_cast<char*>(&count), 8);
+  ASSERT_TRUE(std::memcmp(magic, "VPTENSOR", 8) == 0 && dt == 3);
+  std::vector<std::int64_t> dims(rank);
+  for (auto& d : dims) { in.read(reinterpret_cast<char*>(&d), 8); }
+  std::vector<float> z(count);
+  in.read(reinterpret_cast<char*>(z.data()), (std::streamsize)(count * 4));
+  ASSERT_TRUE(in.gcount() == (std::streamsize)(count * 4));
+  while (dims.size() > 4 && dims[0] == 1) { dims.erase(dims.begin()); }
+  ASSERT_TRUE(dims.size() == 4 && dims[0] == 48);
+  const int T = (int)dims[1], h = (int)dims[2], w = (int)dims[3];
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const std::string root = fs::path(m).parent_path().string();
+  genai::magi2::Layout l;
+  ASSERT_TRUE(genai::magi2::resolve_layout(root, &l));
+  std::string err;
+  const int F = genai::MetalMagi2Turbo::frames_of(T);
+  const int oh = 16 * h, ow = 16 * w;
+  const std::size_t plane = (std::size_t)oh * ow;
+  // [F, H, W, 3] U8, each decoder's.
+  std::vector<std::uint8_t> turbo8((std::size_t)F * plane * 3);
+  {
+    auto dec = genai::MetalMagi2Turbo::load(l.turbo, mc, &err);
+    ASSERT_TRUE(dec != nullptr);
+    std::vector<float> out;   // [3, F, oh, ow]
+    ASSERT_TRUE(dec->decode(z.data(), T, h, w, &out, &err));
+    ASSERT_TRUE(out.size() == (std::size_t)3 * F * plane);
+    for (int c = 0; c < 3; ++c) {
+      for (int f = 0; f < F; ++f) {
+        for (std::size_t i = 0; i < plane; ++i) {
+          const float v = out[((std::size_t)c * F + f) * plane + i];
+          turbo8[((std::size_t)f * plane + i) * 3 + c] = (std::uint8_t)
+              std::lround(std::clamp((v + 1.0f) * 127.5f, 0.0f, 255.0f));
+        }
+      }
+    }
+  }
+  std::vector<std::uint8_t> tae8(turbo8.size());
+  int tf = 0;
+  double ms = 0.0;
+  {
+    auto dec = genai::MetalTaeDecoder::load(
+        genai::open_weight_set(tae, &sess), mc, &err);
+    ASSERT_TRUE(dec != nullptr);
+    genai::MetalTaeDecoder::Frames fr;   // [F, 3, H, W] planar
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(dec->decode(z.data(), 48, T, h, w,
+                            genai::MetalTaeDecoder::Trim::kLeading, 0, 1,
+                            &fr, &err));
+    ms = std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0).count();
+    ASSERT_TRUE(fr.height == oh && fr.width == ow);
+    tf = fr.frames;
+    for (int f = 0; f < std::min(F, tf); ++f) {
+      for (int c = 0; c < 3; ++c) {
+        for (std::size_t i = 0; i < plane; ++i) {
+          tae8[((std::size_t)f * plane + i) * 3 + c] =
+              fr.rgb[((std::size_t)f * 3 + c) * plane + i];
+        }
+      }
+    }
+  }
+  auto psnr = [&](int f) {
+    double se = 0.0;
+    const std::size_t o = (std::size_t)f * plane * 3;
+    for (std::size_t i = 0; i < plane * 3; ++i) {
+      const double d = (double)tae8[o + i] - (double)turbo8[o + i];
+      se += d * d;
+    }
+    const double mse = se / (double)(plane * 3);
+    return mse <= 0.0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
+  };
+  double lo = 1e9, sum = 0.0;
+  std::string by;
+  for (int f = 0; f < std::min(F, tf); ++f) {
+    const double p = psnr(f);
+    lo = std::min(lo, p);
+    sum += p;
+    if (f % 16 == 0 || f == F - 1) { by += fmt(" {}:{:.1f}", f, p)(); }
+  }
+  std::printf("[magi2] a %dx%dx%d latent (%d frames, %dx%d): the TAE "
+              "makes %d frames in %.0f ms; against the turbo decoder mean "
+              "%.2f dB, worst %.2f; by frame%s\n",
+              T, h, w, F, ow, oh, tf, ms, sum / std::max(1, std::min(F, tf)),
+              lo, by.c_str());
+  if (const char* od = std::getenv("VPIPE_MAGI2_TAE_OUT")) {
+    std::ofstream(fs::path(od) / "turbo.rgb", std::ios::binary)
+        .write(reinterpret_cast<const char*>(turbo8.data()),
+               (std::streamsize)turbo8.size());
+    std::ofstream(fs::path(od) / "tae.rgb", std::ios::binary)
+        .write(reinterpret_cast<const char*>(tae8.data()),
+               (std::streamsize)tae8.size());
+  }
+  EXPECT_TRUE(tf == F);
+  EXPECT_TRUE(sum / std::max(1, tf) > 20.0);
+}
+
+// THE CHECKPOINT CHECK IS THE SHARE'S TO ASK FOR (tp_extra::kCheckpointId):
+// a share's `checkpoint_id` true asks a rank to check, false or unsaid
+// not -- an older peer's exchanges -- and not a boolean is refused; an
+// unsplit model never checks. And the identity: one checkpoint's the
+// same read twice, a pack's not its original's.
+TEST(magi2, the_checkpoint_check_is_asked_by_the_share)
+{
+  std::string err;
+  auto share = [&](const char* json, genai::TpShare* s) {
+    return genai::TpShare::from_flex(FlexData::from_json(json), 24, 256, s, &err);
+  };
+  genai::TpShare yes, no, unsaid, bad, one;
+  ASSERT_TRUE(share(R"({"rank": 0, "ranks": 2, "checkpoint_id": true})",
+                    &yes));
+  ASSERT_TRUE(share(R"({"rank": 1, "ranks": 2, "checkpoint_id": false})",
+                    &no));
+  ASSERT_TRUE(share(R"({"rank": 0, "ranks": 2})", &unsaid));
+  EXPECT_FALSE(share(R"({"rank": 0, "ranks": 2, "checkpoint_id": 1})",
+                     &bad));
+  EXPECT_TRUE(genai::magi2::tp_checks_checkpoint(yes));
+  EXPECT_FALSE(genai::magi2::tp_checks_checkpoint(no));
+  EXPECT_FALSE(genai::magi2::tp_checks_checkpoint(unsaid));
+  EXPECT_FALSE(genai::magi2::tp_checks_checkpoint(one));
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path pk = scratch_dir_("checkpoint-w8");
+  ASSERT_TRUE(pack_dir_(mc, g, pk, "preview", 8));
+  auto a = genai::WeightSet::open(g, nullptr);
+  auto b = genai::WeightSet::open(g, nullptr);
+  auto p = genai::WeightSet::open(pk.string(), nullptr);
+  ASSERT_TRUE(a != nullptr && b != nullptr && p != nullptr);
+  const std::uint64_t ia = genai::magi2::checkpoint_id(a->src());
+  const std::uint64_t ib = genai::magi2::checkpoint_id(b->src());
+  const std::uint64_t ip = genai::magi2::checkpoint_id(p->src());
+  std::printf("[magi2] checkpoint ids: %016llx twice %s, its pack %016llx\n",
+              (unsigned long long)ia, ia == ib ? "alike" : "DIFFER",
+              (unsigned long long)ip);
+  EXPECT_TRUE(ia == ib && ia != ip && ia != 0);
+}
+
+// ...and over an 8-bit MODEL-QUANTIZE PACK of it (a compressed copy): each
+// rank's projections widened and cut to its share, its experts its run
+// of each part of the pack (codes, scales, biases) -- the same checks,
+// the bar the unsplit pack's own distance plus a quarter, each rank
+// holding what the share plan books from the pack's headers.
+TEST(magi2, a_split_pack_is_the_unsplit_pack)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path pk = scratch_dir_("split-w8");
+  ASSERT_TRUE(pack_dir_(mc, g, pk, "preview", 8));
+  auto ws = genai::WeightSet::open(pk.string(), nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  ASSERT_TRUE(cfg.expert_bits == 8);
+  EXPECT_TRUE(check_preview_split_(mc, ws, g, cfg, false,
+                                   pk.string().c_str(), true));
+  // A PAIR OF TWO CHECKPOINTS -- rank 0 the pack, rank 1 its bf16 original,
+  // the same widths -- fails its first forward on both, naming it.
+  auto bws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(bws != nullptr);
+  genai::MetalMagi2Dit::Config bcfg;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*bws, &bcfg, &err));
+  const int h = cfg.n_q / 2, f = cfg.moe_experts / 2;
+  // Unasked (`checkpoint_id` unsaid, as a host with a peer before
+  // tensor-parallel-checkpoint-id/1 states it) no identity crosses: the
+  // exchanges are an older rank's, the forwards run.
+  Case cs;
+  ASSERT_TRUE(load_case(fs::path(g) / "t2v", &cs));
+  const auto smp = sample_of(cs, cfg);
+  for (bool asked : {true, false}) {
+    genai::MetalMagi2Dit::Config r0 = magi2_rank_(cfg, 0, h, f);
+    genai::MetalMagi2Dit::Config r1 = magi2_rank_(bcfg, 1, h, f);
+    if (!asked) {
+      r0.tp.extra = FlexData{};
+      r1.tp.extra = FlexData{};
+    }
+    auto m0 = genai::MetalMagi2Dit::load(ws, mc, r0, &err);
+    auto m1 = genai::MetalMagi2Dit::load(bws, mc, r1, &err);
+    ASSERT_TRUE(m0 != nullptr && m1 != nullptr);
+    auto link = std::make_shared<Magi2PairLink>();
+    auto c0 = std::make_shared<Magi2PairChannel>(link, 0);
+    auto c1 = std::make_shared<Magi2PairChannel>(link, 1);
+    std::string be;
+    ASSERT_TRUE(m0->begin_tp_generation(c0, {}, &be) &&
+                m1->begin_tp_generation(c1, {}, &be));
+    Magi2Out o0, o1;
+    std::string e0, e1;
+    bool ok1 = true;
+    std::thread t([&]() { ok1 = magi2_batch_(*m1, {&smp}, {}, &o1, &e1); });
+    const bool ok0 = magi2_batch_(*m0, {&smp}, {}, &o0, &e0);
+    t.join();
+    m0->end_tp_generation();
+    m1->end_tp_generation();
+    std::printf("[magi2] a pack beside its original, %s: %s | %s; %llu "
+                "exchanges\n", asked ? "checked" : "unchecked",
+                ok0 ? "ran" : e0.c_str(), ok1 ? "ran" : e1.c_str(),
+                (unsigned long long)c0->exchanges.load());
+    if (asked) {
+      EXPECT_TRUE(!ok0 && !ok1);
+      EXPECT_TRUE(e0.find("different checkpoints") != std::string::npos &&
+                  e1.find("different checkpoints") != std::string::npos);
+    } else {
+      EXPECT_TRUE(ok0 && ok1);
+      EXPECT_TRUE(c0->exchanges.load() == 2 * cfg.layers.size());
+    }
+  }
+}
+
+
+// ...and the REFINER's 8-bit pack split (a compressed copy's refiner): its
+// projections widened and cut to each rank's share -- an even share, and
+// on matrix cores the int8 token tier and Sage's int8 P*V -- the ranks
+// bit-identical, the bar the unsplit pack's distance plus a quarter (at
+// least the bf16 bar; the tiers' own 5), each rank holding what
+// weight_bytes books for its share.
+TEST(magi2, a_split_refiner_pack_is_the_unsplit_pack)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_REFINER_WIDE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path pk = scratch_dir_("split-refiner-w8");
+  ASSERT_TRUE(pack_dir_(mc, g, pk, "refiner", 8));
+  auto ws = genai::WeightSet::open(pk.string(), nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Refiner::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Refiner::config_from_weights(*ws, &cfg, &err));
+  RefinerCase rc;
+  ASSERT_TRUE(load_refiner_case(fs::path(g) / "release_blocks", &cfg, &rc));
+  cfg.mlp_rows = 1024;
+  double whole = 0.0;
+  {
+    auto m = genai::MetalMagi2Refiner::load(ws, mc, cfg, &err);
+    if (m == nullptr) { std::printf("[magi2] %s\n", err.c_str()); }
+    ASSERT_TRUE(m != nullptr);
+    std::vector<float> v;
+    ASSERT_TRUE(m->forward(rc.s, &v, &err));
+    whole = rel(v, rc.v32) / rc.bar;
+    EXPECT_TRUE(m->widened_projections() > 0);
+  }
+  const double bar = std::max(1.5, 1.25 * whole);
+  const int h = cfg.n_q / 2, f = cfg.mlp_inter / 2;
+  for (bool accel : {false, true}) {
+    if (accel && !mc->supports_matrix_cores()) { continue; }
+    std::unique_ptr<genai::MetalMagi2Refiner> m[2];
+    bool booked = true;
+    for (int r = 0; r < 2; ++r) {
+      genai::MetalMagi2Refiner::Config c = cfg;
+      c.tp = genai::TpShare{};
+      c.tp.rank = r;
+      c.tp.ranks = 2;
+      c.tp.n_heads = cfg.n_q;
+      c.tp.n_ffn = cfg.mlp_inter;
+      c.tp.head0 = r == 0 ? 0 : h;
+      c.tp.head1 = r == 0 ? h : cfg.n_q;
+      c.tp.ffn0 = r == 0 ? 0 : f;
+      c.tp.ffn1 = r == 0 ? f : cfg.mlp_inter;
+      c.tp.extra = FlexData::make_object();
+      c.tp.extra.as_object().insert_or_assign(
+          genai::tp_extra::kCheckpointId, FlexData::make_bool(true));
+      if (accel) {
+        c.i8_tier = genai::magi2::effective_i8_tier(2, true);
+        c.sage.enabled = true;
+        c.sage.pv8 = true;
+      }
+      m[r] = genai::MetalMagi2Refiner::load(ws, mc, c, &err);
+      if (m[r] == nullptr) {
+        std::printf("[magi2] refiner pack rank %d: %s\n", r, err.c_str());
+      }
+      ASSERT_TRUE(m[r] != nullptr);
+      booked = booked && m[r]->resident_bytes() ==
+                             genai::MetalMagi2Refiner::weight_bytes(*ws, c);
+    }
+    auto link = std::make_shared<Magi2PairLink>();
+    std::shared_ptr<Magi2PairChannel> ch[2];
+    for (int r = 0; r < 2; ++r) {
+      ch[r] = std::make_shared<Magi2PairChannel>(link, r);
+      std::string be;
+      ASSERT_TRUE(m[r]->begin_tp_generation(ch[r], {}, 0, &be));
+    }
+    std::vector<float> v[2];
+    std::string e1;
+    bool ok1 = false;
+    std::thread t([&]() { ok1 = m[1]->forward(rc.s, &v[1], &e1); });
+    std::string e0;
+    const bool ok0 = m[0]->forward(rc.s, &v[0], &e0);
+    t.join();
+    for (int r = 0; r < 2; ++r) { m[r]->end_tp_generation(); }
+    if (!ok0 || !ok1) {
+      std::printf("[magi2] split refiner pack: %s | %s\n", e0.c_str(),
+                  e1.c_str());
+    }
+    ASSERT_TRUE(ok0 && ok1);
+    const double r = rel(v[0], rc.v32) / rc.bar;
+    const int oos = ch[0]->out_of_step.load() + ch[1]->out_of_step.load();
+    std::printf("[magi2] split refiner w8 %-5s: ranks %s; %.2fx ref bf16 "
+                "from fp32 (bar %.1f; unsplit pack %.2fx); out of step %d, "
+                "mismatched %d; widened %ld; held %s\n",
+                accel ? "accel" : "even",
+                v[0] == v[1] ? "IDENTICAL" : "DIFFER", r,
+                accel ? 5.0 : bar, whole, oos, link->mismatched.load(),
+                m[0]->widened_projections(),
+                booked ? "as booked" : "NOT as booked");
+    EXPECT_TRUE(v[0] == v[1]);
+    EXPECT_TRUE(r <= (accel ? 5.0 : bar));
+    EXPECT_TRUE(oos == 0 && link->mismatched.load() == 0);
+    EXPECT_TRUE(m[0]->widened_projections() == 0);
+    EXPECT_TRUE(booked);
+  }
+}
+
+
+// A MODEL-QUANTIZE PACK OF THE PREVIEW (the small golden, every block
+// projection and the routed experts packed at 8 and at 4 bits) runs AS ITS
+// DEQUANTIZED TWIN TO THE BIT: the projections widened per call into the
+// bf16 weight's own route, the experts by the packed twins of the expert
+// kernels (the staged one without matrix cores, the matrix-core one with)
+// -- with fp32's picks forced, every case, held and streamed. The plan off
+// the pack's headers is what the load holds, and an expert layer is the
+// pack's size. Against the fp32 reference w8 holds the bf16 bar's
+// neighbourhood; w4 is reported.
+TEST(magi2, a_pack_runs_as_its_dequantized_weights)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  std::error_code ec;
+  auto base_ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(base_ws != nullptr);
+  genai::MetalMagi2Dit::Config base;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*base_ws, &base,
+                                                         &err));
+  genai::magi2::DitPlan bp;
+  ASSERT_TRUE(genai::magi2::dit_plan(g, &bp));
+  for (int bits : {8, 4}) {
+    const fs::path pk = scratch_dir_(fmt("w{}", bits)());
+    const fs::path tw = scratch_dir_(fmt("w{}-twin", bits)());
+    ASSERT_TRUE(pack_dir_(mc, g, pk, "preview", bits));
+    ASSERT_TRUE(dequant_twin_(pk, tw));
+    auto pws = genai::WeightSet::open(pk.string(), nullptr);
+    auto tws = genai::WeightSet::open(tw.string(), nullptr);
+    ASSERT_TRUE(pws != nullptr && tws != nullptr);
+    genai::MetalMagi2Dit::Config pc, tc;
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*pws, &pc, &err));
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*tws, &tc, &err));
+    EXPECT_TRUE(pc.expert_bits == bits && tc.expert_bits == 0 &&
+                pc.expert_inter == base.expert_inter &&
+                pc.layers == base.layers);
+    // Each load's device growth over what it holds, the twin's first: what
+    // the pack's grows past its hold beyond the twin's is the code only a
+    // pack loads (the packed expert kernels' and the widening's
+    // libraries).
+    std::unique_ptr<genai::MetalMagi2Dit> pd, td;
+    const std::size_t tl = device_peak_of_(
+        mc, [&] { td = genai::MetalMagi2Dit::load(tws, mc, tc, &err); });
+    const std::size_t pl = device_peak_of_(
+        mc, [&] { pd = genai::MetalMagi2Dit::load(pws, mc, pc, &err); });
+    if (!pd) { std::printf("[magi2] w%d: %s\n", bits, err.c_str()); }
+    if (pd && td) {
+      std::printf("[magi2] w%d loads: the pack grew %.2f MB over its %.2f "
+                  "held, the twin %.2f over %.2f\n", bits,
+                  pl / 1048576.0, pd->resident_bytes() / 1048576.0,
+                  tl / 1048576.0, td->resident_bytes() / 1048576.0);
+      EXPECT_TRUE(pl <= pd->resident_bytes() + (4u << 20) &&
+                  tl <= td->resident_bytes() + (4u << 20));
+    }
+    genai::MetalMagi2Dit::Config sc = pc;
+    sc.resident_moe = 0;
+    auto sd = genai::MetalMagi2Dit::load(pws, mc, sc, &err);
+    ASSERT_TRUE(pd != nullptr && td != nullptr && sd != nullptr);
+    EXPECT_TRUE(sd->moe_streamed() > 0 && sd->moe_held() == 0);
+    // The plan off the headers is what the load holds.
+    genai::magi2::DitPlan pp;
+    ASSERT_TRUE(genai::magi2::dit_plan(pk.string(), &pp));
+    const std::size_t want =
+        pp.trunk() + (std::size_t)pd->moe_held() * pp.expert_layer;
+    const std::size_t held = pd->resident_bytes();
+    std::printf("[magi2] w%d pack: trunk %.2f MB (bf16 %.2f), an expert "
+                "layer %.2f MB (bf16 %.2f); held %zu B against %zu "
+                "planned\n", bits, pp.trunk() / 1048576.0,
+                bp.trunk() / 1048576.0, pp.expert_layer / 1048576.0,
+                bp.expert_layer / 1048576.0, held, want);
+    EXPECT_TRUE(pp.expert_layer == pd->expert_layer_bytes());
+    EXPECT_TRUE(held <= want && want - held <= want / 50);
+    EXPECT_TRUE(pp.expert_layer * 16 < bp.expert_layer * (bits + 2));
+    // Each model's FIRST forward's growth, the twin's first: what the
+    // pack's first one grows past it is what only a pack runs -- its
+    // expert kernels' library and the widening's, charged at a first
+    // dispatch (a library's code costs its users then), which no plan
+    // books for any library.
+    std::size_t cold_p = 0, cold_t = 0;
+    bool first = true;
+    for (const char* nm : {"t2v", "i2v", "text1"}) {
+      Case c;
+      ASSERT_TRUE(load_case(fs::path(g) / nm, &c));
+      const auto s = sample_of(c, pc);
+      force_golden_routes(*pd, fs::path(g) / nm, s);
+      force_golden_routes(*td, fs::path(g) / nm, s);
+      force_golden_routes(*sd, fs::path(g) / nm, s);
+      std::vector<float> pv, pa, tv, ta, sv, sa;
+      bool okp = false, okt = false;
+      const std::size_t gt = device_peak_of_(mc, [&] {
+        okt = td->forward(s, &tv, &ta, &err);
+      });
+      const std::size_t gp = device_peak_of_(mc, [&] {
+        okp = pd->forward(s, &pv, &pa, &err);
+      });
+      ASSERT_TRUE(okp && okt);
+      if (first) {
+        cold_p = gp;
+        cold_t = gt;
+        first = false;
+      }
+      ASSERT_TRUE(sd->forward(s, &sv, &sa, &err));
+      const bool same = pv == tv && pa == ta;
+      const bool streamed = pv == sv && pa == sa;
+      const double bv = rel(c.vvbf, c.vv32), ba = rel(c.vabf, c.va32);
+      const double dv = rel(pv, c.vv32), da = rel(pa, c.va32);
+      std::printf("[magi2] w%d %s: pack %s twin, streamed %s held; from "
+                  "fp32 video %.5f audio %.5f (%.2f / %.2f x ref bf16)\n",
+                  bits, nm, same ? "==" : "!=", streamed ? "==" : "!=", dv,
+                  da, dv / bv, da / ba);
+      EXPECT_TRUE(same && streamed);
+      if (bits == 8) { EXPECT_TRUE(dv <= 3.0 * bv && da <= 3.0 * ba); }
+    }
+    std::printf("[magi2] w%d: %s experts, %ld projections widened\n", bits,
+                pd->uses_nax_experts()      ? "matrix-core"
+                : pd->uses_staged_experts() ? "staged"
+                                            : "simdgroup",
+                pd->widened_projections());
+    EXPECT_TRUE(pd->widened_projections() > 0 &&
+                (pd->uses_nax_experts() || pd->uses_staged_experts()));
+    // THE PLAN'S SCRATCH holds a pack's forward: two guided steps of the
+    // t2v + i2v batch, held and streamed, within scratch_bytes -- the
+    // widening made at load, in the hold, never grown at a call.
+    {
+      PreviewBatch pb;
+      ASSERT_TRUE(load_preview_batch(fs::path(g), pc, &pb));
+      const std::size_t booked = genai::MetalMagi2Dit::scratch_bytes(
+          pc, pb.n, 2, pb.inputs, mc->supports_matrix_cores());
+      for (auto* d : {pd.get(), sd.get()}) {
+        d->release_scratch();
+        bool ok = true;
+        const std::size_t grew = device_peak_of_(mc, [&] {
+          for (int step = 0; step < 2 && ok; ++step) {
+            for (auto& sm : pb.smp) { sm.step = step; }
+            std::vector<std::vector<float>> vv, va;
+            ok = d->forward(
+                std::vector<const genai::MetalMagi2Dit::Sample*>{
+                    &pb.smp[0], &pb.smp[1]},
+                &vv, &va, &err);
+          }
+        });
+        std::printf("[magi2] w%d %s: two guided steps grew %.2f MB, "
+                    "booked %.2f\n", bits,
+                    d == pd.get() ? "held" : "streamed", grew / 1048576.0,
+                    booked / 1048576.0);
+        EXPECT_TRUE(ok && grew <= booked);
+      }
+      std::printf("[magi2] w%d: a first forward grew %.2f MB, its twin's "
+                  "%.2f (the pack's first use %+.2f MB)\n", bits,
+                  cold_p / 1048576.0, cold_t / 1048576.0,
+                  ((double)cold_p - (double)cold_t) / 1048576.0);
+    }
+    pd.reset();
+    td.reset();
+    sd.reset();
+    // THE INT8 TIERS (matrix cores): the accurate tier widens the pack
+    // into the bf16 weight's per-call quantization -- the twin's bits; a
+    // holding tier converts the pack's codes into its layout (the twin
+    // converts its bf16), each value's rounding its own: close, not equal.
+    for (int tier : {0, 2}) {
+      if (!mc->supports_matrix_cores()) { break; }
+      genai::MetalMagi2Dit::Config pt = pc, tt = tc;
+      pt.i8_tier = tt.i8_tier = genai::magi2::effective_i8_tier(tier, true);
+      auto p8 = genai::MetalMagi2Dit::load(pws, mc, pt, &err);
+      // A 4-bit pack keeps its experts' own kernel on every tier: its
+      // twin's are held as read too, for the two to be compared.
+      if (bits == 4) { setenv("VPIPE_MAGI2_I8_EXPERTS", "0", 1); }
+      auto t8 = genai::MetalMagi2Dit::load(tws, mc, tt, &err);
+      unsetenv("VPIPE_MAGI2_I8_EXPERTS");
+      ASSERT_TRUE(p8 != nullptr && t8 != nullptr);
+      EXPECT_TRUE(p8->uses_i8_experts() == (tier >= 1 && bits == 8));
+      Case c;
+      ASSERT_TRUE(load_case(fs::path(g) / "t2v", &c));
+      const auto s = sample_of(c, pt);
+      force_golden_routes(*p8, fs::path(g) / "t2v", s);
+      force_golden_routes(*t8, fs::path(g) / "t2v", s);
+      std::vector<float> pv, pa, tv, ta;
+      ASSERT_TRUE(p8->forward(s, &pv, &pa, &err));
+      ASSERT_TRUE(t8->forward(s, &tv, &ta, &err));
+      const double bv = rel(c.vvbf, c.vv32);
+      const double d = rel(pv, tv);
+      // The tier's plan off the pack's headers is what it holds: on a
+      // holding tier the layout built from the pack, the pack consumed.
+      genai::magi2::DitPlan pdp;
+      ASSERT_TRUE(genai::magi2::dit_plan(pk.string(), &pdp));
+      EXPECT_TRUE(pdp.held_expert(pt.i8_tier) ==
+                  p8->held_expert_layer_bytes());
+      const std::size_t pwant =
+          genai::MetalMagi2Dit::trunk_bytes(*pws, pt) +
+          (std::size_t)p8->moe_held() * p8->held_expert_layer_bytes();
+      const std::size_t pheld = p8->resident_bytes();
+      std::printf("[magi2] w%d on the %s tier: %ld int8 GEMMs, int8 "
+                  "experts %d / %d (pack / twin); pack %.2e from twin (ref "
+                  "bf16 %.2e); held %zu B, planned %zu\n",
+                  bits, genai::magi2::tier_name(p8->i8_tier()),
+                  p8->i8_gemms(), (int)p8->uses_i8_experts(),
+                  (int)t8->uses_i8_experts(), d, bv, pheld, pwant);
+      EXPECT_TRUE(pheld <= pwant && pwant - pheld <= pwant / 50);
+      if (tier == 0) {
+        EXPECT_TRUE(pv == tv && pa == ta);
+      } else {
+        EXPECT_TRUE(p8->i8_gemms() > 0 && d < 0.5 * bv);
+      }
+    }
+    fs::remove_all(pk, ec);
+    fs::remove_all(tw, ec);
+  }
+}
+
+// THE REFINER'S PACK (its golden's layers packed at 8 bits; a depth group
+// 64 does not divide stays bf16): the same forward as its dequantized
+// twin, to the bit, and within the reference's bar.
+TEST(magi2, a_refiner_pack_runs_as_its_dequantized_weights)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_REFINER_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  std::error_code ec;
+  const fs::path pk = scratch_dir_("refiner-w8");
+  const fs::path tw = scratch_dir_("refiner-w8-twin");
+  ASSERT_TRUE(pack_dir_(mc, g, pk, "refiner", 8));
+  ASSERT_TRUE(dequant_twin_(pk, tw));
+  auto pws = genai::WeightSet::open(pk.string(), nullptr);
+  auto tws = genai::WeightSet::open(tw.string(), nullptr);
+  ASSERT_TRUE(pws != nullptr && tws != nullptr);
+  genai::MetalMagi2Refiner::Config cfg;
+  std::string err;
+  ASSERT_TRUE(
+      genai::MetalMagi2Refiner::config_from_weights(*pws, &cfg, &err));
+  for (const char* nm : {"smallblocks", "release_blocks"}) {
+    const fs::path d = fs::path(g) / nm;
+    const FlexData meta = read_json(d / "meta.json");
+    ASSERT_TRUE(meta.is_object());
+    auto o = meta.as_object();
+    genai::MetalMagi2Refiner::Config c = cfg;
+    const FlexData blk = o.at("block");
+    const FlexData rad = o.at("radius");
+    for (int a = 0; a < 3; ++a) {
+      c.block[a] = (int)blk.as_array()[(std::size_t)a].as_int(0);
+      c.radius[a] = (int)rad.as_array()[(std::size_t)a].as_int(0);
+    }
+    const std::vector<float> video = read_f32(d / "video.bin");
+    const std::vector<float> text = read_f32(d / "text.bin");
+    const std::vector<float> v32 = read_f32(d / "vel_fp32.bin");
+    genai::MetalMagi2Refiner::Sample s;
+    s.T = (int)o.at("T").as_int(0);
+    s.H = (int)o.at("H").as_int(0);
+    s.W = (int)o.at("W").as_int(0);
+    s.video = video.data();
+    s.text_len = (int)o.at("text").as_int(0);
+    s.text = text.data();
+    const double bar = o.at("bar").as_real(0.0);
+    auto pm = genai::MetalMagi2Refiner::load(pws, mc, c, &err);
+    if (!pm) { std::printf("[magi2] refiner pack: %s\n", err.c_str()); }
+    auto tm = genai::MetalMagi2Refiner::load(tws, mc, c, &err);
+    ASSERT_TRUE(pm != nullptr && tm != nullptr);
+    std::vector<float> pv, tv;
+    bool okp = false, okt = false;
+    const std::size_t gt =
+        device_peak_of_(mc, [&] { okt = tm->forward(s, &tv, &err); });
+    const std::size_t gp =
+        device_peak_of_(mc, [&] { okp = pm->forward(s, &pv, &err); });
+    ASSERT_TRUE(okp && okt);
+    // The plan's scratch holds the pack's forward (its widening made at
+    // load, in the hold).
+    pm->release_scratch();
+    std::vector<float> pw;
+    bool okw = false;
+    const std::size_t grew =
+        device_peak_of_(mc, [&] { okw = pm->forward(s, &pw, &err); });
+    const std::size_t booked = genai::MetalMagi2Refiner::scratch_bytes(
+        c, s.T, s.H, s.W, s.text_len, pm->uses_nax_attention());
+    std::printf("[magi2] refiner w8 %s: a forward grew %.2f MB, booked "
+                "%.2f; a first forward %.2f MB, its twin's %.2f\n", nm,
+                grew / 1048576.0, booked / 1048576.0, gp / 1048576.0,
+                gt / 1048576.0);
+    EXPECT_TRUE(okw && pw == pv && grew <= booked);
+    const std::size_t planned =
+        genai::MetalMagi2Refiner::weight_bytes(*pws, c);
+    const std::size_t held = pm->resident_bytes();
+    const double d32 = rel(pv, v32);
+    std::printf("[magi2] refiner w8 %s: pack %s twin, %ld widened; %.5f "
+                "from fp32 (ref bf16 %.5f); held %zu B, planned %zu\n", nm,
+                pv == tv ? "==" : "!=", pm->widened_projections(), d32, bar,
+                held, planned);
+    EXPECT_TRUE(pv == tv && pm->widened_projections() > 0);
+    EXPECT_TRUE(d32 <= 3.0 * bar);
+    EXPECT_TRUE(held <= planned && planned - held <= planned / 50);
+  }
+  fs::remove_all(pk, ec);
+  fs::remove_all(tw, ec);
+}
+
+// A QUANTIZED ROOT IS MAGI-2's AND LOADS. A synthetic root (the small
+// golden as preview/, the codecs' and encoder's marker files beside it)
+// through the model-quantize stage (target dit, 8 bits): the output is a
+// root (its index names the same tensors), the video family claims it,
+// detection reads it as magi2, the other components are linked as they
+// were, and its preview loads -- its plan off the headers -- and forwards
+// within the reference's bar.
+TEST(magi2, a_quantized_root_is_detected_and_loads)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  std::error_code ec;
+  const fs::path root = scratch_dir_("root");
+  const fs::path out = scratch_dir_("root-w8");
+  fs::remove_all(root, ec);
+  fs::remove_all(out, ec);
+  fs::create_directories(root / "preview", ec);
+  fs::create_directories(root / "turbo_vae", ec);
+  fs::create_directories(root / "stable-audio-open-1.0", ec);
+  fs::create_directories(root / "text_encoder", ec);
+  fs::create_symlink(fs::path(g) / "model.safetensors",
+                     root / "preview" / "model.safetensors", ec);
+  {
+    auto w = genai::MetalLlamaWeights::open_model(g);
+    ASSERT_TRUE(w.has_value());
+    std::string idx = "{\"metadata\":{},\"weight_map\":{";
+    bool first = true;
+    for (const std::string& n : w->tensor_names()) {
+      idx += fmt("{}\"{}\":\"model.safetensors\"", first ? "" : ",", n)();
+      first = false;
+    }
+    idx += "}}";
+    std::ofstream(root / "preview" / "model.safetensors.index.json") << idx;
+  }
+  std::ofstream(root / "turbo_vae" / "checkpoint.ckpt") << "x";
+  std::ofstream(root / "stable-audio-open-1.0" / "model_config.json") << "{}";
+  std::ofstream(root / "text_encoder" / "config.json") << "{}";
+  ASSERT_TRUE(genai::magi2::is_root(root.string()));
+
+  FlexData cfg = FlexData::make_object();
+  {
+    auto o = cfg.as_object();
+    o.insert("src_model", FlexData::make_string(root.string()));
+    o.insert("output_name", FlexData::make_string(out.string()));
+    o.insert("target", FlexData::make_string("dit"));
+    o.insert("bits", FlexData::make_int(8));
+    o.insert("skip_existing", FlexData::make_bool(false));
+  }
+  {
+    ModelQuantizeStage st(&sess, "mq", std::vector<InEdge>{},
+                          std::move(cfg));
+    ASSERT_TRUE(st.config_error().empty());
+    ASSERT_TRUE(st.quantize_once());
+  }
+  ASSERT_TRUE(genai::magi2::is_root(out.string()));
+  auto* vf = genai::VideoModelRegistry::get().claim_for(nullptr,
+                                                        out.string(), "");
+  ASSERT_TRUE(vf != nullptr);
+  EXPECT_TRUE(vf->tag() == "magi2");
+  const DetectedModel dm = detect_model_dir(out.string());
+  std::printf("[magi2] quantized root detected as '%s'\n",
+              dm.model_type.c_str());
+  EXPECT_TRUE(dm.model_type == "magi2");
+  // Linked, not rewritten: the encoder's and codecs' files are the source's.
+  EXPECT_TRUE(fs::equivalent(out / "turbo_vae" / "checkpoint.ckpt",
+                             root / "turbo_vae" / "checkpoint.ckpt", ec));
+  EXPECT_TRUE(fs::is_regular_file(out / "text_encoder" / "config.json", ec));
+  genai::magi2::Layout l;
+  ASSERT_TRUE(genai::magi2::resolve_layout(out.string(), &l));
+  genai::magi2::DitPlan p;
+  ASSERT_TRUE(genai::magi2::dit_plan(l.preview, &p));
+  EXPECT_TRUE(p.cfg.expert_bits == 8);
+  const auto h = vf->declare_holdings(out.string());
+  ASSERT_TRUE(h.size() == 1);
+  EXPECT_TRUE(h[0].floor == p.trunk() + 2 * p.expert_layer);
+  auto ws = genai::WeightSet::open(l.preview, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  std::string err;
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, p.cfg, &err);
+  if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(dit != nullptr);
+  EXPECT_TRUE(check_cases(*dit, g, {"t2v", "i2v"}, 3.0));
+  dit.reset();
+  fs::remove_all(root, ec);
+  fs::remove_all(out, ec);
 }

@@ -38,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -370,8 +371,16 @@ std::string
 MetalMiniMaxH3Transformer::partition_of_model_type(
     const std::string& model_type)
 {
-  if (model_type == "minimax-h3-fl2va")  { return "fl2va"; }
-  if (model_type == "minimax-h3-ref2va") { return "ref2va"; }
+  // A partition's DiT fetched apart (its "-dit" record) shares the repo
+  // root with the other's: its type alone says which DiT it is.
+  if (model_type == "minimax-h3-fl2va" ||
+      model_type == "minimax-h3-fl2va-dit") {
+    return "fl2va";
+  }
+  if (model_type == "minimax-h3-ref2va" ||
+      model_type == "minimax-h3-ref2va-dit") {
+    return "ref2va";
+  }
   return {};
 }
 
@@ -1469,7 +1478,9 @@ h3_fast_share_bytes_(const I8GemmContext& i8, int N, int K)
 // COLUMNS over the same heads and rows, so each of the two yields a
 // partial sum. The whole weight is read UNCACHED (Retain::Streamed, so
 // the weight set keeps none of it) and the share copied out of it. Dense
-// bf16 and the MLX affine packs; anything else is refused by name.
+// bf16, the MLX affine packs, and one-byte codes -- FP8, ComfyUI's int8
+// ConvRot -- held as stored; anything else (W4A8, NVFP4, Draw Things'
+// i8x) is refused by name.
 MetalMiniMaxH3Transformer::Linear
 MetalMiniMaxH3Transformer::tp_linear_(WeightSet& ws, const std::string& nm,
                                       TpCut cut, bool fast, std::string* err)
@@ -1547,7 +1558,9 @@ MetalMiniMaxH3Transformer::tp_linear_(WeightSet& ws, const std::string& nm,
     const int k0 = part.k0, k1 = part.k1;
     if (k1 > 0 && (k0 % w.cr != 0 || k1 % w.cr != 0)) {
       return fail(fmt("its share's columns [{}, {}) are not whole ConvRot "
-                      "groups of {}", k0, k1, w.cr)());
+                      "groups of {}: split the heads and feed-forward rows "
+                      "so every share's columns start on a multiple of {}",
+                      k0, k1, w.cr, w.cr)());
     }
     Linear l;
     l.gc = w.gc;
@@ -1562,9 +1575,52 @@ MetalMiniMaxH3Transformer::tp_linear_(WeightSet& ws, const std::string& nm,
     l.k = k1 > 0 ? k1 - k0 : w.k;
     return l;
   }
+  // ONE-BYTE CODES HELD AS STORED, widened per GEMM (fp8_dense_): an
+  // FP8 weight, and ComfyUI's int8 ConvRot where the blocks hold no int8
+  // layout -- under the Neural Engine's tier (h3_i8_layout_), at
+  // Accurate. Cut as a dense weight's bytes, each row's scale with its
+  // row (one for all kept whole); a column cut on the rotation's group
+  // edges, so the widening undoes it a group at a time from the share's
+  // first column as from the whole's. (W4A8 and NVFP4 nibbles refused
+  // below.)
+  if (w.is_fp8() &&
+      (w.f8 == fp8::Format::kE4M3 || w.f8 == fp8::Format::kE5M2 ||
+       w.f8 == fp8::Format::kI8) &&
+      w.gc == 0 && !w.i8x) {
+    const int N = part.N;
+    const int k0 = part.k0, k1 = part.k1;
+    if (k1 > 0 && w.f8_rot > 0 && (k0 % w.f8_rot != 0 ||
+                                   k1 % w.f8_rot != 0)) {
+      return fail(fmt("its share's columns [{}, {}) are not whole ConvRot "
+                      "groups of {}: split the heads and feed-forward rows "
+                      "so every share's columns start on a multiple of {}",
+                      k0, k1, w.f8_rot, w.f8_rot)());
+    }
+    Linear l;
+    l.f8 = w.f8;
+    l.f8_rot = w.f8_rot;
+    l.f8_per_row = w.f8_per_row;
+    l.codes = tp_cut_(_mc, w.codes, N, part.rows, (std::size_t)k0,
+                      (std::size_t)k1);
+    if (!w.f8_scale.empty()) {
+      if (w.f8_per_row) {
+        l.f8_scale = tp_cut_(_mc, w.f8_scale, N, part.rows, 0, 0);
+      } else {
+        l.f8_scale = _mc->make_shared_buffer(w.f8_scale.byte_size());
+        if (!l.f8_scale.empty()) {
+          std::memcpy(l.f8_scale.contents(), w.f8_scale.contents(),
+                      w.f8_scale.byte_size());
+        }
+      }
+      if (l.f8_scale.empty()) { return fail("its share could not be cut"); }
+    }
+    if (l.codes.empty()) { return fail("its share could not be cut"); }
+    return l;
+  }
   if (w.is_fp8() || w.gc > 0 || w.i8x) {
-    return fail("a split DiT reads dense or affine weights, or int8 "
-                "ConvRot codes on the int8 Per Token tier, only");
+    return fail("a split DiT reads dense or affine weights, one-byte FP8 "
+                "or int8 codes, or int8 ConvRot codes on the int8 Per "
+                "Token tier, only");
   }
   const int N = part.N;
   const std::vector<std::pair<int, int>>& rows = part.rows;
@@ -2226,6 +2282,18 @@ MetalMiniMaxH3Transformer::tp_held_bytes(const std::string& dit_dir,
                         (bits == 8 || c.i8_hold_w4);
       to += conv ? h3_fast_share_bytes_(*i8, n, Ks)
                  : share * bits / 8 + 2 * (share / g) * 2;
+      return;
+    }
+    // One-byte codes held as stored (tp_linear_): an FP8 weight on any
+    // block and tier, and ComfyUI's int8 ConvRot -- read as stored on a
+    // main block's Per Token layout, widened per GEMM anywhere else. A
+    // byte an element of the share, a float a row (a whole weight's one
+    // scale is kept as one: booked a row at a time all the same, a few
+    // KB over).
+    if (wi != nullptr &&
+        (wi->dtype == "I8" || wi->dtype == "F8_E4M3" ||
+         wi->dtype == "F8_E5M2")) {
+      to += share + (std::size_t)n * sizeof(float);
       return;
     }
     // Dense: the share in bf16, or its tier's layout on a main block.
@@ -11944,6 +12012,12 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     return fail("tensor parallel: no generation is open on this rank "
                 "(begin_tp_generation)");
   }
+  // ...and one that failed -- an exchange, a forward that did not reach
+  // its end -- is refused before anything is encoded: its waits are
+  // released, so it would run its whole GPU work on wrong sums.
+  if (c.tp.active() && _tp_pipe->failed()) {
+    return fail("tensor parallel: " + _tp_pipe->error());
+  }
   const h3::PackedLayout& L = *in.layout;
   const int seq = L.seq_len;
   const int n_t = (int)in.timesteps->size();
@@ -13138,16 +13212,23 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // dropped.
   _flops.begin();
   CommandStream stream = _mc->make_command_stream();
-  // A RANK'S EXCHANGES LEFT POSTED when the forward ends early -- their
-  // partials in a buffer never committed -- would hold the GPU's waits
-  // and the worker: released here, before the stream goes (declared after
-  // it). A forward that ran to its end has none pending.
+  // A SPLIT FORWARD THAT DOES NOT REACH ITS END -- a stop, a block's
+  // read or adapter failing, a fault in a streamed block's buffer, Sol
+  // or VDN refusing -- ends its generation, here, before the stream goes
+  // (declared after it): its peer may have gone on to another block, so
+  // no later forward of this generation can be in step with it; and an
+  // exchange left posted would hold the worker. With every sum awaited
+  // on the CPU nothing is posted between blocks, so "did not finish",
+  // not pending(), is the test. A forward that ran to its end has
+  // nothing pending.
   struct TpEnd {
     TpOverlap* pipe;
+    bool finished = false;
+    const char* why = "the forward ended early";
     ~TpEnd()
     {
-      if (pipe != nullptr && pipe->pending()) {
-        pipe->abandon("the forward ended early");
+      if (pipe != nullptr && (!finished || pipe->pending())) {
+        pipe->abandon(why);
       }
     }
   } tp_end{_tp_pipe.get()};
@@ -13764,6 +13845,16 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       ane_qkv_stage_(nx, nb, lora_stack_(false, nx, &BlockLora::qkv));
     };
     std::function<void()> ane_on_commit;
+    // A streamed block's next read and its predecessor's promotion, run
+    // ONCE at a split rank's first sum -- a band's, or an unbanded
+    // block's tp_reduce -- after the commit there and before the CPU
+    // waits for the sum, so they go under the block's GPU work as they
+    // did under the block's own commit (which, with every sum awaited on
+    // the CPU, comes only once the GPU is all but done).
+    std::function<void()> tp_on_commit;
+    // (read a forward: a test runs both orders in one process)
+    const bool tp_late_prefetch =
+        std::getenv("VPIPE_H3_TP_LATE_PREFETCH") != nullptr;
     // The GPU's feed-forward over rows [r0, r0 + n) of s.nm, IN PLACE: its
     // share of a split, a band of the banded block (from row 0 of its
     // band-sized s.nm), and the rows the ANE lost -- which still hold
@@ -13849,7 +13940,13 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       }
       enc.end();
       _flops.flush(stream);
-      stream.commit().wait();
+      // A streamed block's next read and promotion, under the GPU work
+      // just committed (tp_on_commit): an unbanded block -- a short clip,
+      // a training sample -- drains for each sum, and its own commit
+      // comes only after both.
+      CommandStream::Fence f = stream.commit();
+      if (tp_on_commit) { std::exchange(tp_on_commit, nullptr)(); }
+      f.wait();
       std::memcpy(_tp_send.contents(), s.nm.contents(), bytes);
       std::string terr;
       if (!_tp_pipe->exchange_now(_tp_send.contents(), _tp_others.contents(),
@@ -14724,11 +14821,11 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         return e != nullptr && std::atoi(e) == 0 ? 0 : 1;
       }();
       std::vector<std::uint64_t> va((std::size_t)nb), vc((std::size_t)nb);
-      // A handoff is encoded between encoders, into the open command
-      // buffer: the slot's signal after the dispatch that wrote its
-      // partial (a buffer splits only at the next op, so that dispatch is
-      // in it), a wait before the first that reads the sum. Posted and
-      // signaled together, so the posts' order is the signals'.
+      // A handoff's signal is encoded between encoders, into the open
+      // command buffer, after the dispatch that wrote its partial (a
+      // buffer splits only at the next op, so that dispatch is in it).
+      // Posted and signaled together, so the posts' order is the
+      // signals'.
       auto post = [&](int slot, int n) {
         const TpOverlap::Ticket t =
             _tp_pipe->post(slot, _tp_part[slot], _tp_recv[slot],
@@ -14738,8 +14835,36 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         enc = stream.begin_compute();
         return t.done_at;
       };
+      // A SUM IS AWAITED ON THE CPU, never by a committed command buffer:
+      // what is encoded so far -- the partial's signal and the work that
+      // hides the exchange -- is committed, the CPU waits for the sum,
+      // and only then is the buffer that reads it opened. A GPU parked on
+      // an event only the PEER's progress sets is killed by the watchdog
+      // when the peer falls behind ("GPU Timeout" on both ranks, every
+      // later buffer "Ignored"): seen on two Macs over a slow link, step
+      // 0. The overlap is kept -- the work between a post and its sum is
+      // committed before the wait and runs under it; MEASURED on two
+      // Macs at 832 x 480 x 73, the warm denoise as before (29.8-29.9 s
+      // either way), the clip the same to the bit. The wait watches for
+      // a fault: the newest buffer committed at a sum, and once it has
+      // completed, the stream's latch (wait_ok()) -- the partial's signal
+      // may sit in an earlier buffer the stream's auto-split committed,
+      // whose fault reaches only the latch; unwatched, the signal never
+      // comes and both ranks wait for ever. A failure releases the waits
+      // and is read after the bands (_tp_pipe->failed()).
+      CommandStream::Fence tp_fence;
       auto await = [&](std::uint64_t v) {
         enc.end();
+        _flops.flush(stream);
+        if (CommandStream::Fence f = stream.commit(); f.valid()) {
+          tp_fence = std::move(f);
+        }
+        if (tp_on_commit) { std::exchange(tp_on_commit, nullptr)(); }
+        (void)_tp_pipe->wait_done(v, [&tp_fence]() {
+          return tp_fence.errored() ||
+                 (tp_fence.completed() && !tp_fence.wait_ok());
+        });
+        // Satisfied already; kept so the GPU's order says what it reads.
         stream.encode_wait(_tp_pipe->done(), v);
         enc = stream.begin_compute();
       };
@@ -15228,6 +15353,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // mid-stack leaks nothing.
       if (_stream_stop && _stream_stop()) {
         if (err != nullptr) { *err = "stopped"; }
+        tp_end.why = "the forward stopped";   // and its generation ends
         return {};
       }
       // On the GPU's clock. A resident stack encodes all 50 blocks in
@@ -15618,6 +15744,16 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       };
       ane_on_commit = streaming ? std::function<void()>(issue_prefetch)
                                 : std::function<void()>();
+      // A split rank's first sum issues them -- a band's, or an unbanded
+      // block's first drained exchange; the calls at the block's commit
+      // below then find nothing left to do. Off with
+      // VPIPE_H3_TP_LATE_PREFETCH=1 (the A/B: at the block's commit).
+      if (streaming && c.tp.active() && !tp_late_prefetch) {
+        tp_on_commit = [&]() {
+          issue_prefetch();
+          if (pk_finish()) { ++pk_deferred; }
+        };
+      }
       if (kv_io) {
         std::string kerr;
         if (!skv->acquire(Lx, &kerr)) { return fail(kerr); }
@@ -15645,6 +15781,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         block(b, s.x, seq, true, Lx);
       }
       ane_on_commit = nullptr;
+      tp_on_commit = nullptr;
       if (!vdn_err.empty()) { return fail(vdn_err); }
       if (!sol_err.empty()) { return fail(sol_err); }
       if (!tp_err.empty()) { return fail(tp_err); }
@@ -16014,6 +16151,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     return fail(gpu_err.empty() ? std::string("MiniMax-H3 DiT forward failed")
                                 : gpu_err);
   }
+  tp_end.finished = true;
   // A rank's exchanges, all answered by now: one that failed released
   // the GPU's waits and left wrong sums behind it.
   if (_tp_pipe != nullptr) {

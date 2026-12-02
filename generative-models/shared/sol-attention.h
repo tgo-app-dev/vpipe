@@ -62,7 +62,9 @@
 // Sequence layout is HEAD-MAJOR [H, T, D] throughout, which is what this
 // tree's own sdpa kernels use; the published reference is BTHD.
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -72,6 +74,31 @@
 namespace vpipe {
 namespace genai {
 namespace sol {
+
+// THE THRESHOLD A STEP (accel::kSolTauSteps), out of a bag: the list, or
+// empty where the bag carries none. HEADER-ONLY, as config_from_flex.
+inline std::vector<float>
+tau_steps_from_flex(const FlexData* bag)
+{
+  std::vector<float> out;
+  const std::string t = accel::text(bag, accel::kSolTauSteps, "");
+  std::size_t p0 = 0;
+  while (p0 < t.size()) {
+    std::size_t p1 = t.find(',', p0);
+    if (p1 == std::string::npos) { p1 = t.size(); }
+    out.push_back(std::strtof(t.substr(p0, p1 - p0).c_str(), nullptr));
+    p0 = p1 + 1;
+  }
+  return out;
+}
+// ...and step `step`'s threshold: its entry, the last past the list, or
+// `tau` where there is no list (or the step is unknown, -1).
+inline float
+tau_at(float tau, const std::vector<float>& steps, int step)
+{
+  if (steps.empty() || step < 0) { return tau; }
+  return steps[std::min<std::size_t>((std::size_t)step, steps.size() - 1)];
+}
 
 // The block size is not a tuning parameter: the summaries, the
 // threshold statistics and the proxy's 1/64 cost ratio are all defined

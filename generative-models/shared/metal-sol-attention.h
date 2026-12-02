@@ -317,6 +317,17 @@ class MetalSolAttention {
   // for the length of the call, and only honoured on the matrix-core
   // arm, where the int8 fragment MMA exists.
   void set_sage(const MetalSageAttention* sage);
+  // A SINK LOGIT A QUERY HEAD ([heads] in the tensor dtype; MAGI-2's
+  // learned `sinks`): a softmax column of its own with no value, taken at
+  // the merge -- where the row's whole maximum and denominator meet -- as
+  // the flash kernel's `sinks` takes it (M_LOG2E x the logit, unscaled).
+  // Borrowed for the following encodes; nullptr (the default) none.
+  // Refused by encode() on the VPIPE_SOL_NO_MASKED_APPROX bench arm,
+  // whose merge has no sink, and where the host has no sink merge
+  // (sinks_available(): sol_merge_ml_sinks_mma, a kernel of its own --
+  // sol_merge_ml_mma's buffers are a plugin's contract).
+  void set_sinks(const metal_compute::SharedBuffer* sinks);
+  bool sinks_available() const { return _fn_merge_ml_sinks.valid(); }
 
   // THE SAGE CONFIG THAT COMPOSES, and it is not the one a caller would
   // pass on its own.
@@ -416,6 +427,7 @@ class MetalSolAttention {
   metal_compute::ComputeFunction _fn_sum, _fn_stats, _fn_route, _fn_scan;
   metal_compute::ComputeFunction _fn_emit, _fn_approx, _fn_merge;
   metal_compute::ComputeFunction _fn_merge_ml;
+  metal_compute::ComputeFunction _fn_merge_ml_sinks;
   metal_compute::ComputeFunction _fn_steel;   // has_spans + export_ml
   // THE APPROXIMATE HALF ON THE SAME FLASH KERNEL, where there is one
   // worth using. It is an attention over the summary sequence with the
@@ -435,6 +447,7 @@ class MetalSolAttention {
   // The pointer is BORROWED -- the caller owns the driver and has
   // already run its prologue into the same encoder.
   const MetalSageAttention*     _sage = nullptr;
+  const metal_compute::SharedBuffer* _sinks = nullptr;
   bool                          _sage_on = false;
   // Whether the cached exact function was built for the int8 QK. A tag
   // beside the sequence and the summary length, because turning Sage on

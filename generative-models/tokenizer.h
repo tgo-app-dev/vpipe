@@ -150,6 +150,11 @@ public:
   std::size_t special_token_count() const noexcept;
 
 private:
+  // tokenizer-stream.h's step reaches Impl through it (tokenizer.cc):
+  // the same decode with the reasoning block's state, which
+  // StreamDecoder cannot carry. A friend CLASS, so this installed header
+  // names, and the library exports, no function for it.
+  friend struct ReasoningStreamAccess;
   Tokenizer();
   class Impl;
   std::unique_ptr<Impl> _impl;

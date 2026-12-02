@@ -190,6 +190,9 @@ class MetalMagi2Refiner {
   int i8_tier() const noexcept;
   long i8_gemms() const noexcept;
   long dense_gemms() const noexcept;
+  // A model-quantize pack's projections widened to bf16 per call (those
+  // no int8 tier holds), since load.
+  long widened_projections() const noexcept;
   bool sage_on() const noexcept { return _sage != nullptr; }
   long sage_calls() const noexcept { return _n_sage; }
   long sage_pv8_calls() const noexcept { return _n_sage_pv8; }
@@ -238,6 +241,10 @@ class MetalMagi2Refiner {
   std::shared_ptr<TpChannel> _tp_ch;
   std::unique_ptr<TpOverlap> _tp_pipe;
   std::uint64_t _tp_seq = 0, _tp_exchanges = 0;
+  // The generation's ranks agreed they run one checkpoint (its first
+  // forward's first exchange), and this one's identity (0: not yet read).
+  bool _tp_agreed = false;
+  std::uint64_t _ckpt_id = 0;
   bool _tp_lagged = false;
   metal_compute::SharedBuffer _tp_part[kTpLanes], _tp_recv[kTpLanes];
   bool tp_buffer_(metal_compute::SharedBuffer& b, std::size_t bytes);

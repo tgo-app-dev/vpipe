@@ -225,7 +225,11 @@ const ConfigKey kAttrs[] = {
           "the fewest rows a band takes, stated alike to every rank; "
           "prompt_bands: true bands a prompt longer than a band (unsaid, "
           "its blocks run whole), stated alike to every rank and only to "
-          "peers listing tensor-parallel-prompt-bands/1}. The "
+          "peers listing tensor-parallel-prompt-bands/1; "
+          "checkpoint_id: true makes a MAGI-2 rank's first exchange its "
+          "checkpoint's identity, ranks of different checkpoints failing, "
+          "stated alike to every rank and only to peers listing "
+          "tensor-parallel-checkpoint-id/1}. The "
           "rank holds its share of every block's projections -- streamed, "
           "then kept as the box allows -- and adds the other ranks' "
           "partial sums through the transport twice a block, a long "
@@ -409,7 +413,9 @@ const ConfigKey kAttrs[] = {
           "score keeps and standing in for the rest with each block's key "
           "centroid and value sum. Cost falls with the fraction of blocks "
           "kept, which is a property of the DATA and is reported per run. "
-          "Taken by minimax-h3; other families ignore it. NOT combinable "
+          "Taken by minimax-h3 and magi2 (its preview DiT, the audio and "
+          "text rows exact, the sinks at the merge); other families ignore "
+          "it. NOT combinable "
           "with a VDN linear branch -- VDN's windowed softmax and its "
           "linear complement partition the keys between them, so "
           "approximating one half would drop what the other assumed it "
@@ -449,7 +455,8 @@ const ConfigKey kAttrs[] = {
           "a clip's coarse structure, and they are where a routing "
           "approximation costs most. 0 (default) routes every step. "
           "HyperFlow's published Sol recipe for its 8-step grid is 2 "
-          "here with sol_dense_layers 2 and sol_tau 1.0. minimax-h3 only",
+          "here with sol_dense_layers 2 and sol_tau 1.0. minimax-h3 and "
+          "magi2's preview DiT",
    .def_int = 0},
   {.key = "sol_tau_steps", .type = ConfigType::String, .required = false,
    .doc = "Sol-Attn's tau STEP BY STEP, comma-separated (\"1.0,1.5,2.0\"): "
@@ -461,7 +468,9 @@ const ConfigKey kAttrs[] = {
           "3-step refine (2K x 39 frames, the velocity against the dense "
           "forward's on the same input): diag tau 1.0 cost 0.176 / 0.107 / "
           "0.074 over the three steps. A step sol_dense_steps leaves dense "
-          "stays dense. minimax-h3 only",
+          "stays dense. minimax-h3, and magi2's preview DiT (its step "
+          "counted from the preview's first; carried in the accel bag, as "
+          "sol_dense_steps is)",
    .def_str = ""},
   {.key = "sol_key_block", .type = ConfigType::Int, .required = false,
    .doc = "keys summarised by one centroid, and the unit the routing "
@@ -979,6 +988,18 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
                             _sol.dense_layers);
   genai::accel::set_integer(&_accel, genai::accel::kSolLocalRadius,
                             _sol.local_radius);
+  genai::accel::set_integer(&_accel, genai::accel::kSolDenseSteps,
+                            _sol_dense_steps);
+  // The threshold a step, as parsed above (a plugin family reads the bag,
+  // not the request); absent where none was given.
+  if (!_sol_tau_steps.empty()) {
+    std::string t;
+    for (std::size_t i = 0; i < _sol_tau_steps.size(); ++i) {
+      if (i > 0) { t += ","; }
+      t += fmt("{}", _sol_tau_steps[i])();
+    }
+    genai::accel::set_text(&_accel, genai::accel::kSolTauSteps, t);
+  }
   {
     const std::string t = attr_str("sol_threshold");
     genai::sol::Threshold th = genai::sol::Threshold::kDiag;

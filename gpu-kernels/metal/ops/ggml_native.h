@@ -5,8 +5,9 @@
 // them in their own blocks (deepseek_v41.metal, the Qwen MoE's), never
 // converted to another form.
 //
-// Formats: Q8_0, IQ4_NL (32-value blocks); Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS,
-// IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M (256-value blocks).
+// Formats: Q8_0, Q5_0, IQ4_NL (32-value blocks); NVFP4 (ggml's: 64-value
+// blocks, a UE4M3 scale a 16-value sub-block); Q3_K, Q4_K, Q5_K, Q6_K,
+// IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_M (256-value blocks).
 // `tab` is gpu_iq_tables_native() (ggml-blocks.h): the grids, the IQ1_M
 // grid's nibbles and IQ4_NL's values at the offsets below, in u64s.
 
@@ -19,6 +20,7 @@ using namespace metal;
 namespace ggml_native {
 
 enum : uint {
+  kQ5_0 = 6, kNVFP4 = 40,
   kQ8_0 = 8, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14,
   kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ4_NL = 20, kIQ3_S = 21,
   kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29,
@@ -32,12 +34,15 @@ constant constexpr uint kGridXXS = 0, kGridXS = 256, kGrid1S = 768,
 // A block's values and bytes.
 inline int block_elems(const uint t)
 {
-  return t == kQ8_0 || t == kIQ4_NL ? 32 : 256;
+  if (t == kNVFP4) { return 64; }
+  return t == kQ8_0 || t == kIQ4_NL || t == kQ5_0 ? 32 : 256;
 }
 inline int block_bytes(const uint t)
 {
   switch (t) {
     case kQ8_0: return 34;
+    case kQ5_0: return 22;
+    case kNVFP4: return 36;
     case kIQ4_NL: return 18;
     case kQ3_K: return 110;
     case kQ4_K: return 144;
@@ -68,6 +73,40 @@ inline uint u32_at(const device uchar* p)
 {
   return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) |
          (uint(p[3]) << 24);
+}
+// ggml_ue4m3_to_fp32 (halved: the E2M1 values below are doubled), from
+// its bits: 2^(e - 7) (1 + m / 8) for e > 0, m 2^-9 below; 0 and 0x7F 0.
+inline float ue4m3(const uint x)
+{
+  const uint e = (x >> 3) & 0xFu, m = x & 0x7u;
+  const float n = as_type<float>(((e + 120u) << 23) | (m << 20));
+  const float d = e != 0u ? n : float(m) * 0x1p-9f;
+  return (x == 0u || x == 0x7Fu) ? 0.0f : d * 0.5f;
+}
+// kvalues_fp4 (the E2M1 values doubled): the magnitudes {0, 1, 2, 3, 4, 6,
+// 8, 12} as 4-bit fields of one word, the code's bit 3 the sign.
+inline float fp4_value(const uint n)
+{
+  const float mag = float((0xC8643210u >> (4u * (n & 7u))) & 0xFu);
+  return (n & 8u) != 0u ? -mag : mag;
+}
+constant constexpr char kFp4Values[16] = {0,  1,  2,  3,  4,  6,  8,  12,
+                                          0, -1, -2, -3, -4, -6, -8, -12};
+inline float nvfp4_at(const device uchar* b, const int k)
+{
+  const int s = k / 16, jj = k % 16;
+  const uint q = b[4 + 8 * s + (jj % 8)];
+  const uint n = jj < 8 ? (q & 0xFu) : (q >> 4);
+  return fp4_value(n) * ue4m3(b[s]);
+}
+inline float q5_0_at(const device uchar* b, const int j, const float d,
+                     const uint qh)
+{
+  const int jj = j % 16;
+  const uint lo = j < 16 ? (b[6 + jj] & 0x0Fu) : (b[6 + jj] >> 4);
+  const uint hi = j < 16 ? (((qh >> uint(jj)) << 4) & 0x10u)
+                         : ((qh >> uint(jj + 12)) & 0x10u);
+  return float(int(lo | hi) - 16) * d;
 }
 inline uint ksign(const uint i) { return i | ((popcount(i) & 1u) << 7); }
 inline uint grid_u32(const device ulong* tab, const uint at, const uint i)
@@ -121,6 +160,26 @@ inline void w32(const uint t, const device uchar* row, const int sub,
     case kQ8_0: {
       const float d = f16_at(b);
       for (int j = 0; j < 32; ++j) { v[j] = float(char(b[2 + j])) * d; }
+      return;
+    }
+    case kQ5_0: {
+      const float d = f16_at(b);
+      const uint qh = u32_at(b + 2);
+      for (int j = 0; j < 32; ++j) { v[j] = q5_0_at(b, j, d, qh); }
+      return;
+    }
+    case kNVFP4: {
+      // sub-blocks 2 ib and 2 ib + 1: a scale each, byte j holding values
+      // j and j + 8
+      const device uchar* q = b + 4 + 16 * ib;
+      const float d0 = ue4m3(b[2 * ib]), d1 = ue4m3(b[2 * ib + 1]);
+      for (int j = 0; j < 8; ++j) {
+        const uint x0 = q[j], x1 = q[8 + j];
+        v[j] = fp4_value(x0 & 0xFu) * d0;
+        v[8 + j] = fp4_value(x0 >> 4) * d0;
+        v[16 + j] = fp4_value(x1 & 0xFu) * d1;
+        v[24 + j] = fp4_value(x1 >> 4) * d1;
+      }
       return;
     }
     case kIQ4_NL: {
@@ -326,6 +385,25 @@ inline void w8(const uint t, const device uchar* row, const int sub,
     case kQ8_0: {
       const float d = f16_at(b);
       for (int j = 0; j < 8; ++j) { v[j] = float(char(b[2 + j0 + j])) * d; }
+      return;
+    }
+    case kQ5_0: {
+      const float d = f16_at(b);
+      const uint qh = u32_at(b + 2);
+      for (int j = 0; j < 8; ++j) { v[j] = q5_0_at(b, j0 + j, d, qh); }
+      return;
+    }
+    case kNVFP4: {
+      // values 32 ib + 8 l ..: one sub-block (2 ib + l / 2), its low
+      // nibbles (l even) or high
+      const int sb = 2 * ib + l / 2;
+      const device uchar* q = b + 4 + 8 * sb;
+      const float d = ue4m3(b[sb]);
+      const bool hi = (l % 2) != 0;
+      for (int j = 0; j < 8; ++j) {
+        const uint x = q[j];
+        v[j] = fp4_value(hi ? (x >> 4) : (x & 0xFu)) * d;
+      }
       return;
     }
     case kIQ4_NL: {

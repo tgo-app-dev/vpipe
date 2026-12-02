@@ -19,6 +19,7 @@
 #include "common/session.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/quantize/affine-quantizer.h"
+#include "generative-models/quantize/model-quantizer.h"
 #include "generative-models/quantize/safetensors-writer.h"
 
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -737,4 +739,132 @@ TEST(model_quantize_roundtrip, real_moe_dequant_vs_source)
                  t.nm, N, K, bits, rl);
     EXPECT_TRUE(rl < (bits == 8 ? 0.03 : 0.2));
   }
+}
+
+// A pass rerun into an output folder whose config.json and sidecars are
+// hard links to its source's (a pipeline's other parts linked in, a pass
+// before it) replaces them: the source's files keep their bytes.
+TEST(model_quantize_roundtrip, a_hard_linked_output_leaves_its_source)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path root = fs::temp_directory_path() /
+                        ("vpipe-quant-link-" + std::to_string(::getpid()));
+  const fs::path src = root / "src", out = root / "out";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(src, ec);
+  fs::create_directories(out, ec);
+  auto write = [](const fs::path& p, const std::string& b) {
+    std::ofstream(p, std::ios::binary) << b;
+  };
+  auto read = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  // One bf16 64 x 64 linear, as a safetensors file is laid out.
+  const int N = 64, K = 64;
+  std::string data((std::size_t)N * K * 2, '\0');
+  for (std::size_t i = 0; i < data.size(); i += 2) {
+    data[i + 1] = (char)(0x3c + (i / 2) % 3);   // ~ 0.01 .. 0.03
+  }
+  std::string hdr =
+      "{\"layers.0.mlp.down_proj.weight\":{\"dtype\":\"BF16\","
+      "\"shape\":[64,64],\"data_offsets\":[0," +
+      std::to_string(data.size()) + "]}}";
+  while (hdr.size() % 8 != 0) { hdr += ' '; }
+  std::string st(8, '\0');
+  for (int i = 0; i < 8; ++i) {
+    st[i] = (char)((hdr.size() >> (8 * i)) & 0xff);
+  }
+  write(src / "model.safetensors", st + hdr + data);
+  const std::string cfg = "{\"model_type\": \"llama\"}\n";
+  const std::string tok = "{\"version\": \"1.0\"}\n";
+  write(src / "config.json", cfg);
+  write(src / "tokenizer.json", tok);
+  fs::create_hard_link(src / "config.json", out / "config.json", ec);
+  ASSERT_TRUE(!ec);
+  fs::create_hard_link(src / "tokenizer.json", out / "tokenizer.json", ec);
+  ASSERT_TRUE(!ec);
+
+  QuantizeOptions opt;
+  opt.bits = 8;
+  opt.group = 64;
+  opt.quant_linears = {"down_proj"};
+  ModelQuantizer q(mc);
+  std::string err;
+  ASSERT_TRUE(q.run(src.string(), out.string(), opt, &err));
+  EXPECT_TRUE(read(src / "config.json") == cfg);
+  EXPECT_TRUE(read(src / "tokenizer.json") == tok);
+  EXPECT_TRUE(read(out / "config.json").find("quantization") !=
+              std::string::npos);
+  EXPECT_FALSE(fs::equivalent(src / "config.json", out / "config.json", ec));
+  EXPECT_FALSE(fs::exists(out / "config.json.vpipe-tmp", ec));
+  fs::remove_all(root, ec);
+}
+
+// An output a chained pass reuses holds the component as the pass
+// before linked it -- a diffusers DiT's diffusion_pytorch_model shards,
+// which the `model` prefix misses. They go before the new shards land.
+TEST(model_quantize_roundtrip, a_reused_output_loses_the_sources_shards)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path root = fs::temp_directory_path() /
+                        ("vpipe-quant-reuse-" + std::to_string(::getpid()));
+  const fs::path src = root / "src", out = root / "out";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(src, ec);
+  fs::create_directories(out, ec);
+  auto write = [](const fs::path& p, const std::string& b) {
+    std::ofstream(p, std::ios::binary) << b;
+  };
+  auto read = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  // One bf16 64 x 64 linear, as a safetensors file is laid out.
+  const int N = 64, K = 64;
+  std::string data((std::size_t)N * K * 2, '\0');
+  for (std::size_t i = 0; i < data.size(); i += 2) {
+    data[i + 1] = (char)(0x3c + (i / 2) % 3);   // ~ 0.01 .. 0.03
+  }
+  std::string hdr =
+      "{\"layers.0.mlp.down_proj.weight\":{\"dtype\":\"BF16\","
+      "\"shape\":[64,64],\"data_offsets\":[0," +
+      std::to_string(data.size()) + "]}}";
+  while (hdr.size() % 8 != 0) { hdr += ' '; }
+  std::string st(8, '\0');
+  for (int i = 0; i < 8; ++i) {
+    st[i] = (char)((hdr.size() >> (8 * i)) & 0xff);
+  }
+  write(src / "diffusion_pytorch_model.safetensors", st + hdr + data);
+  write(src / "config.json", "{\"model_type\": \"llama\"}\n");
+  // A pass before linked the component into the output as it was.
+  fs::create_hard_link(src / "diffusion_pytorch_model.safetensors",
+                       out / "diffusion_pytorch_model.safetensors", ec);
+  ASSERT_TRUE(!ec);
+
+  QuantizeOptions opt;
+  opt.bits = 8;
+  opt.group = 64;
+  opt.quant_linears = {"down_proj"};
+  ModelQuantizer q(mc);
+  std::string err;
+  ASSERT_TRUE(q.run(src.string(), out.string(), opt, &err));
+  EXPECT_FALSE(
+      fs::exists(out / "diffusion_pytorch_model.safetensors", ec));
+  EXPECT_TRUE(read(src / "diffusion_pytorch_model.safetensors") ==
+              st + hdr + data);
+  bool shard = false;
+  for (const auto& de : fs::directory_iterator(out, ec)) {
+    const std::string fn = de.path().filename().string();
+    shard = shard || (fn.rfind("model", 0) == 0 &&
+                      fn.find(".safetensors") != std::string::npos);
+  }
+  EXPECT_TRUE(shard);
+  fs::remove_all(root, ec);
 }

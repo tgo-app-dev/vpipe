@@ -87,6 +87,44 @@ TEST(model_quantize_stage, source_availability_check)
 
 // The stage exposes one trigger iport (any beat type) + one FlexData
 // summary oport so it can cascade into a preparation recipe / save-text.
+// skip_existing reads a component as done only where its config is the
+// output's own: one a pass before linked or copied from the source is the
+// bf16 component, which a chained pass must still quantize.
+TEST(model_quantize_stage, a_linked_source_config_is_not_a_finished_pass)
+{
+  namespace fs = std::filesystem;
+  const auto tmp = fs::temp_directory_path() /
+                   ("vpipe_made_probe_" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp / "src", ec);
+  fs::create_directories(tmp / "out", ec);
+  const auto src = tmp / "src" / "config.json";
+  const auto out = tmp / "out" / "config.json";
+  { std::ofstream(src) << "{\"a\": 1}"; }
+  EXPECT_FALSE(ModelQuantizeStage::output_made(out.string(), src.string()));
+  fs::create_hard_link(src, out, ec);
+  ASSERT_TRUE(!ec);
+  EXPECT_FALSE(ModelQuantizeStage::output_made(out.string(), src.string()));
+  fs::remove(out, ec);
+  fs::copy_file(src, out, ec);
+  EXPECT_FALSE(ModelQuantizeStage::output_made(out.string(), src.string()));
+  fs::remove(out, ec);
+  // The source re-fetched after the link was laid: the old bf16 config
+  // differs from the new one, and is still not a finished pass.
+  { std::ofstream(out) << "{\"a\": 0}"; }
+  EXPECT_FALSE(ModelQuantizeStage::output_made(out.string(), src.string()));
+  fs::remove(out, ec);
+  { std::ofstream(out) << "{\"a\": 1, \"quantization\": {}}"; }
+  EXPECT_TRUE(ModelQuantizeStage::output_made(out.string(), src.string()));
+  fs::remove(out, ec);
+  { std::ofstream(out) << "{\"a\": 1, \"_vpipe_dense\": true}"; }
+  EXPECT_TRUE(ModelQuantizeStage::output_made(out.string(), src.string()));
+  EXPECT_TRUE(ModelQuantizeStage::output_made(
+      out.string(), (tmp / "none" / "config.json").string()));
+  fs::remove_all(tmp, ec);
+}
+
 TEST(model_quantize_stage, trigger_and_summary_ports)
 {
   Session sess;

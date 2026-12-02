@@ -2545,19 +2545,27 @@ VaeDecodeStage::process(RuntimeContext& ctx)
   // plain white frame: no text, no category, nothing that would tell a
   // prober WHICH rule they hit) and emit it in the generated image's place.
   // No VAE needed, so this runs even when the VAE never loaded.
+  //
+  // A BATCH PICTURE STOPPED before it finished (generate-image's
+  // `stop_images`) is the same kind of marker, painted ALL ZERO: the
+  // batch keeps its count and order, and a stopped picture reads as
+  // nothing rather than as a refusal.
   if (tbp->sideband.is_object()) {
     FlexData sb = tbp->sideband;          // as_object() is a view: keep it
     auto o = sb.as_object();
-    if (o.contains(sideband::kContentBlocked)
-        && o.at(sideband::kContentBlocked).as_bool(false)) {
+    const bool refused = o.contains(sideband::kContentBlocked) &&
+                         o.at(sideband::kContentBlocked).as_bool(false);
+    const bool stopped = o.contains(sideband::kBatchStopped) &&
+                         o.at(sideband::kBatchStopped).as_bool(false);
+    if (refused || stopped) {
       const int H = o.contains(sideband::kRefusalHeight)
                         ? (int)o.at(sideband::kRefusalHeight).as_int(0) : 0;
       const int W = o.contains(sideband::kRefusalWidth)
                         ? (int)o.at(sideband::kRefusalWidth).as_int(0) : 0;
       if (H <= 0 || W <= 0) {
         session()->warn(fmt(
-            "VaeDecodeStage('{}'): refusal beat carries no image size; "
-            "dropping", this->id()));
+            "VaeDecodeStage('{}'): {} beat carries no image size; "
+            "dropping", this->id(), refused ? "refusal" : "stopped-picture"));
         co_return;
       }
       auto out = std::make_unique<TensorBeatPayload>();
@@ -2565,11 +2573,28 @@ VaeDecodeStage::process(RuntimeContext& ctx)
       out->shape = {3, H, W};
       const std::size_t n = (std::size_t)3 * H * W;
       out->resize_contiguous(n);
-      for (std::size_t i = 0; i < n; ++i) { put_unit_(*out, i, 1.0f); }
+      const float v = refused ? 1.0f : 0.0f;
+      for (std::size_t i = 0; i < n; ++i) { put_unit_(*out, i, v); }
       ++_images_emitted;
-      session()->info(fmt(
-          "VaeDecodeStage('{}'): content-policy refusal -> blank {}x{} image",
-          this->id(), W, H));
+      if (refused) {
+        session()->info(fmt(
+            "VaeDecodeStage('{}'): content-policy refusal -> blank {}x{} "
+            "image", this->id(), W, H));
+      } else {
+        session()->info(fmt(
+            "VaeDecodeStage('{}'): a stopped batch picture -> all-zero {}x{} "
+            "image", this->id(), W, H));
+        // Its place in the batch, for whatever saves or shows it.
+        if (!out->sideband.is_object()) {
+          out->sideband = FlexData::make_object();
+        }
+        auto so = out->sideband.as_object();
+        for (std::string_view k : {sideband::kBatchId, sideband::kBatchIndex,
+                                   sideband::kBatchSize,
+                                   sideband::kBatchStopped}) {
+          if (o.contains(k)) { so.insert_or_assign(k, o.at(k)); }
+        }
+      }
       forward_model_name_(*tbp, *out);
       if (_unload_idle) { unload_vae_(); }
       co_await ctx.write(0, std::move(out));
@@ -3427,6 +3452,13 @@ VaeDecodeStage::process(RuntimeContext& ctx)
       session()->warn(fmt(
           "VaeDecodeStage('{}'): VAE family '{}' threw a non-standard "
           "exception decoding; skipping", this->id(), _family));
+      co_return;
+    }
+    // A family that stopped as asked (its progress said stop) returns
+    // false with nothing said: a stop, not a failure.
+    if (!ok && derr.empty() && ctx.stop_requested()) {
+      session()->log_debug(fmt("VaeDecodeStage('{}'): stopped mid-decode",
+                               this->id()));
       co_return;
     }
     if (!ok) {

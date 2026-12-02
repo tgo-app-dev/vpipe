@@ -11,6 +11,8 @@
 #include "minitest.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-file.h"
+#include "generative-models/shared/gguf-read.h"
+#include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/model-loader.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 
@@ -19,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -538,4 +541,188 @@ TEST(gguf_convert, open_model_accepts_a_gguf_file_path) {
   auto by_dir = MetalLlamaWeights::open_model(dir);
   ASSERT_TRUE(by_dir.has_value());
   EXPECT_TRUE(by_dir->is_gguf());
+}
+
+// A GGUF'S BLOCKS READ UNCACHED ARE ITS MAPPING'S (gguf-read.h): the
+// tensors of a real file -- VPIPE_GGUF_READ_TEST_PATH (a first shard),
+// else the Bonsai 2 / Qwen GGUF the other tests read; until 16 GB is
+// passed, then those under 64 MB -- through read() a piece at a time,
+// copy() and whole(), byte for byte the bytes at Tensor::data; and none
+// of it fell back to the mapping.
+TEST(gguf_read, every_tensor_reads_as_its_mapping)
+{
+  // A file -- a split GGUF's FIRST shard (GgufFile::open refuses the
+  // others, by design) -- or a directory holding one.
+  const char* env = nullptr;
+  for (const char* e : {"VPIPE_GGUF_READ_TEST_PATH",
+                        "VPIPE_BONSAI2_PTQ_TEST_MODEL_PATH",
+                        "VPIPE_QWEN_GGUF_TEST_MODEL_PATH",
+                        "VPIPE_QWEN4EXP_GGUF"}) {
+    if (std::getenv(e) != nullptr) {
+      env = std::getenv(e);
+      break;
+    }
+  }
+  if (env == nullptr) {
+    std::printf("[skip] no GGUF to read\n");
+    return;
+  }
+  const std::string path = find_gguf_in_dir(env);
+  auto g = GgufFile::open(path);
+  ASSERT_TRUE(g.has_value());
+  if (!g) { return; }
+  GgufReader rd(&*g);
+  std::size_t tensors = 0, bad = 0;
+  std::uint64_t bytes = 0;
+  const std::uint64_t cap = (std::uint64_t)16 << 30;   // 16 GB checked
+  for (const GgufFile::Tensor& t : g->tensors()) {
+    // past the cap, the small ones still (norms, an engram's integer
+    // tables): cheap, and the types a big tensor never is
+    if (bytes >= cap && t.nbytes > ((std::uint64_t)64 << 20)) { continue; }
+    if (t.nbytes == 0 || t.data == nullptr) { continue; }
+    ++tensors;
+    bytes += t.nbytes;
+    // read(): odd pieces, so the windows start off the grid
+    const std::size_t piece = (std::size_t)(3 << 20) + 4093;
+    for (std::uint64_t at = 0; at < t.nbytes; at += piece) {
+      const std::size_t n =
+          (std::size_t)std::min<std::uint64_t>(piece, t.nbytes - at);
+      GgufReader::Lease lease(rd);
+      const std::uint8_t* p = rd.read(t, at, n, lease);
+      if (std::memcmp(p, t.data + at, n) != 0) { ++bad; }
+    }
+    std::vector<std::uint8_t> c((std::size_t)t.nbytes);
+    if (!rd.copy(t, c.data()) ||
+        std::memcmp(c.data(), t.data, (std::size_t)t.nbytes) != 0) {
+      ++bad;
+    }
+    const std::uint8_t* w = rd.whole(t, {t.name});
+    if (std::memcmp(w, t.data, (std::size_t)t.nbytes) != 0) { ++bad; }
+  }
+  // A shed skips a reader whose converter is busy (its hook says so):
+  // the pool stays; one that shed has it trimmed to 0. (What whole()
+  // holds is the converter's hook's to drop: dropped here first.)
+  rd.drop();
+  {
+    GgufReader::Lease lease(rd);
+    const GgufFile::Tensor& t0 = g->tensors().front();
+    (void)rd.read(t0, 0, (std::size_t)std::min<std::uint64_t>(
+                             t0.nbytes, GgufReader::kPiece), lease);
+  }
+  const std::size_t pooled = rd.staged_bytes();
+  rd.set_shed([]() { return false; });
+  gguf_read_shed_all();
+  const std::size_t busy = rd.staged_bytes();
+  rd.set_shed([]() { return true; });
+  gguf_read_shed_all();
+  const std::size_t shed = rd.staged_bytes();
+  rd.set_shed({});
+  std::printf("[gguf] a shed: %zu bytes pooled, %zu with the converter "
+              "busy, %zu once it shed\n", pooled, busy, shed);
+  EXPECT_TRUE(pooled > 0 && busy == pooled && shed == 0);
+  rd.trim();
+  std::printf("[gguf] %s: %zu tensors, %.2f GB read three ways: %zu "
+              "differ, %llu fell back to the mapping\n",
+              std::filesystem::path(path).filename().string().c_str(),
+              tensors, bytes / 1e9, bad,
+              (unsigned long long)rd.fallbacks());
+  EXPECT_TRUE(tensors > 0);
+  EXPECT_TRUE(bad == 0);
+  EXPECT_TRUE(rd.fallbacks() == 0);
+}
+
+// A LOAD LEAVES NOTHING STAGED (gguf-read.h): every spec of a real GGUF's
+// converter (Qwen3.5 / Bonsai 2's, or Qwen3.8-Flash-Next's) converted, as
+// a whole load asks them, and the converter holds 0 mapped bytes after --
+// no staging, no tensor held whole, no stack's kept parts. A load that
+// never asks one of them (an MTP head left out) holds at most the bound
+// -- a Qwen3.5 copy's shed pool, or Flash-Next's pool and held stacks --
+// and nothing once gguf_read_shed_all() has run, as a load's end runs it.
+TEST(gguf_read, a_whole_load_leaves_nothing_staged)
+{
+  const char* env = nullptr;
+  for (const char* e : {"VPIPE_GGUF_READ_TEST_PATH",
+                        "VPIPE_BONSAI2_PTQ_TEST_MODEL_PATH",
+                        "VPIPE_QWEN4EXP_GGUF"}) {
+    if (std::getenv(e) != nullptr) {
+      env = std::getenv(e);
+      break;
+    }
+  }
+  if (env == nullptr) {
+    std::printf("[skip] no GGUF to load\n");
+    return;
+  }
+  const std::string path = find_gguf_in_dir(env);
+  auto g = GgufFile::open(path);
+  ASSERT_TRUE(g.has_value());
+  if (!g) { return; }
+  const auto arch = g->get_string("general.architecture");
+  ModelConfig cfg;
+  ASSERT_TRUE(gguf_to_model_config(*g, &cfg));
+  const bool flash = arch && *arch == "qwen4exp";
+  if (!flash && !(arch && *arch == "qwen35")) {
+    std::printf("[skip] %s: not a qwen35 / qwen4exp GGUF\n", path.c_str());
+    return;
+  }
+  auto make = [&]() -> std::unique_ptr<GgufConverterBase> {
+    if (flash) { return std::make_unique<GgufQwen4ExpConverter>(&*g); }
+    return std::make_unique<GgufQwen35Converter>(&*g, cfg);
+  };
+  // The one a load leaves out: an expert part (Flash-Next); a raw block
+  // copy, or the first part of a tensor staged for three (Qwen3.5).
+  auto skipped = [&](const ConvertedTensorSpec& sp) {
+    if (flash) {
+      return sp.hf_name.find(".mlp.switch_mlp.") != std::string::npos;
+    }
+    using Op = ConvertedTensorSpec::Op;
+    return sp.op == Op::kKQuantRaw || sp.op == Op::kEmbedQ6KRaw ||
+           sp.op == Op::kQ8Weight || sp.op == Op::kTernWeight;
+  };
+  std::size_t widest = 0, stack = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    auto conv = make();
+    std::vector<std::uint8_t> scratch;
+    bool left_one = false;
+    std::size_t done = 0;
+    for (const ConvertedTensorSpec& sp : conv->specs()) {
+      if (pass == 1 && !left_one && skipped(sp)) {
+        left_one = true;       // never asked
+        continue;
+      }
+      if (scratch.size() < sp.nbytes) { scratch.resize(sp.nbytes); }
+      ASSERT_TRUE(conv->convert(sp, scratch.data()));
+      ++done;
+      if (pass == 0) {
+        widest = std::max<std::size_t>(widest, sp.nbytes);
+        if (skipped(sp) && flash) {
+          stack = std::max<std::size_t>(stack, sp.nbytes);
+        }
+      }
+    }
+    const std::size_t held = conv->staged_bytes();
+    // Flash-Next: the pool at its idle cap and three stacks' parts (two
+    // kept parts each, at most a stack's codes); Qwen3.5: a copy's shed.
+    const std::size_t piece = GgufReader::kPiece + 2 * 4096;
+    const std::size_t bound =
+        flash ? 64 * piece + 3 * 2 * stack
+              : GgufReader::kShedIdle * piece + widest;
+    std::printf("[gguf] %s, %s: %zu specs converted, %.1f MB held after "
+                "(bound %.1f MB)\n",
+                std::filesystem::path(path).filename().string().c_str(),
+                pass == 0 ? "every spec" : "one left out", done,
+                held / 1048576.0, bound / 1048576.0);
+    if (pass == 0) {
+      EXPECT_TRUE(held == 0);
+    } else {
+      EXPECT_TRUE(left_one);
+      EXPECT_TRUE(held <= bound);
+      // ...and what a load's end sheds (GenerativeModelManager::load):
+      // nothing left
+      gguf_read_shed_all();
+      std::printf("[gguf]   after gguf_read_shed_all: %.1f MB held\n",
+                  conv->staged_bytes() / 1048576.0);
+      EXPECT_TRUE(conv->staged_bytes() == 0);
+    }
+  }
 }

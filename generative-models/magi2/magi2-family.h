@@ -23,6 +23,7 @@
 #include "generative-models/magi2/metal-magi2-dit.h"
 #include "generative-models/magi2/metal-magi2-refiner.h"
 #include "generative-models/shared/sage-attention.h"
+#include "generative-models/shared/sol-attention.h"
 
 #include <cstddef>
 #include <string>
@@ -50,6 +51,9 @@ struct Accel {
   int i8_tier = -1;
   bool autotune = true;
   sage::Config sage;
+  sol::Config sol;   // the preview DiT's (the refiner's window stays as is)
+  std::vector<float> sol_tau_steps;   // its threshold a step (or none)
+  int sol_dense_steps = 0;            // its leading steps left dense
 };
 Accel accel_of(const FlexData* accel, bool matrix_cores);
 
@@ -71,6 +75,10 @@ struct DitPlan {
   {
     return trunk_at[tier < -1 ? 0 : tier > 3 ? 4 : tier + 1];
   }
+  // A HELD layer's experts at `tier`: int8 on the lossy tiers where the
+  // model holds them so (MetalMagi2Dit::i8_experts), else as read. The
+  // two slots a streamed layer is read into stay expert_layer.
+  std::size_t held_expert(int tier = -1) const;
 };
 bool dit_plan(const std::string& preview_dir, DitPlan* out);
 // ...for a RANK's share (tensor parallel; tensor-parallel.h): its config
@@ -93,7 +101,7 @@ std::size_t denoise_scratch_bytes(const DitPlan& p, int width, int height,
 
 // MoE layers to hold: what `room` takes at a layer's experts, the slots
 // dropped when every layer fits. -1 = all.
-int resident_moe_for(const DitPlan& p, std::size_t room);
+int resident_moe_for(const DitPlan& p, std::size_t room, int tier = -1);
 
 // THE RETAINED EXPERTS' ROOM, the `room` above, at load: `ram` less the
 // streaming headroom (model_memory::kStreamHeadroom), the trunk at `tier`,

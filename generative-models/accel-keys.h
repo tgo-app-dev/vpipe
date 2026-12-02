@@ -74,6 +74,14 @@ inline constexpr std::string_view kSolKeyBlock = "sol_key_block";
 inline constexpr std::string_view kSolDenseLayers = "sol_dense_layers";
 // Key blocks either side of the query's own, kept exact. Int; default 1.
 inline constexpr std::string_view kSolLocalRadius = "sol_local_radius";
+// The threshold STEP BY STEP: comma-separated reals ("1.0,1.5,1.75"),
+// entry i for sampling step i, the last for every step past the list;
+// absent or empty, kSolTau at every step. Text; the stage parses and
+// writes it back normalised, so a value here is one the host accepted.
+inline constexpr std::string_view kSolTauSteps = "sol_tau_steps";
+// Leading sampling STEPS left dense, untouched by Sol. Int; default 0
+// (every step routed).
+inline constexpr std::string_view kSolDenseSteps = "sol_dense_steps";
 // How the routing threshold estimates the spread of a query block's
 // proxy scores: "diag" (default) from the key centroids' per-channel
 // variance, "exact" from their full covariance -- the published

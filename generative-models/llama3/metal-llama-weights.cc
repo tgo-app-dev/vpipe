@@ -7,6 +7,7 @@
 #include "generative-models/shared/drawthings-store.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-deepseek41.h"
+#include "generative-models/shared/gguf-inkling2.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/shared/torch-zip.h"
@@ -507,6 +508,13 @@ MetalLlamaWeights::open_model(const std::string& model_dir)
       // projections and experts as affine codes.
       backing->conv =
           std::make_unique<GgufDeepseek41Converter>(&*backing->gguf);
+    } else if (arch && (*arch == "inkling2_loop" || *arch == "clip" ||
+                        *arch == "dflash")) {
+      // Inkling 2, its vision mmproj and its DSpark drafter
+      // (gguf_to_model_config admits only theirs): every tensor as stored,
+      // under its GGUF name (the model reads ggml's blocks natively).
+      backing->conv =
+          std::make_unique<GgufInkling2Converter>(&*backing->gguf);
     } else {
       backing->conv =
           std::make_unique<GgufGemma4Converter>(&*backing->gguf, cfg);

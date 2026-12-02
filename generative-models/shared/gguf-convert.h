@@ -27,15 +27,19 @@
 // path needs a multi-GB staging arena.
 
 #include "generative-models/model-loader.h"
+#include "generative-models/shared/gguf-file.h"
+#include "generative-models/shared/gguf-read.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace vpipe::genai {
 
 class GgufFile;
+class GgufReader;
 
 // Describes one output tensor (an HF name + its backend dtype/shape) and
 // how to produce it from the GGUF. `nbytes` is the size of the converted
@@ -98,6 +102,10 @@ public:
   virtual const std::vector<ConvertedTensorSpec>& specs() const = 0;
   virtual bool convert(const ConvertedTensorSpec& spec,
                        std::uint8_t* dst) = 0;
+  // What the converter holds mapped for parts not yet served -- staging,
+  // a tensor read whole, a stack's kept parts. 0 once a load has asked
+  // for every tensor it converts.
+  virtual std::size_t staged_bytes() const { return 0; }
 };
 
 // Locate the primary model `.gguf` in `dir` (skips an `mmproj-*` vision
@@ -128,9 +136,14 @@ public:
   // Write the converted bytes for `spec` into `dst` (>= spec.nbytes).
   // False on a missing/unsupported source tensor.
   bool convert(const ConvertedTensorSpec& spec, std::uint8_t* dst) override;
+  std::size_t staged_bytes() const override;
 
 private:
   void build_specs_();
+  // A Q4_0 tensor's blocks, read once for its three parts (held until
+  // staged_part_done_ has been called for the third).
+  const std::uint8_t* stage_(const GgufFile::Tensor& t);
+  void staged_part_done_();
   bool ensure_embed_();          // build the q6_K->affine8 cache once
   void maybe_release_embed_();   // free the cache after all 3 served
 
@@ -139,11 +152,20 @@ private:
   std::vector<ConvertedTensorSpec> _specs;
   // q6_K embedding cache (weight/scales/biases), built lazily, freed once
   // all three sub-tensors have been served.
-  std::vector<std::uint32_t>      _embed_w;
-  std::vector<std::uint16_t>      _embed_s;
-  std::vector<std::uint16_t>      _embed_b;
+  // the table's affine codes and groups, MAPPED (vocab x hidden bytes
+  // of codes, ~1 GB for 262k x 3840: a freed heap block that size stays
+  // dirty in the footprint)
+  MappedBytes                     _embed_w;
+  MappedBytes                     _embed_s;
+  MappedBytes                     _embed_b;
   bool                            _embed_ready = false;
   unsigned                        _embed_served = 0;   // bit per sub-tensor
+  // The blocks READ uncached (gguf-read.h), not faulted through the
+  // mapping; convert() one call at a time (it keeps state).
+  std::unique_ptr<GgufReader>     _rd;
+  std::string                     _staged;
+  int                             _staged_parts = 0;
+  std::mutex                      _mu;
 };
 
 // Converts a `qwen35` (Qwen3.5 hybrid GDN) GGUF into the layout the metal
@@ -157,7 +179,7 @@ private:
 class GgufQwen35Converter : public GgufConverterBase {
 public:
   GgufQwen35Converter(const GgufFile* gguf, const ModelConfig& cfg);
-  ~GgufQwen35Converter() override = default;
+  ~GgufQwen35Converter() override;
 
   GgufQwen35Converter(const GgufQwen35Converter&)            = delete;
   GgufQwen35Converter& operator=(const GgufQwen35Converter&) = delete;
@@ -166,14 +188,30 @@ public:
     return _specs;
   }
   bool convert(const ConvertedTensorSpec& spec, std::uint8_t* dst) override;
+  std::size_t staged_bytes() const override;
 
 private:
   void build_specs_();
   // PrismML's Hadamard metadata as pseudo-tensors (see the .cc).
   void add_prism_();
+  // A three-part tensor's blocks, read once (held until staged_part_done_
+  // has been called for its third part).
+  const std::uint8_t* stage_(const GgufFile::Tensor& t);
+  void staged_part_done_();
   const GgufFile*                  _g;
   ModelConfig                      _cfg;
   std::vector<ConvertedTensorSpec> _specs;
+  // The blocks READ uncached (gguf-read.h), not faulted through the
+  // mapping; a tensor converted in three parts (Q8_0, ternary) staged once
+  // and let go after its third.
+  std::unique_ptr<GgufReader>      _rd;
+  std::string                      _staged;     // that tensor's name
+  int                              _staged_parts = 0;
+  int                              _copies_left = 0;  // raw block copies
+  // convert() one call at a time: it keeps state now (what is staged,
+  // the countdown). Its callers are serialized already (the WeightSet's
+  // lock); this keeps the contract here.
+  std::mutex                       _mu;
 };
 
 }  // namespace vpipe::genai

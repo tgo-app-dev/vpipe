@@ -19,7 +19,9 @@
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/mistral3/metal-pixtral-vision.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
+#include "generative-models/lm-vision-tower.h"
 #include "generative-models/tokenizer.h"
+#include "generative-models/tokenizer-stream.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/tensor-beat-bridge.h"
 #include "apple-silicon/tensor-beat.h"
@@ -280,6 +282,7 @@ VisualQaStage::tower_name_() const
   if (_mgvis)    { return "metal-gemma4"; }
   if (_mpix)     { return "metal-pixtral"; }
   if (_mlfm)     { return "metal-lfm3"; }
+  if (_mtower)   { return _mtower->name(); }
   if (_mguni)    { return "gemma4-unified"; }
   if (_mvis)     { return "metal-tower"; }
   return "none";
@@ -381,9 +384,10 @@ VisualQaStage::initialize(RuntimeContext& ctx)
   _mgvis = _lm->metal_gemma4_vision_encoder();
   _mpix  = _lm->metal_pixtral_vision_encoder();
   _mlfm  = _lm->metal_lfm3_vision();
+  _mtower = _lm->vision_tower();
   _mguni = _lm->gemma4_unified_embedder();
   if (_mguni && !_mguni->has_vision()) { _mguni = nullptr; }
-  if (!_mvis && !_mgvis && !_mpix && !_mlfm && !_mguni) {
+  if (!_mvis && !_mgvis && !_mpix && !_mlfm && !_mtower && !_mguni) {
     session()->warn(fmt(
         "VisualQaStage('{}'): [metal] no metal vision tower (model has "
         "no vision config?); every round will drop", this->id()));
@@ -470,7 +474,8 @@ VisualQaStage::process(RuntimeContext& ctx)
   }
   const int H = static_cast<int>(tbp->shape[1]);
   const int W = static_cast<int>(tbp->shape[2]);
-  if (_m_coreml || _mvis || _mgvis || _mpix || _mlfm || _mguni) {
+  if (_m_coreml || _mvis || _mgvis || _mpix || _mlfm || _mtower ||
+      _mguni) {
     if (_video_enabled && !_m_video_warned) {
       session()->warn(fmt(
           "VisualQaStage('{}'): [metal] video 2:1 temporal merge is not "
@@ -518,6 +523,13 @@ VisualQaStage::process(RuntimeContext& ctx)
       auto r = _mgvis->encode(
           rgb, H, W,
           _video_enabled ? _mgvis->video_soft_token_budget() : -1);
+      m.embeddings = std::move(r.embeddings);
+      m.n_tokens   = r.n_tokens;
+      m.mh         = r.grid_h;
+      m.mw         = r.grid_w;
+    } else if (_mtower) {
+      // A tower behind the generic interface: one row a placeholder.
+      auto r = _mtower->encode(rgb, H, W);
       m.embeddings = std::move(r.embeddings);
       m.n_tokens   = r.n_tokens;
       m.mh         = r.grid_h;
@@ -624,7 +636,7 @@ VisualQaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
 {
   const auto* tpl = _chat_tpl.get();
   auto& tok = _lm->tokenizer();
-  auto sd = tok.make_stream_decoder();
+  auto sd = genai::make_reasoning_stream(tok);
   auto out_stream = session()->open_text_stream();
   std::string out;
   int produced = 0;
@@ -656,7 +668,7 @@ VisualQaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
     auto on_toks =
         [&](std::span<const std::int32_t> toks) -> bool {
           for (std::int32_t id : toks) {
-            const std::string piece = tok.step(sd, id);
+            const std::string piece = genai::step(tok, sd, id);
             out += piece;
             out_stream->write(piece);
             ++produced;
@@ -688,7 +700,7 @@ VisualQaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
       _lm->pdecode_commit(ctx);                   // speculative 2nd forward
     }
     if (!first_stop) {
-      const std::string piece = tok.step(sd, cur);
+      const std::string piece = genai::step(tok, sd, cur);
       out += piece;
       out_stream->write(piece);
       ++produced;
@@ -700,7 +712,7 @@ VisualQaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
       const bool cont = (i + 1 < _max_new_tokens) && !stop;
       committed = cont ? _lm->pdecode_commit(ctx) : false;   // refill ahead
       if (stop) { break; }
-      const std::string piece = tok.step(sd, cur);
+      const std::string piece = genai::step(tok, sd, cur);
       out += piece;
       out_stream->write(piece);
       ++produced;
@@ -716,7 +728,7 @@ VisualQaStage::m_decode_(genai::LoadedLanguageModel::Context& ctx,
   }
   while (cur >= 0 && produced < _max_new_tokens) {
     if (tpl && tpl->is_stop_token(cur)) { break; }
-    const std::string piece = tok.step(sd, cur);
+    const std::string piece = genai::step(tok, sd, cur);
     out += piece;
     out_stream->write(piece);
     ++produced;

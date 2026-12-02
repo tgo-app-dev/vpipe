@@ -43,6 +43,16 @@ public:
     kQ4_K = 12,
     kQ5_K = 13,
     kQ6_K = 14,
+    // ggml's integer and f64 tensor types (an engram's tables). Spelled
+    // kGgml...: gguf-file.cc's metadata types are kI8 ... kI64, and the
+    // members reading metadata name them unqualified -- these, in class
+    // scope, would shadow them there (every signed metadata int then
+    // read as absent, and it compiles).
+    kGgmlI8  = 24,
+    kGgmlI16 = 25,
+    kGgmlI32 = 26,
+    kGgmlI64 = 27,
+    kGgmlF64 = 28,
     kBF16 = 30,
     // PrismML's ternary types (their llama.cpp fork): {-1, 0, +1} times
     // an fp16 scale a group of 128. PQ2_0 = {d; 2-bit codes}, PTQ1_0 =
@@ -115,6 +125,10 @@ public:
   // unsupported type or out-of-range row.
   bool dequant_row_f32(const Tensor& t, std::int64_t row,
                        float* out) const;
+  // The same, the tensor's bytes from `data` (a copy of them read
+  // elsewhere -- gguf-read.h's), not the mapping.
+  bool dequant_row_f32(const Tensor& t, const std::uint8_t* data,
+                       std::int64_t row, float* out) const;
 
   // Whole-tensor f32 dequant for small 1-D tensors (norms etc.).
   // `out` must hold numel() floats.

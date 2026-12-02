@@ -2776,6 +2776,513 @@ private:
 };
 
 // ---------------------------------------------------------------------
+// Inkling 2 (Thinking Machines), as the chat template its GGUFs carry
+// renders a conversation: every message a role token then a content
+// token, closed by <|end_message|> --
+//
+//   [<|message_system|>tool_declare<|content_xml|>{tools}<|end_message|>]
+//   [<|message_system|><|content_text|>{system}<|end_message|>]
+//   <|message_system|><|content_text|>Thinking effort level: {e}
+//     <|end_message|>
+//   <|message_user|><|content_text|>{text}<|end_message|>
+//   <|message_user|><|content_image|><|unused_200054|> x n<|end_message|>
+//
+// and an assistant turn its messages (<|content_thinking|> reasoning,
+// <|content_text|> answer, `NAME<|content_invoke_tool_json|>{call}` a
+// call) then <|content_model_end_sampling|>. There is no generation
+// prompt: the model writes its own role and content tokens. An image is
+// one message of its own, its placeholder repeated a token a 40 x 40
+// cell. The effort message comes once, before the first message that is
+// not a system message (vpipe renders it with the first system message,
+// the tools declaration, the reasoning system turn or the first image
+// prefix).
+// ---------------------------------------------------------------------
+
+// json.dumps(v, sort_keys=sort, separators=(",", ":"), ensure_ascii=False)
+void
+inkling2_json_(const FlexData& v, bool sort, std::string* out)
+{
+  if (v.is_object()) {
+    auto o = v.as_object();
+    std::vector<std::string> keys;
+    for (const auto& [k, x] : o) {
+      (void)x;
+      keys.emplace_back(k);
+    }
+    if (sort) { std::sort(keys.begin(), keys.end()); }
+    out->push_back('{');
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if (i > 0) { out->push_back(','); }
+      inkling2_json_(FlexData::make_string(keys[i]), sort, out);
+      out->push_back(':');
+      inkling2_json_(o.at(keys[i]), sort, out);
+    }
+    out->push_back('}');
+    return;
+  }
+  if (v.is_array()) {
+    out->push_back('[');
+    bool first = true;
+    for (const auto& x : v.as_array()) {
+      if (!first) { out->push_back(','); }
+      first = false;
+      inkling2_json_(x, sort, out);
+    }
+    out->push_back(']');
+    return;
+  }
+  if (v.is_real()) {
+    out->append(py_float_repr_(v.get_real()));
+    return;
+  }
+  // strings, integers, booleans, null: FlexData's compact spelling is
+  // Python's (non-ASCII kept as is)
+  out->append(v.to_json(false));
+}
+
+// Python's str() of a float in [0, 1): "0", "0.9", "0.99".
+std::string
+inkling2_effort_text_(double v)
+{
+  return v == 0.0 ? std::string("0") : py_float_repr_(v);
+}
+
+class Inkling2ChatTemplate final : public ChatTemplate {
+public:
+  Inkling2ChatTemplate(const Tokenizer& tok, std::optional<bool> thinking_off,
+                       std::string_view effort)
+    : _tok(tok)
+    , _user(sp_(tok, "<|message_user|>"))
+    , _model(sp_(tok, "<|message_model|>"))
+    , _system(sp_(tok, "<|message_system|>"))
+    , _tool(sp_(tok, "<|message_tool|>"))
+    , _text(sp_(tok, "<|content_text|>"))
+    , _image(sp_(tok, "<|content_image|>"))
+    , _thinking(sp_(tok, "<|content_thinking|>"))
+    , _end(sp_(tok, "<|end_message|>"))
+    , _eos(sp_(tok, "<|content_model_end_sampling|>"))
+    , _xml(sp_(tok, "<|content_xml|>"))
+    , _call(sp_(tok, "<|content_invoke_tool_json|>"))
+    , _pad(sp_(tok, "<|unused_200054|>"))
+  {
+    // the template's effort map; a number in [0, 0.99] as it is; thinking
+    // off is the lowest ("none", 0)
+    double e = 0.9;
+    const std::string k(trim_sv_(effort));
+    if (thinking_off.value_or(false)) {
+      e = 0.0;
+    } else if (k == "none") {
+      e = 0.0;
+    } else if (k == "minimal") {
+      e = 0.1;
+    } else if (k == "low") {
+      e = 0.2;
+    } else if (k == "medium") {
+      e = 0.7;
+    } else if (k == "high") {
+      e = 0.9;
+    } else if (k == "xhigh" || k == "max") {
+      e = 0.99;
+    } else if (!k.empty()) {
+      char* endp = nullptr;
+      const double v = std::strtod(k.c_str(), &endp);
+      if (endp != k.c_str() && std::isfinite(v)) {
+        e = std::clamp(v, 0.0, 0.99);
+      }
+    }
+    _effort = inkling2_effort_text_(e);
+  }
+
+  std::string_view family_name() const override { return "inkling2"; }
+
+  void render_user_turn(std::string_view content, bool is_first_turn,
+                        std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;   // the effort is the reasoning turn's
+    message_(_user, _text, content, dst);
+  }
+
+  std::int32_t image_pad_token_id() const noexcept override { return _pad; }
+
+  void render_user_turn_vlm(std::string_view content,
+                            std::span<const int> counts, bool is_first_turn,
+                            std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    for (int n : counts) { image_(n, dst); }
+    message_(_user, _text, content, dst);
+  }
+
+  bool render_user_turn_media(std::span<const MediaChunk> chunks,
+                              bool is_first_turn,
+                              std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    for (const MediaChunk& c : chunks) {
+      if (c.kind == MediaChunk::Kind::Audio ||
+          (c.kind == MediaChunk::Kind::Image &&
+           (_pad < 0 || c.n_tokens <= 0))) {
+        return false;
+      }
+    }
+    for (const MediaChunk& c : chunks) {
+      if (c.kind == MediaChunk::Kind::Text) {
+        if (!c.text.empty()) { message_(_user, _text, c.text, dst); }
+      } else {
+        image_(c.n_tokens, dst);
+      }
+    }
+    return true;
+  }
+
+  // visual-qa / realtime-vqa: the images once, each question after them
+  bool render_vlm_prefix(std::span<const int> counts, bool is_first_turn,
+                         std::vector<std::int32_t>* dst) const override
+  {
+    if (_pad < 0) { return false; }
+    if (is_first_turn) { effort_(dst); }
+    for (int n : counts) { image_(n, dst); }
+    return true;
+  }
+  bool render_vlm_completion(std::string_view content,
+                             std::vector<std::int32_t>* dst) const override
+  {
+    message_(_user, _text, content, dst);
+    return true;
+  }
+  bool render_video_prefix(std::span<const float> ts,
+                           std::span<const int> counts, bool is_first_turn,
+                           std::vector<std::int32_t>* dst) const override
+  {
+    (void)ts;   // a frame is a picture of its own
+    return render_vlm_prefix(counts, is_first_turn, dst);
+  }
+
+  bool render_reasoning_system_turn(
+      std::vector<std::int32_t>* dst) const override
+  {
+    effort_(dst);
+    return true;
+  }
+  std::string_view reasoning_effort() const noexcept override
+  {
+    return _effort;
+  }
+
+  bool supports_tools() const noexcept override { return _call >= 0; }
+
+  bool render_tools_system_turn(std::string_view tools_json,
+                                bool is_first_turn,
+                                std::vector<std::int32_t>* dst)
+      const override
+  {
+    if (!tools_(tools_json, dst)) { return false; }
+    if (is_first_turn) { effort_(dst); }
+    return true;
+  }
+
+  bool render_system_message(std::string_view text,
+                             std::string_view tools_json,
+                             bool is_first_turn,
+                             std::vector<std::int32_t>* dst) const override
+  {
+    if (!tools_json.empty() && !tools_(tools_json, dst)) { return false; }
+    if (!text.empty() || tools_json.empty()) {
+      message_(_system, _text, text, dst);
+    }
+    if (is_first_turn) { effort_(dst); }
+    return true;
+  }
+
+  bool render_message(std::string_view role, std::string_view content,
+                      bool is_first_turn,
+                      std::vector<std::int32_t>* dst) const override
+  {
+    if (role == "system") {
+      return render_system_message(content, {}, is_first_turn, dst);
+    }
+    if (is_first_turn) { effort_(dst); }
+    if (role == "user") {
+      message_(_user, _text, content, dst);
+      return true;
+    }
+    if (role == "tool") {
+      message_(_tool, _text, content, dst);
+      return true;
+    }
+    if (role == "assistant") {
+      return render_assistant_message(content, {}, false, false, dst);
+    }
+    return false;
+  }
+
+  // An earlier turn as the stage decoded it -- its reasoning between the
+  // thinking markers, then the answer and its calls -- re-rendered as its
+  // messages.
+  bool render_assistant_message(std::string_view content,
+                                std::string_view tools_json,
+                                bool after_last_user, bool is_first_turn,
+                                std::vector<std::int32_t>* dst)
+      const override
+  {
+    (void)tools_json;
+    (void)after_last_user;
+    if (is_first_turn) { effort_(dst); }
+    std::string_view reasoning, answer = content;
+    if (answer.starts_with(media_line::kThinkStart)) {
+      answer.remove_prefix(media_line::kThinkStart.size());
+    }
+    const std::size_t e = answer.find(media_line::kThinkEnd);
+    if (e != std::string_view::npos) {
+      reasoning = answer.substr(0, e);
+      answer = answer.substr(e + media_line::kThinkEnd.size());
+    }
+    if (!reasoning.empty()) { message_(_model, _thinking, reasoning, dst); }
+    // the calls the answer carries, each a message of its own
+    std::string_view text = answer, calls;
+    const std::size_t c = _call >= 0 ? answer.find(kCall) : std::string::npos;
+    if (c != std::string_view::npos) {
+      // back to the call's name, the run the marker follows
+      std::size_t b = c;
+      while (b > 0 && answer[b - 1] != '\n' && answer[b - 1] != ' ') { --b; }
+      text = answer.substr(0, b);
+      calls = answer.substr(b);
+    }
+    if (!text.empty() || (reasoning.empty() && calls.empty())) {
+      message_(_model, _text, text, dst);
+    }
+    for (const vpipe::McpToolCall& tc : parse_calls_(std::string(calls))) {
+      push_sp_(_model, dst);
+      append_text_(_tok, tc.name, dst);
+      push_sp_(_call, dst);
+      append_text_(_tok, call_json_(tc), dst);
+      push_sp_(_end, dst);
+    }
+    push_sp_(_eos, dst);
+    return true;
+  }
+
+  bool render_tool_results_turn(std::span<const std::string> names,
+                                std::span<const std::string> results,
+                                std::vector<std::int32_t>* dst)
+      const override
+  {
+    if (results.empty()) { return false; }
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      push_sp_(_tool, dst);
+      if (i < names.size()) { append_text_(_tok, names[i], dst); }
+      push_sp_(_text, dst);
+      append_text_(_tok, results[i], dst);
+      push_sp_(_end, dst);
+    }
+    return true;
+  }
+  bool render_tool_results_message(std::span<const std::string> results,
+                                   std::vector<std::int32_t>* dst)
+      const override
+  {
+    return render_tool_results_turn({}, results, dst);
+  }
+
+  std::vector<vpipe::McpToolCall>
+  parse_tool_calls(const std::string& assistant_text,
+                   std::string_view tools_json = {}) const override
+  {
+    (void)tools_json;
+    return parse_calls_(assistant_text);
+  }
+  std::string_view tool_call_open_marker() const noexcept override
+  {
+    return kCall;
+  }
+  std::string_view tool_call_close_marker() const noexcept override
+  {
+    // never emitted (the role and end tokens decode to nothing): a call
+    // runs to the turn's end
+    return "<|content_model_end_sampling|>";
+  }
+
+  bool render_generation_prompt(
+      std::vector<std::int32_t>* dst) const override
+  {
+    (void)dst;   // the model writes its own role and content tokens
+    return true;
+  }
+
+  std::int32_t assistant_close_token_id() const override { return _eos; }
+  bool is_stop_token(std::int32_t id) const override { return id == _eos; }
+  std::string sanitize_output(std::string text) const override
+  {
+    const auto p = text.find(media_line::kThinkEnd);
+    if (p != std::string::npos) {
+      text.erase(0, p + media_line::kThinkEnd.size());
+    }
+    const auto q = text.find(media_line::kThinkStart);
+    if (q != std::string::npos) {
+      text.erase(q, media_line::kThinkStart.size());
+    }
+    return text;
+  }
+
+private:
+  static constexpr std::string_view kCall = "<|content_invoke_tool_json|>";
+
+  void message_(std::int32_t role, std::int32_t kind, std::string_view text,
+                std::vector<std::int32_t>* dst) const
+  {
+    push_sp_(role, dst);
+    push_sp_(kind, dst);
+    append_text_(_tok, text, dst);
+    push_sp_(_end, dst);
+  }
+  void image_(int n, std::vector<std::int32_t>* dst) const
+  {
+    push_sp_(_user, dst);
+    push_sp_(_image, dst);
+    if (n > 0 && _pad >= 0) { dst->insert(dst->end(), (std::size_t)n, _pad); }
+    push_sp_(_end, dst);
+  }
+  void effort_(std::vector<std::int32_t>* dst) const
+  {
+    message_(_system, _text, "Thinking effort level: " + _effort, dst);
+  }
+
+  // The declaration: every spec {description, name, parameters, type},
+  // keys sorted, compact (tojson(sort_keys=true, separators=(",", ":"))).
+  bool tools_(std::string_view tools_json,
+              std::vector<std::int32_t>* dst) const
+  {
+    if (_xml < 0) { return false; }
+    FlexData specs = FlexData::make_array();
+    std::size_t pos = 0;
+    while (pos < tools_json.size()) {
+      const std::size_t nl = tools_json.find('\n', pos);
+      const std::string_view line = tools_json.substr(
+          pos, nl == std::string_view::npos ? std::string_view::npos
+                                            : nl - pos);
+      pos = nl == std::string_view::npos ? tools_json.size() : nl + 1;
+      if (trim_sv_(line).empty()) { continue; }
+      FlexData t;
+      try {
+        t = FlexData::from_json(line);
+      } catch (const std::exception&) {
+        return false;
+      }
+      if (!t.is_object()) { return false; }
+      const std::string type =
+          t.as_object().contains("type")
+              ? std::string(t.as_object().at("type").as_string("function"))
+              : std::string("function");
+      FlexData fn = t.as_object().contains("function")
+                        ? t.as_object().at("function") : t;
+      if (!fn.is_object()) { return false; }
+      auto fo = fn.as_object();
+      FlexData spec = FlexData::make_object();
+      auto so = spec.as_object();
+      so.insert("description", fo.contains("description")
+                                   ? fo.at("description")
+                                   : FlexData::make_string(""));
+      so.insert("name", fo.contains("name") ? fo.at("name")
+                                            : FlexData::make_string(""));
+      so.insert("parameters", fo.contains("parameters")
+                                  ? fo.at("parameters")
+                                  : FlexData::make_object());
+      so.insert("type", FlexData::make_string(type.empty() ? "function"
+                                                           : type));
+      specs.as_array().push_back(std::move(spec));
+    }
+    std::string js;
+    inkling2_json_(specs, /*sort=*/true, &js);
+    push_sp_(_system, dst);
+    append_text_(_tok, "tool_declare", dst);
+    push_sp_(_xml, dst);
+    append_text_(_tok, js, dst);
+    push_sp_(_end, dst);
+    return true;
+  }
+
+  // {"name":<name>,"args":{<k>:<v>,...}}, keys sorted
+  static std::string call_json_(const vpipe::McpToolCall& tc)
+  {
+    std::string s = "{\"name\":";
+    inkling2_json_(FlexData::make_string(tc.name), true, &s);
+    s += ",\"args\":";
+    FlexData args;
+    try {
+      args = FlexData::from_json(tc.arguments_json.empty()
+                                     ? std::string("{}")
+                                     : tc.arguments_json);
+    } catch (const std::exception&) {
+      args = FlexData::make_object();
+    }
+    if (!args.is_object()) { args = FlexData::make_object(); }
+    std::vector<std::string> keys;
+    for (const auto& [k, v] : args.as_object()) {
+      (void)v;
+      keys.emplace_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
+    s.push_back('{');
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      if (i > 0) { s.push_back(','); }
+      inkling2_json_(FlexData::make_string(keys[i]), false, &s);
+      s.push_back(':');
+      inkling2_json_(args.as_object().at(keys[i]), false, &s);
+    }
+    s += "}}";
+    return s;
+  }
+
+  // Each `<|content_invoke_tool_json|>{...}` of the text: its object's
+  // name and args (brace-matched; a call cut short is skipped).
+  static std::vector<vpipe::McpToolCall> parse_calls_(const std::string& t)
+  {
+    std::vector<vpipe::McpToolCall> calls;
+    std::size_t pos = 0;
+    while (true) {
+      const std::size_t m = t.find(kCall, pos);
+      if (m == std::string::npos) { break; }
+      std::size_t b = t.find('{', m + kCall.size());
+      if (b == std::string::npos) { break; }
+      int depth = 0;
+      bool str = false, esc = false;
+      std::size_t e = b;
+      for (; e < t.size(); ++e) {
+        const char ch = t[e];
+        if (str) {
+          if (esc) { esc = false; } else if (ch == '\\') { esc = true; }
+          else if (ch == '"') { str = false; }
+          continue;
+        }
+        if (ch == '"') { str = true; }
+        else if (ch == '{') { ++depth; }
+        else if (ch == '}' && --depth == 0) { break; }
+      }
+      pos = e < t.size() ? e + 1 : t.size();
+      if (e >= t.size()) { break; }
+      try {
+        const FlexData o = FlexData::from_json(t.substr(b, e - b + 1));
+        if (!o.is_object() || !o.as_object().contains("name")) { continue; }
+        vpipe::McpToolCall call;
+        call.name = std::string(o.as_object().at("name").as_string(""));
+        call.arguments_json =
+            o.as_object().contains("args")
+                ? o.as_object().at("args").to_json(false)
+                : std::string("{}");
+        if (!call.name.empty()) { calls.push_back(std::move(call)); }
+      } catch (const std::exception&) {
+      }
+    }
+    return calls;
+  }
+
+  const Tokenizer& _tok;
+  const std::int32_t _user, _model, _system, _tool, _text, _image,
+      _thinking, _end, _eos, _xml, _call, _pad;
+  std::string _effort;
+};
+
+// ---------------------------------------------------------------------
 // Gemma-4 chat template.
 //
 //   <bos>
@@ -3459,6 +3966,11 @@ make_chat_template(const std::string&    architecture,
     // Thinking on by default, as the checkpoint's template renders it.
     return std::make_unique<Lfm3ChatTemplate>(
         tokenizer, disable_thinking.value_or(false));
+  }
+  if (architecture == "Inkling2LoopForConditionalGeneration") {
+    // The effort the template defaults to (0.9) unless asked.
+    return std::make_unique<Inkling2ChatTemplate>(
+        tokenizer, disable_thinking, reasoning_effort);
   }
   if (architecture == "DeepseekV41ForCausalLM") {
     // Chat mode by default, as the release's generate.py runs it.

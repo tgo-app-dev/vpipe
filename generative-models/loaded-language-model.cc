@@ -9,6 +9,9 @@
 #include "generative-models/deepseek-v41/metal-deepseek-v41-vision.h"
 #include "generative-models/gemma4/metal-gemma-model-exec.h"
 #include "generative-models/llama3/metal-llama-model-exec.h"
+#include "generative-models/inkling2/metal-inkling2-model-exec.h"
+#include "generative-models/inkling2/metal-inkling2-vision.h"
+#include "generative-models/shared/gguf-convert.h"
 #include "generative-models/lfm3/metal-lfm3-model-exec.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
 #include "generative-models/qwen3/metal-qwen-model-exec.h"
@@ -86,6 +89,8 @@ struct LoadedLanguageModel::Impl {
   unique_ptr<MetalPixtralVisionEncoder> metal_pixtral_vision;
   unique_ptr<MetalDeepseekV41Vision> metal_dsv41_vision;
   unique_ptr<MetalLfm3VisionEncoder> metal_lfm3_vision;
+  // A tower behind the generic interface (Inkling 2's), or null.
+  unique_ptr<LmVisionTower> vision_tower;
   // The int8 prefill's flag (set_i8_prefill / request_i8_prefill): what
   // was asked, and the launch the requests were in.
   std::mutex    i8_mu;
@@ -477,6 +482,9 @@ LoadedLanguageModel::LoadedLanguageModel(
     // LFM3 / LFM3-VL: gated short convolutions, sliding and global
     // attention (generative-models/lfm3/).
     const bool metal_lfm3 = family == LmFamily::kLfm3;
+    // Inkling 2 (Thinking Machines): a looped MoE read from its GGUF in
+    // its own blocks (generative-models/inkling2/).
+    const bool metal_inkling2 = family == LmFamily::kInkling2;
     // DeepSeek-V4.1's tower where its checkpoint carries none (a GGUF's),
     // resolved once below: sized with the model, then loaded from it.
     std::string dsv41_vision_dir;
@@ -496,7 +504,7 @@ LoadedLanguageModel::LoadedLanguageModel(
     const bool use_metal = backend_wants_metal && mc_be != nullptr &&
         mc_be->valid() && !model_dir.empty() &&
         (metal_llama || metal_qwen || metal_gemma || metal_dsv41 ||
-         metal_lfm3 || metal_plugin);
+         metal_lfm3 || metal_inkling2 || metal_plugin);
     if (use_metal) {
       // Bookkeeping-only ctx_mgr (the metal exec owns its own KV).
       ContextManager::Spec s;
@@ -518,6 +526,21 @@ LoadedLanguageModel::LoadedLanguageModel(
         _impl->metal_bf16 = false;
         _impl->exec = make_unique<MetalLfm3ModelExec>(
             model_dir, mc_be, page_tokens, max_pages, session);
+      } else if (metal_inkling2) {
+        // F16 into each GEMM, the residual and block states f32. Its
+        // DSpark drafter when an MTP drafter is named: the dspark GGUF
+        // itself, or the model's directory (the one beside its file).
+        _impl->metal_bf16 = false;
+        const std::string gguf = find_gguf_in_dir(model_dir);
+        std::string dsp;
+        if (!mtp_dir.empty()) {
+          dsp = MetalInkling2Model::is_dspark_gguf(mtp_dir)
+              ? mtp_dir
+              : MetalInkling2Model::find_dspark(
+                    std::filesystem::is_directory(mtp_dir) ? mtp_dir : gguf);
+        }
+        _impl->exec = make_unique<MetalInkling2ModelExec>(
+            gguf, mc_be, page_tokens, max_pages, session, dsp);
       } else if (metal_dsv41) {
         MetalDeepseekV41Model::Options o;
         o.use_bf16 = true;   // the release runs bf16; f16 overflows
@@ -785,6 +808,27 @@ LoadedLanguageModel::LoadedLanguageModel(
           session->warn(fmt("LoadedLanguageModel: the LFM3-VL vision tower "
                             "did not load ({}); image input is unavailable",
                             verr));
+        }
+      }
+      // Inkling 2's tower from the mmproj beside its GGUF: one row an
+      // image placeholder, 1-D positions (the LM has no RoPE).
+      if (metal_inkling2) {
+        const std::string mmp = MetalInkling2VisionEncoder::find_mmproj(
+            find_gguf_in_dir(model_dir));
+        if (!mmp.empty()) {
+          _impl->image_rope_1d = true;
+          std::string verr;
+          auto t = MetalInkling2VisionEncoder::load(
+              open_weight_set(mmp, session), mmp, mc_be, &verr);
+          if (t) {
+            t->set_session(session);
+            _impl->vision_tower = std::move(t);
+            phase_log("metal_inkling2_vision_encoder (load + bind)");
+          } else if (session) {
+            session->warn(fmt("LoadedLanguageModel: the Inkling 2 vision "
+                              "tower did not load ({}); image input is "
+                              "unavailable", verr));
+          }
         }
       }
       // Metal Pixtral tower + Mistral3 projector (Ministral-3). Its rows
@@ -1167,6 +1211,12 @@ MetalLfm3VisionEncoder*
 LoadedLanguageModel::metal_lfm3_vision() const noexcept
 {
   return _impl ? _impl->metal_lfm3_vision.get() : nullptr;
+}
+
+LmVisionTower*
+LoadedLanguageModel::vision_tower() const noexcept
+{
+  return _impl ? _impl->vision_tower.get() : nullptr;
 }
 
 MetalPixtralVisionEncoder*

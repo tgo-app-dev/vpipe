@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -213,9 +214,55 @@ gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out)
 
 GgufQwen4ExpConverter::GgufQwen4ExpConverter(const GgufFile* gguf) : _g(gguf)
 {
+  _rd = std::make_unique<GgufReader>(_g);
   _nk = (int)_g->get_int("qwen4exp.ssm.group_count").value_or(16);
   _nv = (int)_g->get_int("qwen4exp.ssm.time_step_rank").value_or(48);
   build_();
+  for (const auto& kv : _src) {
+    if (kv.second.kind == Kind::kExpert) { _xparts_left.insert(kv.first); }
+  }
+  // as a load ends (gguf_read_shed_all): the stacks' kept parts, the
+  // projections' products not yet asked (reconverted if they are)
+  _rd->set_shed([this]() {
+    std::unique_lock<std::mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock()) { return false; }   // converting: its load sheds it
+    for (XParts& x : _xp) {
+      x.base.clear();
+      for (bool& k : x.kept) { k = false; }
+      for (MappedBytes& b : x.buf) { b.release(); }
+    }
+    _w8.clear();
+    _rd->drop();
+    return true;
+  });
+}
+
+GgufQwen4ExpConverter::~GgufQwen4ExpConverter() { _rd->set_shed({}); }
+
+void
+GgufQwen4ExpConverter::release_experts_()
+{
+  // every part served: the slots and the reader's pool go with the load
+  for (XParts& x : _xp) {
+    x.base.clear();
+    for (bool& k : x.kept) { k = false; }
+    for (MappedBytes& b : x.buf) { b.release(); }
+  }
+  _rd->trim();
+}
+
+std::size_t
+GgufQwen4ExpConverter::staged_bytes() const
+{
+  std::size_t n = _rd->staged_bytes();
+  for (const XParts& x : _xp) {
+    for (const MappedBytes& b : x.buf) { n += b.capacity(); }
+  }
+  for (const auto& kv : _w8) {
+    n += kv.second.scales.capacity() + kv.second.biases.capacity() +
+         kv.second.codes.capacity();
+  }
+  return n;
 }
 
 int
@@ -471,16 +518,28 @@ GgufQwen4ExpConverter::build_w8_(const Src& s, W8& o,
     return false;
   }
   const std::int64_t G = K / kW8Group;
-  // The codes straight into the caller's buffer (a host vector the size
-  // of the embedding would stay in the footprint once freed), or a
-  // scratch when the scales are asked for first.
-  std::vector<std::uint8_t> own;
+  // The codes straight into the caller's buffer, or -- a scale or bias
+  // asked for first -- kept, mapped, for the codes' own request; the
+  // groups kept, mapped, for theirs (a freed host vector the size of the
+  // embedding's would stay dirty in the footprint).
   if (codes == nullptr) {
-    own.resize((std::size_t)(N * K));
-    codes = own.data();
+    codes = o.codes.reserve((std::size_t)(N * K));
+    if (codes == nullptr) { return false; }
   }
-  o.scales.resize((std::size_t)(N * G));
-  o.biases.resize(o.scales.size());
+  auto* scales = reinterpret_cast<std::uint16_t*>(
+      o.scales.reserve((std::size_t)(N * G) * 2));
+  auto* biases = reinterpret_cast<std::uint16_t*>(
+      o.biases.reserve((std::size_t)(N * G) * 2));
+  if (scales == nullptr || biases == nullptr) { return false; }
+  // Each source READ once, uncached and whole (gguf-read.h), in pieces at
+  // once, and let go as the pass ends: the one pass makes all three
+  // products. Read by window inside the converting chunks the same load
+  // ran 22.7 s against 17.0 (MEASURED: ~1,000 small, permuted reads), and
+  // through the mapping 17.9, leaving 3.4 GB in the page cache.
+  std::vector<const std::uint8_t*> blocks;
+  for (const GgufFile::Tensor* t : ts) {
+    blocks.push_back(_rd->whole(*t, s.gguf));
+  }
   std::atomic<bool> ok{true};
   for_rows_((std::size_t)N, [&](std::size_t lo, std::size_t hi) {
     std::vector<std::uint8_t> c((std::size_t)K);
@@ -497,11 +556,11 @@ GgufQwen4ExpConverter::build_w8_(const Src& s, W8& o,
       while (ti > 0 && row0[ti] > sr) { --ti; }
       const GgufFile::Tensor* t = ts[ti];
       const std::int64_t rb = row_bytes_(t->type, K);
-      const std::uint8_t* src = t->data + (sr - row0[ti]) * rb;
       if (rb == 0) {
         ok = false;
         break;
       }
+      const std::uint8_t* src = blocks[ti] + (sr - row0[ti]) * rb;
       // Exact where the block format's own grid takes 8 bits (its scale,
       // and a symmetric format's bias from it, in bf16), else rounded.
       if (!ggml::row_affine32(t->type, src, (int)K, 8, /*bf16=*/true,
@@ -510,8 +569,8 @@ GgufQwen4ExpConverter::build_w8_(const Src& s, W8& o,
         break;
       }
       std::uint8_t* oc = codes + r * K;
-      std::uint16_t* os = o.scales.data() + r * G;
-      std::uint16_t* ob = o.biases.data() + r * G;
+      std::uint16_t* os = scales + r * G;
+      std::uint16_t* ob = biases + r * G;
       if (s.vcols != 0) {
         const int U = s.vunit, Ug = U / kW8Group;
         for (int h = 0; h < _nv; ++h) {
@@ -530,6 +589,8 @@ GgufQwen4ExpConverter::build_w8_(const Src& s, W8& o,
       }
     }
   });
+  _rd->drop();   // the sources: nothing staged outlives the pass
+  o.built = ok.load();
   return ok;
 }
 
@@ -537,6 +598,7 @@ bool
 GgufQwen4ExpConverter::convert(const ConvertedTensorSpec& spec,
                                std::uint8_t* dst)
 {
+  std::lock_guard<std::mutex> lk(_mu);
   const auto it = _src.find(spec.hf_name);
   if (it == _src.end()) { return false; }
   const Src& s = it->second;
@@ -575,23 +637,40 @@ GgufQwen4ExpConverter::convert(const ConvertedTensorSpec& spec,
     case Kind::kW8: {
       const std::string base =
           spec.hf_name.substr(0, spec.hf_name.rfind('.'));
+      if (_w8.find(base) == _w8.end() && _w8.size() >= kHeldW8) {
+        // a load that left another projection's parts unasked: the least
+        // recently touched goes (a later ask rebuilds it) -- not all,
+        // which an order interleaving four would thrash
+        auto lru = _w8.begin();
+        for (auto it = _w8.begin(); it != _w8.end(); ++it) {
+          if (it->second.used < lru->second.used) { lru = it; }
+        }
+        _w8.erase(lru);
+      }
       W8& w = _w8[base];
+      w.used = ++_w8tick;
+      const std::size_t groups =
+          s.part == 0 ? 0 : (std::size_t)spec.nbytes;
       if (s.part == 0) {
-        // The codes, written where they go; the scales and biases kept
-        // for their own requests.
         if ((std::uint64_t)spec.shape[0] * spec.shape[1] * 4 !=
-                spec.nbytes ||
-            !build_w8_(s, w, dst)) {
+            spec.nbytes) {
+          _w8.erase(base);
+          return false;
+        }
+        if (w.built && w.codes.size() == spec.nbytes) {
+          std::memcpy(dst, w.codes.data(), spec.nbytes);   // kept
+          w.codes.release();
+        } else if (!build_w8_(s, w, dst)) {
           _w8.erase(base);
           return false;
         }
       } else {
-        if (w.scales.empty() && !build_w8_(s, w, nullptr)) {
+        if (!w.built && !build_w8_(s, w, nullptr)) {
           _w8.erase(base);
           return false;
         }
-        const auto& v = s.part == 1 ? w.scales : w.biases;
-        if (v.size() * 2 != spec.nbytes) { return false; }
+        const MappedBytes& v = s.part == 1 ? w.scales : w.biases;
+        if (v.size() != groups) { return false; }
         std::memcpy(dst, v.data(), spec.nbytes);
       }
       w.served |= 1 << s.part;
@@ -601,30 +680,96 @@ GgufQwen4ExpConverter::convert(const ConvertedTensorSpec& spec,
     case Kind::kExpert: {
       const GgufFile::Tensor* t = _g->tensor(s.gguf.front());
       if (t == nullptr || t->data == nullptr) { return false; }
+      const std::string base =
+          spec.hf_name.substr(0, spec.hf_name.rfind('.'));
+      const int me = s.part;
+      ++_xtick;
+      // Converted already, with a part asked for before this one.
+      for (XParts& x : _xp) {
+        if (x.base != base || !x.kept[me]) { continue; }
+        x.kept[me] = false;
+        if (x.buf[me].size() != spec.nbytes) { break; }   // reconverted
+        std::memcpy(dst, x.buf[me].data(), spec.nbytes);
+        x.used = _xtick;
+        if (!x.kept[0] && !x.kept[1] && !x.kept[2]) { x.base.clear(); }
+        _xparts_left.erase(spec.hf_name);
+        if (_xparts_left.empty()) { release_experts_(); }
+        return true;
+      }
       const std::int64_t K = t->dims[0], N = t->dims[1], E = t->dims[2];
       const std::int64_t rb = row_bytes_(t->type, K);
       const std::int64_t wrow = K * s.bits / 8, grow = K / kXGroup;
+      const std::size_t rows = (std::size_t)(E * N);
+      // ALL THREE PARTS from one pass over the blocks: the one asked for
+      // straight into `dst`, the other two kept in a slot -- an empty one,
+      // else the least recently used -- a pass a part read the source three
+      // times.
+      XParts* x = nullptr;
+      for (XParts& y : _xp) {                 // asked again: redone there
+        if (y.base == base) { x = &y; break; }
+      }
+      for (XParts& y : _xp) {
+        if (x == nullptr && y.base.empty()) { x = &y; }
+      }
+      if (x == nullptr) {
+        x = &_xp[0];
+        for (XParts& y : _xp) {
+          if (y.used < x->used) { x = &y; }
+        }
+      }
+      x->base = base;
+      x->used = _xtick;
+      for (bool& k : x->kept) { k = false; }
+      std::uint8_t* out[3];
+      const std::size_t bytes[3] = {rows * (std::size_t)wrow,
+                                    rows * (std::size_t)grow * 2,
+                                    rows * (std::size_t)grow * 2};
+      auto give_up = [&]() {
+        x->base.clear();
+        return false;
+      };
+      if (bytes[me] != spec.nbytes) { return give_up(); }
+      for (int q = 0; q < 3; ++q) {
+        out[q] = q == me ? dst : x->buf[q].reserve(bytes[q]);
+        if (out[q] == nullptr) { return give_up(); }
+      }
+      // The blocks READ, not faulted through the mapping (gguf-read.h): a
+      // stack's rows a piece at a time, uncached, every chunk at once, its
+      // staging leased from the reader's pool. Faulted in, a cold load of
+      // Qwen3.8-Flash-Next's ~80 GB of experts ran at ~4 GB/s on a drive
+      // that reads 13, and left them all in the page cache beside the
+      // converted copy.
+      const std::size_t per_piece =
+          std::max<std::size_t>(1, GgufReader::kPiece / (std::size_t)rb);
       std::atomic<bool> ok{true};
-      for_rows_((std::size_t)(E * N), [&](std::size_t lo, std::size_t hi) {
-        std::vector<std::uint8_t> w((std::size_t)wrow);
-        std::vector<std::uint16_t> sc((std::size_t)grow), bi((std::size_t)grow);
+      for_rows_(rows, [&](std::size_t lo, std::size_t hi) {
+        GgufReader::Lease lease(*_rd);
+        const std::uint8_t* src = nullptr;
+        std::size_t piece0 = lo, piece1 = lo;
         for (std::size_t r = lo; r < hi; ++r) {
-          if (!expert_row_(t->type, t->data + (std::int64_t)r * rb, (int)K,
-                           s.bits, /*bf16=*/true, w.data(), sc.data(),
-                           bi.data())) {
+          if (r == piece1) {
+            piece0 = r;
+            piece1 = std::min(hi, r + per_piece);
+            src = _rd->read(*t, (std::uint64_t)r * rb,
+                            (piece1 - r) * (std::size_t)rb, lease);
+          }
+          if (!expert_row_(t->type, src + (r - piece0) * (std::size_t)rb,
+                           (int)K, s.bits, /*bf16=*/true,
+                           out[0] + r * (std::size_t)wrow,
+                           reinterpret_cast<std::uint16_t*>(
+                               out[1] + r * (std::size_t)grow * 2),
+                           reinterpret_cast<std::uint16_t*>(
+                               out[2] + r * (std::size_t)grow * 2))) {
             ok = false;
             return;
           }
-          if (s.part == 0) {
-            std::memcpy(dst + r * wrow, w.data(), (std::size_t)wrow);
-          } else {
-            std::memcpy(dst + r * grow * 2,
-                        (s.part == 1 ? sc : bi).data(),
-                        (std::size_t)grow * 2);
-          }
         }
       });
-      return ok;
+      if (!ok) { return give_up(); }
+      for (int q = 0; q < 3; ++q) { x->kept[q] = q != me; }
+      _xparts_left.erase(spec.hf_name);
+      if (_xparts_left.empty()) { release_experts_(); }
+      return true;
     }
   }
   return false;

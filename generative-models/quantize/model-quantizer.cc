@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -144,13 +145,33 @@ read_file_(const std::string& path, std::string* out)
   return true;
 }
 
+// Written beside it and renamed over it, never truncated in place: an
+// output folder laid by hard links (a pipeline's other parts linked from
+// its source, a pass rerun into the same output) shares its files'
+// inodes with the source, and writing through one rewrites the source.
 bool
 write_file_(const std::string& path, const std::string& data)
 {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) { return false; }
-  out.write(data.data(), (std::streamsize)data.size());
-  return out.good();
+  namespace fs = std::filesystem;
+  const std::string tmp = path + ".vpipe-tmp";
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) { return false; }
+    out.write(data.data(), (std::streamsize)data.size());
+    if (!out.good()) {
+      out.close();
+      std::error_code ec;
+      fs::remove(tmp, ec);
+      return false;
+    }
+  }
+  std::error_code ec;
+  fs::rename(tmp, path, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  return true;
 }
 
 inline float bf16_to_f32_(std::uint16_t b)
@@ -322,7 +343,8 @@ load_calib_(const std::string& dir, const std::string& tap, int nL, int ch)
 // layout synthesized (a native Krea-2 file has none), or the one a
 // Comfy-Org single-file component carries in its `__metadata__`.
 // `quantized` adds the top-level `quantization` block the loaders read to
-// decide the checkpoint is affine; a dense pass must not have one.
+// decide the checkpoint is affine; a dense pass must not have one, and is
+// marked `_vpipe_dense` instead.
 bool
 write_output_config_(const std::string& in_dir, const std::string& out_dir,
                      const QuantSource& src, const QuantizeOptions& opt,
@@ -349,6 +371,11 @@ write_output_config_(const std::string& in_dir, const std::string& out_dir,
     // computes nonsense. Recording it is what keeps a quantized
     // Comfy-Org DiT loadable at all.
     if (!comfy_output_config(in_dir, cfg, err)) { return false; }
+  } else if (opt.config_optional &&
+             !fs::exists(fs::path(in_dir) / "config.json", fe)) {
+    // A component whose shapes live in its tensors (MAGI-2-preview's DiTs):
+    // the output's config is the quantization block alone.
+    cfg = FlexData::make_object();
   } else {
     std::string cfg_txt;
     const std::string cfg_in = (fs::path(in_dir) / "config.json").string();
@@ -369,6 +396,11 @@ write_output_config_(const std::string& in_dir, const std::string& out_dir,
       o.insert_or_assign("bits", FlexData::make_int(opt.bits));
     }
     cfg.as_object().insert_or_assign("quantization", std::move(qb));
+  } else {
+    // The dense pass's own mark, so skip_existing can tell its output
+    // from the source it came from -- never `quantization`, which a
+    // loader reads as an affine pack.
+    cfg.as_object().insert_or_assign("_vpipe_dense", FlexData::make_bool(true));
   }
   if (!opt.component_tag.empty()) {
     cfg.as_object().insert_or_assign(
@@ -396,8 +428,12 @@ copy_sidecars_(const std::string& in_dir, const std::string& out_dir)
     if (fn == "config.json" || fn.find(".safetensors") != std::string::npos) {
       continue;
     }
-    fs::copy_file(de.path(), fs::path(out_dir) / fn,
-                  fs::copy_options::overwrite_existing, ec);
+    // Removed first: copy_file over an existing file writes into it, and
+    // one hard-linked to its source would be overwritten there too.
+    const fs::path dst = fs::path(out_dir) / fn;
+    if (fs::equivalent(de.path(), dst, ec)) { continue; }   // in place
+    fs::remove(dst, ec);
+    fs::copy_file(de.path(), dst, fs::copy_options::overwrite_existing, ec);
   }
 }
 
@@ -478,14 +514,28 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
   // reads ~21 GB can sit in a 46 GB dir). Remove any existing model*.safetensors
   // + index before writing -- unless out_dir IS the source (never delete the
   // model we are reading through the mmap).
+  //
+  // And the SOURCE's own weights by name: an output reused by a chained
+  // pass holds the component as the pass before linked (or copied) it --
+  // a diffusers DiT's diffusion_pytorch_model-*.safetensors, which the
+  // `model` prefix misses -- and they would sit beside the new shards.
   {
     std::error_code se;
     const bool same_as_src = fs::equivalent(in_dir, out_dir, se);
     if (!same_as_src) {
+      std::set<std::string> src_names;
+      if (fs::is_directory(fs::path(in_dir), se)) {
+        for (const auto& de : fs::directory_iterator(in_dir, se)) {
+          const std::string fn = de.path().filename().string();
+          if (fn.find(".safetensors") != std::string::npos) {
+            src_names.insert(fn);
+          }
+        }
+      }
       for (const auto& de : fs::directory_iterator(out_dir, se)) {
         const std::string fn = de.path().filename().string();
-        if (fn.rfind("model", 0) == 0 &&
-            fn.find(".safetensors") != std::string::npos) {
+        if (fn.find(".safetensors") == std::string::npos) { continue; }
+        if (fn.rfind("model", 0) == 0 || src_names.count(fn) != 0) {
           fs::remove(de.path(), se);
         }
       }
@@ -667,6 +717,9 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
              name.compare(name.size() - suf.size(), suf.size(), suf) == 0;
     };
     if (ends("linear_attn.norm.weight")) { return false; }   // gated, as-is
+    // A vision tower's LayerNorms (a VL checkpoint's `visual.`) are not
+    // zero-centred.
+    if (name.find("visual.") != std::string::npos) { return false; }
     // MTP-head norms are stored RAW (zero-centered) and get the +1 at load
     // (the MTP loader mirrors the OptiQ sibling convention), so don't fold
     // them here -- folding would double the +1.
@@ -2093,6 +2146,67 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
       }
       ++n_pass;
       continue;
+    }
+
+    // A STACK (opt.quant_stacks): quantized along its last axis under its
+    // own name.
+    // (BF16 / F16 sources: the quantizer's two input forms.)
+    if (!opt.quant_stacks.empty() && ti->shape.size() >= 2 &&
+        (ti->dtype == "BF16" || ti->dtype == "F16")) {
+      const std::size_t dot = name.rfind('.');
+      const std::string sleaf =
+          dot == std::string::npos ? name : name.substr(dot + 1);
+      bool listed = false;
+      for (const auto& l : opt.quant_stacks) {
+        if (l == sleaf) { listed = true; break; }
+      }
+      bool sx = false;
+      for (const auto& ex : opt.quant_exclude) {
+        if (!ex.empty() && name.find(ex) != std::string::npos) {
+          sx = true;
+          break;
+        }
+      }
+      const bool sscope = opt.quant_scope.empty() ||
+                          name.find(opt.quant_scope) != std::string::npos;
+      const std::int64_t last = ti->shape.back();
+      if (listed && sscope && !sx && last % opt.group != 0) {
+        ++n_group_skip;
+        if (group_skip_k == 0) { group_skip_k = (int)last; }
+        group_skip_bytes += (std::size_t)ti->nbytes;
+      } else if (listed && sscope && !sx) {
+        std::int64_t rows = 1;
+        for (std::size_t i = 0; i + 1 < ti->shape.size(); ++i) {
+          rows *= ti->shape[i];
+        }
+        SharedBuffer in = src->load(name, _mc);
+        if (in.empty()) {
+          return fail("model-quantize: load failed: " + name);
+        }
+        const int tb = tbits(name);
+        SharedBuffer w, s, b;
+        if (!q.quantize_linear(in, ti->dtype == "BF16", (int)rows,
+                               (int)last, tb, opt.group, opt.clip, w, s, b,
+                               sc)) {
+          return fail("model-quantize: stack quant failed: " + name);
+        }
+        std::vector<std::int64_t> ws = ti->shape, gs = ti->shape;
+        ws.back() = last * tb / 32;
+        gs.back() = last / opt.group;
+        if (!wr.add(name, "U32", ws, w.contents(), w.byte_size()) ||
+            !wr.add(name + ".scales", sdt, gs, s.contents(),
+                    s.byte_size()) ||
+            !wr.add(name + ".biases", sdt, gs, b.contents(),
+                    b.byte_size())) {
+          return fail("model-quantize: write (stack) failed: " + name);
+        }
+        if (S) {
+          S->log_debug(fmt("  quant stack {} [{} x {}] {}-bit", name, rows,
+                           last, tb));
+        }
+        ++n_quant;
+        continue;
+      }
     }
 
     const std::string leaf = weight_leaf_(name);

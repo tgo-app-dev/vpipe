@@ -1052,8 +1052,53 @@ kernel void sol_merge_mma(
 //
 //   0:o_e (VPIPE_ELT [H,T,D]) 1:m_e 2:l_e (float [H,T])
 //   3:o_a (VPIPE_ELT [H,T,D]) 4:m_a 5:l_a (float [H,T])
-//   6:out (VPIPE_ELT [H,T,D])  7:T 8:D (int) 9:bonus (float)
+//   6:out (VPIPE_ELT [H,T,D])  7:T 8:D (int) 9:bonus (float) 10:OS (int)
 // grid (D, H, T) THREADS; threadgroup (D,1,1).
+//
+// ITS BUFFERS ARE FROZEN: a plugin's toolkit binds exactly these slots
+// (kernel-contract.h), and a slot added here would read whatever the
+// dispatch before it left bound. The sink twin below is a kernel of its
+// own.
+//
+// sol_merge_ml_sinks_mma: the same with A SINK LOGIT A HEAD -- a softmax
+// column of its own with no value, a learned per-head logit (MAGI-2's),
+// as the flash kernel's `sinks` -- added to the denominator in the same
+// log2 units, M_LOG2E x the logit, unscaled: the row's mass it takes is
+// the dense softmax's. 11:sinks (VPIPE_ELT [H]).
+template <bool kSinks>
+static inline void
+sol_merge_ml_body(const device VPIPE_ELT* o_e, const device float* m_e,
+                  const device float* l_e, const device VPIPE_ELT* o_a,
+                  const device float* m_a, const device float* l_a,
+                  device VPIPE_ELT* out, int T, int D, float bonus, int OS,
+                  const device VPIPE_ELT* sinks, uint3 tid, uint d)
+{
+  const int h = (int)tid.y;
+  const int t = (int)tid.z;
+  if ((int)d >= D || t >= T) { return; }
+  // 64-bit: r * D and ro * D index [H, T|OS, D], which pass 2^32
+  // elements on a whole long sequence.
+  const ulong r = (ulong)h * (ulong)T + (ulong)t;
+  const ulong ro = (ulong)h * (ulong)OS + (ulong)t;
+  const float me = m_e[r], le = l_e[r];
+  const float ma_raw = m_a[r], la = l_a[r];
+  const bool  a_live = (ma_raw > -1.0e30f) && (la > 0.0f);
+  const float ma = a_live ? ma_raw + bonus : -INFINITY;
+  const bool  e_live = (le > 0.0f) && (me > -1.0e30f);
+  const float sk = kSinks ? M_LOG2E_F * float(sinks[h]) : -INFINITY;
+  // A sink of -inf (or none) is no column: never exp2(-inf - -inf).
+  const bool  s_live = kSinks && sk > -INFINITY;
+  const float m = max(max(e_live ? me : -INFINITY, ma),
+                      s_live ? sk : -INFINITY);
+  const float we = e_live ? le * exp2(me - m) : 0.0f;
+  const float wa = a_live ? la * exp2(ma - m) : 0.0f;
+  const float ws = s_live ? exp2(sk - m) : 0.0f;
+  const float den = we + wa + ws;
+  const float ne = (we > 0.0f) ? float(o_e[r * D + d]) * we : 0.0f;
+  const float na = (wa > 0.0f) ? float(o_a[r * D + d]) * wa : 0.0f;
+  out[ro * D + d] = VPIPE_ELT(den > 0.0f ? (ne + na) / den : 0.0f);
+}
+
 kernel void sol_merge_ml_mma(
     const device VPIPE_ELT* o_e   [[buffer(0)]],
     const device float*     m_e   [[buffer(1)]],
@@ -1072,23 +1117,26 @@ kernel void sol_merge_ml_mma(
     uint3 tid [[threadgroup_position_in_grid]],
     uint  d   [[thread_index_in_threadgroup]])
 {
-  const int h = (int)tid.y;
-  const int t = (int)tid.z;
-  if ((int)d >= D || t >= T) { return; }
-  // 64-bit: r * D and ro * D index [H, T|OS, D], which pass 2^32
-  // elements on a whole long sequence.
-  const ulong r = (ulong)h * (ulong)T + (ulong)t;
-  const ulong ro = (ulong)h * (ulong)OS + (ulong)t;
-  const float me = m_e[r], le = l_e[r];
-  const float ma_raw = m_a[r], la = l_a[r];
-  const bool  a_live = (ma_raw > -1.0e30f) && (la > 0.0f);
-  const float ma = a_live ? ma_raw + bonus : -INFINITY;
-  const bool  e_live = (le > 0.0f) && (me > -1.0e30f);
-  const float m = max(e_live ? me : -INFINITY, ma);
-  const float we = e_live ? le * exp2(me - m) : 0.0f;
-  const float wa = a_live ? la * exp2(ma - m) : 0.0f;
-  const float den = we + wa;
-  const float ne = (we > 0.0f) ? float(o_e[r * D + d]) * we : 0.0f;
-  const float na = (wa > 0.0f) ? float(o_a[r * D + d]) * wa : 0.0f;
-  out[ro * D + d] = VPIPE_ELT(den > 0.0f ? (ne + na) / den : 0.0f);
+  sol_merge_ml_body<false>(o_e, m_e, l_e, o_a, m_a, l_a, out, T, D, bonus,
+                           OS, nullptr, tid, d);
+}
+
+kernel void sol_merge_ml_sinks_mma(
+    const device VPIPE_ELT* o_e   [[buffer(0)]],
+    const device float*     m_e   [[buffer(1)]],
+    const device float*     l_e   [[buffer(2)]],
+    const device VPIPE_ELT* o_a   [[buffer(3)]],
+    const device float*     m_a   [[buffer(4)]],
+    const device float*     l_a   [[buffer(5)]],
+    device VPIPE_ELT*       out   [[buffer(6)]],
+    constant int&           T     [[buffer(7)]],
+    constant int&           D     [[buffer(8)]],
+    constant float&         bonus [[buffer(9)]],
+    constant int&           OS    [[buffer(10)]],
+    const device VPIPE_ELT* sinks [[buffer(11)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint  d   [[thread_index_in_threadgroup]])
+{
+  sol_merge_ml_body<true>(o_e, m_e, l_e, o_a, m_a, l_a, out, T, D, bonus,
+                          OS, sinks, tid, d);
 }

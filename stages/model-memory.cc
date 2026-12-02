@@ -14,8 +14,11 @@
 #include "generative-models/model-loader.h"
 #include "generative-models/deepseek-v41/metal-deepseek-v41-model-exec.h"
 #include "generative-models/deepseek-v41/metal-deepseek-v41-vision.h"
+#include "generative-models/inkling2/metal-inkling2-model.h"
+#include "generative-models/inkling2/metal-inkling2-vision.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/shared/gguf-convert.h"
 #include "generative-models/qwen3/metal-qwen-vision.h"
 #include "generative-models/shared/drawthings-store.h"
 #include "generative-models/shared/fp8-layout.h"
@@ -1056,6 +1059,41 @@ lm_claims(const SessionContextIntf* session, const std::string& dir,
     if (picture_pixels >= 0) {
       for (auto& c : scratch_claims("vision:" + label, vis_scratch, {})) {
         out.push_back(std::move(c));
+      }
+    }
+    return out;
+  }
+  // Inkling 2: the tower of the mmproj beside its GGUF -- its weights in
+  // the model's claim (gguf_served_bytes_ counts an mmproj beside a GGUF),
+  // its encode at the largest picture or a frame's budget -- and, decoding
+  // with it, the DSpark drafter beside it (its weights; what it runs in is
+  // in the run above).
+  if (mcfg->architecture == "Inkling2LoopForConditionalGeneration") {
+    const std::string gguf = genai::find_gguf_in_dir(dir);
+    const std::string mmp =
+        genai::MetalInkling2VisionEncoder::find_mmproj(gguf);
+    if (!mmp.empty()) {
+      genai::MetalInkling2VisionEncoder::Config vc;
+      auto g = genai::GgufFile::open(mmp);
+      if (picture_pixels >= 0 && g &&
+          genai::MetalInkling2VisionEncoder::Config::from_gguf(*g, &vc,
+                                                               nullptr)) {
+        if (picture_tokens > 0) {
+          const std::int64_t cell = vc.cell();
+          picture_pixels = (std::int64_t)picture_tokens * cell * cell;
+        }
+        const std::size_t b =
+            genai::MetalInkling2VisionEncoder::encode_scratch_bytes(
+                vc, picture_pixels);
+        for (auto& c : scratch_claims("vision:" + label, b, {})) {
+          out.push_back(std::move(c));
+        }
+      }
+    }
+    if (draft_head) {
+      const std::string dsp = genai::MetalInkling2Model::find_dspark(gguf);
+      if (!dsp.empty()) {
+        for (auto& c : weight_claims({dsp})) { out.push_back(std::move(c)); }
       }
     }
     return out;

@@ -138,11 +138,25 @@ latent_preview_tae_file(const SessionContextIntf* session,
 // latent geometry is the TAE's own (the smallest latent clip its `trim`
 // turns into `frames`, at its spatial factor). Empty when `spec` names no
 // TAE or the TAE does not resolve: nothing will load then either.
+//
+// `pictures` > 1 is an image batch previewed as ONE MOSAIC (see
+// LatentPreviewer): the host then keeps every picture's cell, and the
+// mosaic twice. The TAE's scratch is one decode's whatever the count --
+// the pictures are decoded one at a time.
 std::vector<ResourceClaim>
 latent_preview_claims(const SessionContextIntf* session,
                       std::string_view owner, const LatentPreviewSpec& spec,
                       genai::MetalTaeDecoder::Trim trim, int w, int h,
-                      int frames);
+                      int frames, int pictures = 1);
+
+// The mosaic `pictures` cells of `cw` x `ch` are laid out in: as square
+// as it goes, row-major, kMosaicGap pixels between cells.
+struct LatentPreviewMosaic {
+  static constexpr int kGap = 4;
+  int columns = 1, rows = 1;
+  int width = 0, height = 0;
+  static LatentPreviewMosaic of(int pictures, int cw, int ch);
+};
 
 // Renders previews for one denoising stage: holds the TAE, a worker
 // thread, and a one-slot mailbox. Created once per stage and reused
@@ -163,6 +177,17 @@ latent_preview_claims(const SessionContextIntf* session,
 // Every render is one beat: planar U8 [F, 3, H, W] for a video (the
 // `rgb-clip` shape a preview stage loops) and [3, H, W] for an image,
 // with {frames, fps, fps_num, fps_den, step, steps} on the sideband.
+//
+// A BATCH OF IMAGES (begin's `pictures` > 1, an image's 0 frames) is
+// previewed as ONE MOSAIC of every picture's latest render, in picture
+// order, re-sent each time a picture renders -- one beat, because the
+// port keeps two and drops the oldest, so a beat a picture would lose
+// every picture but the last two. Each picture has its own one-slot
+// mailbox (latest wins, per picture) and the worker renders the oldest
+// waiting, so every picture keeps moving. A stopped picture's cell is
+// black, one not yet rendered dark grey. The sideband adds {pictures,
+// picture (the one just rendered), columns, rows, gap, cell_width,
+// cell_height, picture_steps, picture_stopped}.
 class LatentPreviewer {
 public:
   LatentPreviewer(const SessionContextIntf* session, std::string owner);
@@ -179,8 +204,10 @@ public:
   // preview with fewer frames (a 2D TAE makes one per latent frame) is
   // stamped with the rate that plays it over the same duration. An image
   // passes 0 / 0 and gets a [3, H, W] beat.
+  //
+  // `pictures` > 1 (an image only) previews that many as one mosaic.
   bool begin(RuntimeContext& ctx, unsigned port, double fps,
-             int video_frames);
+             int video_frames, int pictures = 1);
 
   // One generation's previews as a scope: begin() on construction, end()
   // when it is left -- after the outputs are written on the ordinary path,
@@ -190,9 +217,9 @@ public:
   class Scope {
   public:
     Scope(LatentPreviewer* p, RuntimeContext& ctx, unsigned port,
-          double fps, int video_frames)
+          double fps, int video_frames, int pictures = 1)
     {
-      if (p != nullptr && p->begin(ctx, port, fps, video_frames)) {
+      if (p != nullptr && p->begin(ctx, port, fps, video_frames, pictures)) {
         _p = p;
         _ctx = &ctx;
       }
@@ -214,8 +241,15 @@ public:
   };
   bool active() const noexcept { return _worker.joinable(); }
   bool due(int step, int total) const noexcept;
+  // `picture` is the batch picture this latent is of (0 when one).
   void submit(std::vector<float> latent, int C, int T, int h, int w,
-              int step, int total);
+              int step, int total, int picture = 0);
+  // A batch picture stopped: its cell goes black (re-sent at once) and
+  // anything of it still queued is dropped. Any thread.
+  void stop_picture(int picture);
+  // Keys merged into every beat's sideband from the next begin() on --
+  // the stage's batch keys. Set before begin().
+  void set_tags(FlexData tags) { _tags = std::move(tags); }
   void end(const RuntimeContext& ctx);
 
   // Drop the decoder and its weights (the stage's idle unload).
@@ -246,11 +280,23 @@ private:
     std::vector<float> latent;
     int C = 0, T = 0, h = 0, w = 0;
     int step = 0, total = 0;
+    int picture = 0;
+    std::uint64_t seq = 0;      // submission order, across pictures
+  };
+  // A batch picture's latest render, as the mosaic places it.
+  struct Cell {
+    std::vector<std::uint8_t> rgb;   // planar [c, h, w]
+    int c = 0, h = 0, w = 0;
+    int step = 0;
+    bool stopped = false;
   };
 
   bool load_(std::string* err);
   void worker_();
   void render_(Job& job);
+  // The mosaic of every cell, written to the port; `job` the render that
+  // prompted it (null: a stop).
+  void send_mosaic_(const Job* job);
 
   const SessionContextIntf* _session = nullptr;
   std::string               _owner;
@@ -275,8 +321,16 @@ private:
   std::thread             _worker;
   std::mutex              _mu;
   std::condition_variable _cv;
-  bool                    _have_job = false;
-  Job                     _job;
+  // One mailbox a picture (one for a single picture or a video).
+  int                     _pictures = 1;
+  std::vector<Job>        _jobs;
+  std::vector<std::uint8_t> _have;
+  std::uint64_t           _seq = 0;
+  // The mosaic's cells (a batch only), and a stop waiting to be shown.
+  // Written by the worker under _mu; the stop by any thread.
+  std::vector<Cell>       _cells;
+  bool                    _restage = false;
+  FlexData                _tags;
   bool                    _finishing = false;   // drain, then exit
   std::atomic<bool>       _abandon{false};      // exit now
   // Set by the worker when the port closes under it; read by due().

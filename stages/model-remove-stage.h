@@ -23,7 +23,20 @@ namespace vpipe {
 // Config (FlexData object):
 //   model        (string, required) -- the models-DB key to remove.
 //   delete_files (bool, default false) -- also delete the model's recorded
-//                 `local_path` directory from disk (opt-in; destructive).
+//                 `local_path` directory from disk (opt-in; destructive),
+//                 and its pinned files beside it: `files` are relative to
+//                 the record's REPO folder (the local_path ancestor ending
+//                 in its hf_path), which a `local_subdir` record, an
+//                 unpacked archive or a split GGUF names a part of.
+//                 Where another record's repo folder overlaps it (a
+//                 partitioned repo keeps several at one root), only this
+//                 record's own pinned files -- those no such record pins,
+//                 compared where they really are -- go. Nothing is deleted
+//                 through a link at or below the repo folder (one above
+//                 it, a models root moved and linked, is followed); a
+//                 local_path that is a link goes as the link, and only
+//                 where no other record shares its folder. A record whose
+//                 local_path is a file and pins none holds that file.
 //   missing_ok   (bool, default true) -- treat a not-registered model as a
 //                 success (already removed) instead of halting the cascade.
 class ModelRemoveStage final : public TypedStage<ModelRemoveStage>

@@ -2,6 +2,7 @@
 #include "stages/model-catalog.h"
 #include "stages/model-detect.h"
 #include "stages/model-registry.h"
+#include "stages/model-repo-dir.h"
 #include "stages/model-source-host.h"
 #include "stages/resumable-fetch.h"
 #include "stages/qwen-asr-tokenizer.h"
@@ -678,12 +679,11 @@ ModelFetchStage::process(RuntimeContext& ctx)
       // re-download a repo that is entirely present.
       fs::path where =
           reg_local_path.empty() ? local_dir : fs::path(reg_local_path);
-      // A record pointing INTO its download (`local_subdir`) pins files
-      // relative to the repository, one level up.
-      const std::string sub = local_subdir_(*entry);
-      if (!sub.empty() && !reg_local_path.empty() &&
-          where.filename() == fs::path(sub).filename()) {
-        where = where.parent_path();
+      // A record pointing INTO its download (`local_subdir`, two folders
+      // down for Comfy-Org's split_files; an unpacked package) pins files
+      // relative to the repository folder, not to itself.
+      if (!reg_local_path.empty()) {
+        where = record_repo_dir(where, hf_path).dir;
       }
       for (const string& want : entry->files) {
         std::error_code ec;

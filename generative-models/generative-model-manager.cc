@@ -3,6 +3,7 @@
 
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-file.h"
+#include "generative-models/shared/gguf-read.h"
 #include "generative-models/lm-memory-limit.h"
 #include "generative-models/lm-vision-dir.h"
 #include "generative-models/lm-run-memory.h"
@@ -2070,6 +2071,9 @@ GenerativeModelManager::GenerativeModelManager(const SessionContextIntf* s)
 shared_ptr<LoadedLanguageModel>
 GenerativeModelManager::load(const LoadSpec& spec)
 {
+  // A GGUF's reads that went through its mapping, not uncached
+  // (gguf-read.h): said with the load, where a host sees it.
+  const std::uint64_t fallbacks0 = gguf_read_fallbacks();
   const std::string mtp_spec = bag::text(spec.extra, load_spec::kMtpDir);
   Key key{ canonicalize_(session(), spec.hf_dir),
            spec.compute_dtype,
@@ -2339,6 +2343,17 @@ GenerativeModelManager::load(const LoadSpec& spec)
           "(see prior warns)", key.hf_dir));
     }
     return nullptr;
+  }
+  // What the load staged and its converters keep for parts never asked
+  // (an MTP head left out) let go, whatever each one's countdown reached.
+  gguf_read_shed_all();
+  if (const std::uint64_t fb = gguf_read_fallbacks() - fallbacks0;
+      fb > 0 && session()) {
+    session()->warn(fmt(
+        "GenerativeModelManager::load('{}'): {} reads of its GGUF went "
+        "through the file's mapping, not uncached -- slower from a cold "
+        "cache, and left in the page cache (or another load beside it)",
+        key.hf_dir, fb));
   }
   // What the load left wired -- its temporaries, freed, already gave
   // theirs back to the kernel -- is charged to the pool while it lives, so

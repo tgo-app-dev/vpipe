@@ -209,6 +209,18 @@
 // two partial sums a layer. A host states a rank only to a peer listing
 // this.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_MAGI2 "tensor-parallel-magi2/1"
+// ...a rank of a MODEL-QUANTIZE PACK of it (an 8- or 4-bit compressed
+// copy): its projections widened and cut to the share, its experts the
+// share's run of each part. A pack's rank is stated only to a peer
+// listing this.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_MAGI2_PACKS \
+  "tensor-parallel-magi2-packs/1"
+// A MAGI-2 rank reads `checkpoint_id` (tp_extra::kCheckpointId): given,
+// each generation's first exchange is its checkpoint's identity, and
+// ranks of different checkpoints fail by name. A host states it alike to
+// every rank, and only to a peer listing this.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_CHECKPOINT_ID \
+  "tensor-parallel-checkpoint-id/1"
 // generate-video's `tensor_parallel` over HyperFlow H3 Flash's DiT: its
 // low-rank projections' pairs cut to the share as an adapter's factors
 // are (q|k|v's and fc1's ups by rows, the out projection's and fc2's

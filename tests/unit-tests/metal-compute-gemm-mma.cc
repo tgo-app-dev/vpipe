@@ -1587,6 +1587,120 @@ TEST(conv2d_mma, hw_op_vs_im2col_perf) {
   run_shape(256, 256, /*check=*/false, 10);   // deeper-channel mid
 }
 
+// THE THREE-TAP 3x3x3 CONV (conv3d_hw_3x3x3_bias*, MAGI-2's turbo
+// decoder): the hardware op run once a temporal tap into ONE float
+// cooperative tensor -- tap 0 in mode::multiply, the rest
+// mode::multiply_accumulate through __convolution2d_detail::__run, an
+// undocumented entry -- then the bias in f32, one rounding. Against a CPU
+// oracle (frames centred and clamped, space zero-padded): an OS that
+// changes the entry fails HERE, not only in a model's golden. KT 3 and 1,
+// both channel tiles, a plane of partial edge tiles (the guarded entry)
+// and one of whole tiles (the _whole twin).
+TEST(conv2d_mma, hw_op_three_tap_conv3d)
+{
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (mc == nullptr) { return; }
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[conv3d_hw] no matrix cores -- skip\n");
+    return;
+  }
+  ComputeLibrary lib = mc->load_library("conv2d_mma");
+  struct Case { const char* fn; int T, H, W, cin, cout, kt; };
+  const Case cases[] = {
+      {"conv3d_hw_3x3x3_bias_f16", 4, 10, 12, 32, 64, 3},
+      {"conv3d_hw_3x3x3_bias_c32_f16", 3, 10, 12, 48, 32, 3},
+      {"conv3d_hw_3x3x3_bias_f16", 2, 10, 12, 32, 64, 1},
+      {"conv3d_hw_3x3x3_bias_whole_f16", 3, 16, 8, 32, 128, 3},
+      {"conv3d_hw_3x3x3_bias_whole_c32_f16", 3, 8, 16, 64, 32, 1},
+  };
+  std::mt19937 rng(77);
+  std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+  for (const Case& c : cases) {
+    ComputeFunction fn = lib.function(c.fn);
+    ASSERT_TRUE(fn.valid());
+    const std::size_t plane = (std::size_t)c.H * c.W;
+    std::vector<_Float16> in((std::size_t)c.T * plane * c.cin);
+    std::vector<_Float16> wt((std::size_t)c.kt * 9 * c.cin * c.cout);
+    std::vector<_Float16> bias((std::size_t)c.cout);
+    for (auto& v : in) { v = (_Float16)(d(rng) * 0.5f); }
+    for (auto& v : wt) { v = (_Float16)(d(rng) * 0.2f); }
+    for (auto& v : bias) { v = (_Float16)(d(rng) * 0.5f); }
+    std::vector<double> ref((std::size_t)c.T * plane * c.cout);
+    const std::size_t blk = (std::size_t)9 * c.cin * c.cout;
+    for (int f = 0; f < c.T; ++f) {
+      for (int oy = 0; oy < c.H; ++oy) {
+        for (int ox = 0; ox < c.W; ++ox) {
+          for (int oc = 0; oc < c.cout; ++oc) {
+            double acc = (double)(float)bias[oc];
+            for (int t = 0; t < c.kt; ++t) {
+              const int dt = c.kt == 3 ? t - 1 : 0;
+              const int sf = std::clamp(f + dt, 0, c.T - 1);
+              for (int ky = 0; ky < 3; ++ky) {
+                for (int kx = 0; kx < 3; ++kx) {
+                  const int iy = oy + ky - 1, ix = ox + kx - 1;
+                  if (iy < 0 || iy >= c.H || ix < 0 || ix >= c.W) {
+                    continue;
+                  }
+                  for (int ci = 0; ci < c.cin; ++ci) {
+                    acc += (double)(float)in[((std::size_t)sf * plane +
+                                              (std::size_t)iy * c.W + ix) *
+                                                 c.cin + ci] *
+                           (double)(float)wt[t * blk +
+                                             (((std::size_t)ky * 3 + kx) *
+                                                  c.cin + ci) * c.cout + oc];
+                  }
+                }
+              }
+            }
+            ref[((std::size_t)f * plane + (std::size_t)oy * c.W + ox) *
+                    c.cout + oc] = acc;
+          }
+        }
+      }
+    }
+    SharedBuffer ib = mc->make_shared_buffer(in.size() * 2);
+    SharedBuffer wb = mc->make_shared_buffer(wt.size() * 2);
+    SharedBuffer bb = mc->make_shared_buffer(bias.size() * 2);
+    SharedBuffer ob = mc->make_shared_buffer(ref.size() * 2);
+    std::memcpy(ib.contents(), in.data(), in.size() * 2);
+    std::memcpy(wb.contents(), wt.data(), wt.size() * 2);
+    std::memcpy(bb.contents(), bias.data(), bias.size() * 2);
+    std::memset(ob.contents(), 0, ref.size() * 2);
+    const int tile = std::string(c.fn).find("c32") != std::string::npos
+                         ? 32 : 64;
+    { CommandStream st = mc->make_command_stream();
+      { ComputeEncoder enc = st.begin_compute();
+        enc.set_function(fn);
+        enc.set_buffer(0, ib); enc.set_buffer(1, wb); enc.set_buffer(2, ob);
+        enc.set_constant(3, c.W); enc.set_constant(4, c.H);
+        enc.set_constant(5, c.cin); enc.set_constant(6, c.cout);
+        enc.set_buffer(7, bb);
+        enc.set_constant(8, c.T); enc.set_constant(9, c.kt);
+        enc.dispatch({(unsigned)(((c.W + 7) / 8) * 128),
+                      (unsigned)((c.H + 7) / 8),
+                      (unsigned)(c.T * (c.cout / tile))}, {128, 1, 1});
+      }
+      st.commit().wait();
+    }
+    const auto* op = static_cast<const _Float16*>(ob.contents());
+    double num = 0, den = 0, worst = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      const double e = (double)(float)op[i] - ref[i];
+      num += e * e;
+      den += ref[i] * ref[i];
+      worst = std::max(worst, std::abs(e) / (1.0 + std::abs(ref[i])));
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-30));
+    std::printf("[conv3d_hw] %s T %d %dx%d %d->%d kt %d: rel-L2 %.2e, "
+                "worst %.2e\n", c.fn, c.T, c.H, c.W, c.cin, c.cout, c.kt,
+                rel, worst);
+    // f16 out (one rounding): ~2^-11 relative; a dropped or misplaced
+    // tap is O(1).
+    EXPECT_TRUE(rel < 2e-3 && worst < 4e-3);
+  }
+}
+
 // Bias-fused hw conv (mode::multiply_accumulate onto a bias-preloaded
 // cooperative destination): out = bias + conv with NO separate bias pass.
 // Oracle-verifies the fold at 64x64x128, then perf-A/Bs (hw conv +

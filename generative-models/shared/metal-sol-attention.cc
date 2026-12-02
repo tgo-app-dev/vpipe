@@ -131,6 +131,9 @@ MetalSolAttention::load(MetalCompute* mc, bool bf16, std::string* err)
   s->_fn_approx = s->_lib.function("sol_approx_mma");
   s->_fn_merge  = s->_lib.function("sol_merge_mma");
   s->_fn_merge_ml = s->_lib.function("sol_merge_ml_mma");
+  // ...its sink twin: optional, a host older than it has none and a sink
+  // is refused by name (sinks_available()).
+  s->_fn_merge_ml_sinks = s->_lib.function("sol_merge_ml_sinks_mma");
   // REFUSED, not warned. An unvalidated ComputeFunction dispatches as a
   // no-op, so a missing kernel here is attention that returns whatever
   // the output buffer held -- downstream, a plausible frame.
@@ -499,6 +502,12 @@ std::size_t
 MetalSolAttention::pinned_bytes()
 {
   return 2 * sizeof(AttnP) + 5 * sizeof(int) + 2 * sizeof(int) + 8;
+}
+
+void
+MetalSolAttention::set_sinks(const metal_compute::SharedBuffer* sinks)
+{
+  _sinks = sinks;
 }
 
 void
@@ -997,6 +1006,14 @@ MetalSolAttention::encode(ComputeEncoder& enc, const SharedBuffer& q,
     return fail("sol_attn: VPIPE_SOL_NO_MASKED_APPROX is MHA only -- "
                 "sol_approx_mma indexes the summaries by the query head");
   }
+  if (_sinks != nullptr && !_masked) {
+    return fail("sol_attn: VPIPE_SOL_NO_MASKED_APPROX takes no sinks -- "
+                "sol_merge_mma has none");
+  }
+  if (_sinks != nullptr && !sinks_available()) {
+    return fail("sol_attn: this host's Sol has no sink merge "
+                "(sol_merge_ml_sinks_mma) -- a sink logit is refused");
+  }
   // HEAD DIM 64 OR 128, which is every width the steel entries are
   // instantiated at. Both flash kernels tile these IDENTICALLY -- ALU
   // 32/16, NAX 64/32 -- so nothing about the routing, the CSR or the
@@ -1281,13 +1298,14 @@ MetalSolAttention::encode(ComputeEncoder& enc, const SharedBuffer& q,
   //    tensor dtype, and its +log2(BLK) is applied here.
   if ((skip & 128) == 0 && _masked) {
   const float bonus = std::log2((float)_blk);
-  enc.set_function(_fn_merge_ml);
+  enc.set_function(_sinks != nullptr ? _fn_merge_ml_sinks : _fn_merge_ml);
   enc.set_buffer(0, _o_e); enc.set_buffer(1, _m_e); enc.set_buffer(2, _l_e);
   enc.set_buffer(3, _o_an); enc.set_buffer(4, _m_a); enc.set_buffer(5, _l_a);
   enc.set_buffer(6, out, q_boff);
   enc.set_constant(7, q_tokens); enc.set_constant(8, d);
   enc.set_constant(9, bonus);
   enc.set_constant(10, q_rows);   // destination stride: out may be a band
+  if (_sinks != nullptr) { enc.set_buffer(11, *_sinks); }
   enc.dispatch({(unsigned)d, (unsigned)heads, (unsigned)q_tokens},
                {(unsigned)d, 1, 1});
   } else if ((skip & 128) == 0) {

@@ -1,4 +1,5 @@
 #include "generative-models/tokenizer.h"
+#include "generative-models/tokenizer-stream.h"
 
 #include "generative-models/shared/gguf-file.h"
 #include "common/flex-data.h"
@@ -10,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <regex>
 #include <span>
 #include <string>
@@ -363,7 +366,10 @@ llama3_match_one_(const char* data, size_t len, size_t pos,
 //   | \s+
 //
 // It splits letter runs on CASE ("HelloWorld" -> "Hello" "World"), so
-// the coarse is_letter_cp_ above cannot serve it. The classes come from
+// the coarse is_letter_cp_ above cannot serve it. With `o200k` it is
+// GPT-4o's o200k pattern itself (Inkling 2's): each letter alternative
+// takes an optional (?i:'s|'t|'re|'ve|'m|'ll|'d) after it, and numbers
+// run \p{N}{1,3}. The classes come from
 // CoreFoundation's Unicode tables, plus the Nl/No numbers (superscripts,
 // fractions, roman numerals...) it has no set for.
 // ---------------------------------------------------------------------
@@ -450,7 +456,8 @@ uni_class_(uint32_t cp)
 // One leftmost-alternative match of the Tekken pattern at `pos`; the
 // byte length of the chunk, never 0 while pos < len.
 size_t
-tekken_match_one_(const char* data, size_t len, size_t pos)
+tekken_match_one_(const char* data, size_t len, size_t pos,
+                  bool o200k = false)
 {
   auto cls_at = [&](size_t p, size_t* cl) {
     const uint32_t cp = utf8_next_(data, len, p, cl);
@@ -485,6 +492,20 @@ tekken_match_one_(const char* data, size_t len, size_t pos)
     }
   }
 
+  // o200k: an optional (?i:'s|'t|'re|'ve|'m|'ll|'d) at e
+  auto contraction = [&](size_t e) -> size_t {
+    if (!o200k || e >= len || data[e] != '\'') { return e; }
+    auto lo = [&](size_t i) {
+      return i < len ? (char)std::tolower((unsigned char)data[i]) : '\0';
+    };
+    const char a = lo(e + 1), b = lo(e + 2);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') { return e + 2; }
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+        (a == 'l' && b == 'l')) {
+      return e + 3;
+    }
+    return e;
+  };
   // --- Alt 1: lead? U* L+ -------------------------------------------
   // U* is greedy and gives codepoints back until L+ can start; only a
   // codepoint in both classes (Lm/Lo/M) can start it inside the U run.
@@ -493,7 +514,7 @@ tekken_match_one_(const char* data, size_t len, size_t pos)
     size_t k = u_end;
     while (true) {
       const size_t l_end = run(k, in_l);
-      if (l_end > k) { return l_end; }
+      if (l_end > k) { return contraction(l_end); }
       if (k == s) { return 0; }
       // Step back one codepoint (to the start of the previous one).
       do { --k; } while (k > s && (data[k] & 0xC0) == 0x80);
@@ -502,7 +523,7 @@ tekken_match_one_(const char* data, size_t len, size_t pos)
   // --- Alt 2: lead? U+ L* -------------------------------------------
   auto alt2 = [&](size_t s) -> size_t {
     const size_t u_end = run(s, in_u);
-    return u_end > s ? run(u_end, in_l) : 0;
+    return u_end > s ? contraction(run(u_end, in_l)) : 0;
   };
   if (lead > 0) {
     if (size_t e = alt1(pos + lead)) { return e - pos; }
@@ -513,10 +534,18 @@ tekken_match_one_(const char* data, size_t len, size_t pos)
   }
   if (size_t e = alt2(pos)) { return e - pos; }
 
-  // --- Alt 3: \p{N} (one codepoint) ----------------------------------
+  // --- Alt 3: \p{N} (one codepoint; o200k: up to three) -------------
   {
     size_t cl;
-    if (cls_at(pos, &cl).second == UCls::Number) { return cl; }
+    if (cls_at(pos, &cl).second == UCls::Number) {
+      size_t e = pos + cl;
+      for (int k = 1; o200k && k < 3 && e < len; ++k) {
+        size_t c2;
+        if (cls_at(e, &c2).second != UCls::Number) { break; }
+        e += c2;
+      }
+      return e - pos;
+    }
   }
 
   // --- Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]* ------------------------------
@@ -890,7 +919,10 @@ public:
 
   vector<int32_t> encode(string_view text) const;
   string          decode(span<const int32_t> ids) const;
-  string          step(StreamDecoder& sd, int32_t id) const;
+  // `thinking` null: the installed step's rule (a block closes at the
+  // text content token alone); else the reasoning block's state, which
+  // also closes it at its message's end where the family has one.
+  string          step(string& pending, bool* thinking, int32_t id) const;
   int32_t         special_token_id(string_view name) const;
 
   int32_t     vocab_size() const noexcept { return _vocab_size; }
@@ -928,6 +960,9 @@ private:
   // digits, no contractions); pre_tokenize_ hands it to
   // tekken_match_one_. Takes precedence over _use_llama3_pre.
   bool                                                      _use_tekken_pre = false;
+  // GPT-4o's o200k pattern: Tekken's scanner with contractions and
+  // \p{N}{1,3} (Inkling 2).
+  bool                                                      _o200k_pre = false;
   // DeepSeek-V3 / V4's three-stage split (deepseek_pre_split_).
   bool _use_deepseek_pre = false;
   // BPE `ignore_merges` (Tekken sets it): a pre-token whose byte-level
@@ -988,8 +1023,46 @@ private:
   // model family.
   int32_t                                                   _think_open_id  = -1;
   int32_t                                                   _think_close_id = -1;
+  // Inkling 2: the reasoning MESSAGE's end closes it too -- the model may
+  // go from its reasoning straight to a tool call's message, with no
+  // text message (whose content token is _think_close_id) between.
+  int32_t                                                   _think_end_message_id = -1;
 
   void detect_thinking_markers_();
+  // Specials a decode writes nothing for (Inkling 2's message markers).
+  std::vector<int32_t> _silent_ids;
+  // The unified thinking marker a special decodes to, `thinking` kept as
+  // the block opens and closes; nullopt for any other special. Where the
+  // reasoning closes at its message's end (Inkling 2) and the caller
+  // follows the block (`thinking` given), only an OPEN block closes -- by
+  // the first of its message's end or a text content token -- and
+  // neither writes anything otherwise. `thinking` null: the rule every
+  // stream had (Tokenizer::step, frozen with StreamDecoder) -- the text
+  // content token closes, the message's end is silent.
+  std::optional<std::string_view> think_marker_(int32_t id,
+                                                bool* thinking) const
+  {
+    if (id == _think_open_id) {
+      if (thinking != nullptr) { *thinking = true; }
+      return media_line::kThinkStart;
+    }
+    if (thinking != nullptr && _think_end_message_id >= 0 &&
+        (id == _think_end_message_id || id == _think_close_id)) {
+      if (!*thinking) { return std::string_view(); }
+      *thinking = false;
+      return media_line::kThinkEnd;
+    }
+    if (id == _think_close_id) {
+      if (thinking != nullptr) { *thinking = false; }
+      return media_line::kThinkEnd;
+    }
+    return std::nullopt;
+  }
+  bool silent_(int32_t id) const
+  {
+    return std::find(_silent_ids.begin(), _silent_ids.end(), id) !=
+           _silent_ids.end();
+  }
 
   void bpe_(vector<string>* pieces) const;
   // Unigram: the maximum-score segmentation of one pre-token, by
@@ -1416,6 +1489,10 @@ Tokenizer::Impl::parse(const FlexData&            root,
       if (p.find("\\p{Lu}") != string::npos
           && p.find("\\p{Ll}") != string::npos) {
         _use_tekken_pre = true;
+        // GPT-4o's o200k: the same classes, with contractions and up to
+        // three digits a pre-token
+        _o200k_pre = p.find("(?i:'s") != string::npos &&
+                     p.find("\\p{N}{1,3}") != string::npos;
         continue;
       }
       // Llama-3 / Qwen-2.5 family: \p{L}/\p{N} are not in
@@ -1503,7 +1580,11 @@ Tokenizer::Impl::load_gguf(const GgufFile& g,
     // whole-chunk BPE rather than a mismatched scanner. Without this the
     // byte-level encode would BPE the whole turn as one chunk (wrong splits).
     const std::string pre = g.get_string("tokenizer.ggml.pre").value_or("");
-    if (pre == "deepseek-v3" || pre == "joyai-llm") {
+    if (pre == "inkling2" || pre == "gpt-4o") {
+      // GPT-4o's o200k split (Inkling 2's GGUFs name it "inkling2")
+      _use_tekken_pre = true;
+      _o200k_pre = true;
+    } else if (pre == "deepseek-v3" || pre == "joyai-llm") {
       // DeepSeek-V3 / V4's three Isolated splits (deepseek_pre_split_);
       // "joyai-llm" is what DeepSeek-V4.1's GGUFs name it -- the same
       // tokenizer, ids equal to its tokenizer.json's (MEASURED).
@@ -1593,6 +1674,24 @@ Tokenizer::Impl::detect_thinking_markers_()
   };
   _think_open_id  = sp("<think>");
   _think_close_id = sp("</think>");
+  if (_think_open_id < 0 && _think_close_id < 0 &&
+      sp("<|content_thinking|>") >= 0 && sp("<|message_model|>") >= 0) {
+    // Inkling 2: a turn is messages, each a role token then a content
+    // token -- <|message_model|><|content_thinking|>{reasoning}
+    // <|end_message|><|message_model|><|content_text|>{answer}
+    // <|end_message|>. The reasoning opens at its content token and closes
+    // where the text message's content token comes; the role and end
+    // tokens say nothing a reader needs.
+    _think_open_id  = sp("<|content_thinking|>");
+    _think_close_id = sp("<|content_text|>");
+    _think_end_message_id = sp("<|end_message|>");
+    for (const char* n : {"<|message_model|>", "<|end_message|>",
+                          "<|message_user|>", "<|message_system|>",
+                          "<|message_tool|>"}) {
+      if (sp(n) >= 0) { _silent_ids.push_back(sp(n)); }
+    }
+    return;
+  }
   if (_think_open_id < 0 && _think_close_id < 0) {
     // Gemma-4 reasoning channel. (`<|think|>` is Gemma's arm-reasoning
     // marker, not the block delimiter -- the channel tokens are.)
@@ -1845,7 +1944,7 @@ Tokenizer::Impl::pre_tokenize_(string_view text) const
     const size_t len = text.size();
     size_t pos = 0;
     while (pos < len) {
-      size_t n = tekken_match_one_(data, len, pos);
+      size_t n = tekken_match_one_(data, len, pos, _o200k_pre);
       if (n == 0) { break; }
       out.emplace_back(data + pos, n);
       pos += n;
@@ -1922,6 +2021,7 @@ Tokenizer::Impl::decode(span<const int32_t> ids) const
 {
   string out;
   string byte_buf;  // accumulated byte-level chars across regular ids
+  bool thinking = false;
   for (int32_t id : ids) {
     auto sit = _special_by_id.find(id);
     if (sit != _special_by_id.end()) {
@@ -1933,11 +2033,9 @@ Tokenizer::Impl::decode(span<const int32_t> ids) const
                               : byte_level_to_bytes_(byte_buf));
         byte_buf.clear();
       }
-      if (id == _think_open_id) {
-        out.append(media_line::kThinkStart);
-      } else if (id == _think_close_id) {
-        out.append(media_line::kThinkEnd);
-      } else {
+      if (const auto m = think_marker_(id, &thinking)) {
+        out.append(*m);
+      } else if (!silent_(id)) {
         out.append(sit->second);
       }
       continue;
@@ -1954,7 +2052,7 @@ Tokenizer::Impl::decode(span<const int32_t> ids) const
 }
 
 string
-Tokenizer::Impl::step(StreamDecoder& sd, int32_t id) const
+Tokenizer::Impl::step(string& pending, bool* thinking, int32_t id) const
 {
   // Append the decoded bytes (special: literal content, regular:
   // byte-level decode) to the pending buffer, then emit the longest
@@ -1963,23 +2061,21 @@ Tokenizer::Impl::step(StreamDecoder& sd, int32_t id) const
   // output carries one marker pair regardless of the model family.
   auto sit = _special_by_id.find(id);
   if (sit != _special_by_id.end()) {
-    if (id == _think_open_id) {
-      sd.pending.append(media_line::kThinkStart);
-    } else if (id == _think_close_id) {
-      sd.pending.append(media_line::kThinkEnd);
-    } else {
-      sd.pending.append(sit->second);
+    if (const auto m = think_marker_(id, thinking)) {
+      pending.append(*m);
+    } else if (!silent_(id)) {
+      pending.append(sit->second);
     }
   } else {
     auto it = _inv_vocab.find(id);
     if (it != _inv_vocab.end()) {
-      sd.pending.append(_metaspace ? metaspace_decode_(it->second)
+      pending.append(_metaspace ? metaspace_decode_(it->second)
                                    : byte_level_to_bytes_(it->second));
     }
   }
-  size_t n = utf8_longest_valid_prefix_(sd.pending);
-  string out(sd.pending, 0, n);
-  sd.pending.erase(0, n);
+  size_t n = utf8_longest_valid_prefix_(pending);
+  string out(pending, 0, n);
+  pending.erase(0, n);
   return out;
 }
 
@@ -2095,7 +2191,29 @@ Tokenizer::make_stream_decoder() const
 string
 Tokenizer::step(StreamDecoder& sd, int32_t id) const
 {
-  return _impl->step(sd, id);
+  return _impl->step(sd.pending, nullptr, id);
+}
+
+// Tokenizer's friend (tokenizer.h): Impl reached for the in-tree stream,
+// nothing of it in the installed header or the library's exports.
+struct ReasoningStreamAccess {
+  static string
+  step(const Tokenizer& tok, ReasoningStream& rs, int32_t id)
+  {
+    return tok._impl->step(rs.sd.pending, &rs.in_thinking, id);
+  }
+};
+
+ReasoningStream
+make_reasoning_stream(const Tokenizer& tok)
+{
+  return {tok.make_stream_decoder(), false};
+}
+
+string
+step(const Tokenizer& tok, ReasoningStream& rs, int32_t id)
+{
+  return ReasoningStreamAccess::step(tok, rs, id);
 }
 
 int32_t

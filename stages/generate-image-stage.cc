@@ -23,6 +23,7 @@
 #include "generative-models/weight-set.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
+#include "pipeline/stage-command.h"
 #include "stages/model-config-source.h"
 #include "stages/model-registry.h"
 
@@ -126,6 +127,12 @@ constexpr SpecExtra kAneInt8TierChoices[] = {
 constexpr SpecExtra kSeedSequenceExtra[] = {
   {spec_key::kChoices, kSeedSequenceChoices},
 };
+constexpr SpecExtra kBatchModeChoices[] = {
+  {spec_key::kChoices, "serial,parallel"},
+};
+// The most pictures one beat makes: a mosaic of 64 is already a wall of
+// thumbnails, and each picture of a parallel batch holds its own state.
+constexpr int kMaxBatch = 64;
 // The catalogued families this stage can adapt, for every LoRA field's
 // picker. A comma list so the picker offers each and refuses the rest --
 // a Krea-2 adapter on a FLUX.2 DiT binds nothing and says so, but not
@@ -220,6 +227,28 @@ const ConfigKey kAttrs[] = {
           "for a re-run. \"keep\": `seed` for every generation, which "
           "compares prompts on the same noise",
    .def_str = "increment", .extra = kSeedSequenceExtra},
+  {.key = "batch_size", .type = ConfigType::Int, .required = false,
+   .doc = "pictures made from ONE input beat (1-64; default 1). Each is the "
+          "generation a chrono-driven run would make: picture b takes the "
+          "seed of generation g + b by `seed_sequence`, and the next beat's "
+          "pictures carry on from g + N. Every picture comes out, in order, "
+          "on the latent port -- a stopped one (the `stop_images` command) "
+          "as an all-zero picture -- tagged batch_id / batch_index / "
+          "batch_size",
+   .def_int = 1},
+  {.key = "batch_mode", .type = ConfigType::String, .required = false,
+   .doc = "how a batch's pictures are made. \"serial\" (default): one after "
+          "another, each out as soon as it is done, exactly as a chrono "
+          "would drive them. \"parallel\": stepped TOGETHER -- every "
+          "picture's step i, then step i + 1 -- so the live preview shows "
+          "every picture at once (one mosaic, in picture order) and any of "
+          "them can be stopped with `stop_images` while the rest go on; "
+          "they come out together at the end. Each forward is still one "
+          "picture's, so a step costs N forwards; what a parallel batch "
+          "holds beyond one picture is each picture's latent and sampler "
+          "state, which the plan books. A registered (plugin) family, VOSR "
+          "and a tensor_parallel rank run it serially",
+   .def_str = "serial", .extra = kBatchModeChoices},
   {.key = "guidance_scale", .type = ConfigType::Real, .required = false,
    .doc = "classifier-free guidance scale; 1 (default) disables CFG. >1 with "
           "a negative prompt on iport1 runs a 2nd DiT pass per step"},
@@ -663,6 +692,50 @@ const PortSpec kOports[] = {
 // Deep enough that the preview stage's tick can pick one up, shallow
 // enough that a beat nobody reads is not hoarded.
 constexpr unsigned kPreviewDepth = 2;
+
+// ---- commands: a batch's pictures, stopped one by one ------------------
+const ConfigKey kStopImagesArgs[] = {
+  {.key = "images", .type = ConfigType::Array, .required = true,
+   .doc = "the pictures to stop, by their place in the batch (Ints, from "
+          "0) -- the mosaic's cells in reading order"},
+  {.key = "batch", .type = ConfigType::Int,
+   .doc = "the batch they are of (batch_status' `batch`); refused when "
+          "another is running. 0 (default): whichever is running",
+   .def_int = 0},
+};
+const ConfigKey kBatchResults[] = {
+  {.key = "batch", .type = ConfigType::Int,
+   .doc = "the run's batch number, from 1 (0: none started yet)"},
+  {.key = "running", .type = ConfigType::Bool,
+   .doc = "whether its pictures are still being made"},
+  {.key = "mode", .type = ConfigType::String,
+   .doc = "how it runs: serial or parallel"},
+  {.key = "batch_size", .type = ConfigType::Int, .doc = "its pictures"},
+  {.key = "step", .type = ConfigType::Int,
+   .doc = "the step it is on (parallel: every picture's; serial: the "
+          "running picture's), from 1"},
+  {.key = "steps", .type = ConfigType::Int, .doc = "of how many"},
+  {.key = "seeds", .type = ConfigType::Array, .doc = "each picture's seed"},
+  {.key = "stopped", .type = ConfigType::Array,
+   .doc = "the pictures stopped, by place"},
+  {.key = "done", .type = ConfigType::Array,
+   .doc = "the pictures already sent on (a stopped one too)"},
+  {.key = "refused", .type = ConfigType::Array,
+   .doc = "stop_images: the places asked for that are not in the batch or "
+          "already sent on"},
+};
+const CommandSpec kCommands[] = {
+  {.name = "stop_images",
+   .doc = "stop pictures of the running batch: each is passed over from its "
+          "next step on, its preview cell goes black, and it comes out as "
+          "an all-zero picture. Answered within about one DiT block",
+   .args = kStopImagesArgs, .results = kBatchResults},
+  {.name = "batch_status",
+   .doc = "where the running (or last) batch is: its pictures, their "
+          "seeds, the step, and which are stopped or done",
+   .results = kBatchResults},
+};
+
 const StageSpec kSpec = {
   .type_name = "generate-image",
   .doc       = "Diffusion DiT denoiser: conditioning (from a diffusion-"
@@ -672,12 +745,15 @@ const StageSpec kSpec = {
                "input whose source sends one beat and ends serves every "
                "generation, one that keeps sending is consumed a beat per "
                "generation, and the run ends when a consumed input does. "
-               "`seed_sequence` sets each generation's seed.",
+               "`seed_sequence` sets each generation's seed. `batch_size` "
+               "makes that many pictures of each beat, one after another or "
+               "stepped together (`batch_mode`), stoppable one by one.",
   .display_name = "Generate Image",
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
   .attrs     = kAttrs,
+  .commands  = kCommands,
 };
 
 
@@ -1124,6 +1200,22 @@ GenerateImageStage::GenerateImageStage(const SessionContextIntf* s,
           "GenerateImageStage('{}'): seed_sequence '{}' is not "
           "increment|randomize|keep; using increment", this->id(), sq));
     }
+  }
+  // BATCHES. Refused when out of range rather than clamped: a graph that
+  // asked for 500 pictures of each beat wants to be told, not to find 64.
+  {
+    const long long bs = attr_int("batch_size");
+    if (bs < 1 || bs > kMaxBatch) {
+      fail_config(fmt("GenerateImageStage('{}'): batch_size must be 1..{} "
+                      "(got {})", this->id(), kMaxBatch, bs));
+    }
+    _batch_size = (int)std::clamp<long long>(bs, 1, kMaxBatch);
+    const std::string bm = attr_str("batch_mode");
+    if (!bm.empty() && bm != "serial" && bm != "parallel") {
+      fail_config(fmt("GenerateImageStage('{}'): batch_mode must be "
+                      "'serial' or 'parallel' (got '{}')", this->id(), bm));
+    }
+    _batch_parallel = bm == "parallel";
   }
   // The family-specific keys are gone from this stage; a pipeline still
   // carrying one gets told where it went. Warning rather than failing
@@ -1921,6 +2013,13 @@ GenerateImageStage::reset_run_state()
   _neg_beat.reset();
   _generation = 0;
   _seed       = _seed_base;
+  // The batch numbers start again with the run, and a serial batch cut
+  // short by the last stop is not resumed by the next launch.
+  {
+    std::lock_guard<std::mutex> g(_batch_mu);
+    _batch = Batch{};
+  }
+  _batch_fallback_said = false;
   // The reference latents are held across generations (`_ref`), which
   // is right within a run and wrong across one: an input still holding
   // is not read, so on the next launch the stage would never consume
@@ -2871,12 +2970,40 @@ GenerateImageStage::declare_resources() const
   // branch above asks the same way. The spec is the model-config
   // CONSTANT's (apply_constant): `_model_cfg` is the runtime latch, empty
   // at a first launch's plan and the last run's at a relaunch's.
+  //
+  // A PARALLEL BATCH previews every picture at once, as one mosaic: each
+  // picture's cell is kept (the TAE decodes one at a time). A family that
+  // runs the batch serially -- a rank -- previews one picture.
+  const std::string bfam = tp_share.active() ? std::string()
+                                             : t2i_family_(dit);
+  const std::size_t bbytes = batch_bytes_(bfam);
   for (auto& c : latent_preview_claims(
            session(), this->id(),
            LatentPreviewSpec::from_model_config(_plan_model_cfg),
            genai::MetalTaeDecoder::Trim::kLeading,
-           _width > 0 ? _width : 1024, _height > 0 ? _height : 1024, 1)) {
+           _width > 0 ? _width : 1024, _height > 0 ? _height : 1024, 1,
+           bbytes > 0 ? _batch_size : 1)) {
     out.push_back(std::move(c));
+  }
+  // THE PARALLEL BATCH ITSELF: every picture's host state held beside the
+  // others' through the denoise (batch_bytes_). One DiT forward runs at a
+  // time, so the DiT's scratch above is one picture's. Revised at the
+  // batch's start to the size and sampler that run.
+  if (bbytes > 0) {
+    for (auto& c : model_memory::scratch_claims(
+             fmt("batch:{}", this->id())(), bbytes,
+             model_memory::kPhaseDenoise)) {
+      out.push_back(std::move(c));
+    }
+    // ...and their LATENTS, written together at the denoise's end and
+    // queued on the latent port while vae-decode takes them one at a
+    // time: through the decode, one a picture.
+    for (auto& c : model_memory::scratch_claims(
+             fmt("batch-latents:{}", this->id())(),
+             batch_bytes_(bfam, /*latents_only=*/true),
+             model_memory::kPhaseDecode)) {
+      out.push_back(std::move(c));
+    }
   }
   return out;
 }
@@ -5458,16 +5585,16 @@ struct X0Tap {
 
 }  // namespace
 
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_real,
                             const metal_compute::SharedBuffer& cond_neg,
                             int n_real_neg, int gen_h, int gen_w,
                             const std::vector<float>* init_packed,
                             const std::vector<float>* init_latent,
                             const std::vector<RefLatent>& refs,
-                            const std::function<void(const std::vector<float>&)>&
-                                emit_step) const
+                            const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   const int H = gen_h, W = gen_w;
@@ -5517,14 +5644,15 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
     const std::size_t sol_b = _dit->sol_scratch_bytes(
         genai::MetalKrea2Transformer::ane_plan_seq(_width, _height));
     _dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) + ane +
-                                sol_b);
+                                sol_b + _batch_reserve);
     // And the RATES for this schedule. Both of BlockResidency's defaults
     // are tuned for a ~30-step run: on a short one the probe would reach
     // full residency only near the end, where nothing is left to use it.
     // After the reserve, because the probe is sized against what is left
-    // once the reserve is taken.
+    // once the reserve is taken. A parallel batch runs every step once a
+    // picture.
     _dit->set_residency_schedule(
-        _scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1);
+        (_scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1) * NP);
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): Krea-2 residency reserve {} MB -- the "
         "{}x{} vae-decode wants {} MB and {}",
@@ -5584,38 +5712,43 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
       "sig0={} (strength {})", this->id(), _sampler_spec.method,
       _scheduler_spec.type, S, start, (float)sig0, _strength));
 
-  // 7. initial packed latents [img_seq, 64].
-  std::vector<float> packed((std::size_t)img_seq * IC);
-  if (init_packed != nullptr && init_packed->size() == packed.size()) {
-    packed = *init_packed;                       // supplied (repro / golden)
-  } else if (init_latent != nullptr && _strength > 0.0 &&
-             init_latent->size() == (std::size_t)16 * lh * lw) {
-    // img2img: the whitened latent [16, lh, lw] arrives from the vae-encode
-    // stage on the `latent` iport. Mix it with noise at sig0 (scale_noise),
-    // then pack.
-    const float* lp = init_latent->data();
-    std::mt19937_64 rng(_seed);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> mixed((std::size_t)16 * lh * lw);
-    for (std::size_t i = 0; i < mixed.size(); ++i) {
-      const float n = nd(rng);
-      mixed[i] = (float)sig0 * n + (float)(1.0 - sig0) * lp[i];
-    }
-    // pack [16, lh, lw] -> [img_seq, 64] (inverse of the unpack below).
-    for (int c = 0; c < 16; ++c) {
-      for (int y = 0; y < lh; ++y) {
-        for (int xx = 0; xx < lw; ++xx) {
-          const int a = y / 2, ph = y % 2, b = xx / 2, pw = xx % 2;
-          const std::size_t t = (std::size_t)a * gw + b;
-          packed[t * IC + (std::size_t)c * 4 + ph * 2 + pw] =
-              mixed[((std::size_t)c * lh + y) * lw + xx];
+  // 7. initial packed latents [img_seq, 64], one a picture off its seed.
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int pb = 0; pb < NP; ++pb) {
+    std::vector<float>& packed = xs[(std::size_t)pb];
+    packed.resize((std::size_t)img_seq * IC);
+    const std::uint64_t seed = pics.seeds[(std::size_t)pb];
+    if (init_packed != nullptr && init_packed->size() == packed.size()) {
+      packed = *init_packed;                       // supplied (repro / golden)
+    } else if (init_latent != nullptr && _strength > 0.0 &&
+               init_latent->size() == (std::size_t)16 * lh * lw) {
+      // img2img: the whitened latent [16, lh, lw] arrives from the vae-encode
+      // stage on the `latent` iport. Mix it with noise at sig0 (scale_noise),
+      // then pack.
+      const float* lp = init_latent->data();
+      std::mt19937_64 rng(seed);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      std::vector<float> mixed((std::size_t)16 * lh * lw);
+      for (std::size_t i = 0; i < mixed.size(); ++i) {
+        const float n = nd(rng);
+        mixed[i] = (float)sig0 * n + (float)(1.0 - sig0) * lp[i];
+      }
+      // pack [16, lh, lw] -> [img_seq, 64] (inverse of the unpack below).
+      for (int c = 0; c < 16; ++c) {
+        for (int y = 0; y < lh; ++y) {
+          for (int xx = 0; xx < lw; ++xx) {
+            const int a = y / 2, ph = y % 2, b = xx / 2, pw = xx % 2;
+            const std::size_t t = (std::size_t)a * gw + b;
+            packed[t * IC + (std::size_t)c * 4 + ph * 2 + pw] =
+                mixed[((std::size_t)c * lh + y) * lw + xx];
+          }
         }
       }
+    } else {
+      std::mt19937_64 rng(seed);                   // text-to-image: pure noise
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (auto& v : packed) { v = nd(rng); }
     }
-  } else {
-    std::mt19937_64 rng(_seed);                  // text-to-image: pure noise
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (auto& v : packed) { v = nd(rng); }
   }
 
   // 8. sampler denoising loop (from `start` for img2img). The interchangeable
@@ -5668,7 +5801,9 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
   // Opened before the denoise callable so the per-block hook is
   // live for the very first forward.
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S - start, cfg ? 2 : 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S - start, (cfg ? 2 : 1) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_dit)>>
       prog_guard(_dit.get(), prog);
   // Once per generation, after the first forward -- which is where the ANE
@@ -5680,8 +5815,9 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
   // booked nothing.
   bool ane_checked = false;
   // A live preview's clean estimate, packed like the state; unpacked
-  // once the step is done.
-  X0Tap tap;
+  // once the step is done. One a picture; `cur` is the picture stepping.
+  std::vector<X0Tap> taps((std::size_t)NP);
+  int cur = 0;
   auto denoise = [&](const std::vector<float>& cand,
                      double sigma) -> std::vector<float> {
     auto* lb = static_cast<_Float16*>(latbuf.contents());
@@ -5727,10 +5863,13 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
         v[k] = vneg + gscale * (v[k] - vneg);
       }
     }
-    tap.take(cand, sigma, v);
+    taps[(std::size_t)cur].take(cand, sigma, v);
     return v;
   };
-  sampler.reset();   // clear multistep history / reseed the SDE RNG for this run
+  // One integrator a picture, each from a clean history (and the SDE RNG
+  // reseeded), as each would start a generation of its own.
+  sampler.reset();
+  std::vector<genai::FlowSampler> samplers((std::size_t)NP, sampler);
   const bool prof = std::getenv("VPIPE_KREA2_PROFILE") != nullptr;
   double dit_ms = 0.0;
   int dit_calls = 0;
@@ -5764,22 +5903,27 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
   };
   const int nsteps = S - start;
   const auto gen_t0 = std::chrono::steady_clock::now();
-  for (int i = start; i < S; ++i) {
+  const bool stepped = pics.step(start, S, [&](int b, int i) {
+    cur = b;
     session()->log_debug(fmt(
-        "GenerateImageStage('{}'): denoise step {}/{} sigma {}", this->id(),
-        i + 1, S, (float)sig[(std::size_t)i]));
+        "GenerateImageStage('{}'): denoise step {}/{} sigma {}{}", this->id(),
+        i + 1, S, (float)sig[(std::size_t)i],
+        NP > 1 ? fmt(", picture {}", b + 1)() : std::string()));
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(i - start + 1, nsteps));
-    sampler.step(i, packed,
-                 prof ? genai::FlowSampler::DenoiseFn(denoise_p) : denoise);
-    if (!dit_ok) { return {}; }
-    if (emit_step) { emit_step(unpack(packed)); }
+    samplers[(std::size_t)b].step(
+        i, xs[(std::size_t)b],
+        prof ? genai::FlowSampler::DenoiseFn(denoise_p) : denoise);
+    if (!dit_ok) { return false; }
+    if (pics.emit_step) { pics.emit_step(b, unpack(xs[(std::size_t)b])); }
     if (tap.ready()) {
       // One latent frame: [16, lh, lw] is [16, 1, lh, lw].
       _preview->submit(unpack(tap.x0), 16, 1, lh, lw, i - start + 1,
-                       nsteps);
+                       nsteps, b);
     }
-    prog.end_step(i - start);
-  }
+    return true;
+  }, [&](int i) { prog.end_step(i - start); });
+  if (!stepped) { return {}; }
   const double gen_s = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - gen_t0).count();
   session()->info(fmt(
@@ -5795,18 +5939,17 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
   }
 
   // 9. unpack [img_seq, 64] -> channel-first latent [16, lh, lw].
-  return unpack(packed);
+  return pics.results(xs, unpack);
 }
 
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
                                   int n_real, int gen_h, int gen_w,
                                   const std::vector<RefLatent>& refs,
                                   const std::vector<float>* init_packed,
-                                  const std::function<void(
-                                      const std::vector<float>&)>& emit_step)
-    const
+                                  const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   const int H = gen_h, W = gen_w;
@@ -5858,14 +6001,14 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
     const std::size_t flux2_sol =
         _flux2_dit->sol_scratch_bytes(img_seq + flux2_ref_rows + 512);
     _flux2_dit->set_residency_reserve(
-        (decode_runs_beside_us ? peak : 0) + flux2_sol);
+        (decode_runs_beside_us ? peak : 0) + flux2_sol + _batch_reserve);
     // And the RATES for this schedule. Both of BlockResidency's defaults
     // are tuned for a ~30-step run: on a short one the probe would reach
     // full residency only near the end, where nothing is left to use it.
     // After the reserve, because the probe is sized against what is left
     // once the reserve is taken.
     _flux2_dit->set_residency_schedule(
-        _scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1);
+        (_scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1) * NP);
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): FLUX.2 residency reserve {} MB -- the "
         "{}x{} vae-decode wants {} MB and {}",
@@ -5894,15 +6037,17 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
   const int S = sampler.steps();
 
   // Initial packed latents [img_seq, IC] (pure noise; the VAE already
-  // patchified, so no extra 2x2 packing here).
-  std::vector<float> packed((std::size_t)img_seq * IC);
-  {
-    std::mt19937_64 rng(_seed);
+  // patchified, so no extra 2x2 packing here), one a picture off its seed.
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    packed.resize((std::size_t)img_seq * IC);
+    std::mt19937_64 rng(pics.seeds[(std::size_t)b]);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : packed) { v = nd(rng); }
-  }
-  if (init_packed != nullptr && init_packed->size() == packed.size()) {
-    packed = *init_packed;                       // supplied (repro / golden)
+    if (init_packed != nullptr && init_packed->size() == packed.size()) {
+      packed = *init_packed;                     // supplied (repro / golden)
+    }
   }
   SharedBuffer latbuf = mc->make_shared_buffer((std::size_t)img_seq * IC * 2);
   if (latbuf.empty()) { return {}; }
@@ -5960,7 +6105,10 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
   bool dit_ok = true;
   // Reference K/V cache for the -kv checkpoint, scoped to THIS generation: the
   // first denoise step fills it, the rest reuse it. A local means a new run
-  // (or new reference set) always starts from an empty one.
+  // (or new reference set) always starts from an empty one. A PARALLEL
+  // BATCH shares it -- it is the references' alone -- and clears it at
+  // each picture's first step, so every picture fills it as a generation
+  // of its own would (a filled step is not a cached one to the bit).
   genai::MetalFlux2Transformer::KvCache kvc;
   // VPIPE_FLUX2_NO_KV_CACHE recomputes the reference band every step while
   // keeping the recipe itself intact. That is the only honest way to price the
@@ -5972,12 +6120,17 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
   // Opened before the denoise callable so the per-block hook is
   // live for the very first forward.
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_flux2_dit)>>
       prog_guard(_flux2_dit.get(), prog);
   // Set once the first forward has shown whether the ANE tiers armed.
   bool flux2_ane_checked = false;
-  X0Tap tap;   // a live preview's clean estimate (packed)
+  // A live preview's clean estimate (packed), one a picture; `cur` is the
+  // picture stepping.
+  std::vector<X0Tap> taps((std::size_t)NP);
+  int cur = 0;
   auto denoise = [&](const std::vector<float>& cand,
                      double sigma) -> std::vector<float> {
     auto* lb = static_cast<_Float16*>(latbuf.contents());
@@ -6005,10 +6158,11 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
     const auto* vp = static_cast<const _Float16*>(vel.contents());
     std::vector<float> v(cand.size());
     for (std::size_t k = 0; k < v.size(); ++k) { v[k] = (float)vp[k]; }
-    tap.take(cand, sigma, v);
+    taps[(std::size_t)cur].take(cand, sigma, v);
     return v;
   };
   sampler.reset();
+  std::vector<genai::FlowSampler> samplers((std::size_t)NP, sampler);
   // Per-step DiT timing (VPIPE_FLUX2_PROFILE), mirroring the Krea-2 path's
   // VPIPE_KREA2_PROFILE: time each forward_dit + log a ms/call summary.
   const bool prof = std::getenv("VPIPE_FLUX2_PROFILE") != nullptr;
@@ -6037,12 +6191,16 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
     return latent;
   };
   const auto gen_t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < S; ++i) {
+  const bool stepped = pics.step(0, S, [&](int b, int i) {
+    cur = b;
+    if (i == 0 && kvp != nullptr) { kvc.clear(); }
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(i + 1, S));
-    sampler.step(i, packed,
-                 prof ? genai::FlowSampler::DenoiseFn(denoise_p) : denoise);
-    if (!dit_ok) { return {}; }
-    if (emit_step) { emit_step(unpack(packed)); }
+    samplers[(std::size_t)b].step(
+        i, xs[(std::size_t)b],
+        prof ? genai::FlowSampler::DenoiseFn(denoise_p) : denoise);
+    if (!dit_ok) { return false; }
+    if (pics.emit_step) { pics.emit_step(b, unpack(xs[(std::size_t)b])); }
     if (tap.ready()) {
       // taef2 reads the DiT's latent UNPATCHIFIED -- [IC/4, 2gh, 2gw],
       // channel c*4 + ph*2 + pw landing at (2i+ph, 2j+pw), the FLUX.2
@@ -6061,10 +6219,11 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
           }
         }
       }
-      _preview->submit(std::move(lat), L, 1, h8, w8, i + 1, S);
+      _preview->submit(std::move(lat), L, 1, h8, w8, i + 1, S, b);
     }
-    prog.end_step(i);
-  }
+    return true;
+  }, [&](int i) { prog.end_step(i); });
+  if (!stepped) { return {}; }
   const double gen_s = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - gen_t0).count();
   session()->info(fmt(
@@ -6077,7 +6236,7 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
         dit_calls ? (long)(dit_ms / dit_calls) : 0, n_real, img_seq,
         n_real + img_seq));
   }
-  return unpack(packed);
+  return pics.results(xs, unpack);
 }
 
 // Boogu-Image: NextDiT forward + the checkpoint's own sampler.
@@ -6093,13 +6252,14 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
 // Both run on Boogu's INVERTED sigma convention: 0 is pure noise and 1 is
 // clean, so the schedule ASCENDS. That is why neither uses genai::FlowSampler
 // (whose integrators all assume a descending sigma with a terminal 0).
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_qwen_image21_(
     const metal_compute::SharedBuffer& txt_pos, int n_real,
     const metal_compute::SharedBuffer& txt_neg, int n_real_neg, int gen_h,
     int gen_w, const std::vector<RefLatent>& refs,
-    const std::function<void(const std::vector<float>&)>& emit_step) const
+    const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   using metal_compute::SharedBuffer;
   auto* mc = session()->services()->metal_compute();
   if (mc == nullptr || !_qi21_dit) { return {}; }
@@ -6288,10 +6448,14 @@ GenerateImageStage::generate_qwen_image21_(
   sched.img_seq_len = img_seq;
   genai::FlowSampler sampler(_sampler_spec, sched);
   const int S = sampler.steps();
+  std::vector<genai::FlowSampler> samplers((std::size_t)NP, sampler);
 
-  std::vector<float> packed((std::size_t)img_seq * IC);
-  {
-    std::mt19937_64 rng(_seed);
+  // One a picture, off its seed.
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    packed.resize((std::size_t)img_seq * IC);
+    std::mt19937_64 rng(pics.seeds[(std::size_t)b]);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : packed) { v = nd(rng); }
   }
@@ -6323,7 +6487,9 @@ GenerateImageStage::generate_qwen_image21_(
   const float gscale = (float)_guidance_scale;
   bool dit_ok = true;
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, cfg ? 2 : 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_qi21_dit)>>
       prog_guard(_qi21_dit.get(), prog);
 
@@ -6344,7 +6510,8 @@ GenerateImageStage::generate_qwen_image21_(
     // the decode and the reserve has to cover it.
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _qi21_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
+    _qi21_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                     _batch_reserve);
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): Qwen-Image-2.1 residency reserve {} MB "
         "-- the {}x{} vae-decode wants {} MB and {}",
@@ -6357,12 +6524,16 @@ GenerateImageStage::generate_qwen_image21_(
     // BlockResidency's defaults assume a ~30-step run; this model's own
     // default is 40, but a graph is free to ask for 8.
     _qi21_dit->set_residency_schedule(
-        _scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1);
+        (_scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1) * NP);
   }
 
   // The cross-step prefix caches. TWO of them under CFG, because the
   // positive and negative prompts have different prefixes -- sharing one
-  // would condition every later step on whichever ran first.
+  // would condition every later step on whichever ran first. A PARALLEL
+  // BATCH shares them (the prefix is the prompt's and the references',
+  // never the picture's), and each picture's step 0 FILLS them again, as
+  // its own generation would: a filled forward is not a cached one to the
+  // bit.
   genai::MetalQwenImage21Transformer::KvCache kv_pos, kv_neg;
   // The cache is on unless the graph's model-config turned it off. It
   // is exact rather than approximate, so there is no quality reason to
@@ -6402,7 +6573,10 @@ GenerateImageStage::generate_qwen_image21_(
     return out;
   };
 
-  X0Tap tap;   // a live preview's clean estimate (packed)
+  // A live preview's clean estimate (packed), one a picture; `cur` is the
+  // picture stepping.
+  std::vector<X0Tap> taps((std::size_t)NP);
+  int cur = 0;
   auto denoise = [&](const std::vector<float>& cand,
                      double sigma) -> std::vector<float> {
     // The target block's rows are the TAIL of the packed latent.
@@ -6432,7 +6606,7 @@ GenerateImageStage::generate_qwen_image21_(
     // reference hands the DiT output straight to
     // FlowMatchEulerDiscreteScheduler.step, which is the ordinary
     // noise-ward convention this sampler already implements.
-    tap.take(cand, sigma, out);
+    taps[(std::size_t)cur].take(cand, sigma, out);
     return out;
   };
 
@@ -6449,20 +6623,23 @@ GenerateImageStage::generate_qwen_image21_(
   };
 
   const auto t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < S; ++i) {
+  const bool stepped = pics.step(0, S, [&](int b, int i) {
     step_i = i;
+    cur = b;
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(i + 1, S));
-    sampler.step(i, packed, denoise);
-    if (!dit_ok) { return {}; }
-    if (emit_step) { emit_step(unpack(packed)); }
+    samplers[(std::size_t)b].step(i, xs[(std::size_t)b], denoise);
+    if (!dit_ok) { return false; }
+    if (pics.emit_step) { pics.emit_step(b, unpack(xs[(std::size_t)b])); }
     if (tap.ready()) {
       // taeqi2_1 reads the DiT's latent as it stands -- [64, H/16, W/16],
       // unpatched and still whitened -- and makes RGBA of it, as the real
       // VAE does.
-      _preview->submit(unpack(tap.x0), IC, 1, lh, lw, i + 1, S);
+      _preview->submit(unpack(tap.x0), IC, 1, lh, lw, i + 1, S, b);
     }
-    prog.end_step(i);
-  }
+    return true;
+  }, [&](int i) { prog.end_step(i); });
+  if (!stepped) { return {}; }
   const double secs = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - t0).count();
   session()->info(fmt(
@@ -6473,7 +6650,7 @@ GenerateImageStage::generate_qwen_image21_(
                 lay_neg.prefix_len)()
           : std::string{},
       use_kv(lay) ? ", prefix KV cached" : ""));
-  return unpack(packed);
+  return pics.results(xs, unpack);
 }
 
 // Z-Image: the NextDiT over patch-packed latents, along a STATIC
@@ -6492,13 +6669,13 @@ GenerateImageStage::generate_qwen_image21_(
 //    The two differ by one in the scale, so a model card's "guidance 4"
 //    read the ordinary way is the wrong picture rather than a broken
 //    one.
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_z_image_(
     const metal_compute::SharedBuffer& txt_pos, int n_real,
     const metal_compute::SharedBuffer& txt_neg, int n_real_neg, int gen_h,
-    int gen_w,
-    const std::function<void(const std::vector<float>&)>& emit_step) const
+    int gen_w, const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   if (mc == nullptr || !_zi_dit) { return {}; }
@@ -6562,10 +6739,14 @@ GenerateImageStage::generate_z_image_(
   if (!_sampler_latched) { samp.method = "euler"; }
   genai::FlowSampler sampler(samp, sched);
   const int S = sampler.steps();
+  std::vector<genai::FlowSampler> samplers((std::size_t)NP, sampler);
 
-  std::vector<float> packed((std::size_t)img_seq * PD);
-  {
-    std::mt19937_64 rng(_seed);
+  // One a picture, off its seed.
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    packed.resize((std::size_t)img_seq * PD);
+    std::mt19937_64 rng(pics.seeds[(std::size_t)b]);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : packed) { v = nd(rng); }
   }
@@ -6588,7 +6769,9 @@ GenerateImageStage::generate_z_image_(
   }
   bool dit_ok = true;
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, cfg ? 2 : 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_zi_dit)>>
       prog_guard(_zi_dit.get(), prog);
 
@@ -6604,8 +6787,9 @@ GenerateImageStage::generate_z_image_(
     const auto mb = mc->memory_budget();
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _zi_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
-    _zi_dit->set_residency_schedule(S);
+    _zi_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                   _batch_reserve);
+    _zi_dit->set_residency_schedule(S * NP);
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): Z-Image residency reserve {} MB -- the "
         "{}x{} vae-decode wants {} MB and {}", this->id(),
@@ -6636,7 +6820,10 @@ GenerateImageStage::generate_z_image_(
     return out;
   };
 
-  X0Tap tap;   // a live preview's clean estimate (packed)
+  // A live preview's clean estimate (packed), one a picture; `cur` is the
+  // picture stepping.
+  std::vector<X0Tap> taps((std::size_t)NP);
+  int cur = 0;
   auto denoise = [&](const std::vector<float>& cand,
                      double sigma) -> std::vector<float> {
     auto* lb = static_cast<std::uint16_t*>(latbuf.contents());
@@ -6685,7 +6872,7 @@ GenerateImageStage::generate_z_image_(
     // scheduler step; this sampler's Euler update is the ordinary
     // noise-ward one, so the negation belongs here.
     for (auto& o : out) { o = -o; }
-    tap.take(cand, sigma, out);
+    taps[(std::size_t)cur].take(cand, sigma, out);
     return out;
   };
 
@@ -6696,18 +6883,21 @@ GenerateImageStage::generate_z_image_(
   };
 
   const auto t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < S; ++i) {
+  const bool stepped = pics.step(0, S, [&](int b, int i) {
+    cur = b;
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(i + 1, S));
-    sampler.step(i, packed, denoise);
-    if (!dit_ok) { return {}; }
-    if (emit_step) { emit_step(unpack(packed)); }
+    samplers[(std::size_t)b].step(i, xs[(std::size_t)b], denoise);
+    if (!dit_ok) { return false; }
+    if (pics.emit_step) { pics.emit_step(b, unpack(xs[(std::size_t)b])); }
     if (tap.ready()) {
       // taef1 reads the DiT's own latent space: the FLUX.1 AE's scale and
       // shift are what the real decode undoes, and the TAE never saw them.
-      _preview->submit(unpack(tap.x0), Z, 1, lh, lw, i + 1, S);
+      _preview->submit(unpack(tap.x0), Z, 1, lh, lw, i + 1, S, b);
     }
-    prog.end_step(i);
-  }
+    return true;
+  }, [&](int i) { prog.end_step(i); });
+  if (!stepped) { return {}; }
   const double secs = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - t0).count();
   session()->info(fmt(
@@ -6716,7 +6906,7 @@ GenerateImageStage::generate_z_image_(
       this->id(), secs, S, lay.joint_len, lay.img_total, lay.cap_total,
       sched.shift,
       cfg ? "cfg " + std::to_string(_zi_guidance) : std::string("no cfg")));
-  return unpack(packed);
+  return pics.results(xs, unpack);
 }
 
 std::pair<int, int>
@@ -6756,14 +6946,15 @@ GenerateImageStage::fibo2_plan_megapixels_() const
 //     rows and pictures -- its text a sequence of its own, so its own
 //     gist count and layout -- and uncond + g (cond - uncond) on the two
 //     velocities as f32, three roundings as torch does them.
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_fibo2_(
     const metal_compute::SharedBuffer& text, int n_rows,
     const metal_compute::SharedBuffer& neg, int n_neg, int gen_h,
     int gen_w, const std::vector<RefLatent>& refs,
     const std::vector<float>* init_packed,
-    const std::function<void(const std::vector<float>&)>& emit_step) const
+    const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   if (mc == nullptr || !_fibo2_dit) { return {}; }
@@ -6899,21 +7090,25 @@ GenerateImageStage::generate_fibo2_(
     }
   }
 
-  // ---- the noise ---------------------------------------------------------
-  std::vector<float> x((std::size_t)img_seq * PD);
-  {
-    genai::TorchCpuRandn rng((std::uint64_t)_seed);
+  // ---- the noise, one a picture off its seed ------------------------------
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& x = xs[(std::size_t)b];
+    x.resize((std::size_t)img_seq * PD);
+    genai::TorchCpuRandn rng(pics.seeds[(std::size_t)b]);
     const std::vector<float> z = rng.randn(x.size());
     if (z.size() != x.size()) { return {}; }
     genai::fibo2::pack_latents(z.data(), LC, 2 * gh, 2 * gw, dcfg.patch,
                                x.data());
-  }
-  if (init_packed != nullptr && init_packed->size() == x.size()) {
-    x = *init_packed;                  // supplied (repro / golden)
+    if (init_packed != nullptr && init_packed->size() == x.size()) {
+      x = *init_packed;                // supplied (repro / golden)
+    }
   }
 
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, cfg ? 2 : 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_fibo2_dit)>>
       prog_guard(_fibo2_dit.get(), prog);
 
@@ -6924,12 +7119,13 @@ GenerateImageStage::generate_fibo2_(
     const auto mb = mc->memory_budget();
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _fibo2_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
-    _fibo2_dit->set_residency_schedule(S);
+    _fibo2_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                      _batch_reserve);
+    _fibo2_dit->set_residency_schedule(S * NP);
   }
 
   bool ane_checked = false;
-  X0Tap tap;
+  std::vector<X0Tap> taps((std::size_t)NP);
   // Patch rows -> [128, gh, gw]: FLUX.2's patchified latent, channel f
   // = c * 4 + dy * 2 + dx, which vae-decode takes as it comes.
   auto unpack = [&](const std::vector<float>& pk) {
@@ -6960,7 +7156,9 @@ GenerateImageStage::generate_fibo2_(
   }
 
   const auto t0 = std::chrono::steady_clock::now();
-  for (int k = 0; k < S; ++k) {
+  const bool stepped = pics.step(0, S, [&](int b, int k) -> bool {
+    std::vector<float>& x = xs[(std::size_t)b];
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(k + 1, S));
     {
       auto* lb = static_cast<std::uint16_t*>(latbuf.contents());
@@ -7016,10 +7214,10 @@ GenerateImageStage::generate_fibo2_(
       return out;
     };
     std::vector<float> vel = pass(0, lay);
-    if (vel.empty()) { return {}; }
+    if (vel.empty()) { return false; }
     if (cfg) {
       const std::vector<float> vu = pass(1, lay_neg);
-      if (vu.empty()) { return {}; }
+      if (vu.empty()) { return false; }
       {
 #pragma clang fp contract(off)
         // torch's f32 scalar: the Python float narrowed to the tensor's
@@ -7036,17 +7234,18 @@ GenerateImageStage::generate_fibo2_(
       const float dt = sig[(std::size_t)k + 1] - sig[(std::size_t)k];
       for (std::size_t i = 0; i < x.size(); ++i) { x[i] += dt * vel[i]; }
     }
-    if (emit_step) { emit_step(unpack(x)); }
+    if (pics.emit_step) { pics.emit_step(b, unpack(x)); }
     if (tap.ready()) {
       // taef2 reads FLUX.2's latent unpatchified and NOT un-normalized --
       // the space this one is in.
       std::vector<float> lat((std::size_t)LC * 2 * gh * 2 * gw);
       genai::fibo2::unpack_latents(tap.x0.data(), LC, 2 * gh, 2 * gw,
                                    dcfg.patch, lat.data());
-      _preview->submit(std::move(lat), LC, 1, 2 * gh, 2 * gw, k + 1, S);
+      _preview->submit(std::move(lat), LC, 1, 2 * gh, 2 * gw, k + 1, S, b);
     }
-    prog.end_step(k);
-  }
+    return true;
+  }, [&](int k) { prog.end_step(k); });
+  if (!stepped) { return {}; }
   const double secs = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - t0).count();
   session()->info(fmt(
@@ -7057,7 +7256,7 @@ GenerateImageStage::generate_fibo2_(
                 lay_neg.gist)()
           : std::string("no guidance"),
       n_rows, lay.gist, img_seq, lay.ctx_tokens));
-  return unpack(x);
+  return pics.results(xs, unpack);
 }
 
 // FLUX.3 Image Klein: the flow map's own loop.
@@ -7074,13 +7273,14 @@ GenerateImageStage::generate_fibo2_(
 //     takes the time it jumps TO, which is why this is not FlowSampler.
 // The state stays f32 between bf16 forwards; the reference rounds it to
 // bf16 every step, which is measurably worse against its own f32 run.
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_flux3_(
     const metal_compute::SharedBuffer& text, int n_rows, int gen_h,
     int gen_w, const std::vector<RefLatent>& refs,
     const std::vector<float>* init_packed,
-    const std::function<void(const std::vector<float>&)>& emit_step) const
+    const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   if (mc == nullptr || !_flux3_dit) { return {}; }
@@ -7173,24 +7373,29 @@ GenerateImageStage::generate_flux3_(
   const std::vector<float> sched = genai::flux3::schedule(S, (float)alpha);
   if ((int)sched.size() != S + 1) { return {}; }
 
-  // ---- the noise -------------------------------------------------------
-  std::vector<float> x((std::size_t)img_seq * IC);
-  {
-    genai::TorchCpuRandn rng((std::uint64_t)_seed);
+  // ---- the noise, one a picture off its seed --------------------------
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& x = xs[(std::size_t)b];
+    x.resize((std::size_t)img_seq * IC);
+    genai::TorchCpuRandn rng(pics.seeds[(std::size_t)b]);
     const std::vector<float> z = rng.randn(x.size());
     if (z.size() != x.size()) { return {}; }
     for (std::size_t i = 0; i < x.size(); ++i) {
       x[i] = bf16_to_f32_(f32_to_bf16_(z[i]));
     }
+    if (init_packed != nullptr && init_packed->size() == x.size()) {
+      x = *init_packed;                // supplied (repro / golden)
+    }
   }
-  if (init_packed != nullptr && init_packed->size() == x.size()) {
-    x = *init_packed;                  // supplied (repro / golden)
-  }
-  SharedBuffer latbuf = mc->make_shared_buffer(x.size() * 2);
+  SharedBuffer latbuf =
+      mc->make_shared_buffer((std::size_t)img_seq * IC * 2);
   if (latbuf.empty()) { return {}; }
 
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_flux3_dit)>>
       prog_guard(_flux3_dit.get(), prog);
 
@@ -7204,12 +7409,13 @@ GenerateImageStage::generate_flux3_(
     const auto mb = mc->memory_budget();
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _flux3_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
-    _flux3_dit->set_residency_schedule(S);
+    _flux3_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                      _batch_reserve);
+    _flux3_dit->set_residency_schedule(S * NP);
   }
 
   bool ane_checked = false;
-  X0Tap tap;
+  std::vector<X0Tap> taps((std::size_t)NP);
   auto unpack = [&](const std::vector<float>& pk) {
     std::vector<float> latent((std::size_t)IC * gh * gw);
     for (int i = 0; i < gh; ++i) {
@@ -7224,7 +7430,9 @@ GenerateImageStage::generate_flux3_(
   };
 
   const auto t0 = std::chrono::steady_clock::now();
-  for (int k = 0; k < S; ++k) {
+  const bool stepped = pics.step(0, S, [&](int b, int k) -> bool {
+    std::vector<float>& x = xs[(std::size_t)b];
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(k + 1, S));
     {
       auto* lb = static_cast<std::uint16_t*>(latbuf.contents());
@@ -7264,7 +7472,7 @@ GenerateImageStage::generate_flux3_(
         session()->warn(fmt("GenerateImageStage('{}'): FLUX.3 forward "
                             "failed: {}", this->id(), e));
       }
-      return {};
+      return false;
     }
     const auto* vp = static_cast<const std::uint16_t*>(v.contents());
     std::vector<float> vel(x.size());
@@ -7274,7 +7482,7 @@ GenerateImageStage::generate_flux3_(
     tap.take(x, sched[(std::size_t)k], vel);
     const float dt = sched[(std::size_t)k + 1] - sched[(std::size_t)k];
     for (std::size_t i = 0; i < x.size(); ++i) { x[i] += dt * vel[i]; }
-    if (emit_step) { emit_step(unpack(x)); }
+    if (pics.emit_step) { pics.emit_step(b, unpack(x)); }
     if (tap.ready()) {
       // taef2 reads FLUX.2's latent unpatchified and NOT un-normalized --
       // the same space this one is in (see generate_flux2_).
@@ -7290,10 +7498,11 @@ GenerateImageStage::generate_flux3_(
           }
         }
       }
-      _preview->submit(std::move(lat), L, 1, h8, w8, k + 1, S);
+      _preview->submit(std::move(lat), L, 1, h8, w8, k + 1, S, b);
     }
-    prog.end_step(k);
-  }
+    return true;
+  }, [&](int k) { prog.end_step(k); });
+  if (!stepped) { return {}; }
   const double secs = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - t0).count();
   session()->info(fmt(
@@ -7305,7 +7514,7 @@ GenerateImageStage::generate_flux3_(
         for (const auto& r : rreq) { n += r.grid_h * r.grid_w; }
         return n;
       }()));
-  return unpack(x);
+  return pics.results(xs, unpack);
 }
 
 // MOSS-Image: the reference pipeline's loop (pipeline_moss_image.py,
@@ -7320,14 +7529,15 @@ GenerateImageStage::generate_flux3_(
 //     negative prompt (the EMPTY one by default) run WITHOUT block 22;
 //   * Euler in f32: x += (sigma_next - sigma) * v.
 // The state stays f32 between bf16 forwards, as the reference keeps it.
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_moss_image_(
     const metal_compute::SharedBuffer& txt_pos, int n_real,
     const metal_compute::SharedBuffer& txt_neg, int n_real_neg, int gen_h,
     int gen_w, const std::vector<float>* init_packed,
-    const std::function<void(const std::vector<float>&)>& emit_step) const
+    const ImagePictures& pics) const
 {
 #pragma clang fp contract(off)
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   if (mc == nullptr || !_moss_dit) { return {}; }
@@ -7396,10 +7606,12 @@ GenerateImageStage::generate_moss_image_(
   const bool slg_on = !slg.empty() && _moss_slg_scale > 0.0;
   const float ss = (float)_moss_slg_scale;
 
-  // ---- the noise -------------------------------------------------------
-  std::vector<float> x((std::size_t)IMG * C);
-  {
-    genai::TorchCpuRandn rng((std::uint64_t)_seed);
+  // ---- the noise, one a picture off its seed --------------------------
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& x = xs[(std::size_t)b];
+    x.resize((std::size_t)IMG * C);
+    genai::TorchCpuRandn rng(pics.seeds[(std::size_t)b]);
     const std::vector<float> z = rng.randn(x.size());
     if (z.size() != x.size()) { return {}; }
     // [1, C, gh, gw] as drawn -> token-major [IMG, C].
@@ -7408,15 +7620,18 @@ GenerateImageStage::generate_moss_image_(
         x[(std::size_t)p * C + c] = z[(std::size_t)c * IMG + p];
       }
     }
+    if (init_packed != nullptr && init_packed->size() == x.size()) {
+      x = *init_packed;                // supplied (repro / golden)
+    }
   }
-  if (init_packed != nullptr && init_packed->size() == x.size()) {
-    x = *init_packed;                  // supplied (repro / golden)
-  }
-  SharedBuffer latbuf = mc->make_shared_buffer(x.size() * 2);
+  SharedBuffer latbuf = mc->make_shared_buffer((std::size_t)IMG * C * 2);
   if (latbuf.empty()) { return {}; }
 
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) + (slg_on ? 1 : 0));
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S,
+                       ((cfg ? 2 : 1) + (slg_on ? 1 : 0)) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_moss_dit)>>
       prog_guard(_moss_dit.get(), prog);
 
@@ -7427,8 +7642,9 @@ GenerateImageStage::generate_moss_image_(
     const auto mb = mc->memory_budget();
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _moss_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
-    _moss_dit->set_residency_schedule(S);
+    _moss_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                     _batch_reserve);
+    _moss_dit->set_residency_schedule(S * NP);
   }
 
   bool ane_checked = false;
@@ -7471,14 +7687,14 @@ GenerateImageStage::generate_moss_image_(
       return false;
     }
     const auto* vp = static_cast<const std::uint16_t*>(v.contents());
-    out->resize(x.size());
+    out->resize((std::size_t)IMG * C);
     for (std::size_t i = 0; i < out->size(); ++i) {
       (*out)[i] = bf16_to_f32_(vp[i]);
     }
     return true;
   };
 
-  X0Tap tap;
+  std::vector<X0Tap> taps((std::size_t)NP);
   auto unpack = [&](const std::vector<float>& pk) {
     std::vector<float> latent((std::size_t)C * IMG);
     for (int p = 0; p < IMG; ++p) {
@@ -7491,7 +7707,9 @@ GenerateImageStage::generate_moss_image_(
 
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<float> vc, vn;
-  for (int k = 0; k < S; ++k) {
+  const bool stepped = pics.step(0, S, [&](int b, int k) -> bool {
+    std::vector<float>& x = xs[(std::size_t)b];
+    X0Tap& tap = taps[(std::size_t)b];
     tap.arm(_preview && _preview->due(k + 1, S));
     {
       auto* lb = static_cast<std::uint16_t*>(latbuf.contents());
@@ -7503,13 +7721,13 @@ GenerateImageStage::generate_moss_image_(
     // step / steps in the reference's float arithmetic.
     const double frac = (double)k / (double)S;
     const bool active = _moss_slg_start <= frac && frac < _moss_slg_stop;
-    if (!run(txt_pos, n_real, {}, t, &vc)) { return {}; }
+    if (!run(txt_pos, n_real, {}, t, &vc)) { return false; }
     std::vector<float> cond_v;
     if (slg_on && active) { cond_v = vc; }
     if (cfg) {
       if (!run(txt_neg, n_real_neg, active ? skip : std::vector<int>{}, t,
                &vn)) {
-        return {};
+        return false;
       }
       for (std::size_t i = 0; i < vc.size(); ++i) {
         const float d = vc[i] - vn[i];
@@ -7518,7 +7736,7 @@ GenerateImageStage::generate_moss_image_(
     }
     if (slg_on && active) {
       std::vector<float> vs;
-      if (!run(txt_pos, n_real, slg, t, &vs)) { return {}; }
+      if (!run(txt_pos, n_real, slg, t, &vs)) { return false; }
       if (!cfg) { vc = vs; }
       for (std::size_t i = 0; i < vc.size(); ++i) {
         const float d = cond_v[i] - vs[i];
@@ -7531,7 +7749,7 @@ GenerateImageStage::generate_moss_image_(
       const float step = dt * vc[i];
       x[i] = x[i] + step;
     }
-    if (emit_step) { emit_step(unpack(x)); }
+    if (pics.emit_step) { pics.emit_step(b, unpack(x)); }
     if (tap.ready()) {
       // taef2 reads FLUX.2's latent unpatchified and NOT un-normalized --
       // the same space this one is in (see generate_flux3_).
@@ -7547,10 +7765,11 @@ GenerateImageStage::generate_moss_image_(
           }
         }
       }
-      _preview->submit(std::move(lat), L, 1, h8, w8, k + 1, S);
+      _preview->submit(std::move(lat), L, 1, h8, w8, k + 1, S, b);
     }
-    prog.end_step(k);
-  }
+    return true;
+  }, [&](int k) { prog.end_step(k); });
+  if (!stepped) { return {}; }
   const double secs = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - t0).count();
   std::string sk_desc;
@@ -7568,20 +7787,19 @@ GenerateImageStage::generate_moss_image_(
                         _moss_slg_scale, slg.size(), _moss_slg_start,
                         _moss_slg_stop)()
                   : std::string())));
-  return unpack(x);
+  return pics.results(xs, unpack);
 }
 
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
                                   int n_real,
                                   const metal_compute::SharedBuffer& txt_neg,
                                   int n_real_neg, int gen_h, int gen_w,
                                   const std::vector<float>* init_packed,
                                   const std::vector<RefLatent>& refs,
-                                  const std::function<void(
-                                      const std::vector<float>&)>& emit_step)
-    const
+                                  const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   const int H = gen_h, W = gen_w;
@@ -7644,8 +7862,9 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
     // No budget to read -> the free bails out too, so the DiT survives.
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _boogu_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
-    _boogu_dit->set_residency_schedule(S);
+    _boogu_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                      _batch_reserve);
+    _boogu_dit->set_residency_schedule(S * NP);
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): Boogu residency reserve {} MB -- the "
         "{}x{} vae-decode wants {} MB and {}",
@@ -7674,14 +7893,19 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
     sig = sched.sigmas();
   }
 
-  // Packed latents [img_seq, IC]: a supplied init (repro / golden) or noise.
-  std::vector<float> packed((std::size_t)img_seq * IC);
-  if (init_packed != nullptr && init_packed->size() == packed.size()) {
-    packed = *init_packed;
-  } else {
-    std::mt19937_64 rng(_seed);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (auto& v : packed) { v = nd(rng); }
+  // Packed latents [img_seq, IC]: a supplied init (repro / golden) or
+  // noise, one a picture off its seed.
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    packed.resize((std::size_t)img_seq * IC);
+    if (init_packed != nullptr && init_packed->size() == packed.size()) {
+      packed = *init_packed;
+    } else {
+      std::mt19937_64 rng(pics.seeds[(std::size_t)b]);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (auto& v : packed) { v = nd(rng); }
+    }
   }
   SharedBuffer latbuf = mc->make_shared_buffer((std::size_t)img_seq * IC * 2);
   if (latbuf.empty()) { return {}; }
@@ -7756,7 +7980,9 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
   // Opened before the denoise callable so the per-block hook is
   // live for the very first forward.
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, cfg ? 2 : 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_boogu_dit)>>
       prog_guard(_boogu_dit.get(), prog);
   auto velocity = [&](const std::vector<float>& cand,
@@ -7807,10 +8033,20 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
   const bool prof = std::getenv("VPIPE_BOOGU_PROFILE") != nullptr;
   double dit_ms = 0.0;
   int dit_calls = 0;
-  std::mt19937_64 renoise_rng(samp.seed != 0 ? samp.seed : _seed + 1);
-  std::normal_distribution<float> rnd(0.0f, 1.0f);
+  // The DMD re-noise stream, one a picture off its seed (or the
+  // sampler's own, as a generation of its own would draw it).
+  std::vector<std::mt19937_64> renoise;
+  std::vector<std::normal_distribution<float>> rnds(
+      (std::size_t)NP, std::normal_distribution<float>(0.0f, 1.0f));
+  for (int b = 0; b < NP; ++b) {
+    renoise.emplace_back(samp.seed != 0 ? samp.seed
+                                        : pics.seeds[(std::size_t)b] + 1);
+  }
   const auto gen_t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < S; ++i) {
+  const bool stepped = pics.step(0, S, [&](int b, int i) -> bool {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    std::mt19937_64& renoise_rng = renoise[(std::size_t)b];
+    std::normal_distribution<float>& rnd = rnds[(std::size_t)b];
     const double s = sig[(std::size_t)i];
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<float> v = velocity(packed, s);
@@ -7819,7 +8055,7 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
                     std::chrono::steady_clock::now() - t0).count();
       ++dit_calls;
     }
-    if (!dit_ok) { return {}; }
+    if (!dit_ok) { return false; }
     if (dmd) {
       // Jump to the x0 prediction, then re-noise back down to the next sigma.
       for (std::size_t k = 0; k < packed.size() && k < v.size(); ++k) {
@@ -7837,9 +8073,10 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
         packed[k] += (float)(dt * (double)v[k]);
       }
     }
-    if (emit_step) { emit_step(unpack(packed)); }
-    prog.end_step(i);
-  }
+    if (pics.emit_step) { pics.emit_step(b, unpack(packed)); }
+    return true;
+  }, [&](int i) { prog.end_step(i); });
+  if (!stepped) { return {}; }
   const double gen_s = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - gen_t0).count();
   session()->info(fmt(
@@ -7853,20 +8090,19 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
         dit_calls ? (long)(dit_ms / dit_calls) : 0, n_real, img_seq,
         n_real + img_seq));
   }
-  return unpack(packed);
+  return pics.results(xs, unpack);
 }
 
-std::vector<float>
+std::vector<std::vector<float>>
 GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
                                int n_real,
                                const metal_compute::SharedBuffer& txt_neg,
                                int n_real_neg, int gen_h, int gen_w,
                                const std::vector<float>* init_packed,
                                const std::vector<RefLatent>& refs,
-                               const std::function<void(
-                                   const std::vector<float>&)>& emit_step)
-    const
+                               const ImagePictures& pics) const
 {
+  const int NP = pics.count();
   auto* mc = session()->services()->metal_compute();
   using metal_compute::SharedBuffer;
   const int H = gen_h, W = gen_w;
@@ -7902,7 +8138,8 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
     // No budget to read -> the free bails out too, so the DiT survives.
     const bool decode_runs_beside_us =
         mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
-    _qie_dit->set_residency_reserve(decode_runs_beside_us ? peak : 0);
+    _qie_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                    _batch_reserve);
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): Qwen-Image-Edit residency reserve {} MB "
         "-- the {}x{} vae-decode wants {} MB and {}",
@@ -7916,7 +8153,7 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
     // After the reserve, because the probe is sized against what is left
     // once the reserve is taken.
     _qie_dit->set_residency_schedule(
-        _scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1);
+        (_scheduler_spec.steps > 0 ? _scheduler_spec.steps : 1) * NP);
   }
 
   // `txt_pos` is the diffusion-conditioner's qwen-image-edit conditioning: the
@@ -7950,13 +8187,17 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
   const int S = sampler.steps();
 
   // Packed latents [img_seq, IC]: a supplied init (repro / golden) or pure noise.
-  std::vector<float> packed((std::size_t)img_seq * IC);
-  if (init_packed != nullptr && init_packed->size() == packed.size()) {
-    packed = *init_packed;
-  } else {
-    std::mt19937_64 rng(_seed);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (auto& v : packed) { v = nd(rng); }
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    packed.resize((std::size_t)img_seq * IC);
+    if (init_packed != nullptr && init_packed->size() == packed.size()) {
+      packed = *init_packed;
+    } else {
+      std::mt19937_64 rng(pics.seeds[(std::size_t)b]);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (auto& v : packed) { v = nd(rng); }
+    }
   }
   SharedBuffer latbuf = mc->make_shared_buffer((std::size_t)img_seq * IC * 2);
   if (latbuf.empty()) { return {}; }
@@ -8024,7 +8265,9 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
   // Opened before the denoise callable so the per-block hook is
   // live for the very first forward.
   UiProgress bar = session()->open_progress("denoise");
-  DenoiseProgress prog(&bar, S, cfg ? 2 : 1);
+  // A batch's place: "picture 2 of 4", or "4 pictures" stepped together.
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) * NP);
   ScopedBlockProgress<std::remove_reference_t<decltype(*_qie_dit)>>
       prog_guard(_qie_dit.get(), prog);
   auto denoise = [&](const std::vector<float>& cand,
@@ -8069,6 +8312,7 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
   };
 
   sampler.reset();
+  std::vector<genai::FlowSampler> samplers((std::size_t)NP, sampler);
   // Per-step DiT timing (VPIPE_QIE_PROFILE), mirroring the Krea-2 / FLUX.2
   // paths: time each forward + log a ms/call summary. Pair with
   // VPIPE_QIE_DIT_PROFILE for the per-section breakdown inside a step.
@@ -8106,10 +8350,12 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
   // dominated by the shared init noise, which masks the velocity error ~31x.
   const char* dump_pre = std::getenv("VPIPE_QIE_DUMP_LATENT");
   const auto gen_t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < S; ++i) {
-    sampler.step(i, packed,
-                 prof ? genai::FlowSampler::DenoiseFn(denoise_p) : denoise);
-    if (!dit_ok) { return {}; }
+  const bool stepped = pics.step(0, S, [&](int b, int i) -> bool {
+    std::vector<float>& packed = xs[(std::size_t)b];
+    samplers[(std::size_t)b].step(
+        i, packed,
+        prof ? genai::FlowSampler::DenoiseFn(denoise_p) : denoise);
+    if (!dit_ok) { return false; }
     if (dump_pre != nullptr && *dump_pre != '\0') {
       char nm[32];
       std::snprintf(nm, sizeof nm, "%02d.f32", i + 1);
@@ -8119,9 +8365,10 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
                  (std::streamsize)(packed.size() * sizeof(float)));
       }
     }
-    if (emit_step) { emit_step(unpack(packed)); }
-    prog.end_step(i);
-  }
+    if (pics.emit_step) { pics.emit_step(b, unpack(packed)); }
+    return true;
+  }, [&](int i) { prog.end_step(i); });
+  if (!stepped) { return {}; }
   const double gen_s = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - gen_t0).count();
   session()->info(fmt(
@@ -8135,7 +8382,7 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
         dit_calls ? (long)(dit_ms / dit_calls) : 0, n_real, img_seq,
         n_real + img_seq));
   }
-  return unpack(packed);
+  return pics.results(xs, unpack);
 }
 
 
@@ -8164,23 +8411,311 @@ GenerateImageStage::tag_output_(TensorBeat& tb) const
   tb.sideband.as_object().insert_or_assign(sideband::kCropBox, r.crop_box);
 }
 
-Job
-GenerateImageStage::process(RuntimeContext& ctx)
+// ---- batches -----------------------------------------------------------
+
+void
+GenerateImageStage::start_batch_(bool family_steps)
 {
-  auto* mc = session()->services()->metal_compute();
-  // ONE CALL, ONE GENERATION. Every input is read here, up front, and
-  // paired by the rule in stages/generation-input.h: an input whose source
-  // sends one beat and ends serves every generation of the run, one that
-  // keeps sending is consumed a beat per generation, and the run ends
-  // when a consumed input runs out or when nothing new arrives at all.
-  //
-  // ALL of them, and before anything can end the generation early -- a
-  // refusal, a dropped beat. Pairing is by position in each stream, so an
-  // input skipped once pairs every later generation with the wrong beat.
-  // The model (iport2) is the exception: it is what LOADS, once, not an
-  // input of each generation.
+  Batch b;
+  b.size = _batch_size;
+  // A family whose loop is not the stage's -- a registered family drives
+  // its own, VOSR restores in one call, a rank steps in lockstep with its
+  // peers per picture -- makes a parallel batch one picture at a time.
+  b.parallel = _batch_parallel && _batch_size > 1 && family_steps;
+  if (_batch_parallel && _batch_size > 1 && !family_steps &&
+      !_batch_fallback_said) {
+    _batch_fallback_said = true;
+    session()->info(fmt(
+        "GenerateImageStage('{}'): batch_mode parallel is not open to '{}'{} "
+        "-- its {} pictures a beat are made one after another", this->id(),
+        _family, _tp_share.active() ? " as a tensor_parallel rank" : "",
+        _batch_size));
+  }
+  b.running = true;
+  // THE SEEDS, as a chrono-driven run would draw them: picture i is
+  // generation g + i of the run.
+  b.first_generation = _generation;
+  for (int i = 0; i < b.size; ++i) {
+    b.seeds.push_back(generation_seed(_seed_seq, _seed_base,
+                                      _generation + (std::uint64_t)i));
+  }
+  b.stopped.assign((std::size_t)b.size, 0);
+  b.out.assign((std::size_t)b.size, 0);
+  _generation += (std::uint64_t)b.size;
+  std::lock_guard<std::mutex> g(_batch_mu);
+  b.id = _batch.id + 1;
+  _batch = std::move(b);
+}
+
+bool
+GenerateImageStage::picture_live_(int b) const
+{
+  std::lock_guard<std::mutex> g(_batch_mu);
+  return b >= 0 && b < (int)_batch.stopped.size() &&
+         _batch.stopped[(std::size_t)b] == 0;
+}
+
+void
+GenerateImageStage::note_batch_step_(int step, int steps)
+{
+  std::lock_guard<std::mutex> g(_batch_mu);
+  _batch.step = step;
+  _batch.steps = steps;
+}
+
+void
+GenerateImageStage::picture_out_(int b)
+{
+  std::lock_guard<std::mutex> g(_batch_mu);
+  if (b >= 0 && b < (int)_batch.out.size()) {
+    _batch.out[(std::size_t)b] = 1;
+  }
+}
+
+FlexData
+GenerateImageStage::batch_status_locked_() const
+{
+  FlexData r = FlexData::make_object();
+  auto o = r.as_object();
+  o.insert_or_assign("batch", FlexData::make_int((std::int64_t)_batch.id));
+  o.insert_or_assign("running", FlexData::make_bool(_batch.running));
+  o.insert_or_assign("mode", FlexData::make_string(
+                                 _batch.parallel ? "parallel" : "serial"));
+  o.insert_or_assign("batch_size", FlexData::make_int(_batch.size));
+  o.insert_or_assign("step", FlexData::make_int(_batch.step));
+  o.insert_or_assign("steps", FlexData::make_int(_batch.steps));
+  FlexData seeds = FlexData::make_array();
+  FlexData stopped = FlexData::make_array();
+  FlexData done = FlexData::make_array();
+  for (int b = 0; b < _batch.size; ++b) {
+    seeds.as_array().push_back(
+        FlexData::make_uint(_batch.seeds[(std::size_t)b]));
+    if (_batch.stopped[(std::size_t)b] != 0) {
+      stopped.as_array().push_back(FlexData::make_int(b));
+    }
+    if (_batch.out[(std::size_t)b] != 0) {
+      done.as_array().push_back(FlexData::make_int(b));
+    }
+  }
+  o.insert_or_assign("seeds", std::move(seeds));
+  o.insert_or_assign("stopped", std::move(stopped));
+  o.insert_or_assign("done", std::move(done));
+  return r;
+}
+
+void
+GenerateImageStage::serve_commands_(RuntimeContext& ctx)
+{
+  while (auto cmd = ctx.try_command()) {
+    const std::string name(cmd->name());
+    if (name == "batch_status") {
+      FlexData r;
+      {
+        std::lock_guard<std::mutex> g(_batch_mu);
+        r = batch_status_locked_();
+      }
+      cmd->reply(std::move(r));
+      continue;
+    }
+    if (name != "stop_images") {
+      cmd->fail("unknown command '" + name + "'");
+      continue;
+    }
+    FlexData a = cmd->args();                // as_object() is a view
+    auto ao = a.as_object();
+    const std::int64_t want =
+        ao.contains("batch") ? ao.at("batch").as_int(0) : 0;
+    std::vector<int> newly;
+    std::string err;
+    std::uint64_t id = 0;
+    FlexData r;
+    {
+      std::lock_guard<std::mutex> g(_batch_mu);
+      id = _batch.id;
+      if (_tp_share.active()) {
+        // A RANK steps in lockstep with its peers, which a stop sent to
+        // this machine alone would leave waiting in an exchange.
+        err = "a tensor_parallel rank's pictures cannot be stopped one by "
+              "one -- the other ranks would wait on this one";
+      } else if (!_batch.running) {
+        err = _batch.id == 0
+                  ? std::string("no batch has started")
+                  : fmt("batch {} is over; nothing is running",
+                        _batch.id)();
+      } else if (want != 0 && (std::uint64_t)want != _batch.id) {
+        err = fmt("batch {} is not running (batch {} is)", want,
+                  _batch.id)();
+      } else {
+        FlexData refused = FlexData::make_array();
+        FlexData imgs = ao.contains("images") ? ao.at("images")
+                                              : FlexData::make_array();
+        if (imgs.is_array()) {
+          auto arr = imgs.as_array();
+          for (std::size_t i = 0; i < arr.size(); ++i) {
+            const FlexData item = arr.at(i);
+            const std::int64_t k = item.as_int(-1);
+            if (k < 0 || k >= _batch.size ||
+                _batch.out[(std::size_t)k] != 0) {
+              refused.as_array().push_back(FlexData::make_int(k));
+              continue;
+            }
+            if (_batch.stopped[(std::size_t)k] == 0) {
+              _batch.stopped[(std::size_t)k] = 1;
+              newly.push_back((int)k);
+            }
+          }
+        }
+        r = batch_status_locked_();
+        r.as_object().insert_or_assign("refused", std::move(refused));
+      }
+    }
+    if (!err.empty()) {
+      cmd->fail(err);
+      continue;
+    }
+    for (int k : newly) {
+      if (_preview) { _preview->stop_picture(k); }
+    }
+    if (!newly.empty()) {
+      std::string list;
+      for (int k : newly) {
+        list += (list.empty() ? "" : ", ") + std::to_string(k);
+      }
+      session()->info(fmt(
+          "GenerateImageStage('{}'): batch {} -- stopping picture(s) {}; "
+          "each comes out all zero", this->id(), id, list));
+    }
+    cmd->reply(std::move(r));
+  }
+}
+
+void
+GenerateImageStage::tag_batch_(FlexData& sideband, int b) const
+{
+  std::uint64_t id = 0;
+  int size = 0;
+  {
+    std::lock_guard<std::mutex> g(_batch_mu);
+    id = _batch.id;
+    size = _batch.size;
+  }
+  if (size <= 1) { return; }
+  if (!sideband.is_object()) { sideband = FlexData::make_object(); }
+  auto o = sideband.as_object();
+  o.insert_or_assign(sideband::kBatchId, FlexData::make_uint(id));
+  o.insert_or_assign(sideband::kBatchIndex, FlexData::make_int(b));
+  o.insert_or_assign(sideband::kBatchSize, FlexData::make_int(size));
+}
+
+std::vector<std::unique_ptr<TensorBeatPayload>>
+GenerateImageStage::latent_beats_(
+    const std::vector<std::vector<float>>& lats,
+    const std::vector<std::int64_t>& shape, int first, int gen_w,
+    int gen_h) const
+{
+  std::vector<std::unique_ptr<TensorBeatPayload>> out;
+  for (std::size_t i = 0; i < lats.size(); ++i) {
+    const int b = first + (int)i;
+    auto beat = std::make_unique<TensorBeatPayload>();
+    beat->dtype = TensorBeat::DType::F32;
+    // A PICTURE STOPPED on the way -- or after its last step, before its
+    // latent is out: what was asked for is a picture that is not there.
+    if (lats[i].empty() || !picture_live_(b)) {
+      beat->shape = {1, 1, 1};
+      beat->resize_contiguous(1);
+      beat->as_f32()[0] = 0.0f;
+      FlexData sb = FlexData::make_object();
+      auto o = sb.as_object();
+      o.insert_or_assign(sideband::kBatchStopped,
+                         FlexData::make_bool(true));
+      o.insert_or_assign(sideband::kRefusalHeight,
+                         FlexData::make_int(gen_h));
+      o.insert_or_assign(sideband::kRefusalWidth,
+                         FlexData::make_int(gen_w));
+      beat->sideband = std::move(sb);
+      provenance::set_model_name(beat->sideband, _hf_dir);
+    } else {
+      beat->shape = shape;
+      beat->resize_contiguous(lats[i].size());
+      std::memcpy(beat->as_f32(), lats[i].data(),
+                  lats[i].size() * sizeof(float));
+      tag_output_(*beat);
+    }
+    tag_batch_(beat->sideband, b);
+    out.push_back(std::move(beat));
+  }
+  return out;
+}
+
+namespace {
+
+// A picture's latent in floats, in the family's own geometry; 0 for a
+// family that makes a parallel batch serially.
+long long
+batch_latent_floats_(const std::string& family, long long w, long long h)
+{
+  if (family == "flux2" || family == "flux3" || family == "fibo2" ||
+      family == "moss-image") {
+    return 128 * (h / 16) * (w / 16);
+  }
+  if (family == "qwen-image-21") { return 64 * (h / 16) * (w / 16); }
+  if (family == "krea2" || family == "qwen-image-edit" ||
+      family == "boogu-image" || family == "z-image") {
+    return 16 * (h / 8) * (w / 8);
+  }
+  return 0;
+}
+
+// The latents a FlowSampler keeps between steps: UniPC's history (order
+// + 2), DPM++ 2M's one, none for the rest. A family with a loop of its
+// own keeps none either.
+long long
+batch_sampler_history_(const genai::FlowSamplerSpec& samp)
+{
+  const std::string& m = samp.method;
+  if (m == "unipc") { return (long long)std::max(1, samp.order) + 2; }
+  if (m.rfind("dpmpp_2m", 0) == 0) { return 1; }
+  return 0;
+}
+
+// What a picture of a parallel batch holds across the loop, in latents:
+// its state, its preview estimate, its result and the beat it goes out
+// in, and its sampler's history.
+constexpr long long
+batch_picture_latents_(long long history)
+{
+  return 4 + history;
+}
+// The plan's history, with no sampler beat seen: UniPC's at order 2, the
+// deepest any integrator here keeps.
+constexpr long long kBatchPlanHistory = 4;
+
+}  // namespace
+
+std::size_t
+GenerateImageStage::batch_bytes_(const std::string& family,
+                                 bool latents_only) const
+{
+  if (!_batch_parallel || _batch_size <= 1) { return 0; }
+  // At plan time the size may be the reference's (an edit) and the
+  // sampler a beat not yet seen: 1024^2 and UniPC's history then; the
+  // batch's start revises it to what runs.
+  const long long floats = batch_latent_floats_(
+      family, _width > 0 ? _width : 1024, _height > 0 ? _height : 1024);
+  const long long per =
+      latents_only ? 1 : batch_picture_latents_(kBatchPlanHistory);
+  return (std::size_t)(floats * 4 * per * _batch_size);
+}
+
+Job
+GenerateImageStage::read_inputs_(RuntimeContext& ctx, bool* ended)
+{
+  // ONE GENERATION'S INPUTS -- one batch's, with `batch_size` -- read
+  // and paired by the rule in stages/generation-input.h (see process()).
+  // `*ended`: the run is over, and ctx.signal_done() has been called.
   using Took = GenerationInput::Took;
   GenerationRound round;
+  *ended = false;
 
   // The model config FIRST, before anything can load: `klein_kv` is an
   // argument to the DiT's construction, not a per-step knob, so a beat
@@ -8197,7 +8732,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
     auto gb = co_await ctx.read(kModelCfgPort);
     const bool first = _cfg_in.beats() == 0;
     const Took took = _cfg_in.took(gb != nullptr);
-    if (round.note(took)) { ctx.signal_done(); co_return; }
+    if (round.note(took)) { ctx.signal_done(); *ended = true; co_return; }
     if (const auto* gfd = took == Took::kFresh
             ? dynamic_cast<const FlexDataPayload*>(gb.get()) : nullptr) {
       const bool kv_before = _flux2_params.klein_kv;
@@ -8242,6 +8777,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
     const Took took = _cond_in.took(cb != nullptr);
     if (round.note(took) || took == Took::kNone) {
       ctx.signal_done();
+      *ended = true;
       co_return;
     }
     if (took == Took::kFresh) {
@@ -8253,7 +8789,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
   }
-  if (!_cond_beat) { ctx.signal_done(); co_return; }
+  if (!_cond_beat) { ctx.signal_done(); *ended = true; co_return; }
   // Reference latents on iport5 / iport6, and the LIST on iport8, each a
   // generation input in `reference_mode` (by default the general rule):
   // one source picture for many prompts is sent once and held, a folder
@@ -8308,7 +8844,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
     // of every later one.
     auto rb = co_await ctx.read(port);
     const Took took = _ref_port_in[r].took(rb != nullptr);
-    if (round.note(took)) { ctx.signal_done(); co_return; }
+    if (round.note(took)) { ctx.signal_done(); *ended = true; co_return; }
     if (took != Took::kFresh) { continue; }      // held, or never sent
     _ref_port[r] = RefLatent{};
     refs_changed = true;
@@ -8327,7 +8863,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
       ctx.iport_connected(kRefListPort) && _ref_list_in.wants()) {
     auto rb = co_await ctx.read(kRefListPort);
     const Took took = _ref_list_in.took(rb != nullptr);
-    if (round.note(took)) { ctx.signal_done(); co_return; }
+    if (round.note(took)) { ctx.signal_done(); *ended = true; co_return; }
     if (took == Took::kFresh) {
       _ref_list.clear();
       refs_changed = true;
@@ -8365,7 +8901,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
   if (ctx.num_iports() >= 4 && ctx.iport_connected(3) && _sampler_in.wants()) {
     auto sb = co_await ctx.read(3);
     const Took took = _sampler_in.took(sb != nullptr);
-    if (round.note(took)) { ctx.signal_done(); co_return; }
+    if (round.note(took)) { ctx.signal_done(); *ended = true; co_return; }
     const auto* sfd = took == Took::kFresh
         ? dynamic_cast<const FlexDataPayload*>(sb.get()) : nullptr;
     if (sfd != nullptr) {
@@ -8391,7 +8927,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
       _scheduler_in.wants()) {
     auto cb = co_await ctx.read(4);
     const Took took = _scheduler_in.took(cb != nullptr);
-    if (round.note(took)) { ctx.signal_done(); co_return; }
+    if (round.note(took)) { ctx.signal_done(); *ended = true; co_return; }
     const auto* cfd = took == Took::kFresh
         ? dynamic_cast<const FlexDataPayload*>(cb.get()) : nullptr;
     if (cfd != nullptr) {
@@ -8424,15 +8960,158 @@ GenerateImageStage::process(RuntimeContext& ctx)
   }
   // Nothing new on any input: everything is broadcasting, and this
   // generation would repeat the last one exactly.
-  if (round.idle()) { ctx.signal_done(); co_return; }
-  // THIS generation's seed, before anything can end it early -- see
-  // `_generation`.
-  _seed = generation_seed(_seed_seq, _seed_base, _generation);
-  ++_generation;
-  session()->info(fmt(
-      "GenerateImageStage('{}'): generation {}, seed {}{}", this->id(),
-      _generation, _seed,
-      _seed_seq == SeedSequence::kRandomize ? " (randomized)" : ""));
+  if (round.idle()) { ctx.signal_done(); *ended = true; co_return; }
+}
+
+Job
+GenerateImageStage::process(RuntimeContext& ctx)
+{
+  auto* mc = session()->services()->metal_compute();
+  // ONE CALL, ONE GENERATION -- or one parallel BATCH of them. Every input
+  // is read up front (read_inputs_), and paired by the rule in
+  // stages/generation-input.h: an input whose source sends one beat and
+  // ends serves every generation of the run, one that keeps sending is
+  // consumed a beat per generation, and the run ends when a consumed input
+  // runs out or when nothing new arrives at all.
+  //
+  // ALL of them, and before anything can end the generation early -- a
+  // refusal, a dropped beat. Pairing is by position in each stream, so an
+  // input skipped once pairs every later generation with the wrong beat.
+  // The model (iport2) is the exception: it is what LOADS, once, not an
+  // input of each generation.
+  //
+  // A BATCH (`batch_size`) is one beat's worth of generations: a serial
+  // one makes its next picture per call without reading anything, a
+  // parallel one makes them all in this call.
+  //
+  // The call before this one has ended, so a parallel batch, or a serial
+  // one whose last picture it made, is over.
+  {
+    std::lock_guard<std::mutex> g(_batch_mu);
+    if (_batch.running && (_batch.parallel || _batch.next >= _batch.size)) {
+      _batch.running = false;
+    }
+  }
+  // Commands asked while nothing ran, answered now -- BEFORE a new batch
+  // starts, so a stop meant for the batch that ended is refused rather
+  // than applied to the next one.
+  serve_commands_(ctx);
+  // A SERIAL BATCH IN PROGRESS makes its next picture from the beats its
+  // batch started with: nothing is read, as nothing would be read for a
+  // chrono's next tick of a held input.
+  bool batch_cont = false;
+  {
+    std::lock_guard<std::mutex> g(_batch_mu);
+    batch_cont = _batch.running && !_batch.parallel &&
+                 _batch.next < _batch.size;
+  }
+  if (!batch_cont) {
+    bool ended = false;
+    co_await read_inputs_(ctx, &ended);
+    if (ended) { co_return; }
+    // THE BATCH THIS BEAT MAKES, its seeds settled before anything can
+    // end a generation early -- see `_generation`. Parallel only where
+    // the resident family's loop is this stage's to step.
+    start_batch_(_plugin_gen == nullptr && _family != "vosr" &&
+                 !_tp_share.active());
+  }
+
+  // THIS CALL'S PICTURES: the whole batch when it runs in parallel, else
+  // the next one. `_seed` is the first's -- every path below a picture of
+  // its own reads it; the family loops read `pics.seeds`.
+  int pic0 = 0, npic = 1, bsize = 1;
+  std::uint64_t batch_id = 0, gen0 = 0;
+  ImagePictures pics;
+  {
+    std::lock_guard<std::mutex> g(_batch_mu);
+    bsize = _batch.size;
+    batch_id = _batch.id;
+    if (_batch.parallel) {
+      npic = _batch.size;
+    } else {
+      pic0 = _batch.next++;
+    }
+    for (int b = 0; b < npic; ++b) {
+      pics.seeds.push_back(_batch.seeds[(std::size_t)(pic0 + b)]);
+    }
+    gen0 = _batch.first_generation + (std::uint64_t)pic0;
+    _batch.step = 0;
+    _batch.steps = 0;
+  }
+  _seed = pics.seeds.front();
+  pics.live = [this, pic0](int b) { return picture_live_(pic0 + b); };
+  if (bsize > 1) {
+    pics.progress_detail = npic > 1
+        ? fmt("{} pictures", npic)()
+        : fmt("picture {} of {}", pic0 + 1, bsize)();
+  }
+  pics.at_step = [this, &ctx](int step, int steps) {
+    note_batch_step_(step, steps);
+    serve_commands_(ctx);
+  };
+  for (int b = 0; b < npic; ++b) {
+    session()->info(fmt(
+        "GenerateImageStage('{}'): generation {}, seed {}{}{}", this->id(),
+        gen0 + (std::uint64_t)b + 1, pics.seeds[(std::size_t)b],
+        _seed_seq == SeedSequence::kRandomize ? " (randomized)" : "",
+        bsize > 1 ? fmt(" -- batch {}, picture {} of {}{}", batch_id,
+                        pic0 + b + 1, bsize,
+                        npic > 1 ? ", stepped together" : "")()
+                  : std::string()));
+  }
+  // Output size. An explicit width/height ALWAYS wins; only a completely
+  // unconfigured size infers, and then from ref_latent0 -- vae-encode's output
+  // for the source image -- times the family's VAE scale, so an edit comes out
+  // at the source resolution with no size config at all.
+  //
+  // The multiple-of-16 test is the same one initialize() applies to a
+  // configured size. It is vacuous for the 16x families and is the real
+  // constraint for the 8x ones, whose DiTs patchify 2x2 and so need an EVEN
+  // latent grid (Krea-2 and Qwen-Image-Edit both). An odd reference warns and
+  // falls back rather than silently truncating the grid.
+  int gen_h = _height, gen_w = _width;
+  if (_infer_size) {
+    const RefLatent& r0 = ref_(0);
+    if (!r0.empty()) {
+      const int s = latent_scale_(_family);
+      const int ih = r0.h * s, iw = r0.w * s;
+      if (ih % 16 == 0 && iw % 16 == 0) {
+        gen_h = ih; gen_w = iw;
+      } else {
+        session()->warn(fmt(
+            "GenerateImageStage('{}'): ref_latent0 [{}, {}, {}] implies {}x{}, "
+            "not a multiple of 16 ({}x latent needs an even grid); using "
+            "256x256 -- set width/height", this->id(), r0.c, r0.h, r0.w, iw,
+            ih, s));
+      }
+    }
+    // Fibo 2.0's text-to-image, as its reference defaults it: the
+    // trained area, 1024^2 (default_sample_size 128 x the VAE's 8) --
+    // or 1:1 about the area the model config names.
+    if ((gen_h <= 0 || gen_w <= 0) && _family == "fibo2") {
+      const auto [w, h] = fibo2_default_size_(_fibo2_megapixels);
+      gen_w = w; gen_h = h;
+    }
+    if (gen_h <= 0 || gen_w <= 0) { gen_h = 256; gen_w = 256; }
+    session()->log_debug(fmt(
+        "GenerateImageStage('{}'): output size {}x{} ({})", this->id(), gen_w,
+        gen_h, r0.empty() ? "no reference, default" : "from ref_latent0"));
+  }
+  // A SERIAL PICTURE STOPPED BEFORE IT STARTED costs nothing: no reload,
+  // no denoise -- its all-zero picture's marker, at the size it would
+  // have had, in its place.
+  if (npic == 1 && !picture_live_(pic0)) {
+    auto outs = latent_beats_({std::vector<float>{}}, {}, pic0, gen_w,
+                              gen_h);
+    ++_latents_emitted;
+    session()->info(fmt(
+        "GenerateImageStage('{}'): batch {} picture {} was stopped before "
+        "it started -- sending an all-zero {}x{} picture", this->id(),
+        batch_id, pic0 + 1, gen_w, gen_h));
+    co_await ctx.write(0, std::move(outs.front()));
+    picture_out_(pic0);
+    co_return;
+  }
   const BeatPayloadIntf* in = _cond_beat.get();
   // Did the conditioner REFUSE this prompt? Read the flag off the beat up
   // front; the refusal itself is emitted further down, once the output size
@@ -8620,44 +9299,6 @@ GenerateImageStage::process(RuntimeContext& ctx)
   }
 
 
-  // Output size. An explicit width/height ALWAYS wins; only a completely
-  // unconfigured size infers, and then from ref_latent0 -- vae-encode's output
-  // for the source image -- times the family's VAE scale, so an edit comes out
-  // at the source resolution with no size config at all.
-  //
-  // The multiple-of-16 test is the same one initialize() applies to a
-  // configured size. It is vacuous for the 16x families and is the real
-  // constraint for the 8x ones, whose DiTs patchify 2x2 and so need an EVEN
-  // latent grid (Krea-2 and Qwen-Image-Edit both). An odd reference warns and
-  // falls back rather than silently truncating the grid.
-  int gen_h = _height, gen_w = _width;
-  if (_infer_size) {
-    const RefLatent& r0 = ref_(0);
-    if (!r0.empty()) {
-      const int s = latent_scale_(_family);
-      const int ih = r0.h * s, iw = r0.w * s;
-      if (ih % 16 == 0 && iw % 16 == 0) {
-        gen_h = ih; gen_w = iw;
-      } else {
-        session()->warn(fmt(
-            "GenerateImageStage('{}'): ref_latent0 [{}, {}, {}] implies {}x{}, "
-            "not a multiple of 16 ({}x latent needs an even grid); using "
-            "256x256 -- set width/height", this->id(), r0.c, r0.h, r0.w, iw,
-            ih, s));
-      }
-    }
-    // Fibo 2.0's text-to-image, as its reference defaults it: the
-    // trained area, 1024^2 (default_sample_size 128 x the VAE's 8) --
-    // or 1:1 about the area the model config names.
-    if ((gen_h <= 0 || gen_w <= 0) && _family == "fibo2") {
-      const auto [w, h] = fibo2_default_size_(_fibo2_megapixels);
-      gen_w = w; gen_h = h;
-    }
-    if (gen_h <= 0 || gen_w <= 0) { gen_h = 256; gen_w = 256; }
-    session()->log_debug(fmt(
-        "GenerateImageStage('{}'): output size {}x{} ({})", this->id(), gen_w,
-        gen_h, r0.empty() ? "no reference, default" : "from ref_latent0"));
-  }
   // ---- Content-policy refusal ------------------------------------------
   // A family's content screen judges every prompt in the conditioner and
   // tags a refused one `content_blocked`. Honour it
@@ -8670,23 +9311,29 @@ GenerateImageStage::process(RuntimeContext& ctx)
   // produced it. Dropping the beat instead would stall a pipeline waiting on
   // this stage's oport0, so a refusal still emits.
   if (cond_blocked) {
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {1, 1, 1};
-    out->resize_contiguous(1);
-    out->as_f32()[0] = 0.0f;
-    FlexData sb = FlexData::make_object();
-    auto o = sb.as_object();
-    o.insert_or_assign(sideband::kContentBlocked, FlexData::make_bool(true));
-    o.insert_or_assign(sideband::kRefusalHeight, FlexData::make_int(gen_h));
-    o.insert_or_assign(sideband::kRefusalWidth,  FlexData::make_int(gen_w));
-    out->sideband = std::move(sb);
-    ++_latents_emitted;
     session()->info(fmt(
         "GenerateImageStage('{}'): conditioning refused by the content policy; "
-        "skipping the denoise and emitting a {}x{} refusal", this->id(),
-        gen_w, gen_h));
-    co_await ctx.write(0, std::move(out));
+        "skipping the denoise and emitting {} {}x{} refusal{}", this->id(),
+        npic, gen_w, gen_h, npic > 1 ? "s" : ""));
+    // One a picture: a refused prompt refuses each of a batch's.
+    for (int b = 0; b < npic; ++b) {
+      auto out = std::make_unique<TensorBeatPayload>();
+      out->dtype = TensorBeat::DType::F32;
+      out->shape = {1, 1, 1};
+      out->resize_contiguous(1);
+      out->as_f32()[0] = 0.0f;
+      FlexData sb = FlexData::make_object();
+      auto o = sb.as_object();
+      o.insert_or_assign(sideband::kContentBlocked,
+                         FlexData::make_bool(true));
+      o.insert_or_assign(sideband::kRefusalHeight, FlexData::make_int(gen_h));
+      o.insert_or_assign(sideband::kRefusalWidth,  FlexData::make_int(gen_w));
+      out->sideband = std::move(sb);
+      tag_batch_(out->sideband, pic0 + b);
+      ++_latents_emitted;
+      co_await ctx.write(0, std::move(out));
+      picture_out_(pic0 + b);
+    }
     co_return;
   }
 
@@ -8726,25 +9373,81 @@ GenerateImageStage::process(RuntimeContext& ctx)
   // close (step_alive). Empty callback (no consumer) => zero overhead.
   const bool want_steps = ctx.num_oports() > 1 && ctx.has_consumers(1);
   bool step_alive = true;
+  // Picture b of this call's pictures.
   auto step_emitter = [&](std::vector<std::int64_t> shape)
-      -> std::function<void(const std::vector<float>&)> {
+      -> std::function<void(int, const std::vector<float>&)> {
     if (!want_steps) { return {}; }
-    return [&, shape](const std::vector<float>& lat) {
+    return [&, shape](int b, const std::vector<float>& lat) {
       if (!step_alive) { return; }
       auto so = std::make_unique<TensorBeatPayload>();
       so->dtype = TensorBeat::DType::F32;
       so->shape = shape;
       so->resize_contiguous(lat.size());
       tag_output_(*so);
+      tag_batch_(so->sideband, pic0 + b);
       std::memcpy(so->as_f32(), lat.data(), lat.size() * sizeof(float));
       step_alive = ctx.write_sync(1, std::move(so));
     };
   };
+  // `pics` with each picture's step latent going out as `shape`.
+  auto with_steps = [&](std::vector<std::int64_t> shape) {
+    ImagePictures p = pics;
+    p.emit_step = step_emitter(std::move(shape));
+    return p;
+  };
+  // THE PREVIEW of a batch: its keys on every beat, so a viewer can tell
+  // the batch (and, serially, the picture) it shows.
+  if (_preview) {
+    FlexData tags = FlexData::make_object();
+    if (bsize > 1) {
+      auto o = tags.as_object();
+      o.insert_or_assign(sideband::kBatchId, FlexData::make_uint(batch_id));
+      o.insert_or_assign(sideband::kBatchSize, FlexData::make_int(bsize));
+      if (npic == 1) {
+        o.insert_or_assign(sideband::kBatchIndex, FlexData::make_int(pic0));
+      }
+    }
+    _preview->set_tags(std::move(tags));
+  }
+  // THE PARALLEL BATCH ON THE BOOKS at the size it really runs, the
+  // sampler's history included: the plan booked 1024^2 for a graph with no
+  // size, and UniPC's history for a sampler it had not seen. Both
+  // figures: what the pictures hold through the denoise, and their
+  // latents queued for vae-decode through the decode.
+  //
+  // AND IN THE DiT's RESIDENCY RESERVE: a streamed DiT grows into what is
+  // free, and the batch's results and the beats they go out in are made
+  // at its END, after the DiT has grown.
+  _batch_reserve = 0;
+  if (npic > 1) {
+    // Fibo 2.0, FLUX.3, MOSS-Image and Boogu step their own loops.
+    const bool own_loop = _family == "fibo2" || _family == "flux3" ||
+                          _family == "moss-image" ||
+                          _family == "boogu-image";
+    const long long floats = batch_latent_floats_(_family, gen_w, gen_h);
+    const long long hist =
+        own_loop ? 0 : batch_sampler_history_(_sampler_spec);
+    _batch_reserve =
+        (std::size_t)(floats * 4 * batch_picture_latents_(hist) * npic);
+    if (auto* mgr = session()->services()->generative_model_manager()) {
+      mgr->revise_scratch(fmt("batch:{}", this->id())(), _batch_reserve);
+      mgr->revise_scratch(fmt("batch-latents:{}", this->id())(),
+                          (std::size_t)(floats * 4 * npic));
+    }
+  }
   // Cooperative stop: feed the active DiT a hook reporting the pipeline stop
   // flag so it abandons the forward within ~one block instead of running the
   // whole (multi-second at high res) step. Set around each generate_ call and
   // cleared after -- the callback captures ctx, valid only for this process().
-  auto stopping = [&ctx]() { return ctx.stop_requested(); };
+  //
+  // It is ALSO where commands are answered mid-forward: asked every block,
+  // it answers a stop_images or batch_status within about one. (A stopped
+  // picture's forward is not cut short -- it ends at its step -- so the
+  // DiT never sees a forward abandoned for anything but the pipeline.)
+  auto stopping = [&ctx, this]() {
+    serve_commands_(ctx);
+    return ctx.stop_requested();
+  };
 
   // ---- AN OUT-OF-TREE FAMILY -----------------------------------------
   //
@@ -8793,22 +9496,34 @@ GenerateImageStage::process(RuntimeContext& ctx)
     // on a 12B DiT is a Stop that takes minutes and a bar that never
     // moves.
     UiProgress bar = session()->open_progress("denoise");
+    if (!pics.progress_detail.empty()) {
+      bar.set_detail(pics.progress_detail);
+    }
     DenoiseProgress prog(&bar, req.steps, /*forwards_per_step=*/1);
     auto block_fn = prog.block_fn();
     // A plugin drives its own loop and has no command buffer to hang the
     // publish on, so the two phases collapse into one call -- staging and
     // publishing at the same instant cannot go stale between them.
-    req.block_progress = [&block_fn, &ctx](int done, int total) {
+    //
+    // A batch picture's `stop_images` is NOT a cancel here: the contract
+    // (image-model-registry.h) says false means the pipeline is stopping,
+    // and a family may act on that -- so the picture it is making
+    // finishes, and is then sent on as the all-zero picture's marker.
+    // A picture stopped before it starts never reaches the family.
+    req.block_progress = [&block_fn, &ctx, this](int done, int total) {
       if (auto publish = block_fn(done, total)) { publish(); }
+      serve_commands_(ctx);
       return !ctx.stop_requested();
     };
     // `total` is the count the family's SCHEDULER settled on, not the
     // configured steps; adopting it is what makes the bar finish at
     // 100%. `step` is 1-based on entry, end_step takes the 0-based index
     // it just finished.
-    req.progress = [&prog, &ctx](int step, int total) {
+    req.progress = [&prog, &ctx, this](int step, int total) {
       prog.set_steps(total);
       prog.end_step(step - 1);
+      note_batch_step_(step, total);
+      serve_commands_(ctx);
       return !ctx.stop_requested();
     };
     // Each step's latent, LIVE on oport1, when anything is listening.
@@ -8823,7 +9538,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
         for (int d : shp) { n *= (std::size_t)(d > 0 ? d : 0); }
         if (n == 0) { return; }
         auto fn = step_emitter(std::move(s64));
-        if (fn) { fn(std::vector<float>(lat, lat + n)); }
+        if (fn) { fn(0, std::vector<float>(lat, lat + n)); }
       };
     }
     // ALWAYS INSTALLED, even though nothing is named yet. A family that
@@ -8836,7 +9551,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
     // previewer renders; the family hands it back shaped like its result
     // latent, [z, h, w], and it is decoded as one latent frame.
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
+                                         0.0, 0, npic);
     const bool previewing = preview_scope.active();
     req.output_wanted = [this, previewing](std::string_view name, int step,
                                            int total) {
@@ -8882,6 +9597,17 @@ GenerateImageStage::process(RuntimeContext& ctx)
           "exception; dropping beat", this->id(), _family));
       co_return;
     }
+    // A batch picture stopped while the family made it: its all-zero
+    // picture's marker, whatever the family returned.
+    if (!ctx.stop_requested() && !picture_live_(pic0)) {
+      auto outs = latent_beats_({std::vector<float>{}}, {}, pic0, gen_w,
+                                gen_h);
+      ++_latents_emitted;
+      bar.finish();
+      co_await ctx.write(0, std::move(outs.front()));
+      picture_out_(pic0);
+      co_return;
+    }
     if (!ok || res.latent.empty() || res.shape.empty()) {
       session()->info(fmt(
           "GenerateImageStage('{}'): '{}' generation {}; dropping beat",
@@ -8921,6 +9647,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     tag_output_(*out);
+    tag_batch_(out->sideband, pic0);
     ++_latents_emitted;
     session()->info(fmt(
         "GenerateImageStage('{}'): '{}' latent {} floats ({} steps @ {}x{})",
@@ -8965,6 +9692,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     co_await ctx.write(0, std::move(out));
+    picture_out_(pic0);
     co_return;
   }
 
@@ -8977,10 +9705,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
     // Previews for this image, ended when this block returns -- after the
     // latent is written.
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
-    const std::vector<float> fl =
+                                         0.0, 0, npic);
+    const std::vector<std::vector<float>> fl =
         generate_flux2_(cond, n_real, gen_h, gen_w, frefs, init_ptr,
-                        step_emitter({Cdit, fgh, fgw}));
+                        with_steps({Cdit, fgh, fgw}));
     _flux2_dit->set_stream_stop({});
     if (fl.empty()) {
       session()->info(fmt(
@@ -8988,13 +9716,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {Cdit, fgh, fgw};
-    out->resize_contiguous(fl.size());
-    std::memcpy(out->as_f32(), fl.data(), fl.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(fl, {Cdit, fgh, fgw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): FLUX.2 latent [{}, {}, {}] ({} steps @ {}x{})",
         this->id(), Cdit, fgh, fgw, _scheduler_spec.steps, gen_h, gen_w));
@@ -9007,7 +9730,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
       _flux2_dit->release_forward_scratch();
     }
     free_flux2_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9018,9 +9744,9 @@ GenerateImageStage::process(RuntimeContext& ctx)
     std::vector<RefLatent> qrefs;
     for (const RefLatent& r : _ref) { qrefs.push_back(r); }
     _qie_dit->set_stream_stop(stopping);
-    const std::vector<float> ql =
+    const std::vector<std::vector<float>> ql =
         generate_qie_(cond, n_real, cond_neg, n_real_neg, gen_h, gen_w,
-                      init_ptr, qrefs, step_emitter({16, lh, lw}));
+                      init_ptr, qrefs, with_steps({16, lh, lw}));
     _qie_dit->set_stream_stop({});
     if (ql.empty()) {
       session()->info(fmt(
@@ -9028,13 +9754,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           "beat", this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {16, lh, lw};
-    out->resize_contiguous(ql.size());
-    std::memcpy(out->as_f32(), ql.data(), ql.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(ql, {16, lh, lw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): Qwen-Image-Edit latent [16, {}, {}] "
         "({} steps @ {}x{})", this->id(), lh, lw, _scheduler_spec.steps,
@@ -9048,7 +9769,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
     correct_dit_holding_("after a generation");
     if (_release_scratch && _qie_dit) { _qie_dit->release_forward_scratch(); }
     free_qie_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9154,16 +9878,30 @@ GenerateImageStage::process(RuntimeContext& ctx)
       co_return;
     }
     UiProgress vbar = session()->open_progress("restore");
+    if (!pics.progress_detail.empty()) {
+      vbar.set_detail(pics.progress_detail);
+    }
     DenoiseProgress vprog(&vbar, rr.steps, /*forwards_per_step=*/1);
     rr.block_progress = vprog.block_fn();
-    rr.progress = [&vprog, &ctx](int step, int total) {
+    rr.progress = [&vprog, &ctx, this, pic0](int step, int total) {
       vprog.set_steps(total);
       vprog.end_step(step - 1);
-      return !ctx.stop_requested();
+      note_batch_step_(step, total);
+      serve_commands_(ctx);
+      return !ctx.stop_requested() && picture_live_(pic0);
     };
     std::vector<float> vout;
     std::string verr;
     const bool ok = _vosr->restore(rr, &vout, &verr);
+    // A batch picture stopped: its all-zero picture's marker.
+    if (!ctx.stop_requested() && !picture_live_(pic0)) {
+      auto outs = latent_beats_({std::vector<float>{}}, {}, pic0, gen_w,
+                                gen_h);
+      ++_latents_emitted;
+      co_await ctx.write(0, std::move(outs.front()));
+      picture_out_(pic0);
+      co_return;
+    }
     if (!ok || vout.empty()) {
       session()->info(fmt(
           "GenerateImageStage('{}'): VOSR restore {}; dropping beat",
@@ -9178,6 +9916,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
     out->resize_contiguous(vout.size());
     std::memcpy(out->as_f32(), vout.data(), vout.size() * sizeof(float));
     tag_output_(*out);
+    tag_batch_(out->sideband, pic0);
     // THE COLOUR FIX the release's script applies to what it restored
     // (--align_method, `wavelet` by default: the picture's low
     // frequencies, a Gaussian blur at sigma 5, under the restored
@@ -9207,6 +9946,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
         lh, lw, rr.steps, rr.steps == 1 ? "" : "s", gen_w, gen_h, n_real,
         rr.tile > 0 ? ", tiled" : ""));
     co_await ctx.write(0, std::move(out));
+    picture_out_(pic0);
     co_return;
   }
 
@@ -9236,10 +9976,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
-    const std::vector<float> ql =
+                                         0.0, 0, npic);
+    const std::vector<std::vector<float>> ql =
         generate_qwen_image21_(cond, n_real, cond_neg, n_real_neg, gen_h,
-                               gen_w, qrefs, step_emitter({QZ, qlh, qlw}));
+                               gen_w, qrefs, with_steps({QZ, qlh, qlw}));
     // The picture's link let go -- the stop still set -- before anything
     // else: the peers learn it is over, and the next opens anew.
     picture.end();
@@ -9250,13 +9990,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {QZ, qlh, qlw};
-    out->resize_contiguous(ql.size());
-    std::memcpy(out->as_f32(), ql.data(), ql.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(ql, {QZ, qlh, qlw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): Qwen-Image-2.1 latent [{}, {}, {}] ({} "
         "steps @ {}x{})", this->id(), QZ, qlh, qlw, _scheduler_spec.steps,
@@ -9269,7 +10004,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
     correct_dit_holding_("after a generation");
     if (_release_scratch && _qi21_dit) { _qi21_dit->release_forward_scratch(); }
     free_qwen_image21_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9293,10 +10031,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
-    const std::vector<float> zl =
+                                         0.0, 0, npic);
+    const std::vector<std::vector<float>> zl =
         generate_z_image_(cond, n_real, cond_neg, n_real_neg, gen_h, gen_w,
-                          step_emitter({ZZ, lh, lw}));
+                          with_steps({ZZ, lh, lw}));
     // The picture's link let go -- the stop still set -- before anything
     // else: the peers learn it is over, and the next opens anew.
     picture.end();
@@ -9306,13 +10044,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {ZZ, lh, lw};
-    out->resize_contiguous(zl.size());
-    std::memcpy(out->as_f32(), zl.data(), zl.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(zl, {ZZ, lh, lw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): Z-Image latent [{}, {}, {}] ({} steps @ "
         "{}x{})", this->id(), ZZ, lh, lw, _scheduler_spec.steps, gen_h,
@@ -9323,7 +10056,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
     correct_dit_holding_("after a generation");
     if (_release_scratch && _zi_dit) { _zi_dit->release_forward_scratch(); }
     free_z_image_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9376,12 +10112,12 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
+                                         0.0, 0, npic);
     const int lh = gen_h / 16, lw = gen_w / 16;
     const metal_compute::SharedBuffer no_neg;
-    const std::vector<float> fl = generate_fibo2_(
+    const std::vector<std::vector<float>> fl = generate_fibo2_(
         cond, rows, rows_neg > 0 ? cond_neg : no_neg, rows_neg, gen_h, gen_w,
-        frefs, init_ptr, step_emitter({PD, lh, lw}));
+        frefs, init_ptr, with_steps({PD, lh, lw}));
     picture.end();
     if (fl.empty()) {
       session()->info(fmt(
@@ -9389,13 +10125,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {PD, lh, lw};
-    out->resize_contiguous(fl.size());
-    std::memcpy(out->as_f32(), fl.data(), fl.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(fl, {PD, lh, lw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): Fibo 2.0 latent [{}, {}, {}] @ {}x{}",
         this->id(), PD, lh, lw, gen_w, gen_h));
@@ -9405,7 +10136,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
       _fibo2_dit->release_forward_scratch();
     }
     free_fibo2_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9427,11 +10161,11 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
+                                         0.0, 0, npic);
     const int lh3 = gen_h / 16, lw3 = gen_w / 16;
-    const std::vector<float> fl =
+    const std::vector<std::vector<float>> fl =
         generate_flux3_(cond, n_real, gen_h, gen_w, frefs, init_ptr,
-                        step_emitter({C3, lh3, lw3}));
+                        with_steps({C3, lh3, lw3}));
     // The picture's link let go -- the stop still set -- before anything
     // else: the peers learn it is over, and the next opens anew.
     picture.end();
@@ -9441,13 +10175,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {C3, lh3, lw3};
-    out->resize_contiguous(fl.size());
-    std::memcpy(out->as_f32(), fl.data(), fl.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(fl, {C3, lh3, lw3}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): FLUX.3 latent [{}, {}, {}] @ {}x{}",
         this->id(), C3, lh3, lw3, gen_w, gen_h));
@@ -9457,7 +10186,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
       _flux3_dit->release_forward_scratch();
     }
     free_flux3_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9482,11 +10214,11 @@ GenerateImageStage::process(RuntimeContext& ctx)
       }
     }
     LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                         0.0, 0);
+                                         0.0, 0, npic);
     const int lhm = gen_h / 16, lwm = gen_w / 16;
-    const std::vector<float> ml =
+    const std::vector<std::vector<float>> ml =
         generate_moss_image_(cond, n_real, cond_neg, n_real_neg, gen_h,
-                             gen_w, init_ptr, step_emitter({CM, lhm, lwm}));
+                             gen_w, init_ptr, with_steps({CM, lhm, lwm}));
     // The picture's link let go -- the stop still set -- before anything
     // else: the peers learn it is over, and the next opens anew.
     picture.end();
@@ -9496,13 +10228,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {CM, lhm, lwm};
-    out->resize_contiguous(ml.size());
-    std::memcpy(out->as_f32(), ml.data(), ml.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(ml, {CM, lhm, lwm}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): MOSS-Image latent [{}, {}, {}] @ {}x{}",
         this->id(), CM, lhm, lwm, gen_w, gen_h));
@@ -9510,7 +10237,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
     correct_dit_holding_("after a generation");
     if (_release_scratch && _moss_dit) { _moss_dit->release_forward_scratch(); }
     free_moss_image_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9518,9 +10248,9 @@ GenerateImageStage::process(RuntimeContext& ctx)
     std::vector<RefLatent> brefs;
     for (const RefLatent& r : _ref) { brefs.push_back(r); }
     _boogu_dit->set_stream_stop(stopping);
-    const std::vector<float> bl =
+    const std::vector<std::vector<float>> bl =
         generate_boogu_(cond, n_real, cond_neg, n_real_neg, gen_h, gen_w,
-                        init_ptr, brefs, step_emitter({16, lh, lw}));
+                        init_ptr, brefs, with_steps({16, lh, lw}));
     _boogu_dit->set_stream_stop({});
     if (bl.empty()) {
       session()->info(fmt(
@@ -9528,13 +10258,8 @@ GenerateImageStage::process(RuntimeContext& ctx)
           this->id(), ctx.stop_requested() ? "stopped" : "failed"));
       co_return;
     }
-    auto out = std::make_unique<TensorBeatPayload>();
-    out->dtype = TensorBeat::DType::F32;
-    out->shape = {16, lh, lw};
-    out->resize_contiguous(bl.size());
-    std::memcpy(out->as_f32(), bl.data(), bl.size() * sizeof(float));
-    tag_output_(*out);
-    ++_latents_emitted;
+    auto outs = latent_beats_(bl, {16, lh, lw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
     session()->info(fmt(
         "GenerateImageStage('{}'): Boogu-Image latent [16, {}, {}] ({} steps "
         "@ {}x{})", this->id(), lh, lw, _scheduler_spec.steps, gen_h, gen_w));
@@ -9547,7 +10272,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
       _boogu_dit->release_forward_scratch();
     }
     free_boogu_dit_for_decode_(gen_w, gen_h);
-    co_await ctx.write(0, std::move(out));
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
     co_return;
   }
 
@@ -9581,10 +10309,10 @@ GenerateImageStage::process(RuntimeContext& ctx)
   // vae-decode is already working. Declines, loading nothing, when the
   // port is unwired or no preview VAE is named.
   LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
-                                       0.0, 0);
-  const std::vector<float> out_latent =
+                                       0.0, 0, npic);
+  const std::vector<std::vector<float>> out_latent =
       generate_(cond, n_real, cond_neg, n_real_neg, gen_h, gen_w, init_ptr,
-                latent_ptr, krefs, step_emitter({16, lh, lw}));
+                latent_ptr, krefs, with_steps({16, lh, lw}));
   // The picture's link let go -- the stop still set -- before anything
   // else: the peers learn it is over, and the next opens anew.
   picture.end();
@@ -9607,19 +10335,16 @@ GenerateImageStage::process(RuntimeContext& ctx)
   // vae-decode stage sees the freed room.
   free_krea2_dit_for_decode_(gen_w, gen_h);
 
-  auto out = std::make_unique<TensorBeatPayload>();
-  out->dtype = TensorBeat::DType::F32;
-  out->shape = {16, lh, lw};
-  out->resize_contiguous(out_latent.size());
-  std::memcpy(out->as_f32(), out_latent.data(),
-              out_latent.size() * sizeof(float));
-  tag_output_(*out);
-  ++_latents_emitted;
+  auto outs = latent_beats_(out_latent, {16, lh, lw}, pic0, gen_w, gen_h);
+  _latents_emitted += outs.size();
   session()->info(fmt(
       "GenerateImageStage('{}'): latent [16, {}, {}] ({}+{} {} steps @ "
       "{}x{})", this->id(), lh, lw, _sampler_spec.method,
       _scheduler_spec.type, _scheduler_spec.steps, gen_h, gen_w));
-  co_await ctx.write(0, std::move(out));
+  for (std::size_t i = 0; i < outs.size(); ++i) {
+    co_await ctx.write(0, std::move(outs[i]));
+    picture_out_(pic0 + (int)i);
+  }
 }
 
 #else   // !VPIPE_BUILD_APPLE_SILICON

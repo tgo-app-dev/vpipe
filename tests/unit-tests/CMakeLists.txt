@@ -163,6 +163,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         metal-lm/nvfp4.cc
         metal-lm/manager.cc
         metal-lm/lfm3.cc
+        metal-lm/inkling2.cc
         metal-lm/ministral3.cc
         metal-lm/moss.cc
         metal-lm/multimodal-vqa.cc
@@ -257,6 +258,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         minimax-h3-text-encoder.cc
         minimax-h3-refenc.cc
         content-refusal.cc
+        image-batch.cc
         unclaimed-checkpoint.cc
         krea2-t2i.cc
         krea2-dit-quant.cc

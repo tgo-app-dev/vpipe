@@ -195,7 +195,48 @@ kernel void magi2_mhc_pre(
   ss = simd_sum(ss);
   if (sl == 0) { part[sg] = ss; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lid == 0) {
+  // Four streams (MAGI-2's): the coefficients on one simdgroup's lanes --
+  // lane i the pre / post of stream i, lane 4 i + j res[i, j], each
+  // Sinkhorn sum gathered from its four lanes -- in place of one thread
+  // doing all of it while the row's others wait.
+  if (n == 4 && sg == 0) {
+    // Every sum in the serial path's order (bit for bit its result).
+    float t = 0.0f;
+    for (int i = 0; i < 8; ++i) { t += part[i]; }
+    const float r = 1.0f / sqrt(t / (float)W + eps);
+    const float sc = 1.0f / sqrt((float)W);
+    const device float* d = D + (long)row * ldd;
+    const float a_pre = ab[0], a_post = ab[1], a_res = ab[2];
+    const device float* b_pre = ab + 3;
+    const device float* b_post = ab + 3 + n;
+    const device float* b_res = ab + 3 + 2 * n;
+    device float* cf = coef + (long)row * (n + n * n);
+    if (sl < 4) {
+      pre[sl] = 1.0f / (1.0f + exp(-(a_pre * sc * (r * d[sl]) + b_pre[sl])));
+      cf[sl] = 2.0f /
+               (1.0f + exp(-(a_post * sc * (r * d[n + sl]) + b_post[sl])));
+    }
+    const bool in = sl < 16;
+    float m = in ? a_res * sc * (r * d[2 * n + sl]) + b_res[sl] : -INFINITY;
+    const float mx = simd_max(m);
+    m = in ? exp(m - mx) : 0.0f;
+    const ushort ci = (ushort)(sl & 3), ri = (ushort)(sl & ~3u);
+    for (int it = 0; it < iters; ++it) {
+      // columns: the sum over i of res[i, j], i in order
+      float cs = simd_shuffle(m, ci);
+      cs += simd_shuffle(m, (ushort)(4 + ci));
+      cs += simd_shuffle(m, (ushort)(8 + ci));
+      cs += simd_shuffle(m, (ushort)(12 + ci));
+      m /= cs + skeps;
+      // rows: the sum over j of res[i, j], j in order
+      float rs = simd_shuffle(m, ri);
+      rs += simd_shuffle(m, (ushort)(ri + 1));
+      rs += simd_shuffle(m, (ushort)(ri + 2));
+      rs += simd_shuffle(m, (ushort)(ri + 3));
+      m /= rs + skeps;
+    }
+    if (in) { cf[n + sl] = m; }
+  } else if (n != 4 && lid == 0) {
     float t = 0.0f;
     for (int i = 0; i < 8; ++i) { t += part[i]; }
     const float r = 1.0f / sqrt(t / (float)W + eps);
@@ -429,13 +470,7 @@ kernel void magi2_gate(
 // [rows, 2 I] -> [rows, I]: gate = x[2 j] clamped above at 7, up =
 // x[2 j + 1] clamped to [-7, 7]; gate sigmoid(1.702 gate) (up + 1).
 //   0:X 1:Y 2:I   grid (I, rows)
-static inline float
-magi2_swiglu7(float g, float u)
-{
-  g = min(g, 7.0f);
-  u = clamp(u, -7.0f, 7.0f);
-  return g / (1.0f + exp(-1.702f * g)) * (u + 1.0f);
-}
+#include "ops/magi2_experts.h"
 
 kernel void magi2_swiglu7(
     const device elt* X [[buffer(0)]],
@@ -458,7 +493,8 @@ kernel void magi2_swiglu7(
 // heads + head) * k + j the GLOBAL expert head * E + e and its prob. A
 // simdgroup a row; E <= 32 * kMagi2MaxEpt.
 //   0:L 1:bias 2:eid 3:prob 4:heads 5:E 6:topk 7:scale 8:ldl
-//   grid (32 * heads, tokens), threadgroup (32, 1)
+//   (9-12 below) 13:ntok
+//   grid (32 * heads, tokens rounded up to 8), threadgroup (32, 8)
 constant constexpr int kMagi2MaxEpt = 16;
 
 kernel void magi2_moe_topk(
@@ -482,19 +518,23 @@ kernel void magi2_moe_topk(
     // whole model, every pick head * E + e as before.
     constant int&       e0    [[buffer(11)]],
     constant int&       e1    [[buffer(12)]],
+    constant int&       ntok  [[buffer(13)]],
     uint2 gid [[thread_position_in_grid]],
     uint  sl  [[thread_index_in_simdgroup]])
 {
   const int head = (int)gid.x / 32;
   const int tok = (int)gid.y;
-  if (head >= heads) { return; }
+  if (head >= heads || tok >= ntok) { return; }
   const int ept = (E + 31) / 32;
   const device float* l = L + (long)tok * ldl + head * E;
   const device float* b = bias + head * E;
+  // Every loop over the lane's experts to kMagi2MaxEpt, guarded: the
+  // arrays stay in registers (a runtime bound or index puts them on the
+  // stack).
   float sc[kMagi2MaxEpt], key[kMagi2MaxEpt];
-  for (int i = 0; i < ept; ++i) {
+  for (int i = 0; i < kMagi2MaxEpt; ++i) {
     const int e = (int)sl * ept + i;
-    if (e < E) {
+    if (i < ept && e < E) {
       sc[i] = 1.0f / (1.0f + precise::exp(-l[e]));
       key[i] = sc[i] + b[e];
     } else {
@@ -509,8 +549,8 @@ kernel void magi2_moe_topk(
     // This lane's best; then the simdgroup's, lowest expert on a tie.
     float best = -INFINITY;
     int bi = -1;
-    for (int i = 0; i < ept; ++i) {
-      if (key[i] > best) { best = key[i]; bi = i; }
+    for (int i = 0; i < kMagi2MaxEpt; ++i) {
+      if (i < ept && key[i] > best) { best = key[i]; bi = i; }
     }
     const float mx = simd_max(best);
     const int cand = (best == mx && bi >= 0) ? (int)sl * ept + bi : 1 << 30;
@@ -521,8 +561,13 @@ kernel void magi2_moe_topk(
     const int lane = win / ept;
     float wsc = 0.0f;
     if ((int)sl == lane) {
-      wsc = sc[win % ept];
-      key[win % ept] = -INFINITY;
+      const int wi = win % ept;
+      for (int i = 0; i < kMagi2MaxEpt; ++i) {
+        if (i == wi) {
+          wsc = sc[i];
+          key[i] = -INFINITY;
+        }
+      }
     }
     wsc = simd_broadcast(wsc, (ushort)lane);
     chosen_sc[j] = wsc;
@@ -578,9 +623,7 @@ kernel void magi2_moe_invert(
 // 4 simdgroups; each owns 8 rows of g / u and 64 columns of y.
 //   0:X 1:srow 2:sdst 3:prob 4:tile2e 5:Wg 6:Wu 7:Wd 8:Y 9:I
 //   grid (128 * tiles), threadgroup 128
-constant constexpr int kMagi2Tm = 32;
 constant constexpr int kMagi2De = 32;
-constant constexpr int kMagi2Dh = 256;
 
 kernel void magi2_moe_expert(
     const device elt*   X      [[buffer(0)]],
@@ -718,9 +761,6 @@ kernel void magi2_moe_expert(
 // Requires I % 64 == 0 (else the kernel above).
 //   0:X 1:srow 2:sdst 3:prob 4:tile2e 5:Wg 6:Wu 7:Wd 8:Y 9:I
 //   grid (256 * tiles), threadgroup 256
-constant constexpr int kMagi2Se = 64;     // the hidden chunk
-constant constexpr int kMagi2Ska = 32;    // g / u's K staging depth
-constant constexpr int kMagi2Skd = 16;    // y's K staging depth
 
 kernel void magi2_moe_expert_tg(
     const device elt*   X      [[buffer(0)]],
@@ -738,134 +778,17 @@ kernel void magi2_moe_expert_tg(
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint sl   [[thread_index_in_simdgroup]])
 {
-  constexpr int TM = kMagi2Tm, DH = kMagi2Dh, DE = kMagi2Se;
-  constexpr int SKA = kMagi2Ska, SKD = kMagi2Skd;
-  constexpr int ALD = SKA + 8, HLD = DE + 8, BLA = DE + 8, BLD = DH + 8;
-  constexpr int NT = 256;
-  const int e = tile2e[tile];
-  if (e < 0) { return; }
-  threadgroup elt As[TM * ALD];
-  threadgroup elt Hs[TM * HLD];
-  // g / u's [32 x BLA] slices of Wg and Wu, or y's [16 x BLD] of Wd.
-  threadgroup elt Bs[2 * SKA * BLA > SKD * BLD ? 2 * SKA * BLA : SKD * BLD];
-  const int s0 = (int)tile * TM;
-  // This thread's share of the gathered rows' K slices: row ar, vector av.
-  const device elt* xa = nullptr;
-  int ar = 0, av = 0;
-  if ((int)lid < TM * (SKA / 8)) {
-    ar = (int)lid / (SKA / 8);
-    av = (int)lid % (SKA / 8);
-    const int row = srow[s0 + ar];
-    xa = row >= 0 ? X + (long)row * DH + 8 * av : nullptr;
-  }
-  const device elt* wg = Wg + (long)e * DH * I;
-  const device elt* wu = Wu + (long)e * DH * I;
-  const device elt* wd = Wd + (long)e * I * DH;
-  // The accumulators' element layout: (row fm, columns fn, fn + 1).
-  const short qid = (short)(sl / 4);
-  const short fm = (qid & 4) + (short)((sl / 2) % 4);
-  const short fn = (qid & 2) * 2 + (short)(sl % 2) * 2;
-  const int gr = ((int)sg / 4) * 16, gc = ((int)sg % 4) * 16;
-  const int yc = (int)sg * 32;
-  simdgroup_matrix<float, 8, 8> y[4][4];
-  for (int i = 0; i < 4; ++i) {
-    for (int j = 0; j < 4; ++j) {
-      y[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-  }
-  for (int c0 = 0; c0 < I; c0 += DE) {
-    simdgroup_matrix<float, 8, 8> g[2][2], u[2][2];
-    for (int i = 0; i < 2; ++i) {
-      for (int j = 0; j < 2; ++j) {
-        g[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
-        u[i][j] = simdgroup_matrix<float, 8, 8>(0.0f);
-      }
-    }
-    for (int k0 = 0; k0 < DH; k0 += SKA) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if ((int)lid < TM * (SKA / 8)) {
-        *(threadgroup uint4*)(As + ar * ALD + 8 * av) =
-            xa != nullptr ? *(const device uint4*)(xa + k0) : uint4(0);
-      }
-      // Wg's and Wu's [32 x 64] slices: 2 x 32 rows of 8 vectors.
-      for (int i = (int)lid; i < 2 * SKA * (DE / 8); i += NT) {
-        const int m = i / (SKA * (DE / 8));
-        const int q = i % (SKA * (DE / 8));
-        const int r = q / (DE / 8), v = q % (DE / 8);
-        const device elt* src = (m == 0 ? wg : wu) +
-                                (long)(k0 + r) * I + c0 + 8 * v;
-        *(threadgroup uint4*)(Bs + (m * SKA + r) * BLA + 8 * v) =
-            *(const device uint4*)src;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (int kk = 0; kk < SKA; kk += 8) {
-        simdgroup_matrix<elt, 8, 8> a[2], bg[2], bu[2];
-        for (int i = 0; i < 2; ++i) {
-          simdgroup_load(a[i], As + (gr + 8 * i) * ALD + kk, ALD);
-        }
-        for (int j = 0; j < 2; ++j) {
-          simdgroup_load(bg[j], Bs + kk * BLA + gc + 8 * j, BLA);
-          simdgroup_load(bu[j], Bs + (SKA + kk) * BLA + gc + 8 * j, BLA);
-        }
-        for (int i = 0; i < 2; ++i) {
-          for (int j = 0; j < 2; ++j) {
-            simdgroup_multiply_accumulate(g[i][j], a[i], bg[j], g[i][j]);
-            simdgroup_multiply_accumulate(u[i][j], a[i], bu[j], u[i][j]);
-          }
-        }
-      }
-    }
-    // swiglu7 on the registers, into this simdgroup's 16 x 16 of h.
-    for (int i = 0; i < 2; ++i) {
-      for (int j = 0; j < 2; ++j) {
-        const thread auto& gv = g[i][j].thread_elements();
-        const thread auto& uv = u[i][j].thread_elements();
-        threadgroup elt* hr =
-            Hs + (gr + 8 * i + fm) * HLD + gc + 8 * j + fn;
-        hr[0] = (elt)magi2_swiglu7(gv[0], uv[0]);
-        hr[1] = (elt)magi2_swiglu7(gv[1], uv[1]);
-      }
-    }
-    for (int kd0 = 0; kd0 < DE; kd0 += SKD) {
-      // (The first barrier also orders every simdgroup's h before reads.)
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (int i = (int)lid; i < SKD * (DH / 8); i += NT) {
-        const int r = i / (DH / 8), v = i % (DH / 8);
-        *(threadgroup uint4*)(Bs + r * BLD + 8 * v) =
-            *(const device uint4*)(wd + (long)(c0 + kd0 + r) * DH + 8 * v);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (int kk = 0; kk < SKD; kk += 8) {
-        simdgroup_matrix<elt, 8, 8> a[4], b[4];
-        for (int i = 0; i < 4; ++i) {
-          simdgroup_load(a[i], Hs + (8 * i) * HLD + kd0 + kk, HLD);
-        }
-        for (int j = 0; j < 4; ++j) {
-          simdgroup_load(b[j], Bs + kk * BLD + yc + 8 * j, BLD);
-        }
-        for (int i = 0; i < 4; ++i) {
-          for (int j = 0; j < 4; ++j) {
-            simdgroup_multiply_accumulate(y[i][j], a[i], b[j], y[i][j]);
-          }
-        }
-      }
-    }
-  }
-  // Out: y times the pair's prob at the slot's row, f32, from the
-  // registers.
-  for (int i = 0; i < 4; ++i) {
-    const int slot = s0 + 8 * i + fm;
-    const int p = sdst[slot];
-    if (p < 0) { continue; }
-    const float pr = prob[p];
-    device float* o = Y + (long)slot * DH + yc + fn;
-    for (int j = 0; j < 4; ++j) {
-      const thread auto& yv = y[i][j].thread_elements();
-      o[8 * j] = yv[0] * pr;
-      o[8 * j + 1] = yv[1] * pr;
-    }
-  }
+  constexpr int ALD = kMagi2Ska + 8, HLD = kMagi2Se + 8;
+  constexpr int BLA = kMagi2Se + 8, BLD = kMagi2Dh + 8;
+  threadgroup elt As[kMagi2Tm * ALD];
+  threadgroup elt Hs[kMagi2Tm * HLD];
+  threadgroup elt Bs[2 * kMagi2Ska * BLA > kMagi2Skd * BLD
+                         ? 2 * kMagi2Ska * BLA : kMagi2Skd * BLD];
+  const Magi2WBf16 lg{Wg, I}, lu{Wu, I}, ld{Wd, kMagi2Dh};
+  magi2_expert_tg_body(X, srow, sdst, prob, tile2e, lg, lu, ld, Y, I, tile,
+                       lid, sg, sl, As, Hs, Bs);
 }
+
 
 // COMBINE: out[row, d] = sum_j Y[pos[row * k + j], d] in pick order, f32,
 // rounded once. Rows are (token, head) of 256.
@@ -904,6 +827,38 @@ kernel void magi2_add(
 {
   if (gid >= n) { return; }
   Y[gid] = (elt)((float)A[gid] + (float)B[gid]);
+}
+
+// The same past 2^32 elements (a whole 1080p-and-larger window's
+// activation): a 64-bit count over a 2-D grid of `row` elements a row --
+// the 32-bit one above, given n mod 2^32, would add part of it, silently.
+//   0:A 1:B 2:Y 3:n 4:row; grid (row, ceil(n / row))
+kernel void magi2_add64(
+    const device elt* A   [[buffer(0)]],
+    const device elt* B   [[buffer(1)]],
+    device elt*       Y   [[buffer(2)]],
+    constant ulong&   n   [[buffer(3)]],
+    constant uint&    row [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  const ulong i = (ulong)gid.y * row + gid.x;
+  if (gid.x >= row || i >= n) { return; }
+  Y[i] = (elt)((float)A[i] + (float)B[i]);
+}
+
+// Y[v, c] += bias[c] for rows x C (grid: C x rows): a conv's bias after
+// a GEMM that takes none (the matmul2d route). Indexed in 64 bits: a
+// whole 1080p window's activation passes 2^31 elements.
+kernel void magi2_bias_add(
+    device elt*       Y    [[buffer(0)]],
+    const device elt* bias [[buffer(1)]],
+    constant uint&    C    [[buffer(2)]],
+    constant uint&    rows [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  if (gid.x >= C || gid.y >= rows) { return; }
+  const ulong i = (ulong)gid.y * C + gid.x;
+  Y[i] = (elt)((float)Y[i] + (float)bias[gid.x]);
 }
 
 // ---- the turbo decoder (TurboV3-Wan22-TinyShallow) ------------------------
@@ -953,8 +908,12 @@ kernel void magi2_im2col(
 // The same gather four channels a thread (8 bytes), on a 2-D grid with
 // 32-bit index math: the 3-D grid above launched a threadgroup of C
 // threads for every (tap, voxel), ~16 of a decode's 19 s (MEASURED, M4
-// Pro, 25 frames at 384 x 480). C a multiple of 4; a band's voxels and
-// a window's elements under 2^32.
+// Pro, 25 frames at 384 x 480). C a multiple of 4; a band's voxels
+// under 2^32. X is uint2, so its 32-bit index wraps only past 2^34
+// elements -- beyond any window the turbo decoder's budget allows (its
+// cap, kTileBudgetMax, VPIPE_MAGI2_TURBO_TILE_GB clamped to it too:
+// act < budget / 6, ~5.3 Gi elements). A 64-bit read was not free in
+// the gather (1080p, M5 Max: 10.0 s against 9.5, one run each).
 //   0:X 1:Y 2:T 3:H 4:W 5:C 6:kt 7:kh 8:kw 9:v0 10:nv
 //   grid (taps * C / 4, nv), threadgroup (256, 1, 1)
 kernel void magi2_im2col4(
@@ -1202,3 +1161,86 @@ kernel void magi2_round_f32(
   const long i = (long)gid.y * D + gid.x;
   X[i] = (float)(elt)X[i];
 }
+
+// ---- the routed experts' sort, its offsets and work items ----------------
+//
+// moe_sort_setup_i32 and moe_tile_items_i32 in one, on one threadgroup of
+// 1024 threads: the preview's bins are its heads' experts together (3072),
+// and the shared kernels walk them on one thread -- twice a chunk, 13
+// chunks a layer at 1080p. Each thread takes a run of bins; their tile
+// counts and their work items (`per` tiles at a time) are prefix-summed
+// across the threadgroup, then each thread writes its bins' entries: the
+// same boff, cursor, tile2e, items and tile count as the two kernels, in
+// the same order. maxitems 0: no items (the simdgroup expert kernels).
+//   0:hist [E] 1:boff [E] 2:tile2e [maxtiles] (pre-filled -1) 3:cursor [E]
+//   4:ntiles [1] 5:items [maxitems] 6:E 7:MAXM 8:maxtiles 9:maxitems
+//   10:per 11:ibins (items for bins below it: a rank's dropped bin none)
+//   grid (1024), threadgroup 1024: exactly 32 simdgroups of 32
+[[kernel, max_total_threads_per_threadgroup(1024)]]
+void magi2_moe_sort_setup(
+    const device int* hist     [[buffer(0)]],
+    device int*       boff     [[buffer(1)]],
+    device int*       tile2e   [[buffer(2)]],
+    device int*       cursor   [[buffer(3)]],
+    device int*       ntiles   [[buffer(4)]],
+    device int*       items    [[buffer(5)]],
+    constant int&     E        [[buffer(6)]],
+    constant int&     MAXM     [[buffer(7)]],
+    constant int&     maxtiles [[buffer(8)]],
+    constant int&     maxitems [[buffer(9)]],
+    constant int&     per      [[buffer(10)]],
+    constant int&     ibins    [[buffer(11)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sl  [[thread_index_in_simdgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup int tsum[32], isum[32];
+  threadgroup int total_t, total_i;
+  const int run = (E + 1023) / 1024;
+  const int e0 = min((int)lid * run, E), e1 = min(e0 + run, E);
+  int nt = 0, ni = 0;
+  for (int e = e0; e < e1; ++e) {
+    const int k = (hist[e] + MAXM - 1) / MAXM;
+    nt += k;
+    if (e < ibins) { ni += (k + per - 1) / per; }
+  }
+  // Exclusive prefix sums over the 1024 threads: in the simdgroup, then
+  // over the 32 simdgroups' totals.
+  const int pt = simd_prefix_exclusive_sum(nt);
+  const int pi = simd_prefix_exclusive_sum(ni);
+  if (sl == 31) {
+    tsum[sg] = pt + nt;
+    isum[sg] = pi + ni;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const int a = tsum[sl], b = isum[sl];
+    const int xa = simd_prefix_exclusive_sum(a);
+    const int xb = simd_prefix_exclusive_sum(b);
+    tsum[sl] = xa;
+    isum[sl] = xb;
+    if (sl == 31) {
+      total_t = xa + a;
+      total_i = xb + b;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int t = tsum[sg] + pt, it = isum[sg] + pi;
+  for (int e = e0; e < e1; ++e) {
+    const int k = (hist[e] + MAXM - 1) / MAXM;
+    boff[e] = t * MAXM;
+    cursor[e] = 0;
+    for (int j = 0; j < k; ++j) {
+      if (t + j < maxtiles) { tile2e[t + j] = e; }
+    }
+    for (int j = 0; j < k && e < ibins && it < maxitems; j += per) {
+      items[it++] = 4 * (t + j) + (min(per, k - j) - 1);
+    }
+    t += k;
+  }
+  if (lid == 0) { ntiles[0] = total_t; }
+  for (int i = max(total_i, 0) + (int)lid; i < maxitems; i += 1024) {
+    items[i] = -1;
+  }
+}
+

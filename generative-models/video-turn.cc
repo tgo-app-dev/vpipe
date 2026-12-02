@@ -7,10 +7,12 @@
 #include "generative-models/loaded-language-model.h"
 #include "generative-models/mistral3/metal-pixtral-vision.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
+#include "generative-models/lm-vision-tower.h"
 #include "generative-models/qwen3/metal-qwen-vision.h"
 #include "generative-models/sampler.h"
 #include "generative-models/token-muxer.h"
 #include "generative-models/tokenizer.h"
+#include "generative-models/tokenizer-stream.h"
 #include "interfaces/session-context-intf.h"
 
 #include <algorithm>
@@ -62,6 +64,7 @@ struct TurnState {
   MetalGemma4VisionEncoder*            gemma = nullptr;
   MetalPixtralVisionEncoder*           pixtral = nullptr;
   MetalLfm3VisionEncoder*              lfm3 = nullptr;
+  LmVisionTower*                       tower = nullptr;
   Gemma4UnifiedEmbedder*               unified = nullptr;
   std::vector<Frame>                   frames;
   int                                  tokens = 0;
@@ -108,6 +111,14 @@ encode(TurnState& m, const std::uint8_t* rgb, int h, int w, Frame* out)
     out->n_tokens   = r.n_tokens;
     out->mh         = r.grid_h;
     out->mw         = r.grid_w;
+  } else if (m.tower) {
+    // A frame at the Pixtral frames' budget, as LFM3-VL's above.
+    const std::int64_t cell = m.tower->cell_pixels();
+    auto r = m.tower->encode(rgb, h, w, kPixtralFrameTokens * cell * cell);
+    out->embeddings = std::move(r.embeddings);
+    out->n_tokens   = r.n_tokens;
+    out->mh         = r.grid_h;
+    out->mw         = r.grid_w;
   } else if (m.unified) {
     if (auto r = m.unified->encode_image(rgb, h, w)) {
       out->embeddings_host = std::move(r->rows);
@@ -132,12 +143,12 @@ decode(TurnState& m, LoadedLanguageModel::Context& ctx,
   LoadedLanguageModel& lm = *m.lm;
   const ChatTemplate& tpl = *m.tpl;
   const auto& tok = lm.tokenizer();
-  auto sd = tok.make_stream_decoder();
+  auto sd = genai::make_reasoning_stream(tok);
   std::string out;
   int n = 0;
   bool go = true;
   const auto take = [&](std::int32_t id) {
-    std::string s = tok.step(sd, id);
+    std::string s = genai::step(tok, sd, id);
     ++n;
     if (!s.empty()) {
       out += s;
@@ -212,12 +223,13 @@ VideoTurn::make(std::shared_ptr<LoadedLanguageModel> lm,
   impl->gemma   = lm->metal_gemma4_vision_encoder();
   impl->pixtral = lm->metal_pixtral_vision_encoder();
   impl->lfm3    = lm->metal_lfm3_vision();
+  impl->tower   = lm->vision_tower();
   impl->unified = lm->gemma4_unified_embedder();
   if (impl->unified && !impl->unified->has_vision()) {
     impl->unified = nullptr;
   }
   if (!impl->qwen && !impl->gemma && !impl->pixtral && !impl->lfm3
-      && !impl->unified) {
+      && !impl->tower && !impl->unified) {
     if (session) {
       session->warn(fmt("VideoTurn: '{}' has no vision tower on the "
                         "metal backend", lm->config().architecture));

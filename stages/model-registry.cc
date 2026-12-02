@@ -1,4 +1,5 @@
 #include "stages/model-registry.h"
+#include "stages/model-repo-dir.h"
 #include "common/beat-keys.h"
 
 #include "common/flex-data.h"
@@ -10,6 +11,7 @@
 #include "interfaces/session-services-intf.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 
 namespace vpipe {
@@ -154,6 +156,39 @@ resolved_subtree_dir(const ResolvedModel& rm)
   fs::path out(rm.dir);
   for (const std::string& c : pre) { out /= c; }
   return out.string();
+}
+
+RecordRepoDir
+record_repo_dir(const std::filesystem::path& local_path,
+                std::string_view             hf_path)
+{
+  namespace fs = std::filesystem;
+  auto plain = [](const fs::path& q) {
+    fs::path c = q.lexically_normal();
+    if (!c.has_filename() && c != c.root_path()) { c = c.parent_path(); }
+    return c;
+  };
+  std::error_code ec;
+  const fs::path p = plain(local_path);
+  // A file, or a link to one: anything there that is not a folder.
+  const bool p_file = fs::exists(fs::symlink_status(p, ec)) &&
+                      !fs::is_directory(p, ec);
+  const fs::path repo = plain(fs::path(std::string(hf_path)));
+  const std::vector<fs::path> want(repo.begin(), repo.end());
+  if (!want.empty() && !repo.is_absolute()) {
+    for (fs::path d = p; d.has_relative_path(); d = d.parent_path()) {
+      const std::vector<fs::path> have(d.begin(), d.end());
+      if (have.size() >= want.size() &&
+          std::equal(want.begin(), want.end(),
+                     have.end() - (std::ptrdiff_t)want.size())) {
+        // A path-derived hf_path ("<folder>/<file>") names the file.
+        if (d == p && p_file) { break; }
+        return {d, true};
+      }
+    }
+  }
+  if (p_file) { return {p.parent_path(), false}; }
+  return {p, false};
 }
 
 std::string

@@ -1,6 +1,7 @@
 #include "generative-models/magi2/magi2-text.h"
 
 #include "generative-models/tokenizer.h"
+#include "generative-models/tokenizer-stream.h"
 
 #include <algorithm>
 #include <charconv>
@@ -829,12 +830,12 @@ target_span(const Tokenizer& tok, const std::vector<std::int32_t>& ids,
   const std::size_t st = text.find(target);
   if (st == std::string::npos) { return out; }
   const std::size_t en = st + target.size();
-  auto sd = tok.make_stream_decoder();
+  auto sd = genai::make_reasoning_stream(tok);
   std::size_t emitted = 0;
   for (std::size_t i = 0; i < ids.size(); ++i) {
-    const std::size_t a = emitted + sd.pending.size();
-    emitted += tok.step(sd, ids[i]).size();
-    const std::size_t b = emitted + sd.pending.size();
+    const std::size_t a = emitted + sd.sd.pending.size();
+    emitted += genai::step(tok, sd, ids[i]).size();
+    const std::size_t b = emitted + sd.sd.pending.size();
     if (std::max(a, st) < std::min(b, en)) { out.push_back((int)i); }
   }
   return out;

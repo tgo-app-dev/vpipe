@@ -16,6 +16,7 @@
 #include "generative-models/quantize-profile.h"
 #include "generative-models/qwen-image/metal-qwen-image-calibration.h"
 #include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/magi2/magi2-layout.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/quantize/arch-detect.h"
 #include "generative-models/quantize/calibration.h"
@@ -33,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1004,6 +1006,11 @@ ModelQuantizeStage::quantize_once(const std::function<bool()>& stop)
     return quantize_registered_pipeline_(src_dir, *fam, out_dir, stop);
   }
 
+  // ---- MAGI-2-preview: named components, no class names to resolve ----
+  if (genai::magi2::is_root(src_dir)) {
+    return quantize_magi2_pipeline_(src_dir, out_dir, stop);
+  }
+
   // ---- Text-to-image (Krea-2 / FLUX.2): a multi-component pipeline. ----
   std::string t2i_family;
   // Which model the REFERENCE meant, from the record rather than from
@@ -1863,7 +1870,12 @@ ModelQuantizeStage::quantize_text_encoder_(
   opt.bits  = _bits;
   opt.group = _group_size;
   opt.quant_embeddings = false;
-  opt.norm_offset      = false;   // qwen3_vl uses standard RMSNorm
+  // Qwen3-VL's RMSNorm is standard (weight as stored). A Qwen3.5 hybrid's
+  // (MAGI-2's, MOSS-Image's encoder) is zero-centred: the runtime applies
+  // (1 + weight), and folds the +1 at load only into a FLOAT stack -- a
+  // pack is read as MLX converts one, the +1 already in its norms. So a
+  // Qwen3.5 encoder's pack carries it, as a qwen3.5 LM's does.
+  opt.norm_offset      = meta.arch == "qwen3.5";
   // Record the ROLE in the output, so a bare quantized encoder is still
   // recognizable after it leaves the pipeline it came from. Its own
   // config only says "qwen3_vl", which is the architecture, not the job.
@@ -1950,10 +1962,15 @@ ModelQuantizeStage::quantize_text_encoder_(
             fs::path(tok).parent_path() / "tokenizer_config.json";
         std::error_code sec;
         if (fs::exists(cfg_src, sec) && !sec) {
+          // Removed first: one hard-linked to its source would be
+          // written through by an overwriting copy.
           std::error_code c2;
-          fs::copy_file(cfg_src,
-                        fs::path(out_dir) / "tokenizer_config.json",
-                        fs::copy_options::overwrite_existing, c2);
+          const fs::path cfg_dst = fs::path(out_dir) / "tokenizer_config.json";
+          if (!fs::equivalent(cfg_src, cfg_dst, c2)) {
+            fs::remove(cfg_dst, c2);
+            fs::copy_file(cfg_src, cfg_dst,
+                          fs::copy_options::overwrite_existing, c2);
+          }
         }
         if (cec) {
           session()->warn(fmt(
@@ -2113,7 +2130,8 @@ ModelQuantizeStage::quantize_t2i_pipeline_(
     return false;
   }
   if (_skip_existing &&
-      fs::exists(fs::path(out_dir) / tgt / "config.json", ec)) {
+      output_made((fs::path(out_dir) / tgt / "config.json").string(),
+                  (fs::path(root) / tgt / "config.json").string())) {
     session()->info(fmt(
         "ModelQuantizeStage('{}'): output '{}' already has a quantized {}; "
         "skipping", this->id(), out_dir, tgt));
@@ -2211,6 +2229,206 @@ ModelQuantizeStage::quantize_t2i_pipeline_(
   return true;
 }
 
+bool
+ModelQuantizeStage::quantize_magi2_pipeline_(
+    const std::string& root, const std::string& out_dir,
+    const std::function<bool()>& stop)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  genai::magi2::Layout l;
+  if (!genai::magi2::resolve_layout(root, &l)) { return false; }
+  std::string t = _target;
+  for (char& ch : t) { ch = (char)std::tolower((unsigned char)ch); }
+  std::vector<std::string> comps;
+  if (t.empty() || t == "dit" || t == "transformer") {
+    comps.push_back("preview");
+    if (!l.refiner.empty()) { comps.push_back("refiner"); }
+  } else if (t == "preview" || t == "refiner") {
+    if (t == "refiner" && l.refiner.empty()) {
+      session()->warn(fmt(
+          "ModelQuantizeStage('{}'): MAGI-2 root '{}' has no refiner/",
+          this->id(), root));
+      return false;
+    }
+    comps.push_back(t);
+  } else if (t == "text_encoder" || t == "text-encoder" || t == "encoder" ||
+             t == "text") {
+    comps.push_back("text_encoder");
+  } else {
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): target '{}' is not a MAGI-2 component "
+        "(want dit | preview | refiner | text_encoder; its VAEs are conv "
+        "nets and stay as they are)", this->id(), _target));
+    return false;
+  }
+  if (_awq) {
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): MAGI-2 has no AWQ calibration collector; "
+        "quantize it without awq", this->id()));
+    return false;
+  }
+  if (_mixed) {
+    // Its routed experts stream through slots one layer's size: a pack
+    // whose MoE layers differ in width cannot fill them.
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): mixed precision is not supported for "
+        "MAGI-2 (its experts stream through slots of one layer's size); "
+        "quantize it at one width", this->id()));
+    return false;
+  }
+  if ((_bits != 4 && _bits != 8) || _group_size != 64) {
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): MAGI-2 runs 4- and 8-bit packs at group "
+        "64 (asked {} bits, group {})", this->id(), _bits, _group_size));
+    return false;
+  }
+  if (_run_dtype == "f16") {
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): MAGI-2's DiTs and encoder run in bf16; "
+        "run_dtype f16 is refused (leave it empty or say bf16)",
+        this->id()));
+    return false;
+  }
+  if (_skip_existing) {
+    bool all = true;
+    for (const auto& c : comps) {
+      all = all &&
+            output_made((fs::path(out_dir) / c / "config.json").string(),
+                        (fs::path(root) / c / "config.json").string()) &&
+            fs::exists(fs::path(out_dir) / c / "model.safetensors.index.json",
+                       ec);
+    }
+    if (all) {
+      session()->info(fmt(
+          "ModelQuantizeStage('{}'): output '{}' already has the quantized "
+          "component(s); skipping", this->id(), out_dir));
+      return true;
+    }
+  }
+  {
+    std::string names;
+    for (const auto& c : comps) { names += (names.empty() ? "" : " + ") + c; }
+    session()->info(fmt(
+        "ModelQuantizeStage('{}'): MAGI-2 root '{}' -> '{}' (quantizing {}, "
+        "linking the other components)", this->id(), root, out_dir, names));
+  }
+  // 1. The other components, linked file by file (copied across devices).
+  fs::create_directories(out_dir, ec);
+  {
+    std::vector<fs::path> rest;
+    std::size_t total = 0;
+    for (const auto& e : fs::directory_iterator(root, ec)) {
+      const std::string leaf = e.path().filename().string();
+      bool target = false;
+      for (const auto& c : comps) { target = target || leaf == c; }
+      if (target) { continue; }
+      rest.push_back(e.path());
+      total += count_files_(e.path());
+    }
+    UiProgress bar = session()->open_progress("copy components");
+    std::size_t done = 0;
+    for (const auto& c : rest) {
+      if (!link_or_copy_tree_(c, fs::path(out_dir) / c.filename(), ec, stop,
+                              [&] {
+                                ++done;
+                                bar.update(done, total);
+                              })) {
+        session()->info(fmt(
+            "ModelQuantizeStage('{}'): stopped while assembling '{}'",
+            this->id(), out_dir));
+        return false;
+      }
+    }
+    bar.finish();
+  }
+  // 2. The components. The encoder runs bf16 too: its scales are fit to
+  // bf16 where run_dtype leaves it open.
+  const std::string asked_dtype = _run_dtype;
+  if (_run_dtype.empty()) { _run_dtype = "bf16"; }
+  bool ok = true;
+  for (const auto& c : comps) {
+    const std::string src = (fs::path(root) / c).string();
+    const std::string dst = (fs::path(out_dir) / c).string();
+    ok = c == "text_encoder" ? quantize_text_encoder_(src, dst, root, stop)
+                             : quantize_magi2_dit_(src, dst, c, stop);
+    if (!ok) { break; }
+  }
+  _run_dtype = asked_dtype;
+  if (!ok) { return false; }
+  session()->log_normal(fmt(
+      "ModelQuantizeStage('{}'): quantized MAGI-2 '{}' -> '{}' ({}-bit g{})",
+      this->id(), root, out_dir, _bits, _group_size));
+  // 3. Registered as the whole model (usable as generate-video's hf_dir).
+  const bool explicit_path =
+      _output_name[0] == '/' ||
+      _output_name.rfind("./", 0) == 0 || _output_name.rfind("../", 0) == 0;
+  if (!explicit_path) {
+    register_output_(_output_name, out_dir, "magi2", _bits);
+  }
+  return true;
+}
+
+genai::QuantizeOptions
+ModelQuantizeStage::magi2_quantize_options(const std::string& which,
+                                           int bits, int group)
+{
+  genai::QuantizeOptions opt;
+  // bf16 scales: the DiTs run bf16 (the codes fit to the rounded pair)
+  opt.run_dtype = genai::QuantizeOptions::RunDtype::kBf16;
+  opt.bits = bits;
+  opt.group = group;
+  opt.config_optional = true;
+  opt.component_tag = "magi2-" + which;
+  // The block projections, by leaf; the per-head gate (linear_g: 24-96
+  // outputs), norms, the mHC, the router and the adapters stay as stored.
+  // A depth the group does not divide (the refiner's 10920-deep down
+  // projection) stays bf16.
+  opt.quant_linears = {"linear_qkv", "linear_proj", "up_gate_proj",
+                       "down_proj"};
+  if (which == "preview") {
+    for (const char* lf :
+         {"split_linear", "merge_linear", "shared_expert_fc1",
+          "shared_expert_fc2", "modality_specific_shared_expert_fc1",
+          "modality_specific_shared_expert_fc2"}) {
+      opt.quant_linears.emplace_back(lf);
+    }
+    // The routed experts, [E, 256, I] / [E, I, 256], along their last
+    // axis under their own names.
+    opt.quant_stacks = {"W_gate", "W_up", "W_down"};
+  }
+  return opt;
+}
+
+bool
+ModelQuantizeStage::quantize_magi2_dit_(const std::string& src_dir,
+                                        const std::string& out_dir,
+                                        const std::string& which,
+                                        const std::function<bool()>& stop)
+{
+  metal_compute::MetalCompute* mc = session()->services()->metal_compute();
+  if (mc == nullptr) { return false; }
+  const genai::QuantizeOptions opt =
+      magi2_quantize_options(which, _bits, _group_size);
+  session()->info(fmt(
+      "ModelQuantizeStage('{}'): MAGI-2 {} '{}' -> '{}' ({}-bit g{})",
+      this->id(), which, src_dir, out_dir, _bits, _group_size));
+  genai::ModelQuantizer mq(mc);
+  std::string err;
+  if (!mq.run(src_dir, out_dir, opt, &err, stop)) {
+    if (stop()) {
+      session()->info(fmt(
+          "ModelQuantizeStage('{}'): MAGI-2 {} quantize stopped; '{}' is "
+          "incomplete", this->id(), which, out_dir));
+    } else {
+      session()->warn(fmt("ModelQuantizeStage('{}'): MAGI-2 {}: {}",
+                          this->id(), which, err));
+    }
+    return false;
+  }
+  return true;
+}
+
 std::string
 ModelQuantizeStage::comfy_target_subdir_(const std::string& target)
 {
@@ -2219,6 +2437,37 @@ ModelQuantizeStage::comfy_target_subdir_(const std::string& target)
   if (sub == "text_encoder" || sub == "mllm") { return "text_encoders"; }
   if (sub == "vae") { return "vae"; }
   return {};
+}
+
+bool
+ModelQuantizeStage::output_made(const std::string& out_cfg,
+                                const std::string& src_cfg)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::exists(out_cfg, ec)) { return false; }
+  auto bytes = [](const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f),
+                       std::istreambuf_iterator<char>());
+  };
+  const std::string out = bytes(out_cfg);
+  // The quantizer's own mark: a config it wrote names its quantization,
+  // or -- a dense pass -- says it is one.
+  bool marked = false;
+  try {
+    FlexData cfg = FlexData::from_json(out);
+    marked = cfg.is_object() && (cfg.as_object().contains("quantization") ||
+                                 cfg.as_object().contains("_vpipe_dense"));
+  } catch (...) {
+    return false;
+  }
+  if (!marked) { return false; }
+  if (!fs::exists(src_cfg, ec)) { return true; }
+  // A source quantized before: its config, linked or copied, is not
+  // this pass's.
+  if (fs::equivalent(out_cfg, src_cfg, ec)) { return false; }
+  return out != bytes(src_cfg);
 }
 
 std::string
@@ -2358,7 +2607,9 @@ ModelQuantizeStage::quantize_registered_pipeline_(
     return false;
   }
   if (_skip_existing &&
-      fs::exists(fs::path(out_dir) / comp->role / "config.json", ec)) {
+      output_made(
+          (fs::path(out_dir) / comp->role / "config.json").string(),
+          (fs::path(root) / comp->role / "config.json").string())) {
     session()->info(fmt(
         "ModelQuantizeStage('{}'): output '{}' already has a quantized {}; "
         "skipping", this->id(), out_dir, comp->role));
@@ -2519,7 +2770,8 @@ ModelQuantizeStage::quantize_comfy_pipeline_(
     return false;
   }
   if (_skip_existing &&
-      fs::exists(fs::path(out_dir) / tgt / "config.json", ec)) {
+      output_made((fs::path(out_dir) / tgt / "config.json").string(),
+                  (fs::path(root) / tgt / "config.json").string())) {
     session()->info(fmt(
         "ModelQuantizeStage('{}'): output '{}' already has a quantized {}; "
         "skipping", this->id(), out_dir, tgt));

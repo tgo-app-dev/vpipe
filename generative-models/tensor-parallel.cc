@@ -90,6 +90,16 @@ TpShare::from_flex(const FlexData& fd, int n_heads, int ffn, TpShare* out,
     s.extra.as_object().insert_or_assign(tp_extra::kPromptBands,
                                          FlexData::make_bool(v.as_bool()));
   }
+  // `checkpoint_id`: a MAGI-2 rank's first exchange its checkpoint's
+  // identity -- an exchange the ranks must all make, so a host states it
+  // for every rank; unsaid, none.
+  if (o.contains(tp_extra::kCheckpointId)) {
+    const FlexData& v = o.at(tp_extra::kCheckpointId);
+    if (!v.is_bool()) { return fail("checkpoint_id is not true / false"); }
+    if (!s.extra.is_object()) { s.extra = FlexData::make_object(); }
+    s.extra.as_object().insert_or_assign(tp_extra::kCheckpointId,
+                                         FlexData::make_bool(v.as_bool()));
+  }
   // One rank holding everything is the unsplit model whatever `ranks`
   // says; the shares of the others are theirs to check.
   *out = s;

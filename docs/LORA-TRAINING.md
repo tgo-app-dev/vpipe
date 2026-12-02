@@ -307,18 +307,18 @@ params}`.
   recomputed, the forward exchanges as a clip's does and the backward
   three times a block (the recompute's out projection too). The GPU is
   never drained for one: it copies the partial out and signals, and the
-  link's worker sends it. The backward's sums are waited for on the CPU
-  (a command buffer parked on the peer's progress is killed by the GPU's
-  watchdog when the peer stalls -- seen at 768); the forward's band
-  pipeline waits on the GPU, so the ranks MEET on the CPU first -- an
-  8-byte exchange before each forward's first block, once its tuning is
-  done. What a rank does before its first block -- GEMM tuning of a new
-  length (0.2-1.6 s, the two GPUs' times apart), scratch, residency and
-  wiring -- is then waited out by the peer's CPU, not by its GPU, and
-  the two forwards' rows are compared. What a rank does BETWEEN blocks
-  is not: a streamed rank's block reads and promotions while its blocks
-  first come in hold the peer's GPU on that block's sum, a block's worth
-  at a time (keep the DiT on the internal drive).
+  link's worker sends it. Every sum is waited for on the CPU, the
+  backward's and the forward's band pipeline's alike (a command buffer
+  parked on the peer's progress is killed by the GPU's watchdog when the
+  peer stalls -- seen at 768, and in a clip's forward over a slow link),
+  and the ranks MEET on the CPU first -- an 8-byte exchange before each
+  forward's first block, once its tuning is done. What a rank does
+  before its first block -- GEMM tuning of a new length (0.2-1.6 s, the
+  two GPUs' times apart), scratch, residency and wiring -- is then
+  waited out by the peer, and the two forwards' rows are compared. A
+  streamed rank's block reads and promotions while its blocks first
+  come in hold the peer on that block's sum, a block's worth at a time
+  (keep the DiT on the internal drive).
   Row bands overlapped as a clip's were measured slower at a training
   sample's ~2,000 rows (3.1-3.7 s a step against 2.3): each band's work
   is no more than its handoff. Each rank's AdaLN is pruned at load.

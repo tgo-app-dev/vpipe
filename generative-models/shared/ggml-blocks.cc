@@ -1,5 +1,6 @@
 #include "ggml-blocks.h"
 
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <vector>
@@ -209,10 +210,38 @@ nib_(const std::uint8_t* qs, int j)
   return j < 16 ? (qs[j] & 0xf) : (qs[j - 16] >> 4);
 }
 
+// ggml_ue4m3_to_fp32: an unsigned E4M3 scale, halved (the E2M1 table is
+// doubled); 0 and 0x7F (NaN) read as 0.
+inline float
+ue4m3_(std::uint8_t x)
+{
+  if (x == 0 || x == 0x7F) { return 0.0f; }
+  const int e = (x >> 3) & 0xF, m = x & 0x7;
+  const float raw = e == 0 ? std::ldexp((float)m, -9)
+                           : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+  return raw * 0.5f;
+}
+
+// kvalues_fp4: the E2M1 values, doubled.
+constexpr std::int8_t k_kvalues_fp4[16] = {0,  1,  2,  3,  4,  6,  8,  12,
+                                           0, -1, -2, -3, -4, -6, -8, -12};
+
 bool
 decode_block_(std::uint32_t t, const std::uint8_t* b, float* y)
 {
   switch (t) {
+    case kNVFP4: {
+      // dequantize_row_nvfp4: sub-block s's values j / j + 8 in byte j
+      for (int s = 0; s < 4; ++s) {
+        const float d = ue4m3_(b[s]);
+        for (int j = 0; j < 8; ++j) {
+          const std::uint8_t q = b[4 + 8 * s + j];
+          y[16 * s + j] = k_kvalues_fp4[q & 0x0F] * d;
+          y[16 * s + j + 8] = k_kvalues_fp4[q >> 4] * d;
+        }
+      }
+      return true;
+    }
     case kQ4_0: {
       const float d = f16_(b);
       for (int j = 0; j < 32; ++j) { y[j] = (nib_(b + 2, j) - 8) * d; }
@@ -763,6 +792,7 @@ geom(std::uint32_t type)
     case kIQ3_XXS: return {256, 98};
     case kIQ3_S: return {256, 110};
     case kIQ4_XS: return {256, 136};
+    case kNVFP4: return {64, 36};
     default: return {};
   }
 }
@@ -790,6 +820,7 @@ name(std::uint32_t type)
     case kIQ3_XXS: return "IQ3_XXS";
     case kIQ3_S: return "IQ3_S";
     case kIQ4_XS: return "IQ4_XS";
+    case kNVFP4: return "NVFP4";
     default: return "?";
   }
 }

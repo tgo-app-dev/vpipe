@@ -885,7 +885,9 @@ TEST(deepseek41_gguf, gpu_conversion_is_the_cpus)
       EXPECT_TRUE(bad == 0);
     }
   }
-  // Real experts: one of each layer's three stacks.
+  // Real experts: one of each layer's three stacks. VPIPE_DSV41_GGUF is
+  // opened here as a FILE, its first shard (GgufFile::open refuses any
+  // other); the tests that open a model take its directory too.
   const char* path = std::getenv("VPIPE_DSV41_GGUF");
   if (path == nullptr) { return; }
   auto g = GgufFile::open(path);

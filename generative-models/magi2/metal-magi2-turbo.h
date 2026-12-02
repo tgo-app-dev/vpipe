@@ -31,6 +31,7 @@
 #include "generative-models/shared/dit-flops.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ namespace vpipe {
 namespace genai {
 
 class WeightSet;
+namespace magi2 { class Gemms; }
 
 class MetalMagi2Turbo {
  public:
@@ -68,6 +70,16 @@ class MetalMagi2Turbo {
   // The frames T latent frames decode to.
   static int frames_of(int T) { return 4 * (T - 1) + 1; }
 
+  // Called with (windows done, windows) as each window of each tile is
+  // decoded: a 1080p clip's decode is minutes, one call. False STOPS the
+  // decode (it returns false with an empty error). Cleared with {}.
+  void set_progress(std::function<bool(int, int)> fn)
+  {
+    _progress = std::move(fn);
+  }
+  // The last decode was stopped by its progress (not a failure).
+  bool stopped() const noexcept { return _stopped; }
+
   // The weights held, in bytes.
   std::uint64_t weight_bytes() const noexcept { return _weight_bytes; }
 
@@ -83,9 +95,23 @@ class MetalMagi2Turbo {
   // is the whole decode's there, bit for bit, once the halo covers the
   // receptive field: a k x k conv at an upsampling scale s reaches
   // (k - 1) / 2 / s latent cells, summed over the network (halo_cells()).
-  // A plane whose widest window's three work buffers would pass
-  // kTileBudget is decoded in the fewest tiles that keep them under it.
+  // A plane whose widest window's three work buffers would pass the
+  // TILE BUDGET is decoded in the fewest tiles that keep them under it.
+  // Every tile decodes its halo again -- 15 cells a side, so a 1080p
+  // frame (68 x 120 cells) in 4 x 6 tiles decodes ~5x its own work, and
+  // in one tile 37 s against 193 for 9 latent frames on an M5 Max -- so
+  // the budget follows the Mac: a quarter of its memory as
+  // model_memory::phys_ram() has it (VPIPE_RAM_LIMIT_MB too), between
+  // kTileBudget and kTileBudgetMax (VPIPE_MAGI2_TURBO_TILE_GB sets it, at
+  // most kTileBudgetMax).
+  // Of the machine, not of free memory now, so the plan that books a
+  // decode (plan(), scratch_bytes) and the decode itself tile alike. Past
+  // the old 4 GB a window's activation can pass 2^32 elements: its element
+  // indices are 64-bit there (magi2_add64), while voxel counts and grids
+  // stay 32-bit -- at most act / C voxels (C >= 48), far from 2^31.
   static constexpr std::size_t kTileBudget = std::size_t(4) << 30;
+  static constexpr std::size_t kTileBudgetMax = std::size_t(32) << 30;
+  static std::size_t tile_budget();
   double receptive_cells() const;
   int halo_cells() const;
   struct Tiling {
@@ -118,8 +144,18 @@ class MetalMagi2Turbo {
   MetalMagi2Turbo() = default;
   struct Conv {
     metal_compute::SharedBuffer w, b;   // [Cout, taps * Cin] bf16, [Cout]
+    // A 3x3 (KT 1 or 3) conv the hardware op runs (hw_conv_()): its
+    // weights a temporal tap's [3, 3, Cin, Cout] block after another, in
+    // place of `w` -- the same bytes, one layout held.
+    metal_compute::SharedBuffer whwio;
     int cin = 0, cout = 0, kt = 1, kh = 1, kw = 1;
   };
+  // The hardware conv op takes a conv of this shape: 3x3 in space, one or
+  // three temporal taps, Cout a multiple of its 32-channel tile.
+  static bool hw_shape_(int kt, int kh, int kw, int cout)
+  {
+    return kh == 3 && kw == 3 && (kt == 1 || kt == 3) && cout % 32 == 0;
+  }
   struct Resnet {
     Conv c1, c2, sc;
     bool shortcut = false, relu_first = false;
@@ -140,6 +176,7 @@ class MetalMagi2Turbo {
                      std::vector<float>* out, std::string* err);
   std::size_t whole_scratch_(int T, int h, int w) const;
   std::size_t act_elems_(int n, int h, int w, bool first) const;
+  std::size_t frame_plane_elems_(int h, int w) const;
 
   std::shared_ptr<WeightSet> _ws;
   metal_compute::MetalCompute* _mc = nullptr;
@@ -147,10 +184,27 @@ class MetalMagi2Turbo {
   std::vector<Resnet> _mid;
   std::vector<Up> _up;
   int _first = 7, _step = 7;
+  // The windows a tile's decode of T latent frames takes, and the count
+  // a decode reports.
+  int windows_(int T) const;
+  // An im2col band's voxels (the column budget's), and a GEMM band's rows
+  // (Gemms::band_rows) -- VPIPE_MAGI2_TURBO_BAND overriding both (tests).
+  static long col_rows_(int K);
+  static long band_rows_(int N, int K);
+  bool tick_();
+  std::function<bool(int, int)> _progress;
+  int _windows_done = 0, _windows_total = 0;
+  bool _stopped = false;
   int _tile_h = 0, _tile_w = 0, _tile_halo = -1;
   std::uint64_t _weight_bytes = 0;
   struct Kernels;
   std::unique_ptr<Kernels> _k;
+  // The convs' GEMMs: matmul2d on matrix cores (an M5), the steel tiles
+  // otherwise -- magi2::Gemms' routes, which count the FLOPs.
+  std::unique_ptr<magi2::Gemms> _g;
+  // The 3x3 convs on the hardware op (matrix cores, its kernels loaded,
+  // VPIPE_MAGI2_TURBO_STEEL unset): chosen before the convs load.
+  bool _hw = false;
   metal_compute::CommandStream _stream;
   GpuFlopsTally _flops;   // see gpu_flops()
   // Per decode: the latent on the GPU, the output, the work buffers.

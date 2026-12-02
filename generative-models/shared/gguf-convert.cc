@@ -5,7 +5,9 @@
 #include <set>
 
 #include "generative-models/shared/gguf-file.h"
+#include "generative-models/shared/gguf-read.h"
 #include "generative-models/shared/gguf-deepseek41.h"
+#include "generative-models/shared/gguf-inkling2.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
 
 #include <algorithm>
@@ -80,8 +82,13 @@ find_gguf_in_dir(const std::string& dir)
     const fs::path p = e.path();
     if (p.extension() != ".gguf") { continue; }
     const std::string fn = p.filename().string();
-    // Skip the multimodal projector; pick the main model shard.
-    if (fn.rfind("mmproj", 0) == 0) { continue; }
+    // Skip the multimodal projector and a drafter beside the model
+    // (Inkling 2's dspark-*.gguf: llama.cpp's `dflash`); pick the main
+    // model shard.
+    if (fn.rfind("mmproj", 0) == 0 || fn.rfind("dspark", 0) == 0 ||
+        fn.rfind("dflash", 0) == 0) {
+      continue;
+    }
     // A table that is not a model (DeepSeek-V4.1's engram file sits beside
     // its shards) names no architecture: llama.cpp writes that key first.
     if (!names_architecture_(p.string())) { continue; }
@@ -241,6 +248,23 @@ gguf_to_model_config(const GgufFile& g, ModelConfig* out)
   if (arch && *arch == "deepseek41") {
     return gguf_to_deepseek41_config(g, out);
   }
+  if (arch && *arch == "inkling2_loop") {
+    return gguf_to_inkling2_config(g, out);
+  }
+  if (arch && *arch == "dflash" && g.tensor("blk.0.ctx_mix.weight") &&
+      g.tensor("markov_w1.weight")) {
+    // Inkling 2's DSpark drafter, read through a WeightSet
+    return gguf_to_inkling2_dspark_config(g, out);
+  }
+  if (arch && *arch == "clip") {
+    // Inkling 2's vision mmproj, read through a WeightSet; any other
+    // projector is read by its own tower (not through this path).
+    const auto vp = g.get_string("clip.vision.projector_type");
+    if (vp && *vp == "inkling2v") {
+      return gguf_to_inkling2_vision_config(g, out);
+    }
+    return false;
+  }
   if (!arch || (*arch != "gemma4" && *arch != "gemma4_unified")) {
     return false;
   }
@@ -355,12 +379,53 @@ gguf_to_model_config(const GgufFile& g, ModelConfig* out)
 // ---------------------------------------------------------------------
 GgufGemma4Converter::GgufGemma4Converter(const GgufFile* gguf,
                                          const ModelConfig& cfg)
-  : _g(gguf), _cfg(cfg)
+  : _g(gguf), _cfg(cfg), _rd(std::make_unique<GgufReader>(gguf))
 {
   build_specs_();
+  // as a load ends (gguf_read_shed_all): a staged tensor and the
+  // embedding's table go, rebuilt if a part is asked after
+  _rd->set_shed([this]() {
+    std::unique_lock<std::mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock()) { return false; }   // converting: its load sheds it
+    _rd->drop();
+    _staged.clear();
+    _staged_parts = 0;
+    _embed_w.release();
+    _embed_s.release();
+    _embed_b.release();
+    _embed_ready = false;
+    _embed_served = 0;
+    return true;
+  });
 }
 
-GgufGemma4Converter::~GgufGemma4Converter() = default;
+GgufGemma4Converter::~GgufGemma4Converter() { _rd->set_shed({}); }
+
+std::size_t
+GgufGemma4Converter::staged_bytes() const
+{
+  return _rd->staged_bytes();
+}
+
+const std::uint8_t*
+GgufGemma4Converter::stage_(const GgufFile::Tensor& t)
+{
+  if (_staged != t.name) {
+    _staged = t.name;
+    _staged_parts = 0;
+  }
+  return _rd->whole(t, {t.name});
+}
+
+void
+GgufGemma4Converter::staged_part_done_()
+{
+  if (++_staged_parts >= 3) {
+    _rd->drop();
+    _staged.clear();
+    _staged_parts = 0;
+  }
+}
 
 void
 GgufGemma4Converter::build_specs_()
@@ -451,15 +516,25 @@ GgufGemma4Converter::ensure_embed_()
   const std::int64_t hidden = t->dims[0], vocab = t->dims[1];
   const std::int64_t wpr = hidden / 4;           // 8-bit: 4 values per u32
   const std::int64_t gpr = hidden / kEmbedGroup;
-  _embed_w.assign(static_cast<std::size_t>(vocab) * wpr, 0);
-  _embed_s.resize(static_cast<std::size_t>(vocab) * gpr);
-  _embed_b.resize(static_cast<std::size_t>(vocab) * gpr);
+  auto* ew = reinterpret_cast<std::uint32_t*>(
+      _embed_w.reserve(static_cast<std::size_t>(vocab) * wpr * 4));
+  auto* es = reinterpret_cast<std::uint16_t*>(
+      _embed_s.reserve(static_cast<std::size_t>(vocab) * gpr * 2));
+  auto* eb = reinterpret_cast<std::uint16_t*>(
+      _embed_b.reserve(static_cast<std::size_t>(vocab) * gpr * 2));
+  if (ew == nullptr || es == nullptr || eb == nullptr) { return false; }
+  std::memset(ew, 0, static_cast<std::size_t>(vocab) * wpr * 4);
   std::vector<float> row(static_cast<std::size_t>(hidden));
+  // the table read once, uncached and whole; let go once built
+  const std::uint8_t* blocks = _rd->whole(*t, {t->name});
   for (std::int64_t r = 0; r < vocab; ++r) {
-    if (!_g->dequant_row_f32(*t, r, row.data())) { return false; }
-    std::uint32_t* wrow = _embed_w.data() + r * wpr;
-    std::uint16_t* srow = _embed_s.data() + r * gpr;
-    std::uint16_t* brow = _embed_b.data() + r * gpr;
+    if (!_g->dequant_row_f32(*t, blocks, r, row.data())) {
+      _rd->drop();
+      return false;
+    }
+    std::uint32_t* wrow = ew + r * wpr;
+    std::uint16_t* srow = es + r * gpr;
+    std::uint16_t* brow = eb + r * gpr;
     for (std::int64_t gi = 0; gi < gpr; ++gi) {
       const float* seg = row.data() + gi * kEmbedGroup;
       float mn = seg[0], mx = seg[0];
@@ -483,6 +558,7 @@ GgufGemma4Converter::ensure_embed_()
       }
     }
   }
+  _rd->drop();
   _embed_ready = true;
   return true;
 }
@@ -491,9 +567,9 @@ void
 GgufGemma4Converter::maybe_release_embed_()
 {
   if (_embed_served == 0x7u) {
-    _embed_w.clear(); _embed_w.shrink_to_fit();
-    _embed_s.clear(); _embed_s.shrink_to_fit();
-    _embed_b.clear(); _embed_b.shrink_to_fit();
+    _embed_w.release();
+    _embed_s.release();
+    _embed_b.release();
     _embed_ready = false;
   }
 }
@@ -502,6 +578,7 @@ bool
 GgufGemma4Converter::convert(const ConvertedTensorSpec& spec,
                              std::uint8_t* dst)
 {
+  std::lock_guard<std::mutex> lk(_mu);
   using Op = ConvertedTensorSpec::Op;
   const GgufFile::Tensor* t = _g->tensor(spec.gguf_name);
   if (t == nullptr) { return false; }
@@ -514,8 +591,9 @@ GgufGemma4Converter::convert(const ConvertedTensorSpec& spec,
       const std::int64_t row_bytes = nblk * 18;
       auto* d = reinterpret_cast<std::uint32_t*>(dst);
       std::memset(dst, 0, spec.nbytes);
+      const std::uint8_t* blocks = stage_(*t);
       for (std::int64_t r = 0; r < out; ++r) {
-        const std::uint8_t* rp = t->data + r * row_bytes;
+        const std::uint8_t* rp = blocks + r * row_bytes;
         std::uint32_t* drow = d + r * (in / 8);
         for (std::int64_t b = 0; b < nblk; ++b) {
           const std::uint8_t* qs = rp + b * 18 + 2;
@@ -529,6 +607,7 @@ GgufGemma4Converter::convert(const ConvertedTensorSpec& spec,
           }
         }
       }
+      staged_part_done_();
       return true;
     }
     case Op::kQ4Scales:
@@ -538,8 +617,9 @@ GgufGemma4Converter::convert(const ConvertedTensorSpec& spec,
       const std::int64_t nblk = in / kQ4Group;
       auto* d = reinterpret_cast<std::uint16_t*>(dst);
       const bool biases = (spec.op == Op::kQ4Biases);
+      const std::uint8_t* blocks = stage_(*t);
       for (std::int64_t r = 0; r < out; ++r) {
-        const std::uint8_t* rp = t->data + r * nblk * 18;
+        const std::uint8_t* rp = blocks + r * nblk * 18;
         std::uint16_t* drow = d + r * nblk;
         for (std::int64_t b = 0; b < nblk; ++b) {
           std::uint16_t d16;
@@ -547,6 +627,7 @@ GgufGemma4Converter::convert(const ConvertedTensorSpec& spec,
           drow[b] = biases ? f32_to_f16_(-8.0f * f16_to_f32_(d16)) : d16;
         }
       }
+      staged_part_done_();
       return true;
     }
     case Op::kEmbedWeight:
@@ -572,8 +653,7 @@ GgufGemma4Converter::convert(const ConvertedTensorSpec& spec,
       if (t->type != GgufFile::kQ6_K || t->nbytes != spec.nbytes) {
         return false;
       }
-      std::memcpy(dst, t->data, spec.nbytes);
-      return true;
+      return _rd->copy(*t, dst);   // uncached, in pieces at once
     }
     case Op::kFloatPass: {
       return _g->dequant_all_f32(*t, reinterpret_cast<float*>(dst));
@@ -612,9 +692,55 @@ kquant_dtype_(std::uint32_t t)
 
 GgufQwen35Converter::GgufQwen35Converter(const GgufFile* gguf,
                                          const ModelConfig& cfg)
-  : _g(gguf), _cfg(cfg)
+  : _g(gguf), _cfg(cfg), _rd(std::make_unique<GgufReader>(gguf))
 {
   build_specs_();
+  for (const ConvertedTensorSpec& sp : _specs) {
+    if (sp.op == ConvertedTensorSpec::Op::kKQuantRaw ||
+        sp.op == ConvertedTensorSpec::Op::kEmbedQ6KRaw) {
+      ++_copies_left;
+    }
+  }
+  // as a load ends (gguf_read_shed_all): a tensor staged for its parts
+  _rd->set_shed([this]() {
+    std::unique_lock<std::mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock()) { return false; }   // converting: its load sheds it
+    _rd->drop();
+    _staged.clear();
+    _staged_parts = 0;
+    return true;
+  });
+}
+
+GgufQwen35Converter::~GgufQwen35Converter() { _rd->set_shed({}); }
+
+const std::uint8_t*
+GgufQwen35Converter::stage_(const GgufFile::Tensor& t)
+{
+  // A tensor converted in three parts (codes, scales, biases) is read
+  // once, uncached, and let go after its third -- nothing held past it.
+  if (_staged != t.name) {
+    _staged = t.name;
+    _staged_parts = 0;
+  }
+  const std::uint8_t* b = _rd->whole(t, {t.name});
+  return b;
+}
+
+std::size_t
+GgufQwen35Converter::staged_bytes() const
+{
+  return _rd->staged_bytes();
+}
+
+void
+GgufQwen35Converter::staged_part_done_()
+{
+  if (++_staged_parts >= 3) {
+    _rd->drop();
+    _staged.clear();
+    _staged_parts = 0;
+  }
 }
 
 void
@@ -957,6 +1083,7 @@ bool
 GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
                              std::uint8_t* dst)
 {
+  std::lock_guard<std::mutex> lk(_mu);
   using Op = ConvertedTensorSpec::Op;
   if (spec.op == Op::kPrismFlag) {
     const float one = 1.0f;
@@ -989,8 +1116,11 @@ GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
       // Lossless raw copy of the k-quant super-blocks; the metal forward
       // reads them with q4k/q5k/q6k_value().
       if (t->nbytes != spec.nbytes) { return false; }
-      std::memcpy(dst, t->data, spec.nbytes);
-      return true;
+      // read, uncached, in pieces at once -- not faulted from the mapping;
+      // the last copy lets the reader's staging go
+      const bool ok = _rd->copy(*t, dst);
+      if (--_copies_left == 0) { _rd->trim(); }
+      return ok;
     }
     case Op::kFloatPass: {
       auto* out = reinterpret_cast<float*>(dst);
@@ -1020,6 +1150,7 @@ GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
       constexpr int kG = 64;
       const std::int64_t ngrp = K / kG;
       const std::int64_t row_bytes = (K / 32) * 34;   // q8_0 block = 2 + 32
+      const std::uint8_t* blocks = stage_(*t);
 
       // The scale/bias pass needs only each group's min and max, so it
       // skips the rounding the weight pass does. All three ops walk the
@@ -1031,7 +1162,7 @@ GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
       auto* dh = reinterpret_cast<std::uint16_t*>(dst);
 
       for (std::int64_t r = 0; r < N; ++r) {
-        const std::uint8_t* rp = t->data + r * row_bytes;
+        const std::uint8_t* rp = blocks + r * row_bytes;
         for (std::int64_t b = 0; b < K / 32; ++b) {
           const std::uint8_t* blk = rp + b * 34;
           std::uint16_t d16;
@@ -1077,6 +1208,7 @@ GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
           }
         }
       }
+      staged_part_done_();
       return true;
     }
     case Op::kTernWeight:
@@ -1090,7 +1222,7 @@ GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
       const std::int64_t nb = K / 128;
       const std::int64_t bb = t->type == GgufFile::kPQ2_0 ? 34 : 28;
       const std::uint32_t type = t->type;
-      const std::uint8_t* src = t->data;
+      const std::uint8_t* src = stage_(*t);
       const Op op = spec.op;
       __block bool bad = false;
       // Rows in parallel: a 27B's ternary weights are ~7 GB of blocks.
@@ -1124,6 +1256,7 @@ GgufQwen35Converter::convert(const ConvertedTensorSpec& spec,
           }
         }
       });
+      staged_part_done_();
       return !bad;
     }
     default:

@@ -121,11 +121,26 @@ latent_preview_tae_file(const SessionContextIntf* session,
   return resolve_adapter_file(session, ref, err);
 }
 
+LatentPreviewMosaic
+LatentPreviewMosaic::of(int pictures, int cw, int ch)
+{
+  LatentPreviewMosaic m;
+  const int n = std::max(1, pictures);
+  m.columns = (int)std::ceil(std::sqrt((double)n));
+  while (m.columns > 1 && (m.columns - 1) * (m.columns - 1) >= n) {
+    --m.columns;    // a perfect square's root, not one past it
+  }
+  m.rows = (n + m.columns - 1) / m.columns;
+  m.width = m.columns * cw + (m.columns - 1) * kGap;
+  m.height = m.rows * ch + (m.rows - 1) * kGap;
+  return m;
+}
+
 std::vector<ResourceClaim>
 latent_preview_claims(const SessionContextIntf* session,
                       std::string_view owner, const LatentPreviewSpec& spec,
                       genai::MetalTaeDecoder::Trim trim, int w, int h,
-                      int frames)
+                      int frames, int pictures)
 {
   if (!spec.enabled() || w <= 0 || h <= 0 || frames <= 0) { return {}; }
   std::string err;
@@ -175,9 +190,26 @@ latent_preview_claims(const SessionContextIntf* session,
       out.push_back(std::move(c));
     }
   }
+  const std::size_t cell =
+      ic * (std::size_t)(NW / k) * (std::size_t)(NH / k);
+  std::size_t frames_bytes = 2 * (std::size_t)nf * cell;
+  if (pictures > 1 && frames == 1) {
+    // A BATCH'S MOSAIC: every picture's cell kept, the render's own
+    // frame beside them, and the mosaic twice -- the one being built and
+    // the beat in flight. And every picture's MAILBOX: a picture's x0
+    // waits there, f32 at the TAE's input, until the worker takes it --
+    // one latent a picture, where a single picture's one is not worth
+    // booking.
+    const LatentPreviewMosaic m =
+        LatentPreviewMosaic::of(pictures, NW / k, NH / k);
+    const std::size_t mailbox = (std::size_t)tp.info.latent_channels *
+                                (std::size_t)lh * (std::size_t)lw * 4;
+    frames_bytes = ((std::size_t)pictures + 1) * cell +
+                   2 * ic * (std::size_t)m.width * (std::size_t)m.height +
+                   (std::size_t)pictures * mailbox;
+  }
   const std::size_t bytes =
-      tp.scratch_bytes + (k > 1 ? 4 * ic * NW * NH : 0) +
-      2 * (std::size_t)nf * ic * (std::size_t)(NW / k) * (std::size_t)(NH / k);
+      tp.scratch_bytes + (k > 1 ? 4 * ic * NW * NH : 0) + frames_bytes;
   for (auto& c : model_memory::scratch_claims(fmt("{}-preview", owner)(),
                                               bytes,
                                               model_memory::kPhaseDenoise)) {
@@ -248,7 +280,7 @@ LatentPreviewer::load_(std::string* err)
 
 bool
 LatentPreviewer::begin(RuntimeContext& ctx, unsigned port, double fps,
-                       int video_frames)
+                       int video_frames, int pictures)
 {
   if (active()) { end(ctx); }
   if (!_spec.enabled()) { return false; }
@@ -270,7 +302,13 @@ LatentPreviewer::begin(RuntimeContext& ctx, unsigned port, double fps,
   _port = port;
   _fps = fps;
   _video_frames = video_frames;
-  _have_job = false;
+  // A batch is an image's alone: a clip previews one clip.
+  _pictures = video_frames > 0 ? 1 : std::max(1, pictures);
+  _jobs.assign((std::size_t)_pictures, Job{});
+  _have.assign((std::size_t)_pictures, 0);
+  _cells.assign(_pictures > 1 ? (std::size_t)_pictures : 0, Cell{});
+  _restage = false;
+  _seq = 0;
   _finishing = false;
   _abandon = false;
   _port_closed = false;
@@ -288,23 +326,51 @@ LatentPreviewer::due(int step, int total) const noexcept
 
 void
 LatentPreviewer::submit(std::vector<float> latent, int C, int T, int h,
-                        int w, int step, int total)
+                        int w, int step, int total, int picture)
 {
   if (!active()) { return; }
   {
     std::lock_guard<std::mutex> g(_mu);
-    // LATEST WINS. A render still queued when the next arrives is stale
-    // by definition, and queueing both would make the preview lag the
-    // generation by however far the GPU has fallen behind.
-    if (_have_job) { ++_replaced; }
-    _job.latent = std::move(latent);
-    _job.C = C;
-    _job.T = T;
-    _job.h = h;
-    _job.w = w;
-    _job.step = step;
-    _job.total = total;
-    _have_job = true;
+    if (picture < 0 || picture >= _pictures) { return; }
+    const std::size_t b = (std::size_t)picture;
+    if (!_cells.empty() && _cells[b].stopped) { return; }
+    // LATEST WINS, per picture. A render still queued when the next
+    // arrives is stale by definition, and queueing both would make the
+    // preview lag the generation by however far the GPU has fallen
+    // behind.
+    if (_have[b]) { ++_replaced; }
+    Job& j = _jobs[b];
+    j.latent = std::move(latent);
+    j.C = C;
+    j.T = T;
+    j.h = h;
+    j.w = w;
+    j.step = step;
+    j.total = total;
+    j.picture = picture;
+    j.seq = ++_seq;
+    _have[b] = 1;
+  }
+  _cv.notify_one();
+}
+
+void
+LatentPreviewer::stop_picture(int picture)
+{
+  {
+    std::lock_guard<std::mutex> g(_mu);
+    // Not active(): the worker is the stage thread's to start and join,
+    // and this may be asked from another. A stop between generations
+    // touches cells the next begin() replaces.
+    if (picture < 0 || picture >= (int)_cells.size()) { return; }
+    const std::size_t b = (std::size_t)picture;
+    if (_cells[b].stopped) { return; }
+    _cells[b].stopped = true;
+    if (_have[b]) {
+      _have[b] = 0;
+      _jobs[b].latent = {};
+    }
+    _restage = true;
   }
   _cv.notify_one();
 }
@@ -324,6 +390,14 @@ LatentPreviewer::end(const RuntimeContext& ctx)
   _cv.notify_all();
   _worker.join();
   _ctx = nullptr;
+  // A batch's cells and any latent never rendered (a stop, an abandon)
+  // are the DENOISE's, as the claim books them: not held into the decode.
+  {
+    std::lock_guard<std::mutex> g(_mu);
+    std::vector<Cell>().swap(_cells);
+    std::vector<Job>().swap(_jobs);
+    std::vector<std::uint8_t>().swap(_have);
+  }
   if (_rendered.load() > 0 || _replaced.load() > 0) {
     _session->log_debug(fmt(
         "LatentPreviewer('{}'): {} previews rendered, {} replaced before "
@@ -348,16 +422,46 @@ LatentPreviewer::resident_bytes() const noexcept
 void
 LatentPreviewer::worker_()
 {
+  auto queued = [&] {
+    for (std::uint8_t h : _have) {
+      if (h != 0) { return true; }
+    }
+    return false;
+  };
   for (;;) {
     Job job;
+    bool have = false, restage = false;
     {
       std::unique_lock<std::mutex> l(_mu);
-      _cv.wait(l, [&] { return _have_job || _finishing || _abandon; });
-      if (_abandon.load() || !_have_job) { return; }
-      job = std::move(_job);
-      _have_job = false;
+      _cv.wait(l, [&] {
+        return queued() || _restage || _finishing || _abandon;
+      });
+      if (_abandon.load()) { return; }
+      // THE OLDEST WAITING, so every picture of a batch keeps moving:
+      // the newest first would show one picture and starve the rest.
+      int pick = -1;
+      for (int b = 0; b < _pictures; ++b) {
+        if (_have[(std::size_t)b] != 0 &&
+            (pick < 0 ||
+             _jobs[(std::size_t)b].seq < _jobs[(std::size_t)pick].seq)) {
+          pick = b;
+        }
+      }
+      if (pick >= 0) {
+        job = std::move(_jobs[(std::size_t)pick]);
+        _have[(std::size_t)pick] = 0;
+        have = true;
+      }
+      restage = _restage;
+      _restage = false;
+      if (!have && !restage) { return; }    // finishing, nothing queued
     }
-    if (!_port_closed) { render_(job); }
+    if (_port_closed) { continue; }
+    if (have) {
+      render_(job);                // a batch's re-sends the mosaic too
+    } else if (restage) {
+      send_mosaic_(nullptr);       // a stop to show, nothing to render
+    }
   }
 }
 
@@ -385,6 +489,28 @@ LatentPreviewer::render_(Job& job)
   const double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
   if (f.frames <= 0) { return; }
+
+  // A BATCH: the picture's cell, then the whole mosaic.
+  if (_pictures > 1) {
+    {
+      std::lock_guard<std::mutex> g(_mu);
+      Cell& c = _cells[(std::size_t)job.picture];
+      if (c.stopped) { return; }        // stopped while it decoded
+      const std::size_t n =
+          (std::size_t)f.channels * f.height * f.width;
+      c.rgb.assign(f.rgb.begin(), f.rgb.begin() + (std::ptrdiff_t)n);
+      c.c = f.channels;
+      c.h = f.height;
+      c.w = f.width;
+      c.step = job.step;
+    }
+    send_mosaic_(&job);
+    _session->log_debug(fmt(
+        "LatentPreviewer('{}'): picture {} step {}/{} preview at {}x{} in "
+        "{:.0f} ms", _owner, job.picture, job.step, job.total, f.width,
+        f.height, ms));
+    return;
+  }
 
   // RGB, or RGBA with straight alpha from an RGBA TAE -- which a preview
   // stage composites over a checkerboard, as it does the real decode's.
@@ -422,6 +548,12 @@ LatentPreviewer::render_(Job& job)
       o.insert_or_assign("fps_den", FlexData::make_uint(1000));
     }
   }
+  if (_tags.is_object()) {
+    FlexData tags = _tags;               // as_object() is a view: keep it
+    for (const auto& kv : tags.as_object()) {
+      o.insert_or_assign(kv.first, kv.second);
+    }
+  }
   beat->sideband = std::move(sb);
   // Diagnostic: every render as raw planar U8, so a preview can be looked
   // at without a browser attached. The name carries the shape.
@@ -444,6 +576,106 @@ LatentPreviewer::render_(Job& job)
       "LatentPreviewer('{}'): step {}/{} preview, {} frame(s) at {}x{} in "
       "{:.0f} ms", _owner, job.step, job.total, f.frames, f.width, f.height,
       ms));
+}
+
+void
+LatentPreviewer::send_mosaic_(const Job* job)
+{
+  auto beat = std::make_unique<TensorBeatPayload>();
+  FlexData sb = FlexData::make_object();
+  auto o = sb.as_object();
+  {
+    std::lock_guard<std::mutex> g(_mu);
+    // The cells' geometry is the first one rendered: every picture of a
+    // batch has the same size. Nothing rendered yet: nothing to show.
+    const Cell* any = nullptr;
+    for (const Cell& c : _cells) {
+      if (!c.rgb.empty()) { any = &c; break; }
+    }
+    if (any == nullptr) { return; }
+    const int cc = any->c, cw = any->w, ch = any->h;
+    const LatentPreviewMosaic m =
+        LatentPreviewMosaic::of(_pictures, cw, ch);
+    beat->dtype = TensorBeat::DType::U8;
+    beat->shape = {cc, m.height, m.width};
+    const std::size_t plane = (std::size_t)m.width * m.height;
+    beat->resize_contiguous((std::size_t)cc * plane);
+    std::uint8_t* dst = beat->as_u8();
+    // The gaps mid-grey, a cell not yet rendered dark grey, a stopped
+    // one black; alpha (an RGBA TAE's) opaque wherever nothing is drawn.
+    constexpr std::uint8_t kGapGrey = 96, kWaitGrey = 32;
+    for (int c = 0; c < cc; ++c) {
+      std::memset(dst + (std::size_t)c * plane,
+                  (cc == 4 && c == 3) ? 255 : kGapGrey, plane);
+    }
+    FlexData steps = FlexData::make_array();
+    FlexData stopped = FlexData::make_array();
+    for (int b = 0; b < _pictures; ++b) {
+      const Cell& cl = _cells[(std::size_t)b];
+      const int x0 = (b % m.columns) * (cw + LatentPreviewMosaic::kGap);
+      const int y0 = (b / m.columns) * (ch + LatentPreviewMosaic::kGap);
+      const bool drawn = !cl.stopped && !cl.rgb.empty() && cl.c == cc &&
+                         cl.w == cw && cl.h == ch;
+      for (int c = 0; c < cc; ++c) {
+        std::uint8_t* p = dst + (std::size_t)c * plane;
+        const bool alpha = cc == 4 && c == 3;
+        for (int y = 0; y < ch; ++y) {
+          std::uint8_t* row = p + (std::size_t)(y0 + y) * m.width + x0;
+          if (drawn) {
+            std::memcpy(row,
+                        cl.rgb.data() + ((std::size_t)c * ch + y) * cw,
+                        (std::size_t)cw);
+          } else {
+            std::memset(row,
+                        alpha ? 255 : (cl.stopped ? 0 : kWaitGrey),
+                        (std::size_t)cw);
+          }
+        }
+      }
+      steps.as_array().push_back(FlexData::make_int(cl.step));
+      stopped.as_array().push_back(FlexData::make_bool(cl.stopped));
+    }
+    o.insert_or_assign("preview", FlexData::make_bool(true));
+    o.insert_or_assign("pictures", FlexData::make_int(_pictures));
+    o.insert_or_assign("columns", FlexData::make_int(m.columns));
+    o.insert_or_assign("rows", FlexData::make_int(m.rows));
+    o.insert_or_assign("gap",
+                       FlexData::make_int(LatentPreviewMosaic::kGap));
+    o.insert_or_assign("cell_width", FlexData::make_int(cw));
+    o.insert_or_assign("cell_height", FlexData::make_int(ch));
+    o.insert_or_assign("picture_steps", std::move(steps));
+    o.insert_or_assign("picture_stopped", std::move(stopped));
+    if (job != nullptr) {
+      o.insert_or_assign("picture", FlexData::make_int(job->picture));
+      o.insert_or_assign("step", FlexData::make_int(job->step));
+      o.insert_or_assign("steps", FlexData::make_int(job->total));
+    }
+  }
+  if (_tags.is_object()) {
+    FlexData tags = _tags;               // as_object() is a view: keep it
+    for (const auto& kv : tags.as_object()) {
+      o.insert_or_assign(kv.first, kv.second);
+    }
+  }
+  beat->sideband = std::move(sb);
+  if (const char* dd = std::getenv("VPIPE_PREVIEW_DUMP")) {
+    const std::string path =
+        fmt("{}/{}-mosaic{:03d}-{}x{}x{}.u8", dd, _owner,
+            job != nullptr ? job->step : 0, beat->shape[0], beat->shape[1],
+            beat->shape[2])();
+    if (std::FILE* fp = std::fopen(path.c_str(), "wb")) {
+      std::fwrite(beat->as_u8(), 1,
+                  (std::size_t)(beat->shape[0] * beat->shape[1] *
+                                beat->shape[2]),
+                  fp);
+      std::fclose(fp);
+    }
+  }
+  if (!_ctx->write_sync(_port, std::move(beat))) {
+    _port_closed = true;   // teardown: stop rendering for nobody
+    return;
+  }
+  ++_rendered;
 }
 
 #endif  // VPIPE_BUILD_APPLE_SILICON

@@ -35,6 +35,11 @@ enum Type : std::uint32_t {
   kIQ4_XS = 23,
   kIQ1_M = 29,
   kBF16 = 30,
+  // ggml's NVFP4: 64 values a block, four UE4M3 scales (one a 16-value
+  // sub-block, ggml_ue4m3_to_fp32's halving included) then 32 bytes of
+  // E2M1 codes, a sub-block's values j and j + 8 in a byte's low and high
+  // nibble. Not ModelOpt's layout (shared/nvfp4.h): a llama.cpp GGUF's.
+  kNVFP4 = 40,
 };
 
 // A block: `elems` values in `bytes` bytes. {0, 0} for a type this file

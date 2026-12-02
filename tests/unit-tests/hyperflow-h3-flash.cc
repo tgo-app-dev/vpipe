@@ -1090,4 +1090,60 @@ TEST(hyperflow_h3_flash, splits_on_the_real_file)
   EXPECT_TRUE(link->mismatched == 0 && ch[0]->exchanges > 0);
   EXPECT_TRUE(d < std::max(1e-2, 2.0 * own));
   EXPECT_TRUE(booked > file / 3 && booked < file * 2 / 3);
+  for (int r = 0; r < 2; ++r) {
+    m[r]->end_tp_generation();
+    m[r].reset();
+  }
+
+  // UNDER THE NEURAL ENGINE (ANE FFN and QKV beside the Per Token tier,
+  // as a split asks it): the blocks hold no int8 layout there
+  // (h3_i8_layout_), so the file's ConvRot codes are kept as stored and
+  // widened per GEMM -- and a rank cuts THOSE (tp_linear_), rows with
+  // their scales, columns on the rotation's group edges. It refused them
+  // ("a split DiT reads dense or affine weights ... only"). The ranks
+  // IDENTICAL, the split within the plain split's bar of the unsplit
+  // model under the same tiers; booked a byte a code.
+  H3::Config fa = fc;
+  fa.ane_ffn = fa.ane_qkv = true;
+  std::vector<std::uint16_t> ane_whole;
+  {
+    auto mw = load(fa, H3::GemmRoute::kSteelBm32);
+    ASSERT_TRUE(mw != nullptr);
+    ane_whole = fwd(*mw);
+  }
+  auto alink = std::make_shared<Link>();
+  std::size_t abooked = 0;
+  for (int r = 0; r < 2; ++r) {
+    H3::Config c = fa;
+    c.tp = vpipe::genai::TpShare{};
+    c.tp.rank = r;
+    c.tp.ranks = 2;
+    c.tp.n_heads = fa.n_heads;
+    c.tp.n_ffn = fa.ffn;
+    c.tp.head0 = r == 0 ? 0 : h;
+    c.tp.head1 = r == 0 ? h : fa.n_heads;
+    c.tp.ffn0 = r == 0 ? 0 : f;
+    c.tp.ffn1 = r == 0 ? f : fa.ffn;
+    if (r == 0) { abooked = H3::tp_held_bytes(dit, c, 0, mc); }
+    m[r] = load(c, H3::GemmRoute::kSteelBm32);
+    ASSERT_TRUE(m[r] != nullptr);
+    ch[r] = std::make_shared<PairChannel>(alink, r);
+    std::string berr;
+    ASSERT_TRUE(m[r]->begin_tp_generation(ch[r], &berr));
+  }
+  std::vector<std::uint16_t> av[2];
+  std::thread t2([&]() { av[1] = fwd(*m[1]); });
+  av[0] = fwd(*m[0]);
+  t2.join();
+  ASSERT_TRUE(!ane_whole.empty() && !av[0].empty() && !av[1].empty());
+  const double ad = rel_(av[0], ane_whole);
+  std::printf("[hyperflow_h3_flash] under the ANE: split %.3g from the "
+              "unsplit model under it (%s armed); the ranks %s; rank 0 "
+              "booked %zu MB\n", ad,
+              m[0]->ane_armed() ? "the ANE" : "no ANE",
+              av[0] == av[1] ? "IDENTICAL" : "DIFFER", abooked >> 20);
+  EXPECT_TRUE(av[0] == av[1]);
+  EXPECT_TRUE(alink->mismatched == 0 && ch[0]->exchanges > 0);
+  EXPECT_TRUE(ad < std::max(1e-2, 2.0 * own));
+  EXPECT_TRUE(abooked > file / 3 && abooked < file * 2 / 3);
 }

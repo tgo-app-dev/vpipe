@@ -95,7 +95,8 @@ constexpr ConfigKey kAttrs[] = {
           "model-quantize) or a model directory path",
    .suggest_db = kModelRegistryDb,
    .suggest_db_type =
-       "qwen3.5,qwen3.6,gemma4,gemma4_unified,mistral3,lfm3-vl,lfm3"},
+       "qwen3.5,qwen3.6,gemma4,gemma4_unified,mistral3,lfm3-vl,lfm3,"
+       "inkling2"},
   {.key = "contexts", .type = ConfigType::String,
    .doc = "comma-separated context lengths to benchmark (e.g. add "
           "\"8192,16384\" for longer probes)",

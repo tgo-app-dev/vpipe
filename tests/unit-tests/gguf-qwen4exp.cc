@@ -514,6 +514,27 @@ TEST(qwen4exp_gguf, converted_tensors_are_the_files)
                     proj[r], e, bad == 0 ? "identical" : "DIFFER");
         ASSERT_TRUE(bad == 0);
       }
+      // A stack is converted once, its blocks read uncached, whichever of
+      // its parts is asked for first; the other two are served after it.
+      // Asked biases, codes, scales -- in a converter of its own -- each
+      // part the bytes the in-order one gave.
+      GgufQwen4ExpConverter conv2(&*g);
+      const std::string d = sw + "down_proj";
+      std::vector<std::uint8_t> once[3];
+      for (int k : {2, 0, 1}) {
+        const char* sfx[3] = {".weight", ".scales", ".biases"};
+        const ConvertedTensorSpec* sp = spec(d + sfx[k]);
+        ASSERT_TRUE(sp != nullptr);
+        if (sp == nullptr) { return; }
+        once[k].resize(sp->nbytes);
+        ASSERT_TRUE(conv2.convert(*sp, once[k].data()));
+      }
+      const bool same = once[0] == raw(d + ".weight") &&
+                        once[1] == raw(d + ".scales") &&
+                        once[2] == raw(d + ".biases");
+      std::printf("[qwen4exp] the down stack asked out of order: %s\n",
+                  same ? "identical" : "DIFFERS");
+      ASSERT_TRUE(same);
     }
     auto deq = [&](int w, int s, int b, int rows, int K, int bits,
                    int row0, int stride) {

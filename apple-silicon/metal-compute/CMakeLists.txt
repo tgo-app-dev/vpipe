@@ -135,6 +135,11 @@ add_vpipe_metal_kernel(minimax_music3_bf16 SRC ops/minimax_music3.metal
 # 3x3 depthwise conv, the per-head attention gate and a few-row GEMV
 # (generative-models/lfm3/).
 add_vpipe_metal_kernel(lfm3 SRC ops/lfm3.metal)
+# Inkling 2 (generative-models/inkling2/): the few-row GEMV and the routed
+# experts over a GGUF's own blocks, the depth attention, the loop's message
+# gate, the short convs, attention with a relative bias table and sinks.
+add_vpipe_metal_kernel(inkling2 SRC ops/inkling2.metal
+                       DEPENDS ops/ggml_native.h)
 # RIFE's IFNet frame interpolation (temporal-resample `rife`): the frame
 # upload, the fused warp + resize + concat feeding each block, the
 # pixel-shuffled flow update and the final blend (generative-models/rife/).
@@ -153,7 +158,13 @@ add_vpipe_metal_kernel(relayvsr_bf16 SRC ops/relayvsr.metal
 # swiglu7 and the multi-head MoE (top-k, fused grouped experts, combine).
 # bf16 only: the model runs in bf16.
 add_vpipe_metal_kernel(magi2_bf16 SRC ops/magi2.metal
-                       DEFINES VPIPE_ELT=bfloat)
+                       DEFINES VPIPE_ELT=bfloat
+                       DEPENDS ops/magi2_experts.h)
+# ...its routed experts over a model-quantize pack (the staged kernel's
+# packed twins): a library of their own, loaded only where a pack runs.
+add_vpipe_metal_kernel(magi2_q_bf16 SRC ops/magi2_q.metal
+                       DEFINES VPIPE_ELT=bfloat
+                       DEPENDS ops/magi2_experts.h)
 # Open-H3-Regenerate-2K: MiniMax-H3's latent upscaler (its folded-affine
 # GroupNorm, temporal depthwise conv and bilinear resize) and the LMS
 # Sharp curve branch on the DiT's AdaLN (generative-models/minimax-h3/).
@@ -345,9 +356,32 @@ add_vpipe_metal_kernel(deepseek_v41_nax_bf16 SRC ops/deepseek_v41_nax.metal
                        STD metal4.0 DEFINES VPIPE_ELT=bfloat
                        FLAGS ${VPIPE_NAX_MIN_OS}
                        DEPENDS ${GROUPED_NAX_HDRS} ops/ggml_native.h)
+# Inkling 2's prefill on the matrix cores: the routed experts over a
+# GGUF's own blocks as grouped GEMMs, and a piece's attention with the
+# relative bias table and sinks (the twins of inkling2's kernels).
+add_vpipe_metal_kernel(inkling2_nax SRC ops/inkling2_nax.metal
+                       STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS} ops/ggml_native.h)
 # MAGI-2-preview's routed experts on the matrix cores: gate / up, swiglu7
 # and down fused per 64-row work item (the twin of magi2_moe_expert).
 add_vpipe_metal_kernel(magi2_nax_bf16 SRC ops/magi2_nax.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS} ops/magi2_nax_experts.h)
+# ...and its f32 GEMMs (phi, the router's gate) on the matrix cores, a
+# library of their own: a pack runs them without the bf16 experts.
+add_vpipe_metal_kernel(magi2_g32_nax_bf16 SRC ops/magi2_g32_nax.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS})
+# ...over a model-quantize pack (the packed twins), its own library.
+add_vpipe_metal_kernel(magi2_nax_q_bf16 SRC ops/magi2_nax_q.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS} ops/magi2_nax_experts.h)
+# ...in INT8 (W8A8: weights a scale a column, activations a scale a row),
+# with its activation and weight converters, its own library.
+add_vpipe_metal_kernel(magi2_nax_i8_bf16 SRC ops/magi2_nax_i8.metal
                        STD metal4.0 DEFINES VPIPE_ELT=bfloat
                        FLAGS ${VPIPE_NAX_MIN_OS}
                        DEPENDS ${GROUPED_NAX_HDRS})

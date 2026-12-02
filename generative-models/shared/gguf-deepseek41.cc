@@ -19,7 +19,7 @@ namespace vpipe::genai {
 namespace {
 
 constexpr int kGroup = 32;
-constexpr std::uint32_t kGgmlI64 = 27;   // ggml_type GGML_TYPE_I64
+constexpr std::uint32_t kGgmlI64 = GgufFile::kGgmlI64;
 const std::string kLm = "language_model.";
 
 inline std::uint16_t
@@ -334,9 +334,18 @@ deepseek41_expert_to_affine(std::uint32_t w1_type, const std::uint8_t* w1,
 // ---- the converter ------------------------------------------------------
 
 GgufDeepseek41Converter::GgufDeepseek41Converter(const GgufFile* gguf)
-    : _g(gguf)
+    : _g(gguf), _rd(std::make_unique<GgufReader>(gguf))
 {
   build_();
+  // as a load ends (gguf_read_shed_all): the projections' parts not yet
+  // asked (rebuilt if they are) and a staged tensor
+  _rd->set_shed([this]() {
+    std::unique_lock<std::mutex> lk(_mu, std::try_to_lock);
+    if (!lk.owns_lock()) { return false; }   // converting: its load sheds it
+    _built.clear();
+    _rd->drop();
+    return true;
+  });
 }
 
 void
@@ -524,17 +533,29 @@ GgufDeepseek41Converter::build_affine_(const Src& s, Built& o,
   }
   o.scales.resize((std::size_t)N * G);
   o.biases.resize(o.scales.size());
+  // The source read once, uncached and whole, for the one pass that
+  // makes all three parts, and let go as it ends.
+  const std::uint8_t* src = _rd->whole(*t, {s.gguf});
   std::atomic<bool> ok{true};
   for_rows_((std::size_t)N, [&](std::size_t lo, std::size_t hi) {
     for (std::size_t r = lo; r < hi && ok; ++r) {
-      if (!affine_row_(t->type, t->data + r * rb, (int)K, s.bits,
+      if (!affine_row_(t->type, src + r * rb, (int)K, s.bits,
                        codes + r * wr, o.scales.data() + r * G,
                        o.biases.data() + r * G)) {
         ok = false;
       }
     }
   });
+  _rd->drop();
   return ok;
+}
+
+GgufDeepseek41Converter::~GgufDeepseek41Converter() { _rd->set_shed({}); }
+
+std::size_t
+GgufDeepseek41Converter::staged_bytes() const
+{
+  return _rd->staged_bytes();
 }
 
 bool
@@ -546,23 +567,27 @@ GgufDeepseek41Converter::convert(const ConvertedTensorSpec& spec,
   const Src& s = it->second;
   const GgufFile::Tensor* t = _g->tensor(s.gguf);
   if (t == nullptr || t->data == nullptr) { return false; }
+  std::lock_guard<std::mutex> lk(_mu);
   switch (s.kind) {
     case Kind::kRaw:
-      std::memcpy(dst, t->data, (std::size_t)spec.nbytes);
-      return true;
+      // the integer tables as stored, read uncached in pieces at once
+      if (t->nbytes != spec.nbytes) { return false; }
+      return _rd->copy(*t, dst);
     case Kind::kBf16:
     case Kind::kF32: {
       const std::int64_t K = t->dims[0], N = t->numel() / K;
       const std::int64_t rb = row_bytes_(t->type, K);
       if (rb == 0) { return false; }
       const bool f32 = s.kind == Kind::kF32;
+      // read once, uncached and whole; let go after
+      const std::uint8_t* src = _rd->whole(*t, {s.gguf});
       std::atomic<bool> ok{true};
       for_rows_((std::size_t)N, [&](std::size_t lo, std::size_t hi) {
         std::vector<float> x((std::size_t)K);
         for (std::size_t r = lo; r < hi && ok; ++r) {
           float* out = f32 ? reinterpret_cast<float*>(dst) + r * K
                            : x.data();
-          if (!ggml::decode(t->type, t->data + r * rb, K, out)) {
+          if (!ggml::decode(t->type, src + r * rb, K, out)) {
             ok = false;
             break;
           }
@@ -574,6 +599,7 @@ GgufDeepseek41Converter::convert(const ConvertedTensorSpec& spec,
           }
         }
       });
+      _rd->drop();
       return ok;
     }
     case Kind::kAffine: {
