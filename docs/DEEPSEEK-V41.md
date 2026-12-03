@@ -123,12 +123,15 @@ What vpipe does with the blocks:
   16 weights, which that layout (a scale per 32) cannot hold exactly, so
   they are rounded to 8 bits (0.4-0.5% of a weight). An expert then takes
   ~40 MB, and the cache's floor is ~31 GB.
-- **DSpark** (speculative decoding): the files carry no draft head. Put
-  the release's `mtp.*` shards and its `config.json` in a folder named
-  `dspark` beside the GGUF files and vpipe reads the head from there --
+- **DSpark** (speculative decoding): the files carry no draft head. The
+  release's is every `mtp.*` tensor, shards 44-46 of its 48 (nothing else
+  is in them, 7.9 GB), with its `config.json`. The catalogue record
+  `deepseek-ai/DeepSeek-V4.1-Flash-1017-dspark` fetches those alone into
+  the release's folder, beside the tower. vpipe looks for them in a
+  `dspark` folder beside the GGUF files, then in that folder of the same
+  models directory. A chat asking for `mtp` reads the head from there --
   as with the MLX packs, it is loaded only where every expert fits in
-  memory beside it.
-- No vision tower (text only).
+  memory beside it (`dspark_pays`).
 
 Checked against the release: the config, the tokenizer (token for token
 against the release's `tokenizer.json`) and the engram's hash tables are

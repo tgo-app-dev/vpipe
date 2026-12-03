@@ -1913,3 +1913,34 @@ TEST(model_catalog, flashvsr_plus_variants_register_their_folders) {
   EXPECT_TRUE(subs == (std::vector<std::string>{"base", "turbo"}));
   EXPECT_TRUE(names[0] != names[1] && !names[0].empty() && !names[1].empty());
 }
+
+// A COMPONENT fetched from a repo it shares (a vision tower, a projector,
+// an n-gram table: parent_model_type set) registers under a key no other
+// record of that repo has -- model-fetch's `name`, else the hf_path.
+// Under the repo's key, fetching Flash-Next's mmproj alone took over the
+// registration of the quantization it was fetched for.
+TEST(model_catalog, a_shared_repos_component_registers_under_its_own_key)
+{
+  int checked = 0;
+  for (const ModelCatalogEntry& c : model_catalog()) {
+    if (c.parent_model_type.empty() || c.hf_path.empty()) { continue; }
+    const string key = c.name.empty() ? c.hf_path : c.name;
+    for (const ModelCatalogEntry* o : catalog_all_by_path(c.hf_path)) {
+      if (o == &c) { continue; }
+      const string other = o->name.empty() ? o->hf_path : o->name;
+      if (other == key) {
+        std::printf("[shared-key] '%s' [%s] and [%s] both register as "
+                    "'%s'\n", c.hf_path.c_str(), c.variant.c_str(),
+                    o->variant.c_str(), key.c_str());
+      }
+      EXPECT_TRUE(other != key);
+      ++checked;
+    }
+  }
+  EXPECT_TRUE(checked > 0);
+  const auto mm = catalog_all_by_path(
+      "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF");
+  EXPECT_TRUE(std::any_of(mm.begin(), mm.end(), [](const auto* e) {
+    return e->name == "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF-mmproj";
+  }));
+}

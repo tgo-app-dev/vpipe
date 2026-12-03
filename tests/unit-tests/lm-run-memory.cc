@@ -12,6 +12,7 @@
 #include "generative-models/model-loader.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/shared/gguf-convert.h"
 #include "pipeline/resource-claim-delivery.h"
 #include "pipeline/resource-plan.h"
 #include "stages/model-memory-host.h"
@@ -22,7 +23,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <unistd.h>
 #include <thread>
 #include <vector>
 
@@ -429,4 +432,119 @@ TEST(lm_run_memory, a_dense_stack_books_no_dequant_scratch)
     std::printf("  SKIP: VPIPE_QWEN_DENSE_TEST_MODEL_PATH / "
                 "VPIPE_QWEN35_TEST_MODEL_PATH unset\n");
   }
+}
+
+// A GGUF MoE's VISION TOWER is its projector beside it (an mmproj*.gguf),
+// which its own tensors leave out: the expert cache is sized with it in
+// the rest, so under a memory limit the cache gives up exactly the
+// tower's bytes (two an element) -- it went over the limit by them. The
+// checkpoint's shards linked into two folders, one with a projector.
+// Env: VPIPE_QWEN4_EXP_GGUF_TEST_MODEL_PATH (a Flash-Next GGUF's folder;
+// its headers alone are read).
+TEST(lm_run_memory, a_gguf_moe_sizes_its_cache_beside_its_projector)
+{
+  namespace fs = std::filesystem;
+  const std::string src = env_("VPIPE_QWEN4_EXP_GGUF_TEST_MODEL_PATH");
+  if (src.empty()) { return; }
+  const fs::path root = fs::temp_directory_path() /
+                        ("vpipe-lm-mmproj-" + std::to_string(::getpid()));
+  const fs::path bare = root / "bare", eyed = root / "eyed";
+  // Gone at the end, a failed check's return too: the links and the
+  // 128 MiB projector.
+  struct Gone {
+    fs::path p;
+    ~Gone() {
+      std::error_code e;
+      fs::remove_all(p, e);
+    }
+  } gone{root};
+  fs::create_directories(bare);
+  fs::create_directories(eyed);
+  std::error_code ec;
+  const std::string first = find_gguf_in_dir(src);
+  ASSERT_TRUE(!first.empty());
+  if (first.empty()) { return; }
+  // The quantization's shards (beside its first: same stem), linked.
+  const std::string stem = fs::path(first).filename().string().substr(
+      0, fs::path(first).filename().string().find("-00001-of-"));
+  for (const auto& e : fs::directory_iterator(fs::path(first).parent_path(),
+                                              ec)) {
+    const std::string n = e.path().filename().string();
+    if (n.rfind(stem, 0) == 0 && n.ends_with(".gguf")) {
+      fs::create_symlink(e.path(), bare / n, ec);
+      fs::create_symlink(e.path(), eyed / n, ec);
+    }
+  }
+  // A projector of one F16 tensor, 64 Mi elements: 128 MiB held.
+  constexpr std::uint64_t kN = 64ull << 20;
+  {
+    std::vector<std::uint8_t> b;
+    auto u32 = [&](std::uint32_t v) {
+      for (int i = 0; i < 4; ++i) { b.push_back((std::uint8_t)(v >> 8 * i)); }
+    };
+    auto u64 = [&](std::uint64_t v) {
+      for (int i = 0; i < 8; ++i) { b.push_back((std::uint8_t)(v >> 8 * i)); }
+    };
+    auto str = [&](const std::string& s) {
+      u64(s.size());
+      b.insert(b.end(), s.begin(), s.end());
+    };
+    b.insert(b.end(), {'G', 'G', 'U', 'F'});
+    u32(3);
+    u64(1);   // tensors
+    u64(2);   // keys
+    str("general.alignment");
+    u32(4);
+    u32(32);
+    str("general.architecture");
+    u32(8);
+    str("clip");
+    str("v.blk.0.attn_qkv.weight");
+    u32(2);
+    u64(8192);
+    u64(kN / 8192);
+    u32(1);   // F16
+    u64(0);
+    while (b.size() % 32 != 0) { b.push_back(0); }
+    std::FILE* f = std::fopen((eyed / "mmproj-F16.gguf").c_str(), "wb");
+    ASSERT_TRUE(f != nullptr);
+    if (f == nullptr) { return; }
+    std::fwrite(b.data(), 1, b.size(), f);
+    std::vector<std::uint8_t> zeros(1 << 20, 0);
+    for (std::uint64_t left = kN * 2; left > 0;) {
+      const std::size_t n = (std::size_t)std::min<std::uint64_t>(
+          left, zeros.size());
+      std::fwrite(zeros.data(), 1, n, f);
+      left -= n;
+    }
+    std::fclose(f);
+  }
+  ASSERT_TRUE(mmproj_served_bytes(eyed.string()) == kN * 2);
+  ASSERT_TRUE(mmproj_served_bytes(bare.string()) == 0);
+
+  ModelLoader loader(nullptr);
+  const auto mcfg = loader.load_config(bare.string());
+  ASSERT_TRUE(mcfg.has_value());
+  if (!mcfg.has_value()) { return; }
+  MetalQwenModel::Config c = MetalQwenModel::config_from(*mcfg);
+  ASSERT_TRUE(c.is_moe());
+  c.page_tokens = 512;
+  c.max_pages = 64;
+  auto w = MetalLlamaWeights::open_model(bare.string());
+  ASSERT_TRUE(w.has_value());
+  if (!w.has_value()) { return; }
+  const std::size_t ex = MetalQwenModel::routed_expert_bytes(*w, c);
+  // A limit that holds a part of the experts: the cache limit-bound.
+  const std::size_t run = (std::size_t)2 << 30;
+  const std::size_t limit = (std::size_t)24 << 30;
+  const std::size_t without = MetalQwenModel::lm_expert_cache_bytes(
+      nullptr, bare.string(), c, run, limit);
+  const std::size_t with = MetalQwenModel::lm_expert_cache_bytes(
+      nullptr, eyed.string(), c, run, limit);
+  std::printf("[lm-run] %s under a %zu MB limit: a %zu MB cache bare, "
+              "%zu MB beside a %llu MB projector (experts %zu MB)\n",
+              stem.c_str(), limit >> 20, without >> 20, with >> 20,
+              (unsigned long long)((kN * 2) >> 20), ex >> 20);
+  EXPECT_TRUE(without > 0 && without < ex);
+  EXPECT_TRUE(without - with == kN * 2);
 }

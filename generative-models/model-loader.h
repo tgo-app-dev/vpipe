@@ -434,6 +434,16 @@ public:
   static std::optional<ModelConfig> parse_config(const vpipe::FlexData& cfg);
 };
 
+// What the PROJECTOR beside a GGUF (the mmproj the loader reads: a
+// sibling mmproj*.gguf of `path`, a .gguf or the directory holding one)
+// is held at: its tensors read into the tower at the compute dtype's two
+// bytes an element. 0 none. The plan books it beside the model's own
+// weights, and a MoE's expert cache is sized with it in the rest. A
+// projector the loader refuses (another width, deepstack layers) is
+// counted all the same: a broken install, over-booked by its bytes --
+// the safe side -- its tower's scratch unbooked (no vision.present).
+std::size_t mmproj_served_bytes(const std::string& path);
+
 }
 
 VPIPE_API_END

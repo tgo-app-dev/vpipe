@@ -56,8 +56,14 @@ DeepseekV41Config::dspark_dir(const std::string& dir)
     base = base.parent_path();
   }
   const std::filesystem::path d = base / "dspark";
-  return std::filesystem::exists(d / "config.json", ec) ? d.string()
-                                                        : std::string{};
+  if (std::filesystem::exists(d / "config.json", ec)) { return d.string(); }
+  // Fetched as its record (deepseek-ai/DeepSeek-V4.1-Flash-1017-dspark):
+  // <models>/deepseek-ai/DeepSeek-V4.1-Flash-1017/, beside the GGUF's
+  // <org>/<repo> -- the tower's folder too, each pinning its own shards.
+  const std::filesystem::path rel = base.parent_path().parent_path() /
+                                    "deepseek-ai" /
+                                    "DeepSeek-V4.1-Flash-1017";
+  return holds_dspark(rel.string()) ? rel.string() : std::string{};
 }
 
 namespace {
@@ -68,7 +74,44 @@ constexpr const char* kVisionFiles[] = {
     "config.json", "model-00001-of-00048.safetensors",
     "model-00002-of-00048.safetensors"};
 
+// ...and the DSpark head's: every mtp.* tensor is in shards 44-46 (its
+// index's weight_map, nothing else in them), with the config.
+constexpr const char* kDsparkFiles[] = {
+    "config.json", "model-00044-of-00048.safetensors",
+    "model-00045-of-00048.safetensors", "model-00046-of-00048.safetensors"};
+
+// A config.json naming DeepSeek-V4.1 (and, `vision`, its vision_config).
+bool
+names_dsv41_(const std::filesystem::path& cfg, bool vision)
+{
+  std::ifstream in(cfg);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  try {
+    const FlexData fd = FlexData::from_json(ss.str());
+    const auto root = fd.as_object();
+    return (!vision || (root.contains("vision_config") &&
+                        root.at("vision_config").is_object())) &&
+           root.contains("model_type") &&
+           root.at("model_type").as_string("") == "deepseek_v41";
+  } catch (...) {
+    return false;
+  }
+}
+
 }  // namespace
+
+bool
+DeepseekV41Config::holds_dspark(const std::string& dir)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path d(dir);
+  for (const char* f : kDsparkFiles) {
+    if (!fs::is_regular_file(d / f, ec)) { return false; }
+  }
+  return names_dsv41_(d / "config.json", false);
+}
 
 bool
 DeepseekV41Config::holds_vision(const std::string& dir)
@@ -79,19 +122,7 @@ DeepseekV41Config::holds_vision(const std::string& dir)
   for (const char* f : kVisionFiles) {
     if (!fs::is_regular_file(d / f, ec)) { return false; }
   }
-  std::ifstream in(d / "config.json");
-  std::stringstream ss;
-  ss << in.rdbuf();
-  try {
-    const FlexData fd = FlexData::from_json(ss.str());
-    const auto root = fd.as_object();
-    return root.contains("vision_config") &&
-           root.at("vision_config").is_object() &&
-           root.contains("model_type") &&
-           root.at("model_type").as_string("") == "deepseek_v41";
-  } catch (...) {
-    return false;
-  }
+  return names_dsv41_(d / "config.json", true);
 }
 
 std::string

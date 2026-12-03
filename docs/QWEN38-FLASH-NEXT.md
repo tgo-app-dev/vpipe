@@ -103,7 +103,23 @@ What vpipe does with the blocks:
 - **The n-gram table** is read a row at a time from the file, as on the
   MLX packs (not held in memory: `ngram_resident` does not apply).
 - **The DFlash 2 drafter** works with any of them.
-- Not read: the `-MTP` builds (their draft head) and the mmproj (pictures).
+- **The mmproj** (pictures, 0.9 GB) comes with every quantization's
+  fetch -- each record lists it -- and alone as "GGUF mmproj F16" for a
+  quantization fetched before. The GGUF loader reads a sibling
+  `mmproj*.gguf` of projector `qwen3vl_merger` as the model's Qwen-VL
+  tower: its merger's width checked against the model's, an mmproj with
+  deepstack layers refused, the release's picture bounds (65,536 to
+  16,777,216 pixels) given it, its bytes booked by the plan and counted
+  beside the expert cache. No mmproj beside the GGUF: a load line says
+  it reads text only. Not yet run against the reference.
+  A GGUF now pays for its tower as the MLX pack does, text-only use too:
+  the tower held (0.9 GB) and its scratch booked at the largest picture
+  (~5.3 GB at 16.7 MP), the expert cache ~6 GB smaller than a GGUF's
+  without the projector -- as the MLX pack's has been since its plan
+  counted the tower's scratch. On a 64 GB Mac, a little slower to
+  decode. A text-only user who wants it back removes the mmproj file
+  (the record "GGUF mmproj F16" fetches it again).
+- Not read: the `-MTP` builds (their draft head).
 
 ## What you need
 

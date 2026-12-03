@@ -118,23 +118,13 @@ namespace {
 std::size_t
 gguf_served_bytes_(const std::string& path)
 {
-  namespace fs = std::filesystem;
   auto w = genai::MetalLlamaWeights::open_model(path);
   if (!w || !w->is_gguf()) { return 0; }
   std::size_t served = 0;
   for (const std::string& nm : w->tensor_names()) {
     if (const auto* ti = w->info(nm)) { served += (std::size_t)ti->nbytes; }
   }
-  std::error_code ec;
-  const fs::path p(path);
-  const std::string mm = genai::Gemma4UnifiedEmbedder::find_mmproj(
-      (fs::is_directory(p, ec) ? p : p.parent_path()).string());
-  if (auto g = mm.empty() ? std::nullopt : genai::GgufFile::open(mm)) {
-    for (const auto& t : g->tensors()) {
-      served += (std::size_t)t.numel() * 2;
-    }
-  }
-  return served;
+  return served + genai::mmproj_served_bytes(path);
 }
 
 // What an NVFP4 Qwen stack's native load adds to its bytes on disk

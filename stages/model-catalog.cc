@@ -609,104 +609,145 @@ builtin_catalog_()
     // IQ2_S), the routed experts through the cache at the affine width
     // their format takes exactly (Q4_K / IQ3_S 4, Q5_K 5, IQ3_XXS 6,
     // IQ4_* / Q3_K 8; down per its own), the n-gram table by row from the
-    // file. Text only here (the mmproj is not wired).
+    // file. Each lists the repo's mmproj too (0.9 GB, its vision tower),
+    // as Inkling 2's do: one fetch gives a model that sees, the loader
+    // reading it from beside whichever quantization is there; removing
+    // one keeps it while another pins it (model-remove's shared folder).
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF IQ3_XXS uncensored (85.2 GB, orcarouter)",
+     .variant = "GGUF IQ3_XXS uncensored (85.2 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-IQ3_XXS-00001-of-00002.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-IQ3_XXS-00002-of-00002.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-IQ3_XXS-00002-of-00002.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-IQ3_XXS-00001-of-00002.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF IQ3_M uncensored (89.5 GB, orcarouter)",
+     .variant = "GGUF IQ3_M uncensored (89.5 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-IQ3_M-00001-of-00002.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-IQ3_M-00002-of-00002.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-IQ3_M-00002-of-00002.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-IQ3_M-00001-of-00002.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF IQ4_XS uncensored (97.5 GB, orcarouter)",
+     .variant = "GGUF IQ4_XS uncensored (97.5 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q3_K_S uncensored (88.8 GB, orcarouter)",
+     .variant = "GGUF Q3_K_S uncensored (88.8 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q3_K_S-00001-of-00002.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q3_K_S-00002-of-00002.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q3_K_S-00002-of-00002.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q3_K_S-00001-of-00002.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q3_K_M uncensored (94.1 GB, orcarouter)",
+     .variant = "GGUF Q3_K_M uncensored (94.1 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q3_K_M-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-Q3_K_M-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q3_K_M-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q3_K_M-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q3_K_M-00001-of-00003.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q3_K_L uncensored (96.7 GB, orcarouter)",
+     .variant = "GGUF Q3_K_L uncensored (96.7 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q3_K_L-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-Q3_K_L-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q3_K_L-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q3_K_L-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q3_K_L-00001-of-00003.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q4_K_S uncensored (111.8 GB, orcarouter)",
+     .variant = "GGUF Q4_K_S uncensored (111.8 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q4_K_S-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-Q4_K_S-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q4_K_S-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q4_K_S-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q4_K_S-00001-of-00003.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q4_K_M uncensored (119.2 GB, orcarouter)",
+     .variant = "GGUF Q4_K_M uncensored (119.2 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00001-of-00003.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q5_K_S uncensored (127.7 GB, orcarouter)",
+     .variant = "GGUF Q5_K_S uncensored (127.7 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q5_K_S-00001-of-00003.gguf")},
     {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
-     .variant = "GGUF Q5_K_M uncensored (134.1 GB, orcarouter)",
+     .variant = "GGUF Q5_K_M uncensored (134.1 GB + 0.9 GB projector, "
+                "orcarouter)",
      .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
      .model_type = "qwen3.8-flash",
      .files = {"Qwen3.8-Flash-Next-Uncensored-Q5_K_M-00001-of-00003.gguf",
                "Qwen3.8-Flash-Next-Uncensored-Q5_K_M-00002-of-00003.gguf",
-               "Qwen3.8-Flash-Next-Uncensored-Q5_K_M-00003-of-00003.gguf"},
+               "Qwen3.8-Flash-Next-Uncensored-Q5_K_M-00003-of-00003.gguf",
+               "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_(
          "Qwen3.8-Flash-Next-Uncensored-Q5_K_M-00001-of-00003.gguf")},
+    // The VISION PROJECTOR alone (llama.cpp's mmproj, projector
+    // `qwen3vl_merger`: the release's ViT and merger at F16, 0.9 GB), for
+    // a quantization fetched before its record listed it: into the same
+    // repo directory, where the GGUF loader reads a sibling mmproj*.gguf
+    // as the model's Qwen-VL tower (ModelLoader). Not a model of its own;
+    // gated as the repo is. Registered under a NAME of its own: under the
+    // repo's key -- the quantizations' -- it took over the record of the
+    // very quantization it was fetched for (its local_path the mmproj).
+    {.family = "Qwen", .version = "3.8", .param_class = "Flash-Next",
+     .variant = "GGUF mmproj F16 (0.9 GB, orcarouter)",
+     .hf_path = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
+     .model_type = "qwen3.8-flash-mmproj",
+     .parent_model_type = "qwen3.8-flash",
+     .files = {"mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf"),
+     .name = "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF-mmproj"},
     // DeepSeek-V4.1-Flash (model_type deepseek_v41; 552B backbone, 8B / 16B
     // active in prefill / decode): hyper-connections, compressed sparse
     // attention with a two-level indexer, engram n-gram tables (read by
@@ -824,6 +865,22 @@ builtin_catalog_()
                "model-00002-of-00048.safetensors"},
      .needs_tokenizer_json = false,
      .name = "deepseek-ai/DeepSeek-V4.1-Flash-1017-vision"},
+    // The release's DSPARK HEAD for the GGUFs above, which leave it out:
+    // every mtp.* tensor -- shards 44-46, nothing else in them, 7.9 GB of
+    // 510 -- and its config.json. Into the release's folder beside the
+    // tower (DeepseekV41Config::dspark_dir finds it there, as a `dspark/`
+    // beside the shards), named apart from the tower's record. A chat
+    // asking for `mtp` then drafts with it where it pays (dspark_pays).
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1017 DSpark head for a GGUF (7.9 GB, deepseek-ai)",
+     .hf_path = "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+     .model_type = "deepseek-v4.1-dspark",
+     .parent_model_type = "deepseek-v4.1",
+     .files = {"config.json", "model-00044-of-00048.safetensors",
+               "model-00045-of-00048.safetensors",
+               "model-00046-of-00048.safetensors"},
+     .needs_tokenizer_json = false,
+     .name = "deepseek-ai/DeepSeek-V4.1-Flash-1017-dspark"},
     // Qwen3.6-35B-A3B: a Qwen3.5-family MoE (SparseMoeBlock: routed experts +
     // shared expert, model_type "qwen3_5"). bf16 source (~70 GB) -- whole-repo
     // fetch; quantize with model-quantize (4-bit AWQ + on-device auto-calib;

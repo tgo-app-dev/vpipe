@@ -5393,8 +5393,13 @@ lm_hold_(const SessionContextIntf* session, const std::string& dir,
     h.budget = std::min(h.budget, limit > scratch ? limit - scratch : 0);
   }
   h.unheld = MetalQwenModel::unheld_bytes(*w, c);
+  // A GGUF's vision tower is its projector beside it, which its tensors
+  // leave out (a safetensors pack's tower is among them): the tower it
+  // loads held in the rest, so the cache is sized beside it -- under
+  // `limit` it went over by the tower's 0.9 GB (Flash-Next).
   h.rest = (disk > viewed + h.unheld ? disk - viewed - h.unheld : 0) +
-           MetalQwenModel::held_growth_bytes(*w, c);
+           MetalQwenModel::held_growth_bytes(*w, c) +
+           (w->is_gguf() ? mmproj_served_bytes(dir) : 0);
   h.ok = true;
   return h;
 }

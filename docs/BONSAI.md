@@ -65,6 +65,20 @@ A picture rides a turn as in every vpipe chat (`media: true` on
 marker): asked the colour of a red disc on white, both models think briefly
 and answer "Red".
 
+A picture is read at the release's bounds, as Qwen3.8's processor sizes it:
+65,536 to 16,777,216 pixels (a clip's frames 4,096 to 25,165,824 in all).
+Bonsai 2's GGUF took the tower's own ~1 MP bound before -- a larger
+picture shrunk to it -- and its PLAN saw no tower at all (the projector
+was found only at the load). Now the plan books the tower's working
+memory at the largest picture: on a simulated 16 GB Mac
+(`VPIPE_RAM_LIMIT_MB=16384`), the GGUF and its projector claim 8,186 MB
+of weights and 5,368 MB for the tower (321 MB at a ~1 MP frame), where
+they claimed 8,186 and none -- with the chat's run beside them, past what
+a 16 GB Mac holds. The plan warns; under an enforced wired pool it
+refuses. On such a Mac send smaller pictures, or let `realtime-vqa`'s
+frame budget (~1 MP) size them. A picture past ~1 MP also costs 4-16
+times the tokens it did.
+
 ## Settings worth knowing
 
 - **`compute_dtype: f16`** (as the pipelines set it). The scales in both

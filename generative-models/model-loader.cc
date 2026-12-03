@@ -923,6 +923,161 @@ apply_chat_template_defaults_(const filesystem::path& dir,
 
 namespace {
 
+// The PROJECTOR beside a GGUF (llama.cpp's mmproj: a sibling
+// mmproj*.gguf), into the model's config: gemma4_unified's shallow
+// embedder (gemma4uv / gemma4ua), or a Qwen-VL tower (qwen3vl_merger) --
+// the same ViT as a safetensors checkpoint's, its tensors renamed. Read
+// by the load AND by load_config, so a plan sees the tower its load will
+// build (its scratch booked, its bytes beside the model's). `say`: the
+// load's own lines (a plan's read is silent).
+void
+note_mmproj_(const std::string& gguf_path, const GgufFile& model,
+             ModelConfig* out, const SessionContextIntf* session, bool say)
+{
+  namespace fs = std::filesystem;
+  const auto arch = model.get_string("general.architecture");
+  const bool qwen = arch && (*arch == "qwen35" || *arch == "qwen4exp");
+  const std::string mmp = Gemma4UnifiedEmbedder::find_mmproj(
+      fs::path(gguf_path).parent_path().string());
+  if (mmp.empty()) {
+    // A Qwen GGUF reads pictures only through its projector: said, where
+    // a quantization came down without it.
+    if (qwen && say && session) {
+      session->info(fmt("ModelLoader: '{}': no mmproj beside it -- text "
+                        "only", gguf_path));
+    }
+    return;
+  }
+  auto mg = GgufFile::open(mmp);
+  if (!mg) { return; }
+  const auto a = mg->get_string("general.architecture");
+  if (!a || *a != "clip") { return; }
+  const auto vp = mg->get_string("clip.vision.projector_type");
+  const auto ap = mg->get_string("clip.audio.projector_type");
+  // Qwen3-VL's GGUF converter writes the projector type at the
+  // top-level `clip.projector_type`; gemma uses the `.vision.`/
+  // `.audio.`-prefixed keys above. Accept either spelling.
+  const auto cp = mg->get_string("clip.projector_type");
+  if (vp && *vp == "gemma4uv") {
+    out->vision.present = true;
+    out->vision.unified = true;
+    out->vision.mmproj_path = mmp;
+    out->vision.out_hidden_size = out->hidden;
+  }
+  if (ap && *ap == "gemma4ua") {
+    out->audio.present = true;
+    out->audio.unified = true;
+    out->audio.mmproj_path = mmp;
+    out->audio.output_dim = out->hidden;
+  }
+  if (!((cp && *cp == "qwen3vl_merger") ||
+        (vp && *vp == "qwen3vl_merger"))) {
+    return;
+  }
+  auto refuse = [&](const std::string& why) {
+    if (say && session) {
+      session->warn(fmt("ModelLoader: '{}': {} -- text only", mmp, why));
+    }
+  };
+  // Its merger writes the width the model reads (mm.2: ggml {in, out}).
+  const auto* fc2 = mg->tensor("mm.2.weight");
+  if (fc2 == nullptr || fc2->dims.size() < 2 ||
+      fc2->dims[1] != out->hidden) {
+    refuse("its merger writes " +
+           std::to_string(fc2 != nullptr && fc2->dims.size() >= 2
+                              ? fc2->dims[1]
+                              : 0) +
+           " wide, the model reads " + std::to_string(out->hidden));
+    return;
+  }
+  // Deepstack layers (Qwen3-VL's taps) are not read from an mmproj: a
+  // tower without them would be another tower.
+  bool deepstack = false;
+  for (auto v : mg->get_int_array("clip.vision.is_deepstack_layers")) {
+    deepstack = deepstack || v != 0;
+  }
+  for (const auto& t : mg->tensors()) {
+    deepstack = deepstack || t.name.rfind("v.deepstack", 0) == 0;
+  }
+  if (deepstack) {
+    refuse("it declares deepstack layers, which this reader does not "
+           "take");
+    return;
+  }
+  auto gi = [&](const char* k) -> int {
+    const auto v = mg->get_int(k);
+    return v ? static_cast<int>(*v) : 0;
+  };
+  auto& vis = out->vision;
+  vis.present              = true;
+  vis.mmproj_path          = mmp;
+  vis.depth                = gi("clip.vision.block_count");
+  vis.hidden_size          = gi("clip.vision.embedding_length");
+  vis.intermediate_size    = gi("clip.vision.feed_forward_length");
+  vis.num_heads            = gi("clip.vision.attention.head_count");
+  vis.patch_size           = gi("clip.vision.patch_size");
+  vis.spatial_merge_size   = gi("clip.vision.spatial_merge_size");
+  vis.temporal_patch_size  = 2;   // Qwen-VL: 2-frame patch conv
+  vis.in_channels          = 3;
+  vis.out_hidden_size      = out->hidden;   // == LM hidden
+  // num_position_embeddings = the learned pos table's row count
+  // (ggml ne1 of v.position_embd.weight [hidden, num_pos]).
+  if (const auto* pe = mg->tensor("v.position_embd.weight");
+      pe != nullptr && pe->dims.size() >= 2) {
+    vis.num_position_embeddings = static_cast<int>(pe->dims[1]);
+  }
+  const auto im = mg->get_float_array("clip.vision.image_mean");
+  const auto is = mg->get_float_array("clip.vision.image_std");
+  for (int i = 0; i < 3; ++i) {
+    if (i < static_cast<int>(im.size())) { vis.image_mean[i] = im[i]; }
+    if (i < static_cast<int>(is.size())) { vis.image_std[i] = is[i]; }
+  }
+  // Its PICTURE BOUNDS, as the release's processor resizes into them: the
+  // mmproj's own where it states them, else the Qwen3.5 / 3.8 releases'
+  // (preprocessor_config.json: 65,536 to 16,777,216 pixels; a clip's
+  // 4,096 to 25,165,824, the dense releases' alone -- Flash-Next's pack
+  // carries no video processor, and its tower keeps its defaults there).
+  // Without them the tower's own defaults held a GGUF's pictures to ~1 MP
+  // where the same model's safetensors kept them whole.
+  namespace mk = model_config;
+  const auto lo = mg->get_int("clip.vision.image_min_pixels");
+  const auto hi = mg->get_int("clip.vision.image_max_pixels");
+  if (qwen && !bag::has(out->extra, mk::kVisionMinPixels)) {
+    bag::set_integer(out->extra, mk::kVisionMinPixels, lo ? *lo : 65536);
+  }
+  if (qwen && !bag::has(out->extra, mk::kVisionMaxPixels)) {
+    bag::set_integer(out->extra, mk::kVisionMaxPixels,
+                     hi ? *hi : 16777216);
+  }
+  if (arch && *arch == "qwen35" &&
+      !bag::has(out->extra, mk::kVisionVideoMinPixels)) {
+    bag::set_integer(out->extra, mk::kVisionVideoMinPixels, 4096);
+    bag::set_integer(out->extra, mk::kVisionVideoMaxPixels, 25165824);
+  }
+}
+
+}  // namespace
+
+std::size_t
+mmproj_served_bytes(const std::string& path)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path p(path);
+  const std::string mm = Gemma4UnifiedEmbedder::find_mmproj(
+      (fs::is_directory(p, ec) ? p : p.parent_path()).string());
+  auto g = mm.empty() ? std::nullopt : GgufFile::open(mm);
+  std::size_t bytes = 0;
+  if (g) {
+    for (const auto& t : g->tensors()) {
+      bytes += (std::size_t)t.numel() * 2;
+    }
+  }
+  return bytes;
+}
+
+namespace {
+
 // Build a LoadedWeights from a GGUF checkpoint. The config is always
 // populated from the GGUF metadata; tensors are materialised into MLX
 // arrays only on the MLX build (the metal backend reads the GGUF itself
@@ -951,75 +1106,7 @@ load_gguf_(const std::string& gguf_path, LoadedWeights* out,
   if (const auto t = g->get_string("tokenizer.chat_template")) {
     note_chat_template_(*t, &out->config);
   }
-  // gemma4_unified multimodal: the shallow vision/audio embedder weights
-  // live in a SEPARATE mmproj GGUF (projector_type gemma4uv / gemma4ua).
-  // Detect it and flag the config so the loader builds a
-  // Gemma4UnifiedEmbedder (encoder-less), NOT the e4b ViT/Conformer.
-  {
-    namespace fs = std::filesystem;
-    const std::string mmp = Gemma4UnifiedEmbedder::find_mmproj(
-        fs::path(gguf_path).parent_path().string());
-    if (!mmp.empty()) {
-      if (auto mg = GgufFile::open(mmp)) {
-        const auto a = mg->get_string("general.architecture");
-        if (a && *a == "clip") {
-          const auto vp = mg->get_string("clip.vision.projector_type");
-          const auto ap = mg->get_string("clip.audio.projector_type");
-          // Qwen3-VL's GGUF converter writes the projector type at the
-          // top-level `clip.projector_type`; gemma uses the `.vision.`/
-          // `.audio.`-prefixed keys above. Accept either spelling.
-          const auto cp = mg->get_string("clip.projector_type");
-          if (vp && *vp == "gemma4uv") {
-            out->config.vision.present = true;
-            out->config.vision.unified = true;
-            out->config.vision.mmproj_path = mmp;
-            out->config.vision.out_hidden_size = out->config.hidden;
-          }
-          if (ap && *ap == "gemma4ua") {
-            out->config.audio.present = true;
-            out->config.audio.unified = true;
-            out->config.audio.mmproj_path = mmp;
-            out->config.audio.output_dim = out->config.hidden;
-          }
-          // Qwen3.5-VL vision tower (a full ViT, not gemma's shallow embedder).
-          // Same arch as the safetensors tower; the mmproj just renames the
-          // tensors (CLIP layout) + keeps BF16/F32. Populate VisionConfig from
-          // the clip.vision.* metadata; the metal encoder loads via mmproj_path.
-          if ((cp && *cp == "qwen3vl_merger") ||
-              (vp && *vp == "qwen3vl_merger")) {
-            auto gi = [&](const char* k) -> int {
-              const auto v = mg->get_int(k);
-              return v ? static_cast<int>(*v) : 0;
-            };
-            auto& vis = out->config.vision;
-            vis.present              = true;
-            vis.mmproj_path          = mmp;
-            vis.depth                = gi("clip.vision.block_count");
-            vis.hidden_size          = gi("clip.vision.embedding_length");
-            vis.intermediate_size    = gi("clip.vision.feed_forward_length");
-            vis.num_heads            = gi("clip.vision.attention.head_count");
-            vis.patch_size           = gi("clip.vision.patch_size");
-            vis.spatial_merge_size   = gi("clip.vision.spatial_merge_size");
-            vis.temporal_patch_size  = 2;   // Qwen-VL: 2-frame patch conv
-            vis.in_channels          = 3;
-            vis.out_hidden_size      = out->config.hidden;   // == LM hidden
-            // num_position_embeddings = the learned pos table's row count
-            // (ggml ne1 of v.position_embd.weight [hidden, num_pos]).
-            if (const auto* pe = mg->tensor("v.position_embd.weight");
-                pe != nullptr && pe->dims.size() >= 2) {
-              vis.num_position_embeddings = static_cast<int>(pe->dims[1]);
-            }
-            const auto im = mg->get_float_array("clip.vision.image_mean");
-            const auto is = mg->get_float_array("clip.vision.image_std");
-            for (int i = 0; i < 3; ++i) {
-              if (i < static_cast<int>(im.size())) { vis.image_mean[i] = im[i]; }
-              if (i < static_cast<int>(is.size())) { vis.image_std[i] = is[i]; }
-            }
-          }
-        }
-      }
-    }
-  }
+  note_mmproj_(gguf_path, *g, &out->config, session, true);
   (void)session;
   return true;
 }
@@ -1136,6 +1223,8 @@ ModelLoader::load_config(string_view hf_dir) const
     if (const auto t = g->get_string("tokenizer.chat_template")) {
       note_chat_template_(*t, &config);
     }
+    // Its projector, as the load will read it: a plan books the tower.
+    note_mmproj_(gguf_path, *g, &config, session(), false);
     return config;
   }
 

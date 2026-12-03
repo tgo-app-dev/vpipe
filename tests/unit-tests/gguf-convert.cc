@@ -9,6 +9,7 @@
 // (the directory holding gemma-4-*-q4_0.gguf); skips vacuously if unset.
 
 #include "minitest.h"
+#include "common/flex-bag.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/shared/gguf-read.h"
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace vpipe;
@@ -725,4 +727,191 @@ TEST(gguf_read, a_whole_load_leaves_nothing_staged)
       EXPECT_TRUE(conv->staged_bytes() == 0);
     }
   }
+}
+
+// A GGUF's PROJECTOR beside it (llama.cpp's mmproj, qwen3vl_merger), as a
+// PLAN reads it (load_config, which the memory plan books from) and as
+// the load does: a Qwen-VL tower whose merger writes the model's width,
+// the release's picture bounds given it, its bytes two a element. One
+// whose merger writes another width, or that declares deepstack layers,
+// leaves the model text only; none beside it, text only.
+namespace {
+
+// A GGUF of metadata and zero-filled F16 tensors (no data read here).
+struct MiniGguf {
+  struct Kv {
+    std::string key;
+    std::uint32_t type;   // 4 u32, 6 f32, 7 bool, 8 string, 9 array
+    std::int64_t i = 0;
+    float f = 0;
+    std::string s;
+    std::vector<std::int64_t> arr;   // a bool array's (type 9)
+  };
+  std::vector<Kv> kv;
+  std::vector<std::pair<std::string, std::vector<std::int64_t>>> tensors;
+
+  void u32(const char* k, std::int64_t v) { kv.push_back({k, 4, v}); }
+  void str(const char* k, const char* v) { kv.push_back({k, 8, 0, 0, v}); }
+  void bools(const char* k, std::vector<std::int64_t> v) {
+    kv.push_back({k, 9, 0, 0, "", std::move(v)});
+  }
+  void tensor(const char* n, std::vector<std::int64_t> dims) {
+    tensors.emplace_back(n, std::move(dims));
+  }
+
+  void write(const std::filesystem::path& path) const {
+    GgufBuilder g;
+    g.b.insert(g.b.end(), {'G', 'G', 'U', 'F'});
+    g.u32_(3);
+    g.u64_(tensors.size());
+    g.u64_(kv.size() + 1);
+    g.str_("general.alignment");
+    g.u32_(4);
+    g.u32_(32);
+    for (const auto& e : kv) {
+      g.str_(e.key);
+      g.u32_(e.type);
+      if (e.type == 4) {
+        g.u32_((std::uint32_t)e.i);
+      } else if (e.type == 8) {
+        g.str_(e.s);
+      } else if (e.type == 9) {
+        g.u32_(7);   // of bool
+        g.u64_(e.arr.size());
+        for (auto v : e.arr) { g.u8_(v != 0 ? 1 : 0); }
+      }
+    }
+    std::uint64_t off = 0;
+    std::vector<std::uint64_t> sizes;
+    for (const auto& [n, dims] : tensors) {
+      g.str_(n);
+      g.u32_((std::uint32_t)dims.size());
+      std::uint64_t ne = 1;
+      for (auto d : dims) {
+        g.u64_((std::uint64_t)d);
+        ne *= (std::uint64_t)d;
+      }
+      g.u32_(1);   // GGML_TYPE_F16
+      g.u64_(off);
+      const std::uint64_t bytes = (ne * 2 + 31) / 32 * 32;
+      sizes.push_back(bytes);
+      off += bytes;
+    }
+    while (g.b.size() % 32 != 0) { g.b.push_back(0); }
+    for (auto s : sizes) { g.b.insert(g.b.end(), s, 0); }
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (f != nullptr) {
+      std::fwrite(g.b.data(), 1, g.b.size(), f);
+      std::fclose(f);
+    }
+  }
+};
+
+// Flash-Next's shape, small: what gguf_to_qwen4exp_config reads.
+MiniGguf
+mini_flash_next_(int hidden)
+{
+  MiniGguf m;
+  m.str("general.architecture", "qwen4exp");
+  m.u32("qwen4exp.block_count", 4);
+  m.u32("qwen4exp.embedding_length", hidden);
+  m.u32("qwen4exp.attention.head_count", 2);
+  m.u32("qwen4exp.attention.head_count_kv", 1);
+  m.u32("qwen4exp.attention.key_length", 32);
+  m.u32("qwen4exp.ssm.time_step_rank", 2);
+  m.u32("qwen4exp.ssm.inner_size", 64);
+  m.u32("qwen4exp.ssm.state_size", 32);
+  m.u32("qwen4exp.ssm.group_count", 2);
+  m.u32("qwen4exp.expert_count", 4);
+  m.u32("qwen4exp.expert_used_count", 2);
+  m.u32("qwen4exp.expert_feed_forward_length", 32);
+  m.u32("qwen4exp.expert_shared_feed_forward_length", 32);
+  m.tensor("token_embd.weight", {hidden, 16});
+  return m;
+}
+
+// Its projector: a 2-block ViT whose merger writes `out` wide.
+MiniGguf
+mini_mmproj_(int out, bool deepstack)
+{
+  MiniGguf m;
+  m.str("general.architecture", "clip");
+  m.str("clip.projector_type", "qwen3vl_merger");
+  m.u32("clip.vision.block_count", 2);
+  m.u32("clip.vision.embedding_length", 32);
+  m.u32("clip.vision.feed_forward_length", 64);
+  m.u32("clip.vision.attention.head_count", 2);
+  m.u32("clip.vision.patch_size", 16);
+  m.u32("clip.vision.spatial_merge_size", 2);
+  if (deepstack) {
+    m.bools("clip.vision.is_deepstack_layers", {0, 1});
+  }
+  m.tensor("v.position_embd.weight", {32, 64});
+  m.tensor("mm.0.weight", {128, 128});
+  m.tensor("mm.2.weight", {128, out});
+  return m;
+}
+
+}  // namespace
+
+TEST(gguf_convert, a_projector_beside_a_gguf_is_its_tower_as_planned)
+{
+  namespace fs = std::filesystem;
+  namespace mk = model_config;
+  const fs::path root =
+      fs::temp_directory_path() /
+      ("vpipe-mmproj-" + std::to_string(::getpid()));
+  constexpr int H = 64;
+  auto lay = [&](const char* name, const MiniGguf* proj) {
+    const fs::path d = root / name;
+    fs::create_directories(d);
+    mini_flash_next_(H).write(d / "Flash-Q4_K_M-00001-of-00001.gguf");
+    if (proj != nullptr) {
+      proj->write(d / "mmproj-Flash-F16.gguf");
+    }
+    return d.string();
+  };
+  ModelLoader loader(nullptr);
+
+  // Its tower: planned as the load builds it, the release's bounds.
+  const auto good = mini_mmproj_(H, false);
+  const std::string d1 = lay("good", &good);
+  auto c = loader.load_config(d1);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_TRUE(c->vision.present);
+  EXPECT_TRUE(!c->vision.mmproj_path.empty());
+  EXPECT_TRUE(c->vision.out_hidden_size == H);
+  EXPECT_TRUE(c->vision.depth == 2 && c->vision.spatial_merge_size == 2);
+  EXPECT_TRUE(c->vision.num_position_embeddings == 64);
+  EXPECT_TRUE(bag::integer(c->extra, mk::kVisionMinPixels, 0) == 65536);
+  EXPECT_TRUE(bag::integer(c->extra, mk::kVisionMaxPixels, 0) == 16777216);
+  // Flash-Next's release has no video processor: the tower's defaults.
+  EXPECT_TRUE(!bag::has(c->extra, mk::kVisionVideoMaxPixels));
+  // Held at two bytes an element: 32x64 + 128x128 + 128x64.
+  EXPECT_TRUE(mmproj_served_bytes(d1) ==
+              (std::size_t)(32 * 64 + 128 * 128 + 128 * H) * 2);
+  EXPECT_TRUE(mmproj_served_bytes(d1 + "/Flash-Q4_K_M-00001-of-00001.gguf")
+              == mmproj_served_bytes(d1));
+
+  // Another width: not this model's tower.
+  const auto wide = mini_mmproj_(H * 2, false);
+  c = loader.load_config(lay("wide", &wide));
+  ASSERT_TRUE(c.has_value());
+  EXPECT_TRUE(!c->vision.present);
+
+  // Deepstack layers declared: refused, not read without them.
+  const auto ds = mini_mmproj_(H, true);
+  c = loader.load_config(lay("deepstack", &ds));
+  ASSERT_TRUE(c.has_value());
+  EXPECT_TRUE(!c->vision.present);
+
+  // None beside it: text only, nothing booked.
+  const std::string d4 = lay("none", nullptr);
+  c = loader.load_config(d4);
+  ASSERT_TRUE(c.has_value());
+  EXPECT_TRUE(!c->vision.present);
+  EXPECT_TRUE(mmproj_served_bytes(d4) == 0);
+
+  std::error_code ec;
+  fs::remove_all(root, ec);
 }

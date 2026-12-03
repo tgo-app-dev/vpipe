@@ -251,6 +251,27 @@ TEST(deepseek41_gguf, its_vision_tower_is_found_beside_it)
   EXPECT_TRUE(C::vision_dir(first) == (g / "vision").string());
   // Not a GGUF: nothing looked for.
   EXPECT_TRUE(C::vision_dir(rel.string()).empty());
+
+  // Its DSPARK HEAD likewise: the release's mtp.* shards (44-46) and its
+  // config, in the release's folder where its record lands -- beside the
+  // tower, each its own files -- or a dspark/ beside the shards, which
+  // wins. A shard short, or no head at all: none.
+  EXPECT_TRUE(C::dspark_dir(first).empty());
+  std::ofstream(rel / "model-00044-of-00048.safetensors") << "x";
+  std::ofstream(rel / "model-00045-of-00048.safetensors") << "x";
+  EXPECT_TRUE(!C::holds_dspark(rel.string()));
+  EXPECT_TRUE(C::dspark_dir(first).empty());
+  std::ofstream(rel / "model-00046-of-00048.safetensors") << "x";
+  EXPECT_TRUE(C::holds_dspark(rel.string()));
+  EXPECT_TRUE(C::dspark_dir(first) == rel.string());
+  EXPECT_TRUE(C::dspark_dir(g.string()) == rel.string());
+  // ...the tower still found there beside it.
+  fs::remove_all(g / "vision");
+  EXPECT_TRUE(C::vision_dir(first) == rel.string());
+  fs::create_directories(g / "dspark");
+  std::ofstream(g / "dspark" / "config.json") << "{}";
+  EXPECT_TRUE(C::dspark_dir(first) == (g / "dspark").string());
+  EXPECT_TRUE(C::dspark_dir(rel.string()).empty());
   fs::remove_all(root);
 }
 

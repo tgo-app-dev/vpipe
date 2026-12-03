@@ -127,10 +127,16 @@ struct DeepseekV41Config {
   int  ced_mid() const;
   int  mix_hc() const { return (2 + hc) * hc; }
 
-  // A GGUF's DSpark head, where one is beside it: `<dir>/dspark` (the
-  // GGUF's own directory when `dir` names a file), the release's mtp.*
-  // shards and its config.json (a GGUF carries none); empty otherwise.
+  // A GGUF's DSpark head (a GGUF carries none): the release's mtp.*
+  // shards and its config.json -- `<dir>/dspark` (the GGUF's own
+  // directory when `dir` names a file), or
+  // `<root>/deepseek-ai/DeepSeek-V4.1-Flash-1017`, where a fetch of them as
+  // a record of their own puts them (holds_dspark: exactly those files).
+  // Empty where neither holds it.
   static std::string dspark_dir(const std::string& dir);
+  // A folder holding the release's DSpark head: its three mtp.* shards
+  // (kDsparkFiles) and a config.json naming DeepSeek-V4.1.
+  static bool holds_dspark(const std::string& dir);
   // A GGUF's VISION TOWER (a GGUF carries none): the release's ViT,
   // aligner and image markers with its config.json -- `<dir>/vision`, or
   // `<root>/deepseek-ai/DeepSeek-V4.1-Flash-1017`, where a fetch of them
