@@ -1,0 +1,36 @@
+{
+  "id": "prepare-qwen4-35b-a3b-gguf-q4-k-m-dflash2",
+  "stages": [
+    {
+      "id": "fetch",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "unsloth/Qwen4-35B-A3B-GGUF",
+        "model_variant": "UD-Q4_K_M",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-dflash2",
+      "type": "model-fetch",
+      "iports": [
+        {
+          "src": "fetch",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "model_path": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

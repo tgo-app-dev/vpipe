@@ -1,9 +1,12 @@
 #ifndef VPIPE_GENERATIVE_MODELS_RELAYVSR_RELAYVSR_OPS_H
 #define VPIPE_GENERATIVE_MODELS_RELAYVSR_RELAYVSR_OPS_H
 
-// INTERNAL to generative-models/relayvsr/: what the keyframe DiT and the
-// decoder share -- the kernels of one element type, the GEMM route, the
-// windowed attention's encoder and the steel cross-attention's. Not
+// INTERNAL to generative-models/: what RelayVSR's keyframe DiT and decoder
+// share -- the kernels of one element type, the GEMM route, the windowed
+// attention's encoder and the steel cross-attention's -- and what
+// Kandinsky ImageSR's transformer (generative-models/kandinsky-sr/) runs
+// on too: the GEMMs and int8 tiers, the LayerNorm modulation and gated
+// residual, and cross_attention as its dense self-attention. Not
 // installed, not exported.
 
 #include "apple-silicon/metal-compute/command-stream.h"

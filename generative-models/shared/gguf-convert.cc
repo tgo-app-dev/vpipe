@@ -1,4 +1,5 @@
 #include "generative-models/shared/gguf-convert.h"
+#include "common/fs-scan.h"
 
 #include <dispatch/dispatch.h>
 
@@ -80,7 +81,7 @@ find_gguf_in_dir(const std::string& dir)
     if (ec) { break; }
     if (!e.is_regular_file()) { continue; }
     const fs::path p = e.path();
-    if (p.extension() != ".gguf") { continue; }
+    if (p.extension() != ".gguf" || is_appledouble(p)) { continue; }
     const std::string fn = p.filename().string();
     // Skip the multimodal projector and a drafter beside the model
     // (Inkling 2's dspark-*.gguf: llama.cpp's `dflash`); pick the main

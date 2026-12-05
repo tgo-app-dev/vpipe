@@ -256,6 +256,16 @@ public:
   int preload(const std::vector<std::pair<int, int>>& keys,
               std::string* err = nullptr);
 
+  // EVERY EXPERT IN THE SLOT OF ITS KEY -- slot L * experts + e -- where
+  // the resident set holds them all, read at once (in parallel). A step
+  // then asks the cache nothing: its caller binds layer L's experts at
+  // slot L * experts of each pool and hands the kernels the routes' own
+  // ids, with no turn to resolve them. False, with nothing believed, where
+  // the resident set is smaller, a far tier is open, a slot holds anything
+  // already, or a read fails.
+  bool fill_in_place(std::string* err = nullptr);
+  bool in_place() const { return _in_place; }
+
   // The pool of part k: slot s at s * part_bytes[k].
   const metal_compute::SharedBuffer& pool(int k) const { return _pool[k]; }
   metal_compute::SharedBuffer& pool_mut(int k) { return _pool[k]; }
@@ -381,6 +391,7 @@ private:
   std::vector<std::int32_t> _named;
   int _named_layer = -1;
   bool _record = false;
+  bool _in_place = false;
   std::vector<int> _blocked;
   std::uint64_t _step = 0, _layer0_steps = 0;
   // The far tier: [far slots] the key held (-1 free), written yet, reads

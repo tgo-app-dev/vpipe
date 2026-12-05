@@ -923,6 +923,23 @@ apply_chat_template_defaults_(const filesystem::path& dir,
 
 namespace {
 
+// The projector for a GGUF in `dir`: a sibling mmproj*.gguf, else one in
+// the folder above -- a repo that keeps each quantization in a folder of
+// its own and the projector at its root (unsloth's).
+std::string
+mmproj_near_(const std::string& dir)
+{
+  namespace fs = std::filesystem;
+  std::string m = Gemma4UnifiedEmbedder::find_mmproj(dir);
+  if (m.empty()) {
+    const fs::path up = fs::path(dir).parent_path();
+    if (!up.empty() && up != fs::path(dir)) {
+      m = Gemma4UnifiedEmbedder::find_mmproj(up.string());
+    }
+  }
+  return m;
+}
+
 // The PROJECTOR beside a GGUF (llama.cpp's mmproj: a sibling
 // mmproj*.gguf), into the model's config: gemma4_unified's shallow
 // embedder (gemma4uv / gemma4ua), or a Qwen-VL tower (qwen3vl_merger) --
@@ -937,8 +954,8 @@ note_mmproj_(const std::string& gguf_path, const GgufFile& model,
   namespace fs = std::filesystem;
   const auto arch = model.get_string("general.architecture");
   const bool qwen = arch && (*arch == "qwen35" || *arch == "qwen4exp");
-  const std::string mmp = Gemma4UnifiedEmbedder::find_mmproj(
-      fs::path(gguf_path).parent_path().string());
+  const std::string mmp =
+      mmproj_near_(fs::path(gguf_path).parent_path().string());
   if (mmp.empty()) {
     // A Qwen GGUF reads pictures only through its projector: said, where
     // a quantization came down without it.
@@ -1064,8 +1081,8 @@ mmproj_served_bytes(const std::string& path)
   namespace fs = std::filesystem;
   std::error_code ec;
   const fs::path p(path);
-  const std::string mm = Gemma4UnifiedEmbedder::find_mmproj(
-      (fs::is_directory(p, ec) ? p : p.parent_path()).string());
+  const std::string mm =
+      mmproj_near_((fs::is_directory(p, ec) ? p : p.parent_path()).string());
   auto g = mm.empty() ? std::nullopt : GgufFile::open(mm);
   std::size_t bytes = 0;
   if (g) {

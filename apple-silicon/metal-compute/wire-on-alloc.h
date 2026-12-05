@@ -58,8 +58,11 @@ public:
   // A scope is open on this thread (they nest).
   static bool active() noexcept;
   // Would `bytes` more stay within this thread's room? Asked before the
-  // mlock; false is noted as held back.
+  // mlock; false is noted as held back. True RESERVES them (joined
+  // workers ask at once): note_wired takes the reservation as live,
+  // unreserve gives it back where the mlock was refused.
   static bool may_wire(std::size_t bytes) noexcept;
+  static void unreserve(std::size_t bytes) noexcept;
   // What this thread's open scopes hold wired now, not yet charged to
   // anyone: what a pool asked mid-load must count as in use. 0 outside.
   static std::size_t live_now() noexcept;
@@ -68,6 +71,40 @@ public:
   // A wired buffer's teardown, where it unlocks: one an open scope on this
   // thread wired stops counting as live.
   static void note_unwired(const void* contents) noexcept;
+  // A WORKER THREAD IN THIS THREAD'S SCOPE: a load that builds on several
+  // threads (a model's layers, its vision tower beside its weights) opens
+  // a Join on each worker with the loading thread's share(), and the
+  // worker's buffers are then wired and counted as the loading thread's --
+  // the same room, live total and held-back figure (under a lock). A
+  // null share (no scope open there) joins nothing. Every Join must close
+  // before the scope it joined does, and before that scope's thread opens
+  // or closes another.
+  struct State;
+  using Share = State*;
+  static Share share() noexcept;
+  class Join {
+  public:
+    explicit Join(Share s) noexcept;
+    ~Join();
+    Join(const Join&)            = delete;
+    Join& operator=(const Join&) = delete;
+  private:
+    State* _prev;
+  };
+  // A LOAD'S TEMPORARIES, NOT WIRED: while a Pause lives on this thread
+  // (joined or not), nothing it allocates is wired or counted -- not as
+  // live, not as held back. For bytes a loader reads only to transform
+  // and free (raw stacks it interleaves, scales it re-encodes): wiring
+  // them is a zero-fill and an mlock for nothing, and mlock does not
+  // scale across threads (MEASURED on an M5 Ultra: one thread 36 GB/s,
+  // eight 12). Nested Pauses count.
+  class Pause {
+  public:
+    Pause() noexcept;
+    ~Pause();
+    Pause(const Pause&)            = delete;
+    Pause& operator=(const Pause&) = delete;
+  };
   // What this scope wired, freed buffers included.
   std::size_t wired_bytes() const noexcept;
   // What this scope wired that is still alive: what a load leaves held.

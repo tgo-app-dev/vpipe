@@ -840,71 +840,130 @@ MetalCompute::pso_archive_stats() const noexcept
 
 // ---- WireOnAlloc (wire-on-alloc.h) ----------------------------------------
 
+// A thread's scope state, its own -- or, joined (WireOnAlloc::Join), the
+// loading thread's, which several threads then update under its lock.
+struct WireOnAlloc::State {
+  std::mutex  mu;
+  int         depth = 0;
+  std::size_t wired = 0;
+  // The buffers the open scopes wired and have not freed, by contents
+  // pointer, and their total. Kept only while a scope is open: a buffer
+  // freed after the outermost one closes was the load's to keep.
+  std::unordered_map<const void*, std::size_t> live;
+  std::size_t live_bytes = 0;
+  std::size_t reserved = 0;   // may_wire's yes, not yet noted wired
+  // The live total past which nothing more is wired (the rooms of the
+  // open scopes, the smallest), and what that left unwired.
+  std::size_t room_end  = std::numeric_limits<std::size_t>::max();
+  std::size_t held_back = 0;
+};
+
 namespace {
-thread_local int         t_wire_depth = 0;
-thread_local std::size_t t_wired      = 0;
-// The buffers this thread's open scopes wired and have not freed, by
-// contents pointer, and their total. Kept only while a scope is open: a
-// buffer freed after the outermost one closes was the load's to keep.
-thread_local std::unordered_map<const void*, std::size_t> t_live;
-thread_local std::size_t t_live_bytes = 0;
-// The live total past which nothing more is wired (the rooms of the open
-// scopes, the smallest), and what that left unwired.
-constexpr std::size_t    kNoRoomEnd  = std::numeric_limits<std::size_t>::max();
-thread_local std::size_t t_room_end  = kNoRoomEnd;
-thread_local std::size_t t_held_back = 0;
+constexpr std::size_t kNoRoomEnd = std::numeric_limits<std::size_t>::max();
+thread_local WireOnAlloc::State  t_own;
+thread_local WireOnAlloc::State* t_cur = nullptr;
+thread_local int                 t_pause = 0;   // WireOnAlloc::Pause
+WireOnAlloc::State& wst_() { return t_cur != nullptr ? *t_cur : t_own; }
 }  // namespace
 
 WireOnAlloc::WireOnAlloc(std::size_t room) noexcept
-    : _start(t_wired), _start_live(t_live_bytes), _start_held(t_held_back),
-      _outer_end(t_room_end)
 {
-  ++t_wire_depth;
-  const std::size_t end = room > kNoRoomEnd - t_live_bytes
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  _start = st.wired;
+  _start_live = st.live_bytes;
+  _start_held = st.held_back;
+  _outer_end = st.room_end;
+  ++st.depth;
+  const std::size_t end = room > kNoRoomEnd - st.live_bytes
                               ? kNoRoomEnd
-                              : t_live_bytes + room;
-  if (end < t_room_end) { t_room_end = end; }
+                              : st.live_bytes + room;
+  if (end < st.room_end) { st.room_end = end; }
 }
 
 WireOnAlloc::~WireOnAlloc()
 {
-  t_room_end = _outer_end;
-  if (--t_wire_depth == 0) {
-    t_live.clear();
-    t_live_bytes = 0;
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.room_end = _outer_end;
+  if (--st.depth == 0) {
+    st.live.clear();
+    st.live_bytes = 0;
+    st.reserved = 0;
   }
 }
+
+WireOnAlloc::Share
+WireOnAlloc::share() noexcept
+{
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  return st.depth > 0 ? &st : nullptr;
+}
+
+WireOnAlloc::Join::Join(Share s) noexcept : _prev(t_cur)
+{
+  if (s != nullptr) { t_cur = s; }
+}
+
+WireOnAlloc::Join::~Join()
+{
+  t_cur = _prev;
+}
+
+WireOnAlloc::Pause::Pause() noexcept { ++t_pause; }
+WireOnAlloc::Pause::~Pause() { --t_pause; }
 
 bool
 WireOnAlloc::active() noexcept
 {
-  return t_wire_depth > 0;
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  return st.depth > 0;
 }
 
 bool
 WireOnAlloc::may_wire(std::size_t bytes) noexcept
 {
-  if (t_wire_depth == 0) { return false; }
-  if (bytes <= t_room_end && t_live_bytes <= t_room_end - bytes) {
+  if (t_pause > 0) { return false; }
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  if (st.depth == 0) { return false; }
+  const std::size_t held = st.live_bytes + st.reserved;
+  if (bytes <= st.room_end && held <= st.room_end - bytes) {
+    st.reserved += bytes;
     return true;
   }
-  t_held_back += bytes;
+  st.held_back += bytes;
   return false;
+}
+
+void
+WireOnAlloc::unreserve(std::size_t bytes) noexcept
+{
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.reserved -= std::min(st.reserved, bytes);
 }
 
 std::size_t
 WireOnAlloc::live_now() noexcept
 {
-  return t_wire_depth > 0 ? t_live_bytes : 0;
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  return st.depth > 0 ? st.live_bytes : 0;
 }
 
 void
 WireOnAlloc::note_wired(const void* contents, std::size_t bytes) noexcept
 {
-  t_wired += bytes;
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.reserved -= std::min(st.reserved, bytes);
+  st.wired += bytes;
   try {
-    t_live[contents] = bytes;
-    t_live_bytes += bytes;
+    st.live[contents] = bytes;
+    st.live_bytes += bytes;
   } catch (...) {
     // Untracked, so neither live nor ever subtracted: an under-charge of
     // one buffer, never a count that goes negative.
@@ -914,31 +973,39 @@ WireOnAlloc::note_wired(const void* contents, std::size_t bytes) noexcept
 void
 WireOnAlloc::note_unwired(const void* contents) noexcept
 {
-  if (t_wire_depth == 0) { return; }
-  const auto it = t_live.find(contents);
-  if (it == t_live.end()) { return; }
-  t_live_bytes -= it->second;
-  t_live.erase(it);
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  if (st.depth == 0) { return; }
+  const auto it = st.live.find(contents);
+  if (it == st.live.end()) { return; }
+  st.live_bytes -= it->second;
+  st.live.erase(it);
 }
 
 std::size_t
 WireOnAlloc::wired_bytes() const noexcept
 {
-  return t_wired - _start;
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  return st.wired - _start;
 }
 
 std::size_t
 WireOnAlloc::live_bytes() const noexcept
 {
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
   // Clamped: an outer scope's buffer freed inside this one leaves the
   // total below where this scope started.
-  return t_live_bytes > _start_live ? t_live_bytes - _start_live : 0;
+  return st.live_bytes > _start_live ? st.live_bytes - _start_live : 0;
 }
 
 std::size_t
 WireOnAlloc::held_back_bytes() const noexcept
 {
-  return t_held_back - _start_held;
+  State& st = wst_();
+  std::lock_guard<std::mutex> lk(st.mu);
+  return st.held_back - _start_held;
 }
 
 SharedBuffer
@@ -1023,8 +1090,12 @@ MetalCompute::make_shared_buffer(std::size_t byte_size,
   // Within the scope's room (the wired pool's): past it, left unwired.
   if (WireOnAlloc::active() && !from_heap &&
       byte_size >= WireOnAlloc::kMinBytes &&
-      WireOnAlloc::may_wire(byte_size) && out.set_wired(true)) {
-    WireOnAlloc::note_wired(out.contents(), byte_size);
+      WireOnAlloc::may_wire(byte_size)) {
+    if (out.set_wired(true)) {
+      WireOnAlloc::note_wired(out.contents(), byte_size);
+    } else {
+      WireOnAlloc::unreserve(byte_size);
+    }
   }
   pool->release();
   return out;

@@ -31,6 +31,17 @@ lower_(std::string s)
   return s;
 }
 
+// A macOS AppleDouble companion ("._<name>", binary): written beside
+// every file on a volume without extended attributes (exFAT), with the
+// same extension -- never a checkpoint. (common/fs-scan.h's rule; that
+// header is not in the SDK this file builds against.)
+bool
+appledouble_(const fs::path& p)
+{
+  const std::string n = p.filename().string();
+  return n.size() > 2 && n[0] == '.' && n[1] == '_';
+}
+
 bool
 fail_(std::string* err, std::string m)
 {
@@ -149,7 +160,10 @@ best_component_(const std::vector<fs::path>& dirs,
     std::error_code lec;
     for (const auto& de : fs::directory_iterator(dir, lec)) {
       const fs::path& f = de.path();
-      if (lower_(f.extension().string()) != ".safetensors") { continue; }
+      if (lower_(f.extension().string()) != ".safetensors" ||
+          appledouble_(f)) {
+        continue;
+      }
       const std::string name = lower_(f.filename().string());
       if (unsupported_quant(name)) { continue; }
       std::size_t rank = prefer.size();
@@ -230,7 +244,10 @@ scan_repo(const std::string& root)
     std::error_code lec;
     for (const auto& de : fs::directory_iterator(dir, lec)) {
       const fs::path& f = de.path();
-      if (lower_(f.extension().string()) != ".safetensors") { continue; }
+      if (lower_(f.extension().string()) != ".safetensors" ||
+          appledouble_(f)) {
+        continue;
+      }
       if (unsupported_quant(f.string())) { continue; }
       files.push_back(f);
     }

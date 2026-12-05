@@ -6,6 +6,7 @@
 #include "tests/unit-tests/metal-lm/metal-lm-test-common.h"
 
 #include "common/flex-bag.h"
+#include "generative-models/i8-prefill-tier.h"
 
 #include <thread>
 
@@ -280,9 +281,35 @@ TEST(metal_lm_bench, qwen_ctx_sweep) {
   if (draft_dir != nullptr && *draft_dir) {
     bag::set_text(spec.extra, genai::load_spec::kDraftDir, draft_dir);
   }
+  // VPIPE_QWEN_CTX_LOG=<level>: the session's log level (debug shows the
+  // load's kernel-tuning picks).
+  if (const char* e = std::getenv("VPIPE_QWEN_CTX_LOG")) {
+    (void)sess.debug_level(std::string_view(e));
+  }
+  // VPIPE_QWEN_CTX_WIRE=1: the weights wired as they load (text-chat's
+  // default, load_spec::kWireWeights).
+  if (const char* e = std::getenv("VPIPE_QWEN_CTX_WIRE");
+      e != nullptr && std::atoi(e) != 0) {
+    bag::set_flag(spec.extra, genai::load_spec::kWireWeights, true);
+  }
+  const auto tl0 = std::chrono::steady_clock::now();
   auto lm = mgr->load(spec);
+  std::printf("[BENCH-CTX] load %.2f s\n",
+              std::chrono::duration<double>(
+                  std::chrono::steady_clock::now() - tl0).count());
   ::unsetenv("VPIPE_LLM_BACKEND");
   ASSERT_TRUE(lm != nullptr && lm->valid());
+  // VPIPE_QWEN_CTX_I8=<tier> (accurate | fast | token | token_plain): the
+  // int8 prefill asked as a stage asks it (request_i8_prefill), at that
+  // tier -- the tier's own fallbacks run, which VPIPE_I8_TIER pins.
+  if (const char* e = std::getenv("VPIPE_QWEN_CTX_I8")) {
+    const int t = genai::i8_prefill_tier::parse(e);
+    ASSERT_TRUE(t >= 0);
+    lm->request_i8_prefill(true, mgr->launch_epoch(), t < 0 ? 0 : t);
+    std::printf("[BENCH-CTX] int8 prefill asked at '%s' (settled '%s')\n",
+                e, genai::i8_prefill_tier::name(
+                       lm->i8_prefill_tier_requested()));
+  }
   if (const char* e = std::getenv("VPIPE_QWEN_CTX_SETTLE_S")) {
     std::this_thread::sleep_for(std::chrono::seconds(std::atoi(e)));
   }

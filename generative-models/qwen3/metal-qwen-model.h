@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -323,6 +324,9 @@ public:
     // (metal-qwen-hc.cc). hc_lowrank is the input mixer's rank.
     int   hc_count   = 1;
     int   hc_lowrank = 0;
+    // The family's name in the load's lines: "Qwen3.8-Flash-Next"
+    // (qwen4_exp) or "Qwen4" (qwen4_moe) -- one architecture.
+    std::string hc_family = "Qwen3.8-Flash-Next";
     bool  hc() const { return hc_count > 1; }
     // The group every non-expert affine projection is re-encoded at (as
     // w8): 64 where every such group the checkpoint uses is a multiple of
@@ -343,6 +347,9 @@ public:
     int   ple_dim = 0;
     int   ple_conv_kernel = 4;
     int   ple_eos = -1;
+    // ...and what its hash tables are built from where a pack does not
+    // store them (MLX's of Qwen4): the config's seed and per-head base.
+    std::int64_t ple_seed = 1234, ple_vocab_base = 10000000;
     // The QSA token indexer on the full-attention layers: query heads,
     // head dim, token budget and block (compress) ratio. 0 heads = none.
     // Attention is dense while a query sees <= budget + ratio - 1 tokens.
@@ -604,6 +611,18 @@ public:
   // floor.
   static std::size_t unheld_bytes(const MetalLlamaWeights& wts,
                                   const Config& c);
+  // A llama.cpp GGUF's n-gram table (per_layer_token_embd, its own file
+  // beside the model's), which the converted view does not present -- so
+  // it is in neither the view's tensors nor unheld_bytes: what holding it
+  // in memory (ngram_resident) costs. 0 where `dir` is no such GGUF.
+  static std::size_t gguf_ngram_table_bytes(const std::string& dir);
+  // A hyper-connection model's n-gram hash tables (multipliers, head
+  // vocabularies, their offsets) as the reference builds them -- what a
+  // pack that does not store them (MLX's of Qwen4) is read with.
+  static void ple_hash_tables(const Config& c,
+                              std::vector<std::int64_t>& mult,
+                              std::vector<std::int64_t>& sizes,
+                              std::vector<std::int64_t>& offsets);
   // What a checkpoint's held bytes grow by on the way in: a hyper-
   // connection model re-encodes its non-expert affine projections to w8
   // at its group, so a 4-bit pack's hold ~1.8x their size on disk. 0 for
@@ -728,6 +747,9 @@ public:
   // (all of them, preloaded; the promoted ones, streaming), the two
   // streaming slots and the final norm. K/V is not included.
   std::uint64_t resident_bytes() const;
+  // Every routed expert in the cache's pools at the slot of its key, read
+  // at load (MoeExpertCache::fill_in_place): a step resolves nothing.
+  bool experts_in_place() const { return _x_ident; }
   // A digest of every weight buffer the model holds, one per buffer in a
   // fixed order (each layer's, then the embedding, head and final norm;
   // an empty buffer digests as 0): two loads of one checkpoint must agree
@@ -779,11 +801,30 @@ public:
   // dense_checkpoint()) -- read where they lie, so the dequant scratch is
   // only the band tuner's probe, on matrix cores past kMmaBand rows; a
   // quantized or mixed stack books it at the widest projection it unpacks.
+  // `i8`: the stage asked for the int8 prefill GEMMs (i8_prefill; taken
+  // on matrix cores only) at `i8_tier` (i8_prefill_tier::Tier; token, the
+  // default) -- its I8GemmContext's grow-only scratch at a prefill piece
+  // (a hyper-connection model's: hc_i8_bytes).
   static std::size_t run_bytes(const Config& c, std::int64_t kv_tokens,
                                int contexts, bool one_pass, bool plain_mlp,
                                bool matrix_cores,
                                std::int64_t prompt_rows = 0,
-                               bool dense = false);
+                               bool dense = false, bool i8 = false,
+                               int i8_tier = 2);
+  // What a model's int8 prefill holds at `rows` rows, its activations at
+  // most `k_act` deep and its widest projection [n_w, k_w]: on the
+  // ACCURATE tier its I8GemmContext's (forward_bytes_bound: the codes, the
+  // weight a call requantizes, the split tuner's output and its planes);
+  // on fast / token the activation codes, the narrow planes, and the
+  // weight's layout converted per call (i8_fast_*_) -- no requant, no
+  // tuner, no deep-K planes: every projection of the Qwen family meets the
+  // token kernels' shape (K % 256, N % 4), so none falls to that route.
+  static std::size_t i8_prefill_bytes(int rows, std::size_t k_act,
+                                      std::size_t n_w, std::size_t k_w,
+                                      int i8_tier);
+  // ...a hyper-connection model's, at a prefill piece: the activations at
+  // the hyper-connections' S x H, its widest dense projection.
+  static std::size_t hc_i8_bytes(const Config& c, int i8_tier = 2);
   // Whether a checkpoint's stack loads DENSE, before it loads: the
   // loader's probe on one layer (`layers_stem` + "0."), its down
   // projection a plain float `.weight` with no affine `.scales` (or a raw
@@ -1207,11 +1248,19 @@ public:
   // opt-in. Decode is untouched (M=1 never qualifies). VPIPE_I8_GEMM
   // overrides. Wired from the stage config via the exec.
   void set_i8_gemm(bool on);
+  // Which int8 it runs (i8_prefill_tier::Tier: accurate, fast, token,
+  // token_plain): the fast and token layouts converted from each weight
+  // at its call (i8_fast_*_). VPIPE_I8_TIER / VPIPE_I8_TOKEN_ROT override.
+  void set_i8_tier(int tier);
+  int i8_tier() const noexcept { return _i8_tier; }
   bool i8_gemm_enabled() const noexcept { return _i8 != nullptr; }
   // GEMMs the int8 tier actually took since load -- engagement, which an
   // enabled tier does not imply: it declines every shape under its M / K
   // floors (1024 rows; a decode step is one).
   std::uint64_t i8_gemm_count() const noexcept { return _i8_count; }
+  // Projections a decode's or a verify's few rows ran on the matrix units
+  // (hc_nax_rows_) since load.
+  std::uint64_t nax_rows_count() const noexcept { return _nax_rows_count; }
   // Mixed-precision affine (OptiQ) de-fused per-tensor path engaged (some
   // 4-bit, some 8-bit linears). For the token-exact OptiQ guard test.
   bool uses_mixed_precision() const noexcept { return _mixed; }
@@ -1618,6 +1667,9 @@ private:
 
   struct Layer {
     bool is_full = false;
+    // A hyper-connection layer's projections kept as a 4-bit pack stores
+    // them (hc_w4_set_): what hc_layout() reports.
+    bool hc_p4 = false;
     metal_compute::SharedBuffer in_ln, post_ln;
     // Full-attention weights (is_full).
     metal_compute::SharedBuffer qw, qs, qb;   // q_proj (2*qd out, gated)
@@ -1700,6 +1752,13 @@ private:
     // extra DRAM traffic and no scratch -- unlike widening w4->w8 at load,
     // which would double that tensor's per-token read.
     bool moe_split = false;
+    // Unquantized routed experts read as Hugging Face stores them (Qwen4's
+    // release): eguw = experts.gate_up_proj [E, 2I, H] with the gate rows
+    // first and the up rows after (SPLIT, not interleaved), edw =
+    // experts.down_proj [E, H, I], both in the compute dtype; the widths
+    // read 16 and the group 0 (the ExpertFns entry of dense_moe_gather_*
+    // / dense_grouped_*).
+    bool e_dense = false;
 
     // ---- Native k-quant (GGUF) weights (used iff the model is _kquant) --
     // Heterogeneous per-tensor quant (Q4_K_M mixes q4/q5/q6), so each
@@ -1764,7 +1823,7 @@ private:
       // On M5 dense_gemm_ instead routes the dequant'd GEMM onto the
       // matmul2d matrix units (_fn_dense_mma*, via _use_mma); this steel
       // GEMM is then the M4 / small-M (< _mma_min_m) fallback.
-      _lib_dense,
+      _lib_dense, _lib_dense_decode,
       // MLX steel register-resident flash attention (attn_steel, half-only):
       // the bd256 instantiation drives Qwen full-attn FRESH prefill (contiguous
       // K/V). Invalid for bf16 models -> the paged path stays the fallback.
@@ -1808,7 +1867,8 @@ private:
       _fn_sdpa_gqa, _fn_sdpa_gqa_vec, _fn_sdpa_gqa_kbl, _fn_sdpa_gqa_kbl128,
       _fn_sdpa_gqa_vec1, _fn_sdpa_gqa_vec2, _fn_sdpa_gqa_merge2,
       _fn_sdpa_gqa_merge,
-      _fn_gdn_step, _fn_gdn_step_ndv4, _fn_gdn_conv1d, _fn_gdn_g_beta, _fn_mrope,
+      _fn_gdn_step, _fn_gdn_step_ndv4, _fn_gdn_step_ndv2, _fn_gdn_conv1d,
+      _fn_gdn_g_beta, _fn_mrope,
       _fn_gdn_qk_norm, _fn_gdn_gated_rms,
       // batched-decode GEMV (4-bit, MAXM=2; N>2 tiles along grid.z)
       _fn_qmv_batch, _fn_qmv_batch_swiglu,
@@ -1906,6 +1966,11 @@ private:
       // hc_up_all_m2): the rows' arithmetic to the bit, fewer launches'
       // worth of work a row.
       _fn_hcf_pre_half[2], _fn_hcf_up_all,
+      // ...the same four for DENSE blocks (a bf16 release's
+      // hyper-connections, Qwen4's: hc_*_dense*), the width's own (H 2048
+      // `_b4`; the up launches read H at run time).
+      _fn_hcf_pre_d[3], _fn_hcf_up_d[3], _fn_hcf_pre_half_d[2],
+      _fn_hcf_up_all_d,
       // ...and its MoE in two launches after the routing (affine_qmv.metal
       // affine_moe_*_fused_w5g64: w5 experts, a w8 shared expert; the down
       // launch by units, affine_moe_down_units_w5g64, where it loads).
@@ -2108,10 +2173,15 @@ private:
   // calls it after the routing (0), the routed experts (1) and the shared
   // expert with the combine (2). Null otherwise.
   const std::function<void(int)>* _moe_prof = nullptr;
+  // ...and, under it, a few-row forward's picks: pairs and DISTINCT
+  // experts a layer, by row count (how many of a verify's pairs share an
+  // expert -- what grouping them could save).
+  double _moe_prof_pairs[9] = {}, _moe_prof_distinct[9] = {};
   // Dynamic-int8 accelerated prefill GEMMs (set_i8_gemm); null when off.
   std::unique_ptr<I8GemmContext> _i8;
   std::uint64_t _i8_count = 0;
   int _i8_want = -1;   // the last set_i8_gemm's `on` (-1: none yet)
+  int _i8_tier = 0;    // set_i8_tier's (i8_prefill_tier::Tier)
   // Split-K for the very deep down_proj contraction (Qwen3.6-27B, K=17408).
   // Inert on every other checkpoint -- it keys on the exact depth.
   MmaSplitK _splitk;
@@ -2140,6 +2210,9 @@ private:
   // buffer suffices; measured: the dequant pass overlaps surrounding work
   // and is ~0% of prefill (VPIPE_QWEN_MMA_NODQ A/B), so no double-buffer.
   metal_compute::SharedBuffer _w_deq;
+  // The fast / token tiers' weight layout, converted per call
+  // (i8_fast_*_): codes [N, K] and scales, grown to the widest weight.
+  metal_compute::SharedBuffer _i8f_codes, _i8f_scales;
   // Diagnostic (VPIPE_QWEN_MMA_NODQ=1): skip the dequant dispatch in the
   // matrix-core GEMM path -> dense GEMM runs on STALE weights (garbage
   // output) but identical GPU work minus the dequant. A/B vs the normal
@@ -2205,6 +2278,24 @@ private:
                    const metal_compute::SharedBuffer& w,
                    const metal_compute::SharedBuffer& x,
                    const metal_compute::SharedBuffer& y, int K, int N, int M);
+  // The int8 FAST / TOKEN tiers on a prefill GEMM (the context's tier
+  // not accurate): the weight converted into the tier's layout in
+  // _i8f_codes / _i8f_scales -- from a dense weight in the element type,
+  // or straight from a group-64 affine pack's codes -- then the tier's
+  // GEMM. False, nothing encoded, where the tier or the shape declines.
+  bool i8_fast_dense_(metal_compute::ComputeEncoder& enc,
+                      const metal_compute::SharedBuffer& w,
+                      const metal_compute::SharedBuffer& x,
+                      const metal_compute::SharedBuffer& y, int K, int N,
+                      int M);
+  bool i8_fast_affine_(metal_compute::ComputeEncoder& enc,
+                       const metal_compute::SharedBuffer& w,
+                       const metal_compute::SharedBuffer& s,
+                       const metal_compute::SharedBuffer& b, int bits,
+                       const metal_compute::SharedBuffer& x,
+                       const metal_compute::SharedBuffer& y, int K, int N,
+                       int M);
+  bool i8_fast_scratch_(int N, int K, int gc);
   // Prism rotation of `rows` rows of width K (element offsets; x == y in
   // place unless `grouped`): y = H (s . x), or x = s . (H y) with
   // `inverse`; `grouped` reads a GDN output tiled -> grouped first.
@@ -2235,6 +2326,26 @@ private:
   // own command streams: call it with no encoder open).
   int mma_band_rows_(int n) const;
   void tune_mma_band_(int n);
+  // THE PREFILL'S DELTANET STEP, by the box: dv rows a simdgroup (ndv 4
+  // or 2; the kernels bit-identical to each other and to v1). Few cores
+  // want 4 (k / q read once for four rows); many want 2, twice the
+  // simdgroups -- MEASURED one layer at 4096 rows, M4 Pro ndv4 1.47x v1
+  // (ndv2 1.25x), M5 Ultra ndv2 1.33x (ndv4 1.01x). Timed once a session
+  // at the first prefill past 512 rows (tune_gdn_ndv_; own command
+  // streams, no encoder open), 4 untuned. VPIPE_QWEN_GDN_NDV=2|4 pins.
+  void tune_gdn_ndv_(int n);
+  const metal_compute::ComputeFunction& gdn_step_fn_(bool gdn4) const
+  {
+    return !gdn4 ? _fn_gdn_step
+                 : (_gdn_ndv == 2 ? _fn_gdn_step_ndv2 : _fn_gdn_step_ndv4);
+  }
+  unsigned gdn_step_ys_(bool gdn4, int Dv) const
+  {
+    return !gdn4 ? (unsigned)Dv
+                 : (unsigned)(Dv / (_gdn_ndv == 2 ? 2 : 4));
+  }
+  int _gdn_ndv = 4;         // tune_gdn_ndv_'s answer
+  bool _gdn_ndv_tuned = false;
   static constexpr int kMmaBand = 4096;
   // tune_mma_band_'s answers by row bucket (up to 6144, past it): -1 not
   // measured, 0 whole, else the band.
@@ -2488,6 +2599,14 @@ private:
   };
   DFlashTuner _dflash_tuner;
   std::unique_ptr<MetalDFlashDrafter> _dflash;
+  // A hyper-connection model's drafter taps (attach_dflash): layer L's
+  // output averaged over its streams (Qwen3.8-Flash-Next's DFlash 2, its
+  // capture as sglang's patch reads it), or the MIXED ROW layer L + 1's
+  // attention reads (Qwen4's: the published drafter accepts more on it).
+  bool _dflash_tap_mixed = false;
+  // ...and the study's other rows (VPIPE_DFLASH_TAP): 2 the mixed row
+  // layer L's MoE reads, 3 the one its attention reads.
+  int _dflash_tap_mode = 0;
   // The target context the drafter's context cache describes; a prefill
   // or decode on another context resets it.
   ContextId _dflash_cid{};
@@ -2812,16 +2931,40 @@ private:
   // each layer's ggml types in _x_types. VPIPE_QWEN_GGUF_NATIVE=0: widened
   // to affine codes as they are read, as before.
   bool _x_native = false;
+  // UNQUANTIZED routed experts (Qwen4's release, Layer::e_dense): the
+  // cache's slots hold an expert's split gate|up and its down as the file
+  // stores them (parts 0 and 1), read in the compute dtype.
+  bool _x_dense = false;
   std::vector<std::array<std::uint32_t, 3>> _x_types;
   long _x_cw[3] = {0, 0, 0};
   metal_compute::SharedBuffer _x_native_tab;
   metal_compute::ComputeFunction _fn_xn_sw, _fn_xn_dn, _fn_xn_gs, _fn_xn_gd;
+  // ...a decode step's and a verify's MoE in two launches over them
+  // (qwen_native_moe_up_fused / _down_fused), the block types pinned as
+  // function constants: one pair a (gate, up, down) type triple, key
+  // gate | up << 8 | down << 16.
+  metal_compute::ComputeLibrary _lib_xn;
+  // ...and a prefill's grouped GEMMs on the matrix cores
+  // (qwen_moe_native_nax: 64-row items, the types pinned likewise; null
+  // off matrix cores or where one did not build).
+  metal_compute::ComputeLibrary _lib_xn_nax;
+  struct XnFused {
+    metal_compute::ComputeFunction up, down;
+    metal_compute::ComputeFunction nax_up, nax_down;
+  };
+  std::unordered_map<std::uint32_t, XnFused> _xn_fused;
   // Whether every routed-expert stack of the GGUF at `dir` is one the
   // native kernels read (and the shapes they take); its types by layer.
   static bool gguf_native_experts_(
       const std::string& dir, int layers, int H, int I,
       std::vector<std::array<std::uint32_t, 3>>* types);
   std::unique_ptr<MoeExpertCache> _xc;
+  // EVERY EXPERT IN PLACE (MoeExpertCache::fill_in_place): layer L's
+  // experts at slot L * n_experts of each pool, so a step binds the pools
+  // there (_x_views[L * parts + k]) and the routes' ids are the slots --
+  // no turn, no read-ahead, no handshake.
+  bool _x_ident = false;
+  std::vector<metal_compute::SharedBuffer> _x_views;
   std::unique_ptr<SafetensorsRanges> _xranges;
   std::unique_ptr<WiredPool> _xwire;
   // READING AHEAD (a decode step, a verify's few rows): the next layer's
@@ -3069,6 +3212,9 @@ private:
     std::vector<std::string> wname, sname, bname;
     std::size_t lookups = 0, distinct = 0;     // the last call's
     std::int64_t shard_rows = 0;       // rows per table shard
+    // ...or, shards of unequal sizes (MLX's packs of Qwen4: a shard a
+    // hashed head, its prime many rows), each shard's first row
+    std::vector<std::int64_t> shard_start;
     int head_dim = 0;                  // values a row (ple_dim / heads)
     int bits = 0, group = 0;           // the table's affine layout (bits
                                        // 0: unquantized, dense_dtype)
@@ -3080,6 +3226,12 @@ private:
     int g_type = -1;
     int g_fd = -1, g_fd_nc = -1;
     std::uint64_t g_off = 0;
+    // ...and in memory (Config::ple_resident): res_w's chunks hold
+    // `g_res_rows` rows each (the last fewer), chunk c's first row
+    // `g_res_lead[c]` bytes in (each chunk read on the 4 KB grid, so the
+    // uncached read goes straight in); res_ready counts chunks.
+    std::int64_t g_res_rows = 0;
+    std::vector<std::size_t> g_res_lead;
     bool scales_bf16 = true;
     float scale = 1.0f;                // ngram_embedding.weight_scale
     int hist = 0;                      // conv history rows ((K-1) * dil)
@@ -3108,8 +3260,10 @@ private:
     ~Ple();   // stops and joins res_fill
   };
   std::unique_ptr<Ple> _ple;
-  // Fill _ple's table in memory (the res_fill thread's body).
+  // Fill _ple's table in memory (the res_fill thread's body); a GGUF's
+  // one tensor through ple_fill_gguf_.
   void ple_fill_();
+  bool ple_fill_gguf_(std::size_t* bytes);
   // Build layer L of a hyper-connection model / its model-level tensors
   // (final mixer, PLE); every non-expert projection re-encoded to w8g64.
   bool build_layer_hc_(int L, std::string* err);
@@ -3245,6 +3399,10 @@ private:
     std::unordered_map<std::uint32_t, Seq> seqs;
   };
   std::unique_ptr<HcMtp> _hc_mtp;
+  // The head load() will build (decided before the layers, so the expert
+  // cache -- which takes its experts as its last layer -- can be set up
+  // and filled beside them).
+  bool _hc_mtp_planned = false;
   // Load mtp.* when the checkpoint carries it (false only on a failure).
   bool load_hc_mtp_(std::string* err);
   // A layer of the hyper-connection kind, from the tensors under `p`.
@@ -3359,10 +3517,80 @@ public:
 private:
   // A hyper-connection model's token table or head [vocab, hidden]: w8 at
   // its group, as its projections (lossless); dense where the pack left it
-  // unquantized (`s` empty).
+  // unquantized (`s` empty); the HEAD of a 4-bit group-64 pack as stored
+  // (hc_w4_set_).
   bool load_hc_table_(const std::string& base, metal_compute::SharedBuffer& w,
                       metal_compute::SharedBuffer& s,
-                      metal_compute::SharedBuffer& b, std::string* err);
+                      metal_compute::SharedBuffer& b, std::string* err,
+                      bool head = false);
+  // What a zero-centred norm's stored weight is offset by: 1 (stored as
+  // w, the reference's 1 + w applied), or 0 where the pack stores 1 + w
+  // (MLX's packs of Qwen4) -- told once a model by its q / k norms.
+  float hc_norm_add_();
+  std::once_flag _hc_norm_once;
+  // The decode / prefill attention sets' kernels chosen, their tuners run
+  // (prepare_attn_sets_): once a model, the first caller's thread doing
+  // it while any other waits. load() starts it beside the layer reads.
+  void prepare_attn_sets_();
+  std::once_flag _attn_sets_once;
+  float _hc_norm_add = 1.0f;
+  // Whether the head was kept as a 4-bit pack stores it (hc_w4_set_).
+  bool _hc_head_p4 = false;
+  // Whether a 4-bit group-64 pack's projections `bases` (one, or a set
+  // fused by rows) are kept as stored -- 4-bit codes the forward's generic
+  // GEMV reads (`mm`: affine_qmv_w4g64 and twins) -- rather than
+  // re-encoded to w8: q|k|v, o, the indexer's, the GDN in- and out-
+  // projections and the head. The loader and held_growth_bytes ask it.
+  static bool hc_w4_set_(const MetalLlamaWeights& src,
+                         const std::vector<std::string>& bases, int K,
+                         int G);
+  // The 4-bit kernels for them (bound where a hyper-connection model
+  // loads): the one-row GEMV (a few rows a threadgroup column each, as
+  // the w8 one), the batched GEMV for the head's few rows, the dequant
+  // for a prefill's matrix-core GEMM, the steel GEMM.
+  metal_compute::ComputeFunction _fn_hc_qmv4, _fn_hc_qmv4_b4,
+      _fn_hc_dequant4, _fn_hc_qmm4;
+  // y[rows, N] = x[rows, K] @ W^T for a w4g64 projection (hc_w4_set_),
+  // as forward_hc_'s `mm` runs a w8 one; the DFlash drafter's head too.
+  void hc_mm4_(metal_compute::ComputeEncoder& enc,
+               const metal_compute::SharedBuffer& w,
+               const metal_compute::SharedBuffer& s,
+               const metal_compute::SharedBuffer& b,
+               const metal_compute::SharedBuffer& xin,
+               const metal_compute::SharedBuffer& yo, int K, int N,
+               int rows);
+  // A DECODE STEP'S ROW AND A VERIFY'S FEW ROWS ON THE MATRIX UNITS
+  // (qmv_nax_rows.metal, M5): y[rows, N] = x[rows, K] W^T for 1..16 rows
+  // of a projection (w4 g64 or w8 at the model's group; dense only under
+  // VPIPE_QWEN_NAX_DENSE=1, slower than its 32-wide GEMVs in a decode's
+  // long command buffers) in one pass, the rows a padded 16-row tile --
+  // one row and eight the same matrix work. Every projection forward_hc_
+  // runs on so few rows asks it first (`mm`, hc_mm4_, the head, the
+  // DFlash drafter's head), so a decode row and a verify row take the
+  // same kernel: a row's sums do not depend on the rows beside it. Bound
+  // where the GPU has matrix units; VPIPE_QWEN_NAX_ROWS=0 keeps the ALU
+  // GEMVs (an A/B). False where it does not apply (the caller's route
+  // then).
+  bool hc_nax_rows_(metal_compute::ComputeEncoder& enc,
+                    const metal_compute::SharedBuffer& w,
+                    const metal_compute::SharedBuffer& s,
+                    const metal_compute::SharedBuffer& b,
+                    const metal_compute::SharedBuffer& xin,
+                    const metal_compute::SharedBuffer& yo, int K, int N,
+                    int rows);
+  // [format: w4g64, w8g64, w8g32, dense (128 of K a step)][K split: 1,
+  // 2, 4, 8 simdgroups][rows 1..8, 9..16]
+  metal_compute::ComputeLibrary _lib_nax_rows;
+  metal_compute::ComputeFunction _fn_nax_rows[4][4][2];
+  bool _nax_rows = false;
+  std::uint64_t _nax_rows_count = 0;   // dispatches taken (tests)
+  // Whether a [N, K] affine weight is held as 4-bit codes (hc_w4_set_)
+  // rather than w8 -- told by its bytes.
+  static bool hc_is_w4_(const metal_compute::SharedBuffer& w,
+                        const metal_compute::SharedBuffer& s, int K, int N)
+  {
+    return !s.empty() && w.byte_size() == (std::size_t)N * K / 2;
+  }
 
   // ---- Routed-expert kernels by format --------------------------------
   // One routed-expert format's kernels (width, group): the pair gathers,
@@ -3384,6 +3612,11 @@ private:
     // ... over 64-row work items (two tiles of one expert)
     const metal_compute::ComputeFunction* nax64_swiglu = nullptr;
     const metal_compute::ComputeFunction* nax64_down = nullptr;
+    // A decode step's and a verify's MoE in two launches over unquantized
+    // experts and a dense shared expert (dense_moe_up_fused / _down_fused;
+    // the affine formats' are FusedMoeFns).
+    const metal_compute::ComputeFunction* fused_up = nullptr;
+    const metal_compute::ComputeFunction* fused_down = nullptr;
   };
   struct FusedMoeFns {
     const metal_compute::ComputeFunction* up = nullptr;
@@ -3392,7 +3625,14 @@ private:
     // where it did not load (an older metallib): `down` then.
     const metal_compute::ComputeFunction* down_units = nullptr;
   };
+  // A verify's rows through the GQA decode set (forward_hc_): their
+  // partials [rows, Hq, 256, D] and m / l, grown to the most rows asked.
+  metal_compute::SharedBuffer _hc_set_o, _hc_set_m, _hc_set_l;
+  // Unquantized projections (Qwen4's release) take the 32-values-a-lane
+  // GEMV for a decode row AND a verify's rows (forward_hc_ decides once).
+  bool _gemv32_decided = false;
   std::unordered_map<int, ExpertFns> _xfns;       // width * 1000 + group
+  std::recursive_mutex _xfns_mu;   // ensure_expert_fns_ (layers built at once)
   std::unordered_map<int, FusedMoeFns> _xfused;   // see fused_moe_fns_
   std::deque<metal_compute::ComputeFunction> _xfn_own;
   // Null when the format has no kernels (a width the gathers do not take).

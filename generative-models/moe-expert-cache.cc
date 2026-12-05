@@ -1149,6 +1149,51 @@ MoeExpertCache::preload(const std::vector<std::pair<int, int>>& keys,
   return (int)own.size();
 }
 
+bool
+MoeExpertCache::fill_in_place(std::string* err)
+{
+  const std::size_t keys =
+      (std::size_t)_opt.layers * (std::size_t)_opt.experts;
+  if ((std::size_t)_resident < keys || _far != nullptr || _in_place) {
+    return false;
+  }
+  Pool& w = *_workers;
+  std::unique_lock<std::mutex> lk(w.mu);
+  for (std::size_t k = 0; k < keys; ++k) {
+    if (_key[k] >= 0 || _slot_of[k] >= 0 || _res[k] != 0 ||
+        _io[k] != kIdle) {
+      return false;
+    }
+  }
+  ++_step;
+  std::vector<int> own;
+  own.reserve(keys);
+  for (std::size_t k = 0; k < keys; ++k) {
+    const int s = (int)k;
+    to_resident_(s);
+    _key[k] = (std::int32_t)k;
+    _slot_of[k] = s;
+    _used[k] = _step;
+    _io[k] = kQueued;
+    w.demand.push_back(s);
+    own.push_back(s);
+  }
+  w.work_cv.notify_all();
+  const auto t0 = Clock::now();
+  const bool ok = wait_(lk, own, true, err);
+  _stats.read_ms += ms_since(t0);
+  _stats.bytes_read = w.bytes;
+  if (!ok) {
+    for (int s : own) {
+      drop_(s);
+      to_spare_(s);
+    }
+    return false;
+  }
+  _in_place = true;
+  return true;
+}
+
 void
 MoeExpertCache::seed_scores(const std::vector<float>& s)
 {

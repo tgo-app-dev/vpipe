@@ -8,6 +8,7 @@
 #include "common/flex-bag.h"
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "generative-models/gemma4/gemma4-unified-embedder.h"
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/llama3/metal-llama-weights.h"
@@ -281,6 +282,7 @@ dir_weights_bytes(const std::string& dir)
   std::map<fs::path, std::vector<Shard>> by_dir;
   for (fs::recursive_directory_iterator it(dir, ec), end; it != end;
        it.increment(ec)) {
+    if (is_appledouble(it->path())) { continue; }
     if (it->is_regular_file(ec) && it->path().extension() == ".safetensors") {
       const std::string nm = it->path().filename().string();
       const std::size_t at = nm.rfind("-of-");
@@ -1129,10 +1131,22 @@ lm_claims(const SessionContextIntf* session, const std::string& dir,
         // fits (the loader's lm_ngram_resident): booked as if it will be,
         // but not under a cache asked for that cannot hold every expert
         // -- the loader never takes it there.
+        // (A GGUF's table is a file of its own the view leaves out of
+        // `disk`: held, it is added, where a pack's is not taken off.)
         const bool table = ngram_resident &&
                            (expert_cache == 0 || expert_cache >= held);
-        held_under_limit(&out[0], 0, disk - ex - (table ? 0 : un) + gr,
-                         held);
+        const std::size_t gtab =
+            table && w->is_gguf() && qc.hc()
+                ? genai::MetalQwenModel::gguf_ngram_table_bytes(dir)
+                : 0;
+        held_under_limit(&out[0], 0,
+                         disk - ex - (table ? 0 : un) + gtab + gr, held);
+        // Unbounded, the claim weighs `disk` -- a pack's table in it, a
+        // GGUF's not: the table it holds added.
+        if (gtab > 0 && memory_limit == 0 && expert_cache == 0) {
+          bag::set_integer(out[0].extra, kClaimHeldBytes,
+                           (std::int64_t)(disk + gtab));
+        }
       }
     }
   }

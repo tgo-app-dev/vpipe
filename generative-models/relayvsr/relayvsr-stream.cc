@@ -1,6 +1,7 @@
 #include "generative-models/relayvsr/relayvsr-stream.h"
 
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/relayvsr/relayvsr-ops.h"
 #include "generative-models/shared/torch-randn.h"
@@ -108,6 +109,7 @@ resolve_relayvsr_files(const std::string& path, RelayVsrFiles* out,
     std::vector<fs::path> rest;
     for (const auto& e : fs::directory_iterator(d, ec)) {
       if (e.path().extension() == ".safetensors" &&
+          !is_appledouble(e.path()) &&
           std::find(files.begin(), files.end(), e.path()) == files.end()) {
         rest.push_back(e.path());
       }

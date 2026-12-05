@@ -25,6 +25,7 @@
 #include "interfaces/session-services-intf.h"
 #include "stages/model-registry.h"
 #include "common/job.h"
+#include "common/fs-scan.h"
 #include "pipeline/runtime-context.h"
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
@@ -169,7 +170,8 @@ headers_digest_(const std::string& path)
     files.push_back(path);
   } else if (fs::is_directory(path, ec)) {
     for (const auto& e : fs::directory_iterator(path, ec)) {
-      if (e.path().extension() == ".safetensors") {
+      if (e.path().extension() == ".safetensors" &&
+          !is_appledouble(e.path())) {
         files.push_back(e.path());
       }
     }

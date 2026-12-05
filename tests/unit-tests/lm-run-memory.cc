@@ -60,8 +60,9 @@ env_(const char* k)
 // PATH (MoE), VPIPE_MINISTRAL3_TEST_MODEL_PATH (dense, head dim 128),
 // VPIPE_GEMMA4_TEST_MODEL_PATH (one-pass prefill, sliding rings),
 // VPIPE_QWEN4_EXP_TEST_MODEL_PATH (hyper-connections; its pieces as wide
-// as the box allows, hc_piece_rows), VPIPE_LFM3_TEST_MODEL_PATH (LFM3:
-// conv state, 2048-row pieces).
+// as the box allows, hc_piece_rows), VPIPE_QWEN4_TEST_MODEL_PATH (the
+// same in bf16 as published: dense projections, unquantized experts),
+// VPIPE_LFM3_TEST_MODEL_PATH (LFM3: conv state, 2048-row pieces).
 TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
 {
   const char* envs[] = {"VPIPE_QWEN35_TEST_MODEL_PATH",
@@ -69,6 +70,7 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
                         "VPIPE_MINISTRAL3_TEST_MODEL_PATH",
                         "VPIPE_GEMMA4_TEST_MODEL_PATH",
                         "VPIPE_QWEN4_EXP_TEST_MODEL_PATH",
+                        "VPIPE_QWEN4_TEST_MODEL_PATH",
                         "VPIPE_LFM3_TEST_MODEL_PATH"};
   ::setenv("VPIPE_QWEN_GQA_AUTOTUNE", "0", 1);
   ::setenv("VPIPE_QWEN_PREFILL_AUTOTUNE", "0", 1);
@@ -129,7 +131,15 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
     // the per-step parameter blocks the figure leaves out.
     EXPECT_TRUE(grew > 0);
     EXPECT_TRUE(booked + ((std::size_t)2 << 20) >= grew);
-    EXPECT_TRUE((double)booked <= 1.3 * (double)grew + (32 << 20));
+    // With the int8 prefill on (VPIPE_I8_GEMM=1), the booking also holds
+    // the split tuner's output and its planes' budget (576 MB at most),
+    // which one prefill -- its shapes recorded, not yet tuned -- never
+    // allocates. MEASURED, Qwen4 on the M5 Ultra: 2790 MB grown without
+    // int8, 2852 with it, booked 3145 / 3798.
+    const char* i8e = std::getenv("VPIPE_I8_GEMM");
+    const double tuned =
+        i8e != nullptr && std::atoi(i8e) != 0 ? (double)(576u << 20) : 0.0;
+    EXPECT_TRUE((double)booked <= 1.3 * (double)grew + (32 << 20) + tuned);
   }
   ::unsetenv("VPIPE_QWEN_GQA_AUTOTUNE");
   ::unsetenv("VPIPE_QWEN_PREFILL_AUTOTUNE");

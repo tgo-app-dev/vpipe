@@ -411,6 +411,99 @@ TEST(metal_compute_shared_buffer, wire_on_alloc_counts_its_own_live_buffers) {
   EXPECT_TRUE(scope.live_bytes() == 0);
 }
 
+// A WORKER JOINED TO A SCOPE (WireOnAlloc::Join): a load that builds on
+// several threads counts every thread's buffers as the loading thread's --
+// wired, live, inside the one room (so four joined workers together are
+// held to it), given back when freed on either thread -- and a worker
+// that did not join counts nothing there.
+TEST(metal_compute_shared_buffer, wire_on_alloc_counts_joined_workers) {
+  Session s;
+  MetalCompute* mc = get_mc_(s);
+  if (mc == nullptr) { return; }
+  constexpr std::size_t kMB = std::size_t{1} << 20;
+  WireOnAlloc scope(20 * kMB);
+  SharedBuffer probe = mc->make_shared_buffer(kMB);
+  ASSERT_TRUE(!probe.empty());
+  if (!probe.is_wired()) { return; }   // mlock refused here
+  probe = SharedBuffer{};
+  const WireOnAlloc::Share sh = WireOnAlloc::share();
+  ASSERT_TRUE(sh != nullptr);
+  std::vector<SharedBuffer> got(4);
+  std::vector<std::thread> ts;
+  for (int i = 0; i < 4; ++i) {
+    ts.emplace_back([&, i] {
+      WireOnAlloc::Join j(sh);
+      got[(std::size_t)i] = mc->make_shared_buffer(6 * kMB);
+    });
+  }
+  for (auto& t : ts) { t.join(); }
+  int wired = 0;
+  for (const auto& b : got) { wired += b.is_wired() ? 1 : 0; }
+  std::printf("[wire-join] %d of 4 wired, live %zu MB, held back %zu MB\n",
+              wired, scope.live_bytes() / kMB,
+              scope.held_back_bytes() / kMB);
+  // 20 MB of room: three 6 MB buffers wired, the fourth held back.
+  EXPECT_TRUE(wired == 3);
+  EXPECT_TRUE(scope.live_bytes() == 18 * kMB);
+  EXPECT_TRUE(scope.held_back_bytes() == 6 * kMB);
+  // freed on a joined worker, and on this thread
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    if (!got[i].is_wired()) { continue; }
+    std::thread([&, i] {
+      WireOnAlloc::Join j(sh);
+      got[i] = SharedBuffer{};
+    }).join();
+    break;
+  }
+  EXPECT_TRUE(scope.live_bytes() == 12 * kMB);
+  got.clear();
+  EXPECT_TRUE(scope.live_bytes() == 0);
+  // a worker that did not join: its own (no) scope, nothing here
+  SharedBuffer apart;
+  std::thread([&] { apart = mc->make_shared_buffer(4 * kMB); }).join();
+  EXPECT_TRUE(!apart.is_wired());
+  EXPECT_TRUE(scope.live_bytes() == 0);
+}
+
+// A load's TEMPORARIES (WireOnAlloc::Pause): read only to be transformed
+// and freed, they are neither wired nor counted -- not live, not held back
+// -- on this thread or a joined one; pauses nest; the scope wires again
+// once the last ends.
+TEST(metal_compute_shared_buffer, wire_on_alloc_pause_leaves_temporaries) {
+  Session s;
+  MetalCompute* mc = get_mc_(s);
+  if (mc == nullptr) { return; }
+  constexpr std::size_t kMB = std::size_t{1} << 20;
+  WireOnAlloc scope(64 * kMB);
+  SharedBuffer probe = mc->make_shared_buffer(kMB);
+  ASSERT_TRUE(!probe.empty());
+  if (!probe.is_wired()) { return; }   // mlock refused here
+  probe = SharedBuffer{};
+  SharedBuffer tmp, tmp2, joined, kept;
+  {
+    WireOnAlloc::Pause p;
+    tmp = mc->make_shared_buffer(4 * kMB);
+    {
+      WireOnAlloc::Pause p2;
+      tmp2 = mc->make_shared_buffer(4 * kMB);
+    }
+    SharedBuffer after_inner = mc->make_shared_buffer(4 * kMB);
+    EXPECT_TRUE(!after_inner.is_wired());
+  }
+  const WireOnAlloc::Share sh = WireOnAlloc::share();
+  std::thread([&] {
+    WireOnAlloc::Join j(sh);
+    WireOnAlloc::Pause p;
+    joined = mc->make_shared_buffer(4 * kMB);
+  }).join();
+  EXPECT_TRUE(!tmp.is_wired() && !tmp2.is_wired() && !joined.is_wired());
+  EXPECT_TRUE(scope.live_bytes() == 0);
+  EXPECT_TRUE(scope.held_back_bytes() == 0);
+  kept = mc->make_shared_buffer(4 * kMB);
+  EXPECT_TRUE(kept.is_wired());
+  EXPECT_TRUE(scope.live_bytes() == 4 * kMB);
+}
+
 // A scope's ROOM -- the wired pool's, for a language model's load: a buffer
 // that would take what the scope holds wired past it is left unwired and
 // counted as held back; one freed gives its room back; an inner scope's

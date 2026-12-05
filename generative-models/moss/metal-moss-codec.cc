@@ -8,6 +8,7 @@
 #include "common/flex-data.h"
 #include "common/perf-event.h"
 #include "common/perf-scope.h"
+#include "common/fs-scan.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,8 @@ std::uint64_t codec_source_fingerprint_(const std::string& dir) {
   std::vector<std::string> names;
   for (const auto& e : fs::directory_iterator(dir, ec)) {
     if (ec) { break; }
-    if (e.path().extension() == ".safetensors") {
+    if (e.path().extension() == ".safetensors" &&
+        !is_appledouble(e.path())) {
       names.push_back(e.path().filename().string());
     }
   }

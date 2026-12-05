@@ -286,12 +286,15 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         bs-roformer.cc
         rife.cc
         relayvsr.cc
+        kandinsky-image-sr.cc
         magi2.cc
         drama3.cc
         deepseek-v41.cc
         host-handshake.cc
         lm-run-memory.cc
         qwen4-exp-kernels.cc
+        qwen4.cc
+        qwen4-gguf.cc
         moe-grouped-nax.cc
         moe-expert-cache.cc
         qwen-image-edit-text.cc

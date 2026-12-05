@@ -296,3 +296,47 @@ struct GatherBlockLoader {
   METAL_FUNC void load_safe(short2) const { load_unsafe(); }
   METAL_FUNC void next() { k_off += BCOLS; }
 };
+
+// A DENSE weight tile for the grouped expert GEMMs (unquantized bf16 / f16
+// experts, Hugging Face's stacked layout read as stored): tile row r is
+// output column n = col0 + r of the expert's [N, K] slab. With `split` > 0
+// the slab is a gate|up stored SPLIT -- gate rows [0, split), up rows
+// [split, 2 split): `experts.gate_up_proj` -- and column n reads gate row
+// n / 2 (n even) or up row split + n / 2 (n odd), so the staged tile is the
+// INTERLEAVED gate|up the grouped SwiGLU stores read (row 2g gate g, 2g + 1
+// up g) without the slab being rewritten. A thread copies one row segment
+// of n_reads values (the tile is TROWS == BROWS rows: one segment a
+// thread), 16 bytes at a time. K % BCOLS == 0 and every row exists: no
+// bound checks.
+template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size,
+          short n_reads = (BCOLS * BROWS) / tgp_size,
+          short TCOLS = BCOLS / n_reads, short TROWS = tgp_size / TCOLS>
+struct DenseRowLoader {
+  static_assert(TROWS == BROWS, "one row segment a thread");
+  static_assert((n_reads * sizeof(T)) % 16 == 0, "whole 16-byte pieces");
+  STEEL_CONST short vec_size = n_reads;
+  STEEL_CONST short pieces = (short)(n_reads * sizeof(T) / 16);
+  const short bi;
+  const short bj;
+  threadgroup T* dst;
+  const device T* src;
+  METAL_FUNC DenseRowLoader(const device T* slab, const int K,
+                            const int col0, const int split,
+                            threadgroup T* dst_, ushort simd_group_id,
+                            ushort simd_lane_id)
+      : bi((short)((simd_group_id * 32 + simd_lane_id) / TCOLS)),
+        bj((short)(vec_size * ((simd_group_id * 32 + simd_lane_id) % TCOLS))),
+        dst(dst_ + bi * dst_ld + bj),
+        src(slab +
+            (int64_t)(split > 0
+                          ? ((col0 + bi) & 1) * split + ((col0 + bi) >> 1)
+                          : col0 + bi) * K + bj) {}
+  METAL_FUNC void load_unsafe() const {
+    const device uint4* s = (const device uint4*)src;
+    threadgroup uint4* d = (threadgroup uint4*)dst;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < pieces; ++i) { d[i] = s[i]; }
+  }
+  METAL_FUNC void load_safe(short2) const { load_unsafe(); }
+  METAL_FUNC void next() { src += BCOLS; }
+};

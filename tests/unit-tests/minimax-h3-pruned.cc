@@ -1239,6 +1239,132 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
   EXPECT_TRUE(grid_ok);
   const std::vector<float> g2 = H3::pi_flow_raw_grid(2);
   EXPECT_TRUE(g2.size() == 3 && H3::pi_flow_raw_grid(3).empty());
+  // pi-H3 1.5's grids (max_raw_t 1.0, final_step_size_scale 0.5 at both
+  // counts), told from 1.0's by the path alone, and their schedules as
+  // the reference runs them.
+  // The step count and the release read from one name: the release a
+  // version token right before the count, nothing else.
+  auto name_of = [](const char* path) {
+    const H3::PiFlowName n = H3::pi_flow_name_of(path);
+    return std::to_string(n.steps) + "/" + n.release +
+           (n.why.empty() ? "" : "!");
+  };
+  const std::pair<const char*, const char*> kNames[] = {
+      {"/m/Lakonik/pi-H3/pi_h3_1_5_4step_dwd_adapter/"
+       "diffusion_pytorch_model.safetensors", "4/1.5"},
+      {"/m/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors", "2/1.5"},
+      {"/m/pi-h3-v1.5-4step.safetensors", "4/1.5"},
+      {"/m/pi_h3_1_0_2step_adapter/x.safetensors", "2/1.0"},
+      {"/v1.5/Lakonik/pi-H3/pi_h3_4step_adapter/"
+       "diffusion_pytorch_model.safetensors", "4/1.0"},
+      // The count's component, not the file's (`pi_flow_step` names none).
+      {"/m/pi_h3_1_5_4step_dwd_adapter/pi_flow_step.safetensors", "4/1.5"},
+      // 1.5 after the count, or not a token of its own: 1.0.
+      {"/m/pi_h3_4step_dwd_x1.5.safetensors", "4/1.0"},
+      {"/m/pi_h3_4step_lr1-5e-5.safetensors", "4/1.0"},
+      {"/m/pi_h3_4step_2026-1-5.safetensors", "4/1.0"},
+      {"/m/pi_h3_4step_strength1.5.safetensors", "4/1.0"},
+      {"/m/pi_h3_x1_5_4step.safetensors", "4/1.0"},
+      // A release with no grid here: refused, not run on another's.
+      {"/m/pi_h3_11_5_4step.safetensors", "4/1.0!"},
+      {"/m/pi_h3_1_6_4step.safetensors", "4/1.0!"},
+      {"/m/pi_h3_2_0_4step_dwd_adapter/x.safetensors", "4/1.0!"},
+      {"/m/adapter.safetensors", "0/1.0"},
+  };
+  bool names_ok = true;
+  for (const auto& [path, want] : kNames) {
+    const std::string got = name_of(path);
+    if (got != want) {
+      std::printf("[minimax_h3_pruned] '%s' read %s, want %s\n", path,
+                  got.c_str(), want);
+      names_ok = false;
+    }
+  }
+  EXPECT_TRUE(names_ok);
+  // The contract passes the release through: the same adapter in a 1.5
+  // folder runs 1.5's grid; in one naming an unknown release, refused.
+  {
+    const fs::path d15 = tmp_("pi_h3_1_5_4step_adapter");
+    fs::create_directories(d15);
+    const fs::path f15 = d15 / "diffusion_pytorch_model.safetensors";
+    ASSERT_TRUE(write_st_(f15, ad, policy));
+    H3::SamplingContract c15, c10;
+    std::string e15;
+    ASSERT_TRUE(H3::pi_flow_contract_of(f15.string(), &c15, &e15));
+    ASSERT_TRUE(H3::pi_flow_contract_of(fad.string(), &c10, &e15));
+    const std::vector<float> want15 = H3::pi_flow_raw_grid(4, "1.5");
+    bool same = c15.sigmas.size() == want15.size();
+    for (std::size_t i = 0; same && i < want15.size(); ++i) {
+      same = c15.sigmas[i] == (double)want15[i];
+    }
+    EXPECT_TRUE(same && c15.release == "pi-H3 1.5 4-step" &&
+                c10.release == "pi-H3 1.0 4-step");
+    const fs::path d16 = tmp_("pi_h3_1_6_4step_adapter");
+    fs::create_directories(d16);
+    const fs::path f16f = d16 / "diffusion_pytorch_model.safetensors";
+    ASSERT_TRUE(write_st_(f16f, ad, policy));
+    EXPECT_TRUE(!H3::pi_flow_contract_of(f16f.string(), nullptr, &e15) &&
+                e15.find("release 1.6") != std::string::npos);
+    // A RELEASED file by its weights: 1.5 4-step's audio_proj_out.bias
+    // (its 64 bytes, as published), under a name that says nothing, or
+    // says otherwise -- 1.5 4-step either way.
+    const char* kBias15x4 =
+        "62962d275a215421511d7ea63619d3a281a2c81f47250a1f7e1800a27b24bb22"
+        "9a21eb9955a1139eea1f7fa00c9528a219a5dd1d451f069c1b98bf20a921029e";
+    std::vector<T> known = ad;
+    for (T& t : known) {
+      if (t.name != "audio_proj_out.bias") { continue; }
+      t.bytes.clear();
+      for (int i = 0; i < 64; ++i) {
+        t.bytes.push_back((std::uint8_t)std::strtoul(
+            std::string(kBias15x4 + 2 * i, 2).c_str(), nullptr, 16));
+      }
+    }
+    const fs::path fr = tmp_("renamed.safetensors");
+    const fs::path fw = tmp_("pi_h3_2step_adapter.safetensors");
+    ASSERT_TRUE(write_st_(fr, known, policy));
+    ASSERT_TRUE(write_st_(fw, known, policy));
+    int ks = 0;
+    std::string kr;
+    EXPECT_TRUE(H3::pi_flow_known_file(fr.string(), &ks, &kr) && ks == 4 &&
+                kr == "1.5");
+    EXPECT_TRUE(!H3::pi_flow_known_file(fad.string(), &ks, &kr));
+    H3::SamplingContract cr, cw;
+    ASSERT_TRUE(H3::pi_flow_contract_of(fr.string(), &cr, &e15));
+    ASSERT_TRUE(H3::pi_flow_contract_of(fw.string(), &cw, &e15));
+    EXPECT_TRUE(cr.release == "pi-H3 1.5 4-step" &&
+                cw.release == "pi-H3 1.5 4-step" &&
+                cw.sigmas.size() == want15.size());
+  }
+  {
+    const std::vector<float> h4 = H3::pi_flow_raw_grid(4, "1.5");
+    const std::vector<float> h2 = H3::pi_flow_raw_grid(2, "1.5");
+    const float kR4[] = {1.0f, 0.71428573f, 0.42857143f, 0.14285715f, 0.0f};
+    const float kV4[] = {1.0f, 0.96774f, 0.9f, 0.66667f, 0.0f};
+    const float kA4[] = {1.0f, 0.88235f, 0.69231f, 0.33333f, 0.0f};
+    const float kR2[] = {1.0f, 0.33333334f, 0.0f};
+    const float kV2[] = {1.0f, 0.85714f, 0.0f};
+    const float kA2[] = {1.0f, 0.6f, 0.0f};
+    MiniMaxH3Scheduler v4(12.0), a4(3.0), v2(12.0), a2(3.0);
+    bool ok15 = h4.size() == 5 && h2.size() == 3 && v4.set_sigmas(h4) &&
+                a4.set_sigmas(h4) && v2.set_sigmas(h2) && a2.set_sigmas(h2);
+    for (int i = 0; ok15 && i < 5; ++i) {
+      const auto u = (std::size_t)i;
+      ok15 = h4[u] == kR4[i] && std::fabs(v4.sigmas()[u] - kV4[i]) < 6e-6 &&
+             std::fabs(a4.sigmas()[u] - kA4[i]) < 6e-6;
+    }
+    for (int i = 0; ok15 && i < 3; ++i) {
+      const auto u = (std::size_t)i;
+      ok15 = h2[u] == kR2[i] && std::fabs(v2.sigmas()[u] - kV2[i]) < 6e-6 &&
+             std::fabs(a2.sigmas()[u] - kA2[i]) < 6e-6;
+    }
+    std::printf("[minimax_h3_pruned] pi-H3 1.5 raw grids 4: %.6f %.6f "
+                "%.6f %.6f, 2: %.6f %.6f\n", h4.size() == 5 ? h4[0] : -1,
+                h4.size() == 5 ? h4[1] : -1, h4.size() == 5 ? h4[2] : -1,
+                h4.size() == 5 ? h4[3] : -1, h2.size() == 3 ? h2[0] : -1,
+                h2.size() == 3 ? h2[1] : -1);
+    EXPECT_TRUE(ok15);
+  }
   std::printf("[minimax_h3_pruned] refused: an unplaced tensor %s, a DWD "
               "head with no modulation %s, a 3-step grid %s, ComfyUI's "
               "spelling %s\n",

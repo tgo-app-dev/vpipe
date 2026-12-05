@@ -310,6 +310,7 @@ AneFeedForward::create(const Options& o)
   spec.runtime_weights = true;
   spec.weights_out_in  = true;    // staging copies rows as they are
   spec.biases          = o.biases && !o.matmul;
+  spec.gelu_exact      = o.gelu && o.gelu_exact && !o.matmul;
   // ROTATED INT8 (Options::int8; VPIPE_ANE_INT8 = 0 | 1 over it, the A/B):
   // a SwiGLU or one projection, no biases, every width the rotation runs
   // along a multiple of 256. Anything else keeps fp16, said once.
@@ -358,7 +359,11 @@ AneFeedForward::create(const Options& o)
     std::snprintf(work, sizeof(work),
                   "%s/vpipe-ane-%s%s-rt-%dx%dx%d-t%d.mlmodelc",
                   std::filesystem::temp_directory_path().c_str(),
-                  o.matmul ? "mm" : o.gelu ? "gelu" : o.situ ? "situ" : "ffn",
+                  o.matmul        ? "mm"
+                  : spec.gelu_exact ? "gelue"
+                  : o.gelu          ? "gelu"
+                  : o.situ          ? "situ"
+                                    : "ffn",
                   !spec.int8 ? ""
                   : spec.int8_plain ? "-i8p"
                   : spec.int8_group > 0

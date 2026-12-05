@@ -1,0 +1,19 @@
+{
+  "id": "prepare-kandinsky-image-sr",
+  "stages": [
+    {
+      "id": "fetch-kandinsky-image-sr",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "kandinskylab/Kandinsky-ImageSR-2.0",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

@@ -141,6 +141,7 @@ AneGraphSpec::valid() const
   if (biases && (!runtime_weights || kind == Kind::Matmul)) {
     return false;
   }
+  if (gelu_exact && kind != Kind::GeluFfn) { return false; }
   // Rotated int8: inputs [out, in], no biases, a SwiGLU or one matmul, and
   // every K the rotation runs along a whole number of 256-blocks.
   if (int8_plain && !int8) { return false; }
@@ -880,7 +881,66 @@ AneEmitter::emit_mil_(const AneGraphSpec& s)
     // tanh to +-1, never inf - inf. VPIPE_ANE_GELU_OP=1 emits the op
     // instead, for A/B.
     static const bool kGeluOp = std::getenv("VPIPE_ANE_GELU_OP") != nullptr;
-    if (!kGeluOp) {
+    if (s.gelu_exact && !kGeluOp) {
+      // THE EXACT GELU, x Phi(x), spelled out for the same reason:
+      //   Phi(x) = 0.5 + 0.5 sign(x) (1 - q),
+      //   q = (((((a5 t + a4) t + a3) t + a2) t + a1) t) exp(-z^2),
+      //   z = |x| / sqrt(2),  t = 1 / (1 + p z)
+      // -- Abramowitz & Stegun 7.1.26 for erf(z), the GPU's gelu_erf_f16.
+      // sign(0) = 0 gives Phi(0) = 0.5 exactly; a z^2 that overflows fp16
+      // takes exp to 0 and Phi to 0 or 1, never a NaN.
+      const std::string T =
+          "tensor<fp16, [" + std::to_string(s.M) + ", " +
+          std::to_string(s.N) + "]> ";
+      auto cst = [&](const char* nm, double v) {
+        o << "            fp16 " << nm << " = const()[name = string(\"" << nm
+          << "\"), val = fp16(" << v << ")];\n";
+      };
+      cst("e_rs2", 1.0 / std::sqrt(2.0));
+      cst("e_p", 0.3275911);
+      cst("e_a1", 0.254829592);
+      cst("e_a2", -0.284496736);
+      cst("e_a3", 1.421413741);
+      cst("e_a4", -1.453152027);
+      cst("e_a5", 1.061405429);
+      cst("e_one", 1.0);
+      cst("e_half", 0.5);
+      cst("e_neg", -1.0);
+      auto op = [&](const char* nm, const std::string& expr) {
+        o << "            " << T << nm << " = " << expr
+          << "[name = string(\"" << nm << "\")];\n";
+      };
+      op("e_ax", "abs(x = " + u + ")");
+      op("e_z", "mul(x = e_ax, y = e_rs2)");
+      op("e_pz", "mul(x = e_z, y = e_p)");
+      op("e_den", "add(x = e_pz, y = e_one)");
+      op("e_t", "real_div(x = e_one, y = e_den)");
+      op("e_h5", "mul(x = e_t, y = e_a5)");
+      op("e_h4", "add(x = e_h5, y = e_a4)");
+      op("e_m4", "mul(x = e_h4, y = e_t)");
+      op("e_h3", "add(x = e_m4, y = e_a3)");
+      op("e_m3", "mul(x = e_h3, y = e_t)");
+      op("e_h2", "add(x = e_m3, y = e_a2)");
+      op("e_m2", "mul(x = e_h2, y = e_t)");
+      op("e_h1", "add(x = e_m2, y = e_a1)");
+      op("e_pl", "mul(x = e_h1, y = e_t)");
+      op("e_z2", "mul(x = e_z, y = e_z)");
+      op("e_nz2", "mul(x = e_z2, y = e_neg)");
+      op("e_ex", "exp(x = e_nz2)");
+      op("e_q", "mul(x = e_pl, y = e_ex)");
+      op("e_erf", "sub(x = e_one, y = e_q)");
+      op("e_sg", "sign(x = " + u + ")");
+      op("e_se", "mul(x = e_sg, y = e_erf)");
+      op("e_hs", "mul(x = e_se, y = e_half)");
+      op("e_phi", "add(x = e_hs, y = e_half)");
+      op("hh", "mul(x = " + u + ", y = e_phi)");
+    } else if (s.gelu_exact) {
+      o << "            string gm = const()[name = string(\"gm\"), val = "
+           "string(\"EXACT\")];\n"
+        << "            tensor<fp16, [" << s.M << ", " << s.N
+        << "]> hh = gelu(mode = gm, x = " << u
+        << ")[name = string(\"hh\")];\n";
+    } else if (!kGeluOp) {
       const std::string T =
           "tensor<fp16, [" + std::to_string(s.M) + ", " +
           std::to_string(s.N) + "]> ";

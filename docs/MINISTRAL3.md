@@ -95,7 +95,11 @@ unset, so a scene of frames stays inside the context.
   `i8_prefill: true` on `text-chat` (or `visual-qa`, `realtime-vqa`) also
   runs the prefill's matrix multiplies in int8, which is faster but not
   exact: on a 2103-token prompt the logits moved 1.3% from the plain run
-  and the next token was the same. Off by default; an M4 ignores it.
+  and the next token was the same. The int8 it runs is
+  `i8_prefill_tier`'s, by default `token` (per weight row x per token,
+  rotated: the matrix multiplies ~1.8x where `accurate` is ~1.1x; a
+  dense 27B's prompt read 1.7x faster on an M5 Ultra). Off by default;
+  an M4 ignores it.
 - **Tools** (`enable_tools`) are not available for this family yet: Mistral
   calls tools in its own `[TOOL_CALLS]` format, which `text-chat` does not
   parse.

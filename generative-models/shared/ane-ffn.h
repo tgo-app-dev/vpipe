@@ -163,6 +163,10 @@ class AneFeedForward {
     // {up, down}, and the fp16 headroom rides the DOWN projection, since
     // gelu(x / s) is not gelu(x) / s.
     bool  gelu    = false;
+    // With gelu: the EXACT (erf) GELU in place of the tanh approximation
+    // -- for a feed-forward trained with nn.GELU()'s default (Kandinsky
+    // ImageSR's). Its own compiled module (AneGraphSpec::gelu_exact).
+    bool  gelu_exact = false;
     // MOSS-Image's SITU feed-forward, (4 tanh(g/4) sigmoid(g)) *
     // (25 tanh(u/25)) @ Wd: staged as {gate, up, down} like a SwiGLU, but
     // NEITHER input of the activation is linear in it, so the fp16

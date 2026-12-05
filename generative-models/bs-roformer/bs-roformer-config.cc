@@ -1,4 +1,5 @@
 #include "generative-models/bs-roformer/bs-roformer-config.h"
+#include "common/fs-scan.h"
 
 #include "generative-models/shared/yaml-subset.h"
 
@@ -294,7 +295,8 @@ files_in_(const fs::path& dir, bool (*pick)(const fs::path&))
   std::error_code ec;
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end;
        it.increment(ec)) {
-    if (it->is_regular_file(ec) && pick(it->path())) {
+    if (it->is_regular_file(ec) && !is_appledouble(it->path()) &&
+        pick(it->path())) {
       out.push_back(it->path());
     }
   }

@@ -7,6 +7,7 @@
 #include "apple-silicon/metal-compute/shared-buffer.h"
 #include "common/perf-event.h"
 #include "common/perf-scope.h"
+#include "common/fs-scan.h"
 
 #include <algorithm>
 #include <cctype>
@@ -350,7 +351,7 @@ Gemma4UnifiedEmbedder::find_mmproj(const std::string& model_dir)
   std::vector<std::string> found;
   for (const auto& e : fs::directory_iterator(model_dir, ec)) {
     const fs::path p = e.path();
-    if (p.extension() != ".gguf") { continue; }
+    if (p.extension() != ".gguf" || is_appledouble(p)) { continue; }
     std::string n = p.filename().string();
     for (char& c : n) { c = (char)std::tolower((unsigned char)c); }
     if (n.find("mmproj") != std::string::npos) { found.push_back(p.string()); }

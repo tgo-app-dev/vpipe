@@ -3,6 +3,7 @@
 #include "apps/web-ui/api-common.h"
 #include "common/flex-data.h"
 #include "common/plugins-root.h"
+#include "common/fs-scan.h"
 #include "interfaces/session-context-intf.h"
 #include "pipeline/stage-registry.h"
 #include "plugin/plugin-manager.h"
@@ -106,7 +107,9 @@ PluginApi::h_list_(const HttpRequest&)
     for (const auto& de : fs::directory_iterator(root, ec)) {
       if (ec) { break; }
       if (!de.is_regular_file() && !de.is_symlink()) { continue; }
-      if (!is_plugin_file_(de.path())) { continue; }
+      if (is_appledouble(de.path()) || !is_plugin_file_(de.path())) {
+        continue;
+      }
       files.push_back(de.path());
     }
     std::sort(files.begin(), files.end());

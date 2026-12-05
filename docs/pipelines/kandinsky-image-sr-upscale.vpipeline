@@ -1,0 +1,60 @@
+{
+  "id": "kandinsky-image-sr-upscale",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "low-resolution.jpg"
+        ]
+      }
+    },
+    {
+      "id": "kandinsky-image-sr",
+      "type": "kandinsky-image-sr",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "kandinskylab/Kandinsky-ImageSR-2.0",
+        "upscale_factor": 4,
+        "creativity": 4
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "kandinsky-image-sr",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "kandinsky-image-sr",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "kandinsky-image-sr-x4.png"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

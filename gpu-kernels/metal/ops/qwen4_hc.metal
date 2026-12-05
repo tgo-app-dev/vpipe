@@ -407,6 +407,36 @@ constant constexpr int kHcfBR = 5;     // H = 512 kHcfBR (2560)
 constant constexpr int kHcfRuns = 8;
 constant constexpr int kHcfMaxR = 512;
 
+// THE BLOCK'S WEIGHTS, by policy: w8 affine codes at group GS (an MLX
+// pack's projections, re-encoded at load) -- `at` the code, a group's
+// scale and bias applied to the sums -- or the compute dtype as stored (a
+// bf16 release's dense hyper-connections: Qwen4's), `at` the value. A
+// lane's 8 consecutive values of a row are one load either way (8 code
+// bytes, 16 bytes of values); `i` is an element index into the matrix.
+template <int GS_>
+struct HcfW8 {
+  enum { affine = 1, GS = GS_ };
+  typedef uint2 T;
+  static T load(const device uint8_t* w, ulong i) {
+    return *(const device uint2*)(w + i);
+  }
+  static float at(T q, int i) {
+    const uint word = i < 4 ? q.x : q.y;
+    return (float)((word >> (8 * (i & 3))) & 0xffu);
+  }
+};
+struct HcfDense {
+  enum { affine = 0, GS = 64 };
+  typedef uint4 T;
+  static T load(const device uint8_t* w, ulong i) {
+    return *(const device uint4*)(w + 2 * i);
+  }
+  static float at(T q, int i) {
+    const uint word = i < 2 ? q.x : i < 4 ? q.y : i < 6 ? q.z : q.w;
+    return (float)as_type<VPIPE_ELT>((ushort)(word >> (16 * (i & 1))));
+  }
+};
+
 // hc_pre_down_f16: threadgroup (g, s, z) -- down rows g * 4 * RPS ..,
 // stream s, rows z * MAXM .. -- norms stream s (every threadgroup of the
 // stream alike) into threadgroup memory, then simdgroup j runs K run
@@ -416,7 +446,7 @@ constant constexpr int kHcfMaxR = 512;
 // block on an M5 Ultra). Threadgroups g < 2 BR write the normed stream's
 // strip g (a thread's g-th value) to hcn, for the mix. H = 512 BR.
 // grid {256 G, 4, ceil(M / MAXM)}, tg {256, 1, 1}, G = ceil(N / (4 RPS)).
-template <int RPS, int MAXM, int BR, int GS = 64>
+template <int RPS, int MAXM, int BR, typename WP>
 inline void hcf_pre_down_(
     const device VPIPE_ELT* X, const device VPIPE_ELT* py,
     const device float* pinj, const device float* nw,
@@ -430,6 +460,7 @@ inline void hcf_pre_down_(
   constexpr int H = 512 * BR;
   constexpr int NV = 2 * BR;
   constexpr int K = S * H;
+  constexpr int GS = WP::GS;
   constexpr int Kg = K / GS;     // a lane's 8 values lie in one group
   const int g = (int)tg.x, s = (int)tg.y;
   const int row0 = (int)tg.z * MAXM;
@@ -440,16 +471,16 @@ inline void hcf_pre_down_(
   const int o0 = g * 4 * RPS + rs * RPS;
   const int rows_here = clamp(N - o0, 0, RPS);
   const int kb0 = s * H + rh * (H / 2);
-  uint2 wq[RPS][BR];
+  typename WP::T wq[RPS][BR];
   float wsc[RPS][BR], wbi[RPS][BR];
   for (int r = 0; r < RPS; ++r) {
     const int o = min(o0 + r, N - 1);
-    const device uint8_t* wp = dw + (ulong)o * K + kb0 + lane * 8;
+    const ulong wi = (ulong)o * K + kb0 + lane * 8;
     const ulong gi = (ulong)o * Kg + kb0 / GS + lane / (GS / 8);
     for (int b = 0; b < BR; ++b) {
-      wq[r][b] = *(const device uint2*)(wp + b * 256);
-      wsc[r][b] = ds[gi + b * (256 / GS)];
-      wbi[r][b] = db[gi + b * (256 / GS)];
+      wq[r][b] = WP::load(dw, wi + b * 256);
+      wsc[r][b] = WP::affine ? (float)ds[gi + b * (256 / GS)] : 0.0f;
+      wbi[r][b] = WP::affine ? (float)db[gi + b * (256 / GS)] : 0.0f;
     }
   }
 
@@ -509,16 +540,16 @@ inline void hcf_pre_down_(
       }
     }
     for (int r = 0; r < rows_here; ++r) {
-      const uint2 q = wq[r][b];
+      const typename WP::T q = wq[r][b];
       float acc[MAXM];
       for (int m = 0; m < MAXM; ++m) { acc[m] = 0.0f; }
       for (int i = 0; i < 8; ++i) {
-        const uint word = i < 4 ? q.x : q.y;
-        const float wv8 = (float)((word >> (8 * (i & 3))) & 0xffu);
+        const float wv8 = WP::at(q, i);
         for (int m = 0; m < MAXM; ++m) { acc[m] += xt[m][i] * wv8; }
       }
       for (int m = 0; m < MAXM; ++m) {
-        res[r][m] += wsc[r][b] * acc[m] + sum[m] * wbi[r][b];
+        res[r][m] += WP::affine ? wsc[r][b] * acc[m] + sum[m] * wbi[r][b]
+                                : acc[m];
       }
     }
   }
@@ -532,7 +563,7 @@ inline void hcf_pre_down_(
   }
 }
 
-#define VPIPE_HCF_PRE(NAME, RPS, MAXM, GS)                                   \
+#define VPIPE_HCF_PRE(NAME, RPS, MAXM, WP, BR)                               \
   kernel void NAME(                                                          \
       const device VPIPE_ELT* X     [[buffer(0)]],                           \
       const device VPIPE_ELT* py    [[buffer(1)]],                           \
@@ -552,22 +583,33 @@ inline void hcf_pre_down_(
       uint  tid  [[thread_index_in_threadgroup]],                            \
       uint  sid  [[simdgroup_index_in_threadgroup]],                         \
       uint  lane [[thread_index_in_simdgroup]]) {                            \
-    threadgroup VPIPE_ELT xs[MAXM * 512 * kHcfBR];                           \
+    threadgroup VPIPE_ELT xs[MAXM * 512 * BR];                               \
     threadgroup float red[MAXM * 8];                                         \
-    hcf_pre_down_<RPS, MAXM, kHcfBR, GS>(X, py, pinj, nw, hcn, dw, ds, db,   \
+    hcf_pre_down_<RPS, MAXM, BR, WP>(X, py, pinj, nw, hcn, dw, ds, db,       \
                                      parts, N, M, eps, pend, xs, red, tg,    \
                                      ntg, tid, sid, lane);                   \
   }
 // A row a threadgroup (grid z = the row): four rows one took 37 us a
 // launch at a verify's four against 14 (M5 Ultra) -- every threadgroup
 // norms its rows' streams, 4x the work, in 4x the threadgroup memory.
-VPIPE_HCF_PRE(hc_pre_down_r1_f16, 1, 1, 64)
-VPIPE_HCF_PRE(hc_pre_down_r2_f16, 2, 1, 64)
-VPIPE_HCF_PRE(hc_pre_down_r4_f16, 4, 1, 64)
+VPIPE_HCF_PRE(hc_pre_down_r1_f16, 1, 1, HcfW8<64>, kHcfBR)
+VPIPE_HCF_PRE(hc_pre_down_r2_f16, 2, 1, HcfW8<64>, kHcfBR)
+VPIPE_HCF_PRE(hc_pre_down_r4_f16, 4, 1, HcfW8<64>, kHcfBR)
 // The projections at group 32 (re-encoded to w8g32).
-VPIPE_HCF_PRE(hc_pre_down_r1_g32_f16, 1, 1, 32)
-VPIPE_HCF_PRE(hc_pre_down_r2_g32_f16, 2, 1, 32)
-VPIPE_HCF_PRE(hc_pre_down_r4_g32_f16, 4, 1, 32)
+VPIPE_HCF_PRE(hc_pre_down_r1_g32_f16, 1, 1, HcfW8<32>, kHcfBR)
+VPIPE_HCF_PRE(hc_pre_down_r2_g32_f16, 2, 1, HcfW8<32>, kHcfBR)
+VPIPE_HCF_PRE(hc_pre_down_r4_g32_f16, 4, 1, HcfW8<32>, kHcfBR)
+// Qwen4's width (H 2048, `_b4`), w8 at either group, and dense (a bf16
+// release's blocks as stored).
+VPIPE_HCF_PRE(hc_pre_down_r1_b4_f16, 1, 1, HcfW8<64>, 4)
+VPIPE_HCF_PRE(hc_pre_down_r2_b4_f16, 2, 1, HcfW8<64>, 4)
+VPIPE_HCF_PRE(hc_pre_down_r4_b4_f16, 4, 1, HcfW8<64>, 4)
+VPIPE_HCF_PRE(hc_pre_down_r1_g32_b4_f16, 1, 1, HcfW8<32>, 4)
+VPIPE_HCF_PRE(hc_pre_down_r2_g32_b4_f16, 2, 1, HcfW8<32>, 4)
+VPIPE_HCF_PRE(hc_pre_down_r4_g32_b4_f16, 4, 1, HcfW8<32>, 4)
+VPIPE_HCF_PRE(hc_pre_down_r1_dense_b4_f16, 1, 1, HcfDense, 4)
+VPIPE_HCF_PRE(hc_pre_down_r2_dense_b4_f16, 2, 1, HcfDense, 4)
+VPIPE_HCF_PRE(hc_pre_down_r4_dense_b4_f16, 4, 1, HcfDense, 4)
 
 // hc_up_mix_f16: threadgroup (x, z) -- h x * 8 * HPS .., rows z * MAXM ..
 // -- adds the down's runs in order into the activations (threadgroup x ==
@@ -576,7 +618,7 @@ VPIPE_HCF_PRE(hc_pre_down_r4_g32_f16, 4, 1, 32)
 // HPS h and the four streams, and a lane mixes each h. The up weights and
 // the normed values the mix reads are fetched FIRST. R <= 512. grid {256
 // H / (8 HPS), 1, ceil(M / MAXM)}, tg {256, 1, 1}.
-template <int HPS, int MAXM, int GS = 64>
+template <int HPS, int MAXM, typename WP>
 inline void hcf_up_mix_(
     const device float* parts, const device uint8_t* uw,
     const device VPIPE_ELT* us, const device VPIPE_ELT* ub,
@@ -591,11 +633,12 @@ inline void hcf_up_mix_(
   const int row0 = (int)tg.z * MAXM;
   const int m_rows = min(MAXM, M - row0);
   const int h0 = (int)tg.x * HT;
+  constexpr int GS = WP::GS;
   const int Rg = R / GS;      // a lane's 8 values lie in one group
 
   // The up weights: two blocks of 256 at most (R <= 512), a lane's part.
   bool live[2];
-  uint2 uq[Q][2];
+  typename WP::T uq[Q][2];
   float usc[Q][2], ubi[Q][2];
   for (int c = 0; c < 2; ++c) {
     const int kb = c * 256;
@@ -606,11 +649,13 @@ inline void hcf_up_mix_(
     for (int c = 0; c < 2; ++c) {
       if (live[c]) {
         const int kb = c * 256;
-        uq[q][c] = *(const device uint2*)(uw + (ulong)nr * R + kb + lane * 8);
-        usc[q][c] = us[(ulong)nr * Rg + kb / GS + lane / (GS / 8)];
-        ubi[q][c] = ub[(ulong)nr * Rg + kb / GS + lane / (GS / 8)];
+        uq[q][c] = WP::load(uw, (ulong)nr * R + kb + lane * 8);
+        usc[q][c] = WP::affine
+            ? (float)us[(ulong)nr * Rg + kb / GS + lane / (GS / 8)] : 0.0f;
+        ubi[q][c] = WP::affine
+            ? (float)ub[(ulong)nr * Rg + kb / GS + lane / (GS / 8)] : 0.0f;
       } else {
-        uq[q][c] = uint2(0u);
+        uq[q][c] = typename WP::T(0u);
         usc[q][c] = 0.0f;
         ubi[q][c] = 0.0f;
       }
@@ -674,16 +719,16 @@ inline void hcf_up_mix_(
       }
     }
     for (int q = 0; q < Q; ++q) {
-      const uint2 w2 = uq[q][c];
+      const typename WP::T w2 = uq[q][c];
       float acc[MAXM];
       for (int m = 0; m < MAXM; ++m) { acc[m] = 0.0f; }
       for (int i = 0; i < 8; ++i) {
-        const uint word = i < 4 ? w2.x : w2.y;
-        const float wv = (float)((word >> (8 * (i & 3))) & 0xffu);
+        const float wv = WP::at(w2, i);
         for (int m = 0; m < MAXM; ++m) { acc[m] += xt[m][i] * wv; }
       }
       for (int m = 0; m < MAXM; ++m) {
-        res[q][m] += usc[q][c] * acc[m] + sum[m] * ubi[q][c];
+        res[q][m] += WP::affine ? usc[q][c] * acc[m] + sum[m] * ubi[q][c]
+                                : acc[m];
       }
     }
   }
@@ -707,7 +752,7 @@ inline void hcf_up_mix_(
   }
 }
 
-#define VPIPE_HCF_UP(NAME, HPS, MAXM, GS)                                    \
+#define VPIPE_HCF_UP(NAME, HPS, MAXM, WP)                                    \
   kernel void NAME(                                                          \
       const device float*     parts [[buffer(0)]],                           \
       const device uint8_t*   uw    [[buffer(1)]],                           \
@@ -729,17 +774,21 @@ inline void hcf_up_mix_(
       uint  sid  [[simdgroup_index_in_threadgroup]],                         \
       uint  lane [[thread_index_in_simdgroup]]) {                            \
     threadgroup VPIPE_ELT acts[MAXM * kHcfMaxR];                             \
-    hcf_up_mix_<HPS, MAXM, GS>(parts, uw, us, ub, hcn, xmix, inj, X, py,     \
+    hcf_up_mix_<HPS, MAXM, WP>(parts, uw, us, ub, hcn, xmix, inj, X, py,     \
                                pinj, H, R, N, M, pend, acts, tg, tid, sid,   \
                                lane);                                        \
   }
 // A row a threadgroup, as the norm's launch.
-VPIPE_HCF_UP(hc_up_mix_h1_f16, 1, 1, 64)
-VPIPE_HCF_UP(hc_up_mix_h2_f16, 2, 1, 64)
-VPIPE_HCF_UP(hc_up_mix_h4_f16, 4, 1, 64)
-VPIPE_HCF_UP(hc_up_mix_h1_g32_f16, 1, 1, 32)
-VPIPE_HCF_UP(hc_up_mix_h2_g32_f16, 2, 1, 32)
-VPIPE_HCF_UP(hc_up_mix_h4_g32_f16, 4, 1, 32)
+VPIPE_HCF_UP(hc_up_mix_h1_f16, 1, 1, HcfW8<64>)
+VPIPE_HCF_UP(hc_up_mix_h2_f16, 2, 1, HcfW8<64>)
+VPIPE_HCF_UP(hc_up_mix_h4_f16, 4, 1, HcfW8<64>)
+VPIPE_HCF_UP(hc_up_mix_h1_g32_f16, 1, 1, HcfW8<32>)
+VPIPE_HCF_UP(hc_up_mix_h2_g32_f16, 2, 1, HcfW8<32>)
+VPIPE_HCF_UP(hc_up_mix_h4_g32_f16, 4, 1, HcfW8<32>)
+// Dense blocks (any H: the up launch reads it at run time).
+VPIPE_HCF_UP(hc_up_mix_h1_dense_f16, 1, 1, HcfDense)
+VPIPE_HCF_UP(hc_up_mix_h2_dense_f16, 2, 1, HcfDense)
+VPIPE_HCF_UP(hc_up_mix_h4_dense_f16, 4, 1, HcfDense)
 
 // ---------------------------------------------------------------------
 // THE BLOCK'S TWO LAUNCHES BY HALF RUNS AND ROW PAIRS (hcf_bench). A
@@ -763,7 +812,7 @@ VPIPE_HCF_UP(hc_up_mix_h4_g32_f16, 4, 1, 32)
 // row's sums, norm and down rows are hc_pre_down_f16's to the bit (the
 // same thread / lane layout and order). grid {256 G, 8, ceil(M / MAXM)},
 // tg {256, 1, 1}, G = ceil(N / (8 RPS)).
-template <int RPS, int MAXM, int BR, int GS = 64>
+template <int RPS, int MAXM, int BR, typename WP>
 inline void hcf_pre_half_(
     const device VPIPE_ELT* X, const device VPIPE_ELT* py,
     const device float* pinj, const device float* nw,
@@ -779,6 +828,7 @@ inline void hcf_pre_half_(
   constexpr int NV = 2 * BR;          // a thread's values of the stream
   constexpr int NH = BR;              // ...of its half
   constexpr int K = S * H;
+  constexpr int GS = WP::GS;
   constexpr int Kg = K / GS;
   const int g = (int)tg.x, run = (int)tg.y;
   const int s = run >> 1, rh = run & 1;
@@ -787,16 +837,16 @@ inline void hcf_pre_half_(
   const int o0 = g * 8 * RPS + (int)sid * RPS;
   const int rows_here = clamp(N - o0, 0, RPS);
   const int kb0 = s * H + rh * HH;
-  uint2 wq[RPS][BR];
+  typename WP::T wq[RPS][BR];
   float wsc[RPS][BR], wbi[RPS][BR];
   for (int r = 0; r < RPS; ++r) {
     const int o = min(o0 + r, N - 1);
-    const device uint8_t* wp = dw + (ulong)o * K + kb0 + lane * 8;
+    const ulong wi = (ulong)o * K + kb0 + lane * 8;
     const ulong gi = (ulong)o * Kg + kb0 / GS + lane / (GS / 8);
     for (int b = 0; b < BR; ++b) {
-      wq[r][b] = *(const device uint2*)(wp + b * 256);
-      wsc[r][b] = ds[gi + b * (256 / GS)];
-      wbi[r][b] = db[gi + b * (256 / GS)];
+      wq[r][b] = WP::load(dw, wi + b * 256);
+      wsc[r][b] = WP::affine ? (float)ds[gi + b * (256 / GS)] : 0.0f;
+      wbi[r][b] = WP::affine ? (float)db[gi + b * (256 / GS)] : 0.0f;
     }
   }
   // Every row's stream: the sum of squares over all of it, the values of
@@ -860,16 +910,16 @@ inline void hcf_pre_half_(
       }
     }
     for (int r = 0; r < rows_here; ++r) {
-      const uint2 q = wq[r][b];
+      const typename WP::T q = wq[r][b];
       float acc[MAXM];
       for (int m = 0; m < MAXM; ++m) { acc[m] = 0.0f; }
       for (int i = 0; i < 8; ++i) {
-        const uint word = i < 4 ? q.x : q.y;
-        const float w8 = (float)((word >> (8 * (i & 3))) & 0xffu);
-        for (int m = 0; m < MAXM; ++m) { acc[m] += xt[m][i] * w8; }
+        const float wv8 = WP::at(q, i);
+        for (int m = 0; m < MAXM; ++m) { acc[m] += xt[m][i] * wv8; }
       }
       for (int m = 0; m < MAXM; ++m) {
-        res[r][m] += wsc[r][b] * acc[m] + sum[m] * wbi[r][b];
+        res[r][m] += WP::affine ? wsc[r][b] * acc[m] + sum[m] * wbi[r][b]
+                                : acc[m];
       }
     }
   }
@@ -883,7 +933,7 @@ inline void hcf_pre_half_(
   }
 }
 
-#define VPIPE_HCF_PRE_HALF(NAME, RPS, MAXM, GS)                              \
+#define VPIPE_HCF_PRE_HALF(NAME, RPS, MAXM, WP, BR)                          \
   kernel void NAME(                                                          \
       const device VPIPE_ELT* X     [[buffer(0)]],                           \
       const device VPIPE_ELT* py    [[buffer(1)]],                           \
@@ -902,18 +952,28 @@ inline void hcf_pre_half_(
       uint  tid  [[thread_index_in_threadgroup]],                            \
       uint  sid  [[simdgroup_index_in_threadgroup]],                         \
       uint  lane [[thread_index_in_simdgroup]]) {                            \
-    threadgroup VPIPE_ELT xs[MAXM * 256 * kHcfBR];                           \
+    threadgroup VPIPE_ELT xs[MAXM * 256 * BR];                               \
     threadgroup float red[MAXM * 8];                                         \
-    hcf_pre_half_<RPS, MAXM, kHcfBR, GS>(X, py, pinj, nw, hcn, dw, ds, db,   \
+    hcf_pre_half_<RPS, MAXM, BR, WP>(X, py, pinj, nw, hcn, dw, ds, db,       \
                                          parts, N, M, eps, pend, xs, red,    \
                                          tg, tid, sid, lane);                \
   }
 // One or two rows a threadgroup (the rest along z): four or eight kept
 // every row's values in registers past what a thread holds.
-VPIPE_HCF_PRE_HALF(hc_pre_half_m1_f16, 1, 1, 64)
-VPIPE_HCF_PRE_HALF(hc_pre_half_m2_f16, 1, 2, 64)
-VPIPE_HCF_PRE_HALF(hc_pre_half_m1_g32_f16, 1, 1, 32)
-VPIPE_HCF_PRE_HALF(hc_pre_half_m2_g32_f16, 1, 2, 32)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m1_f16, 1, 1, HcfW8<64>, kHcfBR)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m2_f16, 1, 2, HcfW8<64>, kHcfBR)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m1_g32_f16, 1, 1, HcfW8<32>, kHcfBR)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m2_g32_f16, 1, 2, HcfW8<32>, kHcfBR)
+// Qwen4's width, w8 at either group and dense.
+VPIPE_HCF_PRE_HALF(hc_pre_half_m1_b4_f16, 1, 1, HcfW8<64>, 4)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m2_b4_f16, 1, 2, HcfW8<64>, 4)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m1_g32_b4_f16, 1, 1, HcfW8<32>, 4)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m2_g32_b4_f16, 1, 2, HcfW8<32>, 4)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m1_dense_b4_f16, 1, 1, HcfDense, 4)
+VPIPE_HCF_PRE_HALF(hc_pre_half_m2_dense_b4_f16, 1, 2, HcfDense, 4)
+// (Four rows a threadgroup at Qwen4's width -- a block-8 verify's eight in
+// two slices -- MEASURED slower on the M5 Ultra, both launches: 1.71 ->
+// 1.89 and 2.05 -> 2.32 ms a verify's 80 blocks. Not instantiated.)
 
 // THE UP LAUNCH BY ROW PAIRS: threadgroup (x, z) as hc_up_mix_f16's
 // (HPS 1) for MAXM rows -- the weights, every row's down runs and the
@@ -921,7 +981,7 @@ VPIPE_HCF_PRE_HALF(hc_pre_half_m2_g32_f16, 1, 2, 32)
 // row's activations into threadgroup memory, one barrier, every row
 // against the registers. Each row hc_up_mix_f16's to the bit. grid {256
 // H / 8, 1, ceil(M / MAXM)}, tg {256, 1, 1}.
-template <int MAXM, int GS = 64>
+template <int MAXM, typename WP>
 inline void hcf_up_all_(
     const device float* parts, const device uint8_t* uw,
     const device VPIPE_ELT* us, const device VPIPE_ELT* ub,
@@ -935,12 +995,13 @@ inline void hcf_up_all_(
   constexpr int Q = S;
   const int h0 = (int)tg.x * HT;
   const int h = h0 + (int)sid;
+  constexpr int GS = WP::GS;
   const int Rg = R / GS;
   const int row0 = (int)tg.z * MAXM;
   const int m_rows = min(MAXM, M - row0);
 
   bool live[2];
-  uint2 uq[Q][2];
+  typename WP::T uq[Q][2];
   float usc[Q][2], ubi[Q][2];
   for (int c = 0; c < 2; ++c) {
     const int kb = c * 256;
@@ -951,11 +1012,13 @@ inline void hcf_up_all_(
     for (int c = 0; c < 2; ++c) {
       if (live[c]) {
         const int kb = c * 256;
-        uq[q][c] = *(const device uint2*)(uw + (ulong)nr * R + kb + lane * 8);
-        usc[q][c] = us[(ulong)nr * Rg + kb / GS + lane / (GS / 8)];
-        ubi[q][c] = ub[(ulong)nr * Rg + kb / GS + lane / (GS / 8)];
+        uq[q][c] = WP::load(uw, (ulong)nr * R + kb + lane * 8);
+        usc[q][c] = WP::affine
+            ? (float)us[(ulong)nr * Rg + kb / GS + lane / (GS / 8)] : 0.0f;
+        ubi[q][c] = WP::affine
+            ? (float)ub[(ulong)nr * Rg + kb / GS + lane / (GS / 8)] : 0.0f;
       } else {
-        uq[q][c] = uint2(0u);
+        uq[q][c] = typename WP::T(0u);
         usc[q][c] = 0.0f;
         ubi[q][c] = 0.0f;
       }
@@ -1017,16 +1080,16 @@ inline void hcf_up_all_(
       }
     }
     for (int q = 0; q < Q; ++q) {
-      const uint2 w2 = uq[q][c];
+      const typename WP::T w2 = uq[q][c];
       float acc[MAXM];
       for (int m = 0; m < MAXM; ++m) { acc[m] = 0.0f; }
       for (int i = 0; i < 8; ++i) {
-        const uint word = i < 4 ? w2.x : w2.y;
-        const float wv = (float)((word >> (8 * (i & 3))) & 0xffu);
+        const float wv = WP::at(w2, i);
         for (int m = 0; m < MAXM; ++m) { acc[m] += xt[m][i] * wv; }
       }
       for (int m = 0; m < MAXM; ++m) {
-        res[q][m] += usc[q][c] * acc[m] + sum[m] * ubi[q][c];
+        res[q][m] += WP::affine ? usc[q][c] * acc[m] + sum[m] * ubi[q][c]
+                                : acc[m];
       }
     }
   }
@@ -1043,7 +1106,7 @@ inline void hcf_up_all_(
   }
 }
 
-#define VPIPE_HCF_UP_ALL(NAME, MAXM, GS)                                     \
+#define VPIPE_HCF_UP_ALL(NAME, MAXM, WP)                                     \
   kernel void NAME(                                                          \
       const device float*     parts [[buffer(0)]],                           \
       const device uint8_t*   uw    [[buffer(1)]],                           \
@@ -1065,12 +1128,13 @@ inline void hcf_up_all_(
       uint  sid  [[simdgroup_index_in_threadgroup]],                         \
       uint  lane [[thread_index_in_simdgroup]]) {                            \
     threadgroup VPIPE_ELT acts[MAXM * kHcfMaxR];                             \
-    hcf_up_all_<MAXM, GS>(parts, uw, us, ub, hcn, xmix, inj, X, py, pinj,    \
+    hcf_up_all_<MAXM, WP>(parts, uw, us, ub, hcn, xmix, inj, X, py, pinj,    \
                           H, R, N, M, pend, acts, tg, tid, sid, lane);       \
   }
 // Two rows a threadgroup (the rest along z); one row takes hc_up_mix_f16.
-VPIPE_HCF_UP_ALL(hc_up_all_m2_f16, 2, 64)
-VPIPE_HCF_UP_ALL(hc_up_all_m2_g32_f16, 2, 32)
+VPIPE_HCF_UP_ALL(hc_up_all_m2_f16, 2, HcfW8<64>)
+VPIPE_HCF_UP_ALL(hc_up_all_m2_g32_f16, 2, HcfW8<32>)
+VPIPE_HCF_UP_ALL(hc_up_all_m2_dense_f16, 2, HcfDense)
 
 // ---------------------------------------------------------------------
 // THE N-GRAM PLE ROWS ON THE GPU, from ids the GPU holds (the table in
@@ -1279,6 +1343,8 @@ kernel void hc_attn_prework_f16(
     constant int&           page_tokens [[buffer(13)]],
     constant float&         eps      [[buffer(14)]],
     constant HcKvRows&      kv       [[buffer(15)]],
+    // q row-major [n, Hq, D] (the GQA decode set's layout) instead
+    constant int&           qrm      [[buffer(16)]],
     uint3 tg   [[threadgroup_position_in_grid]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  sid  [[simdgroup_index_in_threadgroup]],
@@ -1317,7 +1383,8 @@ kernel void hc_attn_prework_f16(
     o = d < half_r ? VPIPE_ELT(x1 * c - x2 * s) : VPIPE_ELT(x1 * s + x2 * c);
   }
   if (isq) {
-    qt[((uint)j * (uint)n + (uint)t) * D + d] = o;
+    qt[(qrm != 0 ? (uint)t * (uint)Hq + (uint)j
+                 : (uint)j * (uint)n + (uint)t) * D + d] = o;
   } else {
     kp[kv.rb[t] + (uint)(j - Hq) * (uint)page_tokens * D + d] = o;
   }
@@ -1337,6 +1404,8 @@ kernel void hc_attn_post_f16(
     constant int&           D    [[buffer(6)]],
     constant int&           Nf   [[buffer(7)]],
     constant int&           r_s  [[buffer(8)]],   // dense rows apart (0)
+    // `at` row-major [n, Hq, D] (the GQA decode set's) instead
+    constant int&           orm  [[buffer(9)]],
     uint gid [[thread_position_in_grid]])
 {
   const uint total = (uint)(n * Hq * D);
@@ -1344,8 +1413,10 @@ kernel void hc_attn_post_f16(
   const int d = (int)(gid % (uint)D);
   const int j = (int)((gid / (uint)D) % (uint)Hq);
   const int t = (int)(gid / (uint)(Hq * D));
-  const VPIPE_ELT a = t < r_s ? atd[((uint)j * r_s + t) * D + d]
-                              : at[((uint)j * n + t) * D + d];
+  const VPIPE_ELT a =
+      t < r_s ? atd[((uint)j * r_s + t) * D + d]
+              : at[(orm != 0 ? (uint)t * (uint)Hq + (uint)j
+                             : (uint)j * (uint)n + (uint)t) * D + d];
   const float gv = float(qf[(ulong)t * Nf + j * 2 * D + D + d]);
   att[gid] = VPIPE_ELT(float(a) * (1.0f / (1.0f + metal::exp(-gv))));
 }

@@ -26,6 +26,18 @@ enum class LmFamily {
 };
 LmFamily lm_family(const std::string& architecture);
 
+// The hyper-connection Qwen architectures (MetalQwenModel's hc() mode: the
+// residual in streams, the n-gram PLE, the QSA indexer): Qwen3.8-Flash-Next
+// (model_type qwen4_exp) and the Qwen4 series (qwen4_moe -- the same
+// modules, transformers' Qwen4MoeModel is Qwen4ExpModel). The one list
+// every check of the family reads.
+inline bool
+qwen4_hc_architecture(const std::string& a)
+{
+  return a == "Qwen4ExpForConditionalGeneration" ||
+         a == "Qwen4MoeForConditionalGeneration";
+}
+
 // HOW A STAGE RUNS its language model -- what moves the figure.
 struct LmRunShape {
   // Tokens of K/V the stage may hold at once, across its contexts: its
@@ -51,8 +63,10 @@ struct LmRunShape {
   // Inkling 2's (the dspark-*.gguf beside it).
   bool draft_head = false;
   // The stage's i8_prefill: the int8 prefill GEMMs' scratch, where the
-  // family runs them (LFM3) and the GPU has matrix cores.
+  // family runs them (LFM3) and the GPU has matrix cores -- at the
+  // stage's i8_prefill_tier (i8-prefill-tier.h; token, the default).
   bool i8_prefill = false;
+  int i8_tier = 2;
 };
 
 // The bytes a load of `dir` allocates to run in `shape` -- its K/V and

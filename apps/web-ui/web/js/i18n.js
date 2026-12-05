@@ -7997,20 +7997,22 @@ const STRINGS = {
       '覆盖聊天模板的思考（thinking）默认设置',
       '覆寫聊天範本的思考（thinking）預設設定'],
   'cfg.text-chat.reasoning_effort': ['',
-      '要求模型思考多少："xhigh"、"medium" 或 "low"。这是 Qwen3.8 聊天模板'
-      + '里的控制项——它会在系统回合前加上一段指令（启用工具时并入 tools 回'
-      + '合），文本与官方模板逐字一致。"medium" 就是不加指令的渲染结果，正'
-      + '如参考实现所定义，因此它什么都不输出。留空（默认）时，若检查点自身'
-      + '的聊天模板带有该控制项（Qwen3.8），即为 "medium"（参考实现自己的默'
-      + '认值是 "xhigh"）。关闭思考时，或检查点的模板没有这一控制项时'
-      + '（Qwen3.5/3.6），本项会被忽略并给出警告',
-      '要求模型思考多少："xhigh"、"medium" 或 "low"。這是 Qwen3.8 聊天範本'
-      + '裡的控制項——它會在系統回合前加上一段指令（啟用工具時併入 tools 回'
-      + '合），文字與官方範本逐字一致。"medium" 就是不加指令的算繪結果，正'
-      + '如參考實作所定義，因此它什麼都不輸出。留空（預設）時，若檢查點自身'
-      + '的聊天範本帶有該控制項（Qwen3.8），即為 "medium"（參考實作自己的預'
-      + '設值是 "xhigh"）。關閉思考時，或檢查點的範本沒有這一控制項時'
-      + '（Qwen3.5/3.6），本項會被忽略並給出警告'],
+      '要求模型思考多少。Qwen3.8："xhigh"、"medium" 或 "low"——它的聊天模板'
+      + '控制项会在系统回合前加上一段指令（启用工具时并入 tools 回合），文本'
+      + '与官方模板逐字一致；"medium" 就是不加指令的渲染结果，因此它什么都不'
+      + '输出，并且是这里的默认值（参考实现自己的默认值是 "xhigh"）。Qwen4：'
+      + '"xhigh"、"high"（默认值，与参考实现一致）、"low" 或 "off"——即其协议'
+      + '中的 "Reasoning effort is set to ..." 系统回合；"off" 即关闭思考，'
+      + '在那里 disable_thinking 也读作 "off"。关闭思考时，或检查点的模板没'
+      + '有这一控制项时（Qwen3.5/3.6），本项会被忽略并给出警告',
+      '要求模型思考多少。Qwen3.8："xhigh"、"medium" 或 "low"——它的聊天範本'
+      + '控制項會在系統回合前加上一段指令（啟用工具時併入 tools 回合），文字'
+      + '與官方範本逐字一致；"medium" 就是不加指令的算繪結果，因此它什麼都不'
+      + '輸出，並且是這裡的預設值（參考實作自己的預設值是 "xhigh"）。Qwen4：'
+      + '"xhigh"、"high"（預設值，與參考實作一致）、"low" 或 "off"——即其協定'
+      + '中的 "Reasoning effort is set to ..." 系統回合；"off" 即關閉思考，'
+      + '在那裡 disable_thinking 也讀作 "off"。關閉思考時，或檢查點的範本沒'
+      + '有這一控制項時（Qwen3.5/3.6），本項會被忽略並給出警告'],
   'cfg.text-chat.enable_tools': ['',
       '启用 MCP 工具调用：向模型公布内置工具（get_current_time），执行模型'
       + '发出的任何 <tool_call>，并把结果回灌以进行下一轮解码（仅限 ChatML/'
@@ -8107,15 +8109,15 @@ const STRINGS = {
       '模型自帶 MTP 推測解碼頭時使用它（token 精確；只影響效能）；設為 '
       + 'false 則強制走標準解碼路徑'],
   'cfg.text-chat.ngram_resident': ['',
-      '模型若有按行从磁盘读取的 n-gram 嵌入表（Qwen3.8-Flash-Next 的，'
-      + '数十 GB），改为把它常驻内存：加载完成后再填充，加载不变慢；之后'
+      '模型若有按行从磁盘读取的 n-gram 嵌入表（Qwen3.8-Flash-Next 与 '
+      + 'Qwen4 的，GGUF 的独立表文件亦然，数十 GB），改为把它常驻内存：加载完成后再填充，加载不变慢；之后'
       + '提示词的行从内存读取——长提示词的第一段不再等待几十万次磁盘读取。'
       + '只在模型连同全部专家常驻、再加上这张表都放得下时才采用（也受 '
       + 'memory_limit_mb 与 expert_cache_mb 约束）；否则仍从磁盘读取。'
       + '其他模型忽略此项；保温中的模型按其加载时的方式交接。false：从磁'
       + '盘读取',
-      '模型若有按行從磁碟讀取的 n-gram 嵌入表（Qwen3.8-Flash-Next 的，'
-      + '數十 GB），改為把它常駐記憶體：載入完成後再填充，載入不變慢；之後'
+      '模型若有按行從磁碟讀取的 n-gram 嵌入表（Qwen3.8-Flash-Next 與 '
+      + 'Qwen4 的，GGUF 的獨立表檔案亦然，數十 GB），改為把它常駐記憶體：載入完成後再填充，載入不變慢；之後'
       + '提示詞的行從記憶體讀取——長提示詞的第一段不再等待幾十萬次磁碟讀取。'
       + '只在模型連同全部專家常駐、再加上這張表都放得下時才採用（也受 '
       + 'memory_limit_mb 與 expert_cache_mb 約束）；否則仍從磁碟讀取。'
@@ -8153,13 +8155,15 @@ const STRINGS = {
       + '目标模型隐藏状态一次起草一整块 token 的小模型，再由模型在一次前向中'
       + '验证——例如 incoai 的 Qwen3.8-27B-DFlash2 搭配 mlx-community 的 '
       + 'Qwen3.8-27B-4bit，其 Qwen3.8-Flash-Next-DFlash2 搭配 '
-      + 'Qwen3.8-Flash-Next。贪心输出就是模型自己的贪心输出（采样时即其逐位置'
+      + 'Qwen3.8-Flash-Next，RadixArk 的 Qwen4-35B-A3B-Dflash2 搭配 '
+      + 'Qwen4-35B-A3B。贪心输出就是模型自己的贪心输出（采样时即其逐位置'
       + '的采样结果）；只影响性能。设置后取代 mtp。留空：不使用',
       '用於解碼的 DFlash / DFlash 2 區塊起草器（模型庫鍵名或其目錄）：一個'
       + '依據目標模型隱藏狀態一次起草一整塊 token 的小模型，再由模型在一次前'
       + '向中驗證——例如 incoai 的 Qwen3.8-27B-DFlash2 搭配 mlx-community 的 '
       + 'Qwen3.8-27B-4bit，其 Qwen3.8-Flash-Next-DFlash2 搭配 '
-      + 'Qwen3.8-Flash-Next。貪婪輸出就是模型自己的貪婪輸出（取樣時即其逐位置'
+      + 'Qwen3.8-Flash-Next，RadixArk 的 Qwen4-35B-A3B-Dflash2 搭配 '
+      + 'Qwen4-35B-A3B。貪婪輸出就是模型自己的貪婪輸出（取樣時即其逐位置'
       + '的取樣結果）；只影響效能。設定後取代 mtp。留空：不使用'],
   'cfg.text-chat.draft_block_size': ['',
       '每轮 DFlash 验证的 token 数（锚点 + 草稿，从 2 到起草器训练时的块大'
@@ -8178,14 +8182,35 @@ const STRINGS = {
       + '的仿射格式；4 位讓它的記憶體與起草耗時減半，草稿接受數略少——或 0，'
       + '保留其儲存的 bf16'],
   'cfg.text-chat.i8_prefill': ['',
-      '加速模式（有损）：预填充 GEMM 改用动态 int8，在矩阵核心 GPU 上速率约'
-      + '为 f16 的 2 倍，精度即 int8 水平（开启后预填充不再 token 精确；解'
-      + '码不受影响；没有 NAX matmul2d（矩阵核心 GPU + 相应内核）时会被忽略'
-      + '）。默认 false；环境变量 VPIPE_I8_GEMM 可覆盖。',
-      '加速模式（失真）：預填充 GEMM 改用動態 int8，在矩陣核心 GPU 上速率約'
-      + '為 f16 的 2 倍，精度即 int8 水準（開啟後預填充不再 token 精確；解'
-      + '碼不受影響；沒有 NAX matmul2d（矩陣核心 GPU + 相應核心）時會被忽略'
-      + '）。預設 false；環境變數 VPIPE_I8_GEMM 可覆寫。'],
+      '加速模式（有损）：从 1024 行提示起，预填充 GEMM 在矩阵核心 GPU 上改'
+      + '用动态 int8，精度即 int8 水平（开启后预填充不再 token 精确；解码不受影响；'
+      + '没有 NAX matmul2d（矩阵核心 GPU + 相应内核）时会被忽略）。'
+      + 'i8_prefill_tier 决定用哪种 int8。默认 false；环境变量 VPIPE_I8_GEMM 可覆'
+      + '盖。',
+      '加速模式（失真）：從 1024 列提示起，預填充 GEMM 在矩陣核心 GPU 上改'
+      + '用動態 int8，精度即 int8 水準（開啟後預填充不再 token 精確；解碼不受影響；'
+      + '沒有 NAX matmul2d（矩陣核心 GPU + 相應核心）時會被忽略）。'
+      + 'i8_prefill_tier 決定用哪種 int8。預設 false；環境變數 VPIPE_I8_GEMM 可覆'
+      + '寫。'],
+  'cfg.text-chat.i8_prefill_tier': ['',
+      'i8_prefill 运行哪种 int8（Qwen 系列——Qwen3.5 / 3.6 / 3.8、Qwen4、'
+      + 'Flash-Next；其他模型保持各自的方式）：\'token\'（默认：经 256 宽的 '
+      + 'Hadamard 旋转后，按权重行 × 按 token 的 int8，约为 16 位 GEMM 的 '
+      + '1.7–1.9 倍；在所测的每个模型上与 16 位预填充的接近程度与 '
+      + '\'accurate\' 相当）、\'accurate\'（两个操作数每次调用按 64 个一组'
+      + '量化：约 1.1 倍）、\'fast\'（512 个一组并旋转：约 1.4 倍）或 '
+      + '\'token_plain\'（token 不旋转：一样快，精度更低）。这些布局在每个'
+      + '权重被使用时从它转换而来，不额外占用内存。同一次启动中共享一个模型'
+      + '的多个 stage 采用其中最精确的一档。环境变量 VPIPE_I8_TIER 可覆盖。',
+      'i8_prefill 執行哪種 int8（Qwen 系列——Qwen3.5 / 3.6 / 3.8、Qwen4、'
+      + 'Flash-Next；其他模型保持各自的方式）：\'token\'（預設：經 256 寬的 '
+      + 'Hadamard 旋轉後，按權重列 × 按 token 的 int8，約為 16 位元 GEMM 的 '
+      + '1.7–1.9 倍；在所測的每個模型上與 16 位元預填充的接近程度與 '
+      + '\'accurate\' 相當）、\'accurate\'（兩個運算元每次呼叫按 64 個一組'
+      + '量化：約 1.1 倍）、\'fast\'（512 個一組並旋轉：約 1.4 倍）或 '
+      + '\'token_plain\'（token 不旋轉：一樣快，精度較低）。這些佈局在每個'
+      + '權重被使用時從它轉換而來，不額外佔用記憶體。同一次啟動中共享一個模型'
+      + '的多個 stage 採用其中最精確的一檔。環境變數 VPIPE_I8_TIER 可覆寫。'],
   'port.text-chat.user': ['',
       'FlexData 字符串：用户这一回合的文本；可以用媒体行标记内嵌图像/音频附'
       + '件（文件系统路径或 base64），它们会经模型自己的视觉/音频塔拼接进预'
@@ -8457,16 +8482,35 @@ const STRINGS = {
       + ' 留在裝置上，主機側的輸出與下一步的 CPU 編碼與 GPU 重疊。預設關閉'
       + '：答案長度參差不齊時，逐步收縮的同步路徑反而更快。'],
   'cfg.realtime-vqa.i8_prefill': ['',
-      '加速模式（有损）：预填充 GEMM 改用动态 int8，在矩阵核心 GPU 上速率约'
-      + '为 f16 的 2 倍，精度即 int8 水平（开启后预填充不再 token 精确；但'
-      + '在这里很合适——realtime-vqa 每个场景都会重新预填充；没有 NAX '
-      + 'matmul2d（矩阵核心 GPU + 相应内核）时会被忽略）。默认 false；'
-      + 'VPIPE_I8_GEMM 可覆盖。',
-      '加速模式（失真）：預填充 GEMM 改用動態 int8，在矩陣核心 GPU 上速率約'
-      + '為 f16 的 2 倍，精度即 int8 水準（開啟後預填充不再 token 精確；但'
-      + '在這裡很合適——realtime-vqa 每個場景都會重新預填充；沒有 NAX '
-      + 'matmul2d（矩陣核心 GPU + 相應核心）時會被忽略）。預設 false；'
-      + 'VPIPE_I8_GEMM 可覆寫。'],
+      '加速模式（有损）：从 1024 行提示起，预填充 GEMM 在矩阵核心 GPU 上改'
+      + '用动态 int8，精度即 int8 水平（开启后预填充不再 token 精确；但在这里很合适——realtime-vqa 每个场景都会重新预填充；'
+      + '没有 NAX matmul2d（矩阵核心 GPU + 相应内核）时会被忽略）。'
+      + 'i8_prefill_tier 决定用哪种 int8。默认 false；VPIPE_I8_GEMM 可覆'
+      + '盖。',
+      '加速模式（失真）：從 1024 列提示起，預填充 GEMM 在矩陣核心 GPU 上改'
+      + '用動態 int8，精度即 int8 水準（開啟後預填充不再 token 精確；但在這裡很合適——realtime-vqa 每個場景都會重新預填充；'
+      + '沒有 NAX matmul2d（矩陣核心 GPU + 相應核心）時會被忽略）。'
+      + 'i8_prefill_tier 決定用哪種 int8。預設 false；VPIPE_I8_GEMM 可覆'
+      + '寫。'],
+  'cfg.realtime-vqa.i8_prefill_tier': ['',
+      'i8_prefill 运行哪种 int8（Qwen 系列——Qwen3.5 / 3.6 / 3.8、Qwen4、'
+      + 'Flash-Next；其他模型保持各自的方式）：\'token\'（默认：经 256 宽的 '
+      + 'Hadamard 旋转后，按权重行 × 按 token 的 int8，约为 16 位 GEMM 的 '
+      + '1.7–1.9 倍；在所测的每个模型上与 16 位预填充的接近程度与 '
+      + '\'accurate\' 相当）、\'accurate\'（两个操作数每次调用按 64 个一组'
+      + '量化：约 1.1 倍）、\'fast\'（512 个一组并旋转：约 1.4 倍）或 '
+      + '\'token_plain\'（token 不旋转：一样快，精度更低）。这些布局在每个'
+      + '权重被使用时从它转换而来，不额外占用内存。同一次启动中共享一个模型'
+      + '的多个 stage 采用其中最精确的一档。环境变量 VPIPE_I8_TIER 可覆盖。',
+      'i8_prefill 執行哪種 int8（Qwen 系列——Qwen3.5 / 3.6 / 3.8、Qwen4、'
+      + 'Flash-Next；其他模型保持各自的方式）：\'token\'（預設：經 256 寬的 '
+      + 'Hadamard 旋轉後，按權重列 × 按 token 的 int8，約為 16 位元 GEMM 的 '
+      + '1.7–1.9 倍；在所測的每個模型上與 16 位元預填充的接近程度與 '
+      + '\'accurate\' 相當）、\'accurate\'（兩個運算元每次呼叫按 64 個一組'
+      + '量化：約 1.1 倍）、\'fast\'（512 個一組並旋轉：約 1.4 倍）或 '
+      + '\'token_plain\'（token 不旋轉：一樣快，精度較低）。這些佈局在每個'
+      + '權重被使用時從它轉換而來，不額外佔用記憶體。同一次啟動中共享一個模型'
+      + '的多個 stage 採用其中最精確的一檔。環境變數 VPIPE_I8_TIER 可覆寫。'],
   'cfg.realtime-vqa.scene_overlap': ['',
       '把上一场景最后一帧（或最后一对帧）的视觉 token 作为下一场景的第一帧'
       + '重新加入，但仅限时间上连续的场景；设为 false 可禁用',
@@ -8544,14 +8588,35 @@ const STRINGS = {
       '批量解码共享前缀的问题分支',
       '批次解碼共用前綴的問題分支'],
   'cfg.visual-qa.i8_prefill': ['',
-      '加速模式（有损）：预填充 GEMM 改用动态 int8，在矩阵核心 GPU 上速率约'
-      + '为 f16 的 2 倍，精度即 int8 水平（开启后预填充不再 token 精确；没'
-      + '有 NAX matmul2d（矩阵核心 GPU + 相应内核）时会被忽略）。默认 false'
-      + '；VPIPE_I8_GEMM 可覆盖。',
-      '加速模式（失真）：預填充 GEMM 改用動態 int8，在矩陣核心 GPU 上速率約'
-      + '為 f16 的 2 倍，精度即 int8 水準（開啟後預填充不再 token 精確；沒'
-      + '有 NAX matmul2d（矩陣核心 GPU + 相應核心）時會被忽略）。預設 false'
-      + '；VPIPE_I8_GEMM 可覆寫。'],
+      '加速模式（有损）：从 1024 行提示起，预填充 GEMM 在矩阵核心 GPU 上改'
+      + '用动态 int8，精度即 int8 水平（开启后预填充不再 token 精确；'
+      + '没有 NAX matmul2d（矩阵核心 GPU + 相应内核）时会被忽略）。'
+      + 'i8_prefill_tier 决定用哪种 int8。默认 false；VPIPE_I8_GEMM 可覆'
+      + '盖。',
+      '加速模式（失真）：從 1024 列提示起，預填充 GEMM 在矩陣核心 GPU 上改'
+      + '用動態 int8，精度即 int8 水準（開啟後預填充不再 token 精確；'
+      + '沒有 NAX matmul2d（矩陣核心 GPU + 相應核心）時會被忽略）。'
+      + 'i8_prefill_tier 決定用哪種 int8。預設 false；VPIPE_I8_GEMM 可覆'
+      + '寫。'],
+  'cfg.visual-qa.i8_prefill_tier': ['',
+      'i8_prefill 运行哪种 int8（Qwen 系列——Qwen3.5 / 3.6 / 3.8、Qwen4、'
+      + 'Flash-Next；其他模型保持各自的方式）：\'token\'（默认：经 256 宽的 '
+      + 'Hadamard 旋转后，按权重行 × 按 token 的 int8，约为 16 位 GEMM 的 '
+      + '1.7–1.9 倍；在所测的每个模型上与 16 位预填充的接近程度与 '
+      + '\'accurate\' 相当）、\'accurate\'（两个操作数每次调用按 64 个一组'
+      + '量化：约 1.1 倍）、\'fast\'（512 个一组并旋转：约 1.4 倍）或 '
+      + '\'token_plain\'（token 不旋转：一样快，精度更低）。这些布局在每个'
+      + '权重被使用时从它转换而来，不额外占用内存。同一次启动中共享一个模型'
+      + '的多个 stage 采用其中最精确的一档。环境变量 VPIPE_I8_TIER 可覆盖。',
+      'i8_prefill 執行哪種 int8（Qwen 系列——Qwen3.5 / 3.6 / 3.8、Qwen4、'
+      + 'Flash-Next；其他模型保持各自的方式）：\'token\'（預設：經 256 寬的 '
+      + 'Hadamard 旋轉後，按權重列 × 按 token 的 int8，約為 16 位元 GEMM 的 '
+      + '1.7–1.9 倍；在所測的每個模型上與 16 位元預填充的接近程度與 '
+      + '\'accurate\' 相當）、\'accurate\'（兩個運算元每次呼叫按 64 個一組'
+      + '量化：約 1.1 倍）、\'fast\'（512 個一組並旋轉：約 1.4 倍）或 '
+      + '\'token_plain\'（token 不旋轉：一樣快，精度較低）。這些佈局在每個'
+      + '權重被使用時從它轉換而來，不額外佔用記憶體。同一次啟動中共享一個模型'
+      + '的多個 stage 採用其中最精確的一檔。環境變數 VPIPE_I8_TIER 可覆寫。'],
   'cfg.visual-qa.pre_image_prompt': ['',
       '图像块之前的用户回合文本',
       '影像區塊之前的使用者回合文字'],
@@ -9862,6 +9927,133 @@ const STRINGS = {
       '同樣的影格按模型的倍數（4 倍或 2 倍）放大，平面 [3, sH, sW]，每進一'
       + '格出一格且順序不變，各自帶著輸入的邊帶。自成一個時脈域：一格要等它所在的視窗完整後才離'
       + '開，所以輸出的節拍成批地落在輸入之後'],
+
+  // ---- Kandinsky ImageSR (visual) ----
+  'stage.kandinsky-image-sr.name': ['', 'Kandinsky 图像超分',
+      'Kandinsky 影像超解析'],
+  'stage.kandinsky-image-sr.doc': ['',
+      '用 Kandinsky ImageSR 2.0 做图像修复与 2 倍 / 4 倍放大：一个单步的 4B '
+      + 'DiT 作用于 FLUX.1 VAE 的潜空间，在相互重叠的 1024 像素图块上运行，'
+      + '再把图块融合回整张图。图片进、图片出；没有提示词，也没有种子。',
+      '用 Kandinsky ImageSR 2.0 做影像修復與 2 倍 / 4 倍放大：一個單步的 4B '
+      + 'DiT 作用於 FLUX.1 VAE 的潛空間，在相互重疊的 1024 像素圖塊上執行，'
+      + '再把圖塊融合回整張影像。影像進、影像出；沒有提示詞，也沒有種子。'],
+  'cfg.kandinsky-image-sr.hf_dir': ['',
+      'Kandinsky ImageSR 模型：模型库中的键（kandinskylab/Kandinsky-ImageSR-'
+      + '2.0），或其目录的路径——model_index.json 与 transformer/、vae/ 并列',
+      'Kandinsky ImageSR 模型：模型庫中的鍵（kandinskylab/Kandinsky-ImageSR-'
+      + '2.0），或其目錄的路徑——model_index.json 與 transformer/、vae/ 並列'],
+  'cfg.kandinsky-image-sr.upscale_factor': ['',
+      '1、2 或 4：输出是输入的这个倍数。1 在原尺寸上增强图片（修复：锐化、去'
+      + '噪、补细节），2 和 4 放大图片。默认 4',
+      '1、2 或 4：輸出是輸入的這個倍數。1 在原尺寸上增強影像（修復：銳化、去'
+      + '噪、補細節），2 和 4 放大影像。預設 4'],
+  'cfg.kandinsky-image-sr.creativity': ['',
+      '0 .. 8，发布版本校准过的预设：模型可以偏离原图多远——低则忠实，高则'
+      + '补出更多细节（也可能改变原有内容）。每一级是模型烘焙过的一个时间步，'
+      + '各倍数的级别各不相同。4（默认）是每个倍数自己的默认值',
+      '0 .. 8，發佈版本校準過的預設：模型可以偏離原圖多遠——低則忠實，高則'
+      + '補出更多細節（也可能改變原有內容）。每一級是模型烘焙過的一個時間步，'
+      + '各倍數的級別各不相同。4（預設）是每個倍數自己的預設值'],
+  'cfg.kandinsky-image-sr.timestep': ['',
+      '原始的单步时间步，取值 (0, 1)，用来代替 `creativity`——必须是模型烘焙'
+      + '过的 26 个之一（0.005 .. 0.38；加载时会列出）。0（默认）采用 '
+      + 'creativity 的预设',
+      '原始的單步時間步，取值 (0, 1)，用來代替 `creativity`——必須是模型烘焙'
+      + '過的 26 個之一（0.005 .. 0.38；載入時會列出）。0（預設）採用 '
+      + 'creativity 的預設'],
+  'cfg.kandinsky-image-sr.overlap': ['',
+      '相邻图块重叠的比例，0 .. 0.9；发布版本取 0.25（默认）。重叠越多，要跑'
+      + '的图块越多，图块之间的接缝越柔和',
+      '相鄰圖塊重疊的比例，0 .. 0.9；發佈版本取 0.25（預設）。重疊越多，要跑'
+      + '的圖塊越多，圖塊之間的接縫越柔和'],
+  'cfg.kandinsky-image-sr.output_dtype': ['',
+      '"auto"（默认）：跟随输入——u8 进则 u8 出，f16 或 f32 进则 f32 出。'
+      + '"u8"：与发布版本保存图片的方式相同（乘 255、截断到范围内、取整）。'
+      + '"f32"：[0, 1] 的平面 f32',
+      '"auto"（預設）：跟隨輸入——u8 進則 u8 出，f16 或 f32 進則 f32 出。'
+      + '"u8"：與發佈版本儲存影像的方式相同（乘 255、截斷到範圍內、取整）。'
+      + '"f32"：[0, 1] 的平面 f32'],
+  'cfg.kandinsky-image-sr.i8_gemm': ['',
+      '加速模式（有损）：50 个块的投影（q、k、v、out，以及前馈的两个）走 int8 '
+      + 'GEMM 档位，嵌入层与输出头保持 bf16。仅限矩阵核心（M5 及以后）：其他'
+      + '机器上不起作用。环境变量 VPIPE_I8_GEMM 可覆盖',
+      '加速模式（有損）：50 個區塊的投影（q、k、v、out，以及前饋的兩個）走 '
+      + 'int8 GEMM 檔位，嵌入層與輸出頭保持 bf16。僅限矩陣核心（M5 及以後）：'
+      + '其他機器上不起作用。環境變數 VPIPE_I8_GEMM 可覆蓋'],
+  'cfg.kandinsky-image-sr.i8_gemm_tier': ['',
+      'i8_gemm 使用哪一档 int8，沿用 generate-image 的说法：\'accurate\'（默认）'
+      + '每次调用时按 64 一组量化 bf16 权重；\'fast\' 与 \'token\' 把投影以 int8 '
+      + '常驻（约为 transformer 7.9 GB 的一半），分别按旋转分组或按通道；'
+      + '\'token_plain\' 同样但不旋转',
+      'i8_gemm 使用哪一檔 int8，沿用 generate-image 的說法：\'accurate\'（預設）'
+      + '每次呼叫時按 64 一組量化 bf16 權重；\'fast\' 與 \'token\' 把投影以 int8 '
+      + '常駐（約為 transformer 7.9 GB 的一半），分別按旋轉分組或按通道；'
+      + '\'token_plain\' 同樣但不旋轉'],
+  'cfg.kandinsky-image-sr.sage_attn': ['',
+      '加速模式（有损）：每个块的自注意力在矩阵核心上用 SageAttention 的 int8 '
+      + 'QK（Q 与 K 按 token 量化，K 先减去均值）。仅限矩阵核心（M5 及以后）：'
+      + '其他机器上不起作用',
+      '加速模式（有損）：每個區塊的自注意力在矩陣核心上用 SageAttention 的 '
+      + 'int8 QK（Q 與 K 按 token 量化，K 先減去均值）。僅限矩陣核心（M5 及以'
+      + '後）：其他機器上不起作用'],
+  'cfg.kandinsky-image-sr.sage_pv8': ['',
+      '与 sage_attn 一起使用：P*V 也用 int8',
+      '與 sage_attn 一起使用：P*V 也用 int8'],
+  'cfg.kandinsky-image-sr.ane_ffn': ['',
+      '把每个块的前馈按行拆分给 GPU 与 Apple 神经网络引擎（ANE），两者并发'
+      + '运行（ANE 上为 fp16，采用模型训练时用的精确 GELU）：一个模块，由资源'
+      + '计划申领，权重在注意力计算期间按块载入。该档位会实测两种引擎，若 GPU '
+      + '单独更快就只用 GPU。适用于 M4 一类的 Mac（其 GPU 没有 int8 可用）；'
+      + '前馈被 int8 档位常驻（\'fast\' 及以上）的块仍走 GPU',
+      '把每個區塊的前饋按列拆分給 GPU 與 Apple 神經網路引擎（ANE），兩者並行'
+      + '執行（ANE 上為 fp16，採用模型訓練時用的精確 GELU）：一個模組，由資源'
+      + '計畫申領，權重在注意力計算期間按區塊載入。該檔位會實測兩種引擎，若 '
+      + 'GPU 單獨更快就只用 GPU。適用於 M4 一類的 Mac（其 GPU 沒有 int8 可用）'
+      + '；前饋被 int8 檔位常駐（\'fast\' 及以上）的區塊仍走 GPU'],
+  'cfg.kandinsky-image-sr.ane_qkv': ['',
+      '与 ane_ffn 一起使用：每个块的 q、k、v 也交给 ANE，作为前馈模块旁的第'
+      + '二个模块（一个矩阵乘，三者堆叠；它们的偏置在 GPU 上加），以同样方式'
+      + '拆分，并与前馈一起作为一份申领',
+      '與 ane_ffn 一起使用：每個區塊的 q、k、v 也交給 ANE，作為前饋模組旁的'
+      + '第二個模組（一個矩陣乘，三者堆疊；它們的偏置在 GPU 上加），以同樣方'
+      + '式拆分，並與前饋一起作為一份申領'],
+  'cfg.kandinsky-image-sr.ane_rows': ['',
+      'ANE 在每次拆分中分到的行比例，向下取整到整块的 2048 行；0（默认）'
+      + '根据两种引擎实测的时间来平衡',
+      'ANE 在每次拆分中分到的列比例，向下取整到整塊的 2048 列；0（預設）'
+      + '根據兩種引擎實測的時間來平衡'],
+  'cfg.kandinsky-image-sr.ane_int8': ['',
+      '与 ane_ffn 和 ane_qkv 一起使用：q / k / v 模块用 INT8（有损，W8A8）：'
+      + '每行载入的权重与每个输入按行 / 按 token 量化，是否旋转由 '
+      + 'ane_int8_tier 决定（默认 \'token\' 旋转，\'token_plain\' 不旋转）。'
+      + 'GELU 前馈没有 int8 形式，保持 fp16。需要 macOS 26',
+      '與 ane_ffn 和 ane_qkv 一起使用：q / k / v 模組用 INT8（有損，W8A8）：'
+      + '每列載入的權重與每個輸入按列 / 按 token 量化，是否旋轉由 '
+      + 'ane_int8_tier 決定（預設 \'token\' 旋轉，\'token_plain\' 不旋轉）。'
+      + 'GELU 前饋沒有 int8 形式，保持 fp16。需要 macOS 26'],
+  'cfg.kandinsky-image-sr.ane_int8_tier': ['',
+      'ane_int8 使用哪一种 int8：\'token\'（默认；按 256 做 Walsh-Hadamard '
+      + '旋转）或 \'token_plain\'（不旋转）',
+      'ane_int8 使用哪一種 int8：\'token\'（預設；按 256 做 Walsh-Hadamard '
+      + '旋轉）或 \'token_plain\'（不旋轉）'],
+  'cfg.kandinsky-image-sr.autotune': ['',
+      '核函数调优器是否实测（int8 accurate 档的 split-K、VAE 的卷积路径与中间'
+      + '层注意力）：false 时什么都不计时，直接采用这块 GPU 上被认为最快的选择'
+      + '，因此一次运行可以逐位重现（accel-keys.h kAutotune）。默认 true',
+      '核心函式調校器是否實測（int8 accurate 檔的 split-K、VAE 的卷積路徑與中'
+      + '間層注意力）：false 時什麼都不計時，直接採用這塊 GPU 上被認為最快的選'
+      + '擇，因此一次執行可以逐位元重現（accel-keys.h kAutotune）。預設 true'],
+  'port.kandinsky-image-sr.in.image': ['',
+      '每个节拍一张图片：平面 RGB TensorBeat [3, H, W]（RGBA [4, H, W] 会以白'
+      + '色为底合成），u8，或 [0, 1] 的 f16 / f32',
+      '每個節拍一張影像：平面 RGB TensorBeat [3, H, W]（RGBA [4, H, W] 會以白'
+      + '色為底合成），u8，或 [0, 1] 的 f16 / f32'],
+  'port.kandinsky-image-sr.out.image': ['',
+      '修复（x1）或放大（x2、x4）后的图片，平面 RGB [3, sH, sW]，每输入一张'
+      + '输出一张，带着输入的边带',
+      '修復（x1）或放大（x2、x4）後的影像，平面 RGB [3, sH, sW]，每輸入一張'
+      + '輸出一張，帶著輸入的邊帶'],
 
   // ---- Temporal Slice (visual) ----
   'stage.temporal-slice.name': ['', '时间切片', '時間切片'],

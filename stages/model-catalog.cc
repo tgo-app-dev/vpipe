@@ -534,6 +534,18 @@ builtin_catalog_()
      .hf_path = "incoai/Qwen3.8-Flash-Next-DFlash2", .model_type = "dflash2",
      .parent_model_type = "qwen3.8-flash", .parent_param_class = "Flash-Next",
      .needs_tokenizer_json = false},
+    // DFlash 2 for Qwen4-35B-A3B (RadixArk, trained with SpecForge): five
+    // CAUSAL layers at the target's width (2048; GQA 16 / 2), every layer
+    // a 2048-token window, block 8 -- 0.79 GB bf16 (held at w8 by default).
+    // Its taps are the target's layers 19 / 23 / 27 / 31 / 35, each as the
+    // next layer's attention reads it (the four hyper-connection streams
+    // mixed for that read): measured, not published -- the mean of the
+    // streams kept 2.23 drafts a round where this kept 3.12.
+    {.family = "DFlash", .version = "2", .param_class = "35B-A3B",
+     .variant = "drafter for Qwen4-35B-A3B (RadixArk)",
+     .hf_path = "RadixArk/Qwen4-35B-A3B-Dflash2", .model_type = "dflash2",
+     .parent_model_type = "qwen4", .parent_param_class = "35B-A3B",
+     .needs_tokenizer_json = false},
     // DFlash (z-lab): six layers, block 16, for Qwen3.5-4B.
     {.family = "DFlash", .version = "1", .param_class = "4B",
      .variant = "drafter for Qwen3.5-4B (z-lab)",
@@ -561,6 +573,146 @@ builtin_catalog_()
      .variant = "MLX OptiQ 4-bit (mlx-community)",
      .hf_path = "mlx-community/Qwen3.6-27B-OptiQ-4bit",
      .model_type = "qwen3.5", .needs_tokenizer_json = false},
+    // Qwen4-35B-A3B (Qwen, Apache-2.0; model_type qwen4_moe): Flash-Next's
+    // architecture at 2048 wide -- 40 layers (30 gated-DeltaNet, 10 gated
+    // full attention with the QSA indexer), every sublayer under 4-stream
+    // hyper-connections, 256 routed experts top-8 + a shared one, a hashed
+    // 2/3-gram embedding on layer 2 (20B parameters, 41 GB, read by row),
+    // a one-layer MTP head with experts of its own, and Qwen3.5-VL's tower.
+    // The release as published, bf16 throughout (114 GB): its experts
+    // (64 GB) read as stored -- resident, or through the expert cache on a
+    // box that cannot hold them -- and the n-gram table from disk. Its HF
+    // tokenizer is in tokenizer-compat/; the chat format is the release's
+    // own encoder's (Qwen4ChatTemplate). Whole-repo fetch.
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "bf16, MTP (Qwen)",
+     .hf_path = "Qwen/Qwen4-35B-A3B",
+     .model_type = "qwen4", .needs_tokenizer_json = false},
+    // mlx-community's 4-bit pack of the same release (mlx-vlm; affine 4-bit
+    // group 64 throughout, routers bf16, 32.2 GB, no MTP head): its q|k|v,
+    // o, indexer, GDN in / out projections and head are kept as stored
+    // (4-bit codes; the rest re-encoded to w8), its zero-centred norms are
+    // stored as 1 + w (told by their weights), its hyper-connections' down
+    // and inject one matrix, its n-gram hash tables built from the config
+    // and its table split a shard a hashed head. Whole-repo fetch.
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "MLX 4-bit (mlx-community)",
+     .hf_path = "mlx-community/Qwen4-35B-A3B-4bit",
+     .model_type = "qwen4", .needs_tokenizer_json = false},
+    // unsloth's llama.cpp GGUFs of the same release (Apache-2.0):
+    // architecture qwen4exp, Flash-Next's, read by GgufQwen4ExpConverter --
+    // q | k | v | z, beta | alpha and each hyper-connection's down | inject
+    // fused, the MTP head block 40's nextn tensors. A quantization is a
+    // folder of two files, the model and then the n-gram table (IQ4_NL for
+    // the two Q4s, Q5_1 for Q5_K_M, Q8_0 for Q6_K and Q8_0: the folders
+    // sharing one are byte-identical there), the projector (mmproj, 0.9 GB:
+    // the vision tower) at the repo's root, read from the folder above. The
+    // record is the first file (`local_subdir`). Not the repo's other
+    // quantizations, its separate engram tables or MTP file (every quant
+    // carries its head).
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF UD-Q4_K_M, MTP (35.2 GB + 0.9 GB projector, unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
+     .model_type = "qwen4",
+     .files = {"UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+               "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+               "mmproj-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+         {"ud-q4_k_m"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-UD-Q4_K_M"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF UD-Q4_K_S, MTP (34.2 GB + 0.9 GB projector, unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
+     .model_type = "qwen4",
+     .files = {"UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
+               "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf",
+               "mmproj-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
+         {"ud-q4_k_s"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-UD-Q4_K_S"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF UD-Q5_K_M, MTP (42.4 GB + 0.9 GB projector, unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
+     .model_type = "qwen4",
+     .files = {"UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+               "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+               "mmproj-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+         {"ud-q5_k_m"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-UD-Q5_K_M"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF UD-Q6_K, MTP (51.0 GB + 0.9 GB projector, unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
+     .model_type = "qwen4",
+     .files = {"UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
+               "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf",
+               "mmproj-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", {"ud-q6_k"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-UD-Q6_K"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF Q8_0, MTP (60.0 GB + 0.9 GB projector, unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
+     .model_type = "qwen4",
+     .files = {"Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+               "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+               "mmproj-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", {"q8_0"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-Q8_0"},
+    // AtomicChat's uncensored GGUFs of the same release (Apache-2.0): its
+    // weights edited (an abliteration LoRA merged at 1.1 into the bf16,
+    // then quantized; imatrix "AD" quants), the same llama.cpp layout as
+    // unsloth's -- block 40 the MTP head -- in one folder at the repo's
+    // root: each quantization one file or two splits, its n-gram table
+    // inside the first (Q5_0 in AD-Q4_K_M, Q8_0 in AD-Q6_K and Q8_0), the
+    // base release's BF16 projector (the vision tower) beside them. The
+    // record is the first file (`local_subdir`). Not the repo's other
+    // quantizations, its F16 projector or its LoRA (for the bf16 release).
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF AD-Q4_K_M uncensored, MTP (38.6 GB + 0.9 GB "
+                "projector, AtomicChat)",
+     .hf_path = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+     .model_type = "qwen4",
+     .files = {"Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+               "mmproj-Qwen4-35B-A3B-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf", {"ad-q4_k_m"}),
+     .name = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF-AD-Q4_K_M"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF AD-Q6_K uncensored, MTP (54.1 GB + 0.9 GB "
+                "projector, AtomicChat)",
+     .hf_path = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+     .model_type = "qwen4",
+     .files = {"Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf",
+               "Qwen4-35B-A3B-Uncensored-AD-Q6_K-00002-of-00002.gguf",
+               "mmproj-Qwen4-35B-A3B-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf",
+         {"ad-q6_k"}),
+     .name = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF-AD-Q6_K"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF Q8_0 uncensored, MTP (60.0 GB + 0.9 GB projector, "
+                "AtomicChat)",
+     .hf_path = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+     .model_type = "qwen4",
+     .files = {"Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf",
+               "Qwen4-35B-A3B-Uncensored-Q8_0-00002-of-00002.gguf",
+               "mmproj-Qwen4-35B-A3B-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf", {"q8_0"}),
+     .name = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF-Q8_0"},
     // Qwen3.8-Flash-Next (model_type qwen4_exp, ~180B stored, ~6B active):
     // the Qwen3.5-MoE backbone (36 gated-DeltaNet + 12 gated full-
     // attention layers, 512 routed experts top-10) under HYPER-CONNECTIONS
@@ -2419,6 +2571,25 @@ builtin_catalog_()
      .files = {"config.json", "model.safetensors",
                "preprocessor_config.json"},
      .needs_tokenizer_json = false},
+    // ---- Kandinsky ImageSR (image -> image, one step) ---------------------
+    // Kandinsky ImageSR 2.0 (kandinskylab; MIT, its VAE FLUX.1-schnell's,
+    // Apache-2.0): image restoration at x1 and upscaling at x2 / x4 -- a
+    // Kandinsky 5 DiT (3.96B, bf16) retrained into a one-step restorer
+    // over FLUX.1's VAE, its text encoder, time embedding and cross-
+    // attention baked into tables for 26 timesteps. Run by the
+    // kandinsky-image-sr stage on 1024 px tiles. The GGUF, INT8 ConvRot and
+    // W4A8 ConvRot repacks the card links are not catalogued (not run).
+    {.family = "Kandinsky", .version = "ImageSR 2.0", .param_class = "4B",
+     .variant = "one-step restorer, bf16",
+     .hf_path = "kandinskylab/Kandinsky-ImageSR-2.0",
+     .model_type = "kandinsky-image-sr",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"model_index.json", "SOURCE.json", "README.md",
+               "transformer/config.json",
+               "transformer/diffusion_pytorch_model.safetensors",
+               "vae/config.json",
+               "vae/diffusion_pytorch_model.safetensors"},
+     .needs_tokenizer_json = false},
     // ---- FlashVSR (video -> video, streaming RESTORATION) -------------
     // FlashVSR-v1.1 (OpenImagingLab, arXiv 2510.12747): one-step streaming
     // 4x video super-resolution. Like VOSR it conditions on no text -- its
@@ -3559,7 +3730,7 @@ builtin_catalog_()
          "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"),
      .name = "Comfy-Org/MiniMax-H3-FL2VA-pruned-bf16"},
     {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
-     .variant = "pi-H3 4-step DWD (no VAE decoder; recommended), pruned DiT",
+     .variant = "pi-H3 4-step DWD (no VAE decoder), pruned DiT",
      .hf_path = "Lakonik/pi-H3",
      .model_type = "minimax-h3-lora",
      .parent_model_type = "minimax-h3-fl2va",
@@ -3600,6 +3771,60 @@ builtin_catalog_()
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_("pi_h3_2step_adapter"),
      .name = "Lakonik/pi-H3-2step"},
+    // pi-H3 1.5 (2026-12): the same four adapters retrained -- image-to-
+    // video drifting less from its picture, DWD less flicker (self-
+    // distilled) -- in folders of their own beside 1.0's, which stay.
+    // Its grid differs (max_raw_t 1.0, final_step_size_scale 0.5); its
+    // headers are 1.0's, so a released file is told by its weights, else
+    // by its path (pi_flow_known_file, pi_flow_name_of). The release's
+    // recommendation is now 1.5's 4-step DWD alone.
+    {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
+     .variant = "pi-H3 1.5 4-step DWD (no VAE decoder; recommended), "
+                "pruned DiT",
+     .hf_path = "Lakonik/pi-H3",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"pi_h3_1_5_4step_dwd_adapter/"
+               "diffusion_pytorch_model.safetensors",
+               "pi_h3_1_5_4step_dwd_adapter/config.json", "LICENSE.md",
+               "NOTICE"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("pi_h3_1_5_4step_dwd_adapter"),
+     .name = "Lakonik/pi-H3-1.5-4step-dwd"},
+    {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
+     .variant = "pi-H3 1.5 2-step DWD (no VAE decoder), pruned DiT",
+     .hf_path = "Lakonik/pi-H3",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"pi_h3_1_5_2step_dwd_adapter/"
+               "diffusion_pytorch_model.safetensors",
+               "pi_h3_1_5_2step_dwd_adapter/config.json", "LICENSE.md",
+               "NOTICE"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("pi_h3_1_5_2step_dwd_adapter"),
+     .name = "Lakonik/pi-H3-1.5-2step-dwd"},
+    {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
+     .variant = "pi-H3 1.5 4-step (VAE-decoded), pruned DiT",
+     .hf_path = "Lakonik/pi-H3",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors",
+               "pi_h3_1_5_4step_adapter/config.json", "LICENSE.md",
+               "NOTICE"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("pi_h3_1_5_4step_adapter"),
+     .name = "Lakonik/pi-H3-1.5-4step"},
+    {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
+     .variant = "pi-H3 1.5 2-step (VAE-decoded), pruned DiT",
+     .hf_path = "Lakonik/pi-H3",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"pi_h3_1_5_2step_adapter/diffusion_pytorch_model.safetensors",
+               "pi_h3_1_5_2step_adapter/config.json", "LICENSE.md",
+               "NOTICE"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("pi_h3_1_5_2step_adapter"),
+     .name = "Lakonik/pi-H3-1.5-2step"},
     // Video Rebirth's HyperFlow: an 8-step FLOW-MAP self-distillation,
     // and not a Turbo adapter in the sense of the entries above. Beside
     // the ordinary per-block factors it carries an ENDPOINT timestep
@@ -4079,6 +4304,9 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
   };
   if (mt == "qwen3.5" || mt == "qwen3.6") {
     set({"text", "image", "video"}, {"text"});
+  } else if (mt == "qwen4") {
+    // Qwen4: text and pictures (its vision tower), text out.
+    set({"text", "image"}, {"text"});
   } else if (mt == "qwen3.8-flash") {
     // Its vision tower is not wired yet: text in, text out.
     set({"text"}, {"text"});
@@ -4120,6 +4348,10 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
   } else if (mt == "rife") {
     // A frame interpolator: frames in, more (or retimed) frames out.
     set({"video"}, {"video"});
+  } else if (mt == "kandinsky-image-sr") {
+    // Kandinsky ImageSR: a picture in, the same picture restored or
+    // upscaled out (kandinsky-image-sr). No prompt.
+    set({"image"}, {"image"});
   } else if (mt == "krea2" || mt == "flux2" || mt == "qwen-image-edit"
              || mt == "flux3" || mt == "fibo2") {
     set({"text", "image"}, {"image"});

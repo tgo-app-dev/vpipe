@@ -574,9 +574,10 @@ MetalFlux2Vae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
       // Plain AutoencoderKL: the SCALAR whitening z = (x - shift) * scale folds
       // into the same per-channel affine, so encode (a*x + b) and decode
       // ((z - b)/a) need no special case.
+      const float shift = cfg.apply_shift ? cfg.shift_factor : 0.0f;
       for (int c = 0; c < C; ++c) {
         m->_bn_a[(std::size_t)c] = cfg.scaling_factor;
-        m->_bn_b[(std::size_t)c] = -cfg.shift_factor * cfg.scaling_factor;
+        m->_bn_b[(std::size_t)c] = -shift * cfg.scaling_factor;
       }
     }
   }

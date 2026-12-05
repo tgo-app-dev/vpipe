@@ -10,6 +10,7 @@
 
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/context-io.h"
+#include "generative-models/i8-prefill-tier.h"
 #include "generative-models/model-exec.h"
 #include "generative-models/prefill-progress.h"
 #include "generative-models/speculative-decode.h"
@@ -30,7 +31,8 @@ namespace vpipe::genai {
 
 class MetalQwenModelExec : public ModelExec, private SpecDecodeExt,
                            private ContextIoExt,
-                           private PrefillProgressExt {
+                           private PrefillProgressExt,
+                           private I8PrefillTierExt {
 public:
   MetalQwenModelExec(const std::string&            model_dir,
                      metal_compute::MetalCompute*  mc,
@@ -99,16 +101,25 @@ public:
   // affine (OptiQ) -- encode_batched_step_ de-fuses the mixed projections
   // per-tensor (vqmm_), exactly as the verify/single decode. (Native k-quant is
   // excluded: its q6_K embed gather isn't wired into the affine-embed batched
-  // step yet -- a separate follow-on.)
+  // step yet -- a separate follow-on.) Nor a hyper-connection model
+  // (Qwen3.8-Flash-Next, Qwen4): its forward (forward_hc_) carries one
+  // context -- its streams, PLE history and QSA keys -- and the batched
+  // body is the plain stack's, so its branches decode one at a time.
   bool supports_batched_decode() const override
-  { return _model != nullptr && !_model->uses_kquant(); }
+  {
+    return _model != nullptr && !_model->uses_kquant() &&
+           !_model->config().hc();
+  }
   bool batched_decode_logits(
       std::span<const ContextId>    cids,
       std::span<const std::int32_t> in_tokens,
       std::span<const std::int32_t> rope_pos,
       std::vector<float>&           out_logits) override;
   bool supports_batched_pipelined_decode() const override
-  { return _model != nullptr && !_model->uses_kquant(); }
+  {
+    return _model != nullptr && !_model->uses_kquant() &&
+           !_model->config().hc();
+  }
   bool bdecode_begin(std::span<const ContextId>    cids,
                      std::span<const std::int32_t> first_tokens,
                      const GpuSamplerParams& sp, int max_tokens,
@@ -177,6 +188,12 @@ private:
   void set_prefill_progress(prefill_progress::Fn fn) override
   {
     if (_model != nullptr) { _model->set_prefill_progress(std::move(fn)); }
+  }
+
+  // ---- I8PrefillTierExt: which int8 the int8 prefill runs -------------
+  void set_i8_prefill_tier(int tier) override
+  {
+    if (_model != nullptr) { _model->set_i8_tier(tier); }
   }
 
   // ---- ContextIoExt: a context written out and read back --------------

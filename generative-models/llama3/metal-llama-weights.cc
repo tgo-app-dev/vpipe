@@ -15,6 +15,7 @@
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "interfaces/session-context-intf.h"
 
 #include <algorithm>
@@ -662,7 +663,7 @@ MetalLlamaWeights::open_model(const std::string& model_dir)
     int n = 0;
     std::error_code lec;
     for (const auto& de : fs::directory_iterator(dir, lec)) {
-      if (de.is_regular_file(lec) &&
+      if (de.is_regular_file(lec) && !is_appledouble(de.path()) &&
           de.path().extension() == ".safetensors") {
         ++n;
         only = de.path().string();

@@ -363,4 +363,126 @@ VPIPE_GROUPED_NAX64(affine_qmm_grouped_nax64_w5g64, 5, false, 64, 4)
 VPIPE_GROUPED_NAX64(affine_qmm_grouped_nax64_w6g64, 6, false, 64, 4)
 VPIPE_GROUPED_NAX64(affine_qmm_grouped_nax64_w8g64, 8, false, 64, 4)
 
+// The UNQUANTIZED twins (Qwen4's bf16 experts, read where they lie): the
+// kernels above with the weight tile staged by DenseRowLoader -- a gate|up
+// stored split ([E, 2I, K], gate rows then up rows) staged as the
+// interleaved rows the SwiGLU store reads. The same buffers, tiles and
+// stores (buffers 1 and 2 unread). Requires N % 64 == 0, K % 64 == 0.
+namespace {
+
+template <typename T, bool kSwiglu>
+METAL_FUNC void
+grouped_nax_dense_impl(const device T* w, const device T* x, device T* y,
+                       threadgroup T* Ws, const int K, const int N,
+                       const device int* tile2e, const device int* rows,
+                       uint3 tid, uint sgid, uint slid)
+{
+  constexpr int BM = kBM, BN = kBN, BK = kBK, WM = kWM, WN = kWN;
+  constexpr int BK_padded = BK + 16 / sizeof(T);
+  constexpr short SM = BM / WM, SN = BN / WN, SK = 32;
+  constexpr short TM = SM / 16, TN = SN / 16, TK = SK / 16;
+  static_assert(TM == 1 && TN % 2 == 0, "tile_matmad_nax wants even TN");
+
+  const int e = tile2e[tid.y];
+  if (e < 0) { return; }
+  const int y_row = (int)tid.y * BM;
+  const int y_col = (int)tid.x * BN;
+  using loader_w_t = DenseRowLoader<T, BN, BK, BK_padded, WM * WN * 32>;
+  loader_w_t loader_w(w + (int64_t)e * N * K, K, y_col,
+                      kSwiglu ? N / 2 : 0, Ws, (ushort)sgid, (ushort)slid);
+
+  const short tm = SM * (short)(sgid / WN);
+  const short tn = SN * (short)(sgid % WN);
+  const short2 sc = BaseNAXFrag::get_coord();
+  const int s0 = y_row + tm + sc.y, s1 = s0 + 8;
+  const int r0 = kSwiglu ? rows[s0] : s0;
+  const int r1 = kSwiglu ? rows[s1] : s1;
+  const device T* x0 = x + (int64_t)max(r0, 0) * K + sc.x;
+  const device T* x1 = x + (int64_t)max(r1, 0) * K + sc.x;
+  const bool on0 = r0 >= 0, on1 = r1 >= 0;
+
+  NAXTile<float, TM, TN> Dt;
+  Dt.clear();
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    loader_w.load_unsafe();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    STEEL_PRAGMA_NO_UNROLL
+    for (short kk = 0; kk < BK; kk += SK) {
+      NAXTile<T, TM, TK> At;
+      NAXTile<T, TN, TK> Bt;
+      volatile int compiler_barrier;
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < TK; ++j) {
+        thread auto& f = At.frag_at(0, j);
+        const int k = k0 + kk + j * 16;
+        const vec<T, 4> a0 = on0 ? *(const device vec<T, 4>*)(x0 + k)
+                                 : vec<T, 4>(0);
+        const vec<T, 4> a1 = on1 ? *(const device vec<T, 4>*)(x1 + k)
+                                 : vec<T, 4>(0);
+        STEEL_PRAGMA_UNROLL
+        for (short c = 0; c < 4; ++c) {
+          f[c] = a0[c];
+          f[4 + c] = a1[c];
+        }
+      }
+      Bt.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk);
+      tile_matmad_nax(Dt, At, metal::bool_constant<false>{}, Bt,
+                      metal::bool_constant<true>{});
+      (void)compiler_barrier;
+    }
+    loader_w.next();
+  }
+
+  STEEL_PRAGMA_UNROLL
+  for (short j = 0; j < TN; ++j) {
+    const thread auto& f = Dt.frag_at(0, j);
+    const int col = y_col + tn + j * 16 + sc.x;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 2; ++i) {
+      const int slot = i == 0 ? s0 : s1;
+      if (kSwiglu) {
+        const int outN = N / 2;
+        device T* o = y + (int64_t)slot * outN + (col >> 1);
+        STEEL_PRAGMA_UNROLL
+        for (short c = 0; c < 4; c += 2) {
+          const float ga = f[i * 4 + c], up = f[i * 4 + c + 1];
+          o[c >> 1] = (T)(ga / (1.0f + metal::exp(-ga)) * up);
+        }
+      } else {
+        const int dr = rows[slot];
+        if (dr < 0) { continue; }
+        device T* o = y + (int64_t)dr * N + col;
+        STEEL_PRAGMA_UNROLL
+        for (short c = 0; c < 4; ++c) { o[c] = (T)f[i * 4 + c]; }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+#define VPIPE_GROUPED_NAX_DENSE(name, swiglu)                               \
+  kernel void name(                                                         \
+      const device VPIPE_ELT* w      [[buffer(0)]],                         \
+      const device VPIPE_ELT* x      [[buffer(3)]],                         \
+      device VPIPE_ELT*       y      [[buffer(4)]],                         \
+      const constant int& K          [[buffer(5)]],                         \
+      const constant int& N          [[buffer(6)]],                         \
+      const constant int& M          [[buffer(7)]],                         \
+      const device int* tile2e       [[buffer(8)]],                         \
+      const device int* rows         [[buffer(9)]],                         \
+      uint3 tid  [[threadgroup_position_in_grid]],                          \
+      uint  sgid [[simdgroup_index_in_threadgroup]],                        \
+      uint  slid [[thread_index_in_simdgroup]])                             \
+  {                                                                         \
+    (void)M;                                                                \
+    threadgroup VPIPE_ELT Ws[kBN * (kBK + 16 / sizeof(VPIPE_ELT))];         \
+    grouped_nax_dense_impl<VPIPE_ELT, swiglu>(w, x, y, Ws, K, N, tile2e,    \
+                                              rows, tid, sgid, slid);       \
+  }
+
+VPIPE_GROUPED_NAX_DENSE(dense_grouped_swiglu_split_nax, true)
+VPIPE_GROUPED_NAX_DENSE(dense_grouped_down_nax, false)
+
 #endif  // __HAVE_TENSOR__

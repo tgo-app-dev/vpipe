@@ -2,6 +2,7 @@
 
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "generative-models/loaded-language-model.h"
 #include "generative-models/tokenizer.h"
 #include "interfaces/session-context-intf.h"
@@ -62,7 +63,7 @@ dataset_pages_(const std::string& dir)
     if (ec) { break; }
     if (!e.is_regular_file()) { continue; }
     const fs::path& p = e.path();
-    if (p.extension() != ".json") { continue; }
+    if (p.extension() != ".json" || is_appledouble(p)) { continue; }
     if (p.filename().string().rfind("rows-", 0) == 0) { rows.insert(p); }
     else { other.insert(p); }
   }

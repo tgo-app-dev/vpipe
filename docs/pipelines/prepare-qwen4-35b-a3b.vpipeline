@@ -1,0 +1,19 @@
+{
+  "id": "prepare-qwen4-35b-a3b",
+  "stages": [
+    {
+      "id": "fetch",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Qwen/Qwen4-35B-A3B",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

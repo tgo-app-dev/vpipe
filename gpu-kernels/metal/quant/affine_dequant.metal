@@ -1645,14 +1645,15 @@ static inline float i8pt_row_amax(float am, uint sgid, uint lane,
   return simd_max(am);
 }
 
-static inline void i8pt_row_store(thread const float4 (&v)[kI8ptNV],
+template <int NV>
+static inline void i8pt_row_store(thread const float4 (&v)[NV],
                                   float am, device char* q, int64_t base,
                                   int K, uint lid, uint T,
                                   device float* scale)
 {
   const float inv = am > 0.0f ? 127.0f / am : 0.0f;
 #pragma clang loop unroll(full)
-  for (int j = 0; j < kI8ptNV; ++j) {
+  for (int j = 0; j < NV; ++j) {
     const int k = (j * (int)T + (int)lid) * 4;
     if (k < K) {
       const int4 r = clamp(int4(rint(v[j] * inv)), int4(-127), int4(127));
@@ -1669,20 +1670,16 @@ static inline void i8pt_row_store(thread const float4 (&v)[kI8ptNV],
       uint sgid [[simdgroup_index_in_threadgroup]],                            \
       uint lane [[thread_index_in_simdgroup]]
 
-kernel void quant_i8_tok(
-    const device VPIPE_ELT* x [[buffer(0)]],
-    device char* q [[buffer(1)]],
-    device float* scales [[buffer(2)]],
-    const constant int& K [[buffer(3)]],
-    I8PT_ARGS)
+template <int NV>
+static inline void quant_i8_tok_impl(
+    const device VPIPE_ELT* x, device char* q, device float* scales, int K,
+    uint row, uint lid, uint T, uint sgid, uint lane, threadgroup float* sm)
 {
-  const uint T = T2.x;
-  threadgroup float sm[32];
-  const int64_t base = (int64_t)tgid.y * K;
-  float4 v[kI8ptNV];
+  const int64_t base = (int64_t)row * K;
+  float4 v[NV];
   float am = 0.0f;
 #pragma clang loop unroll(full)
-  for (int j = 0; j < kI8ptNV; ++j) {
+  for (int j = 0; j < NV; ++j) {
     const int k = (j * (int)T + (int)lid) * 4;
     v[j] = float4(0.0f);
     if (k < K) {
@@ -1693,24 +1690,32 @@ kernel void quant_i8_tok(
     }
   }
   am = i8pt_row_amax(am, sgid, lane, (T + 31) / 32, sm);
-  i8pt_row_store(v, am, q, base, K, lid, T, scales + tgid.y);
+  i8pt_row_store<NV>(v, am, q, base, K, lid, T, scales + row);
 }
 
-kernel void swiglu_quant_i8_tok(
-    const device VPIPE_ELT* gate [[buffer(0)]],
-    const device VPIPE_ELT* up [[buffer(1)]],
-    device char* q [[buffer(2)]],
-    device float* scales [[buffer(3)]],
-    const constant int& K [[buffer(4)]],
+kernel void quant_i8_tok(
+    const device VPIPE_ELT* x [[buffer(0)]],
+    device char* q [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
     I8PT_ARGS)
 {
-  const uint T = T2.x;
   threadgroup float sm[32];
-  const int64_t base = (int64_t)tgid.y * K;
-  float4 v[kI8ptNV];
+  quant_i8_tok_impl<kI8ptNV>(x, q, scales, K, tgid.y, lid, T2.x, sgid, lane,
+                             sm);
+}
+
+template <int NV>
+static inline void swiglu_quant_i8_tok_impl(
+    const device VPIPE_ELT* gate, const device VPIPE_ELT* up, device char* q,
+    device float* scales, int K, uint row, uint lid, uint T, uint sgid,
+    uint lane, threadgroup float* sm)
+{
+  const int64_t base = (int64_t)row * K;
+  float4 v[NV];
   float am = 0.0f;
 #pragma clang loop unroll(full)
-  for (int j = 0; j < kI8ptNV; ++j) {
+  for (int j = 0; j < NV; ++j) {
     const int k = (j * (int)T + (int)lid) * 4;
     v[j] = float4(0.0f);
     if (k < K) {
@@ -1724,11 +1729,24 @@ kernel void swiglu_quant_i8_tok(
     }
   }
   am = i8pt_row_amax(am, sgid, lane, (T + 31) / 32, sm);
-  i8pt_row_store(v, am, q, base, K, lid, T, scales + tgid.y);
+  i8pt_row_store<NV>(v, am, q, base, K, lid, T, scales + row);
+}
+
+kernel void swiglu_quant_i8_tok(
+    const device VPIPE_ELT* gate [[buffer(0)]],
+    const device VPIPE_ELT* up [[buffer(1)]],
+    device char* q [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  swiglu_quant_i8_tok_impl<kI8ptNV>(gate, up, q, scales, K, tgid.y, lid,
+                                    T2.x, sgid, lane, sm);
 }
 
 
-template <int BITS>
+template <int BITS, int NV = kI8ptNV>
 static inline void affine_to_i8pt_impl(
     const device uchar* codes, const device VPIPE_ELT* scales,
     const device VPIPE_ELT* biases, device char* q, device float* cscales,
@@ -1737,10 +1755,10 @@ static inline void affine_to_i8pt_impl(
 {
   const int64_t base = (int64_t)row * K;
   const int64_t gbase = (int64_t)row * (K / 64);
-  float4 v[kI8ptNV];
+  float4 v[NV];
   float am = 0.0f;
 #pragma clang loop unroll(full)
-  for (int j = 0; j < kI8ptNV; ++j) {
+  for (int j = 0; j < NV; ++j) {
     const int k = (j * (int)T + (int)lid) * 4;
     v[j] = float4(0.0f);
     if (k < K) {
@@ -1756,7 +1774,7 @@ static inline void affine_to_i8pt_impl(
   am = i8pt_row_amax(am, sgid, lane, (T + 31) / 32, sm);
   // In place (w8) is safe: every read of the row is done by the barrier
   // the reduction took.
-  i8pt_row_store(v, am, q, base, K, lid, T, cscales + row);
+  i8pt_row_store<NV>(v, am, q, base, K, lid, T, cscales + row);
 }
 
 kernel void affine_to_i8pt_w8(
@@ -1803,7 +1821,7 @@ kernel void affine_to_i8pt_w4(
 //   i8pt_dequant_r: 0:q 1:cscales 2:w 3:K -- the transform is its own
 //     inverse; the same dispatch
 // MODE 0 plain, 1 swiglu, 2 an affine g64 pack at BITS.
-template <int MODE, int BITS = 8>
+template <int MODE, int BITS = 8, int NB = 2>
 static inline void quant_i8_tok_r_impl(
     const device VPIPE_ELT* x, const device VPIPE_ELT* up,
     const device uchar* codes, const device VPIPE_ELT* ascales,
@@ -1812,10 +1830,10 @@ static inline void quant_i8_tok_r_impl(
 {
   const int G = K / 256, S = (int)T / 32;
   const int64_t base = (int64_t)row * K;
-  float v[2][8];
+  float v[NB][8];
   float am = 0.0f;
 #pragma clang loop unroll(full)
-  for (int nb = 0; nb < 2; ++nb) {
+  for (int nb = 0; nb < NB; ++nb) {
     const int b = (int)sgid + nb * S;
     const int64_t at = base + b * 256 + (int)lane * 8;
 #pragma clang loop unroll(full)
@@ -1852,7 +1870,7 @@ static inline void quant_i8_tok_r_impl(
   am = i8pt_row_amax(am, sgid, lane, (T + 31) / 32, sm);
   const float inv = am > 0.0f ? 127.0f / am : 0.0f;
 #pragma clang loop unroll(full)
-  for (int nb = 0; nb < 2; ++nb) {
+  for (int nb = 0; nb < NB; ++nb) {
     const int b = (int)sgid + nb * S;
     if (b < G) {
       const int64_t at = base + b * 256 + (int)lane * 8;
@@ -1997,17 +2015,15 @@ kernel void affine_to_i8pt_w4_r(
 }
 
 
-kernel void i8pt_dequant_r(
-    const device char* q [[buffer(0)]],
-    const device float* cscales [[buffer(1)]],
-    device VPIPE_ELT* w [[buffer(2)]],
-    const constant int& K [[buffer(3)]],
-    I8PT_ARGS)
+template <int NB>
+static inline void i8pt_dequant_r_impl(
+    const device char* q, const device float* cscales, device VPIPE_ELT* w,
+    int K, uint2 tgid, uint T, uint sgid, uint lane)
 {
-  const int G = K / 256, S = (int)T2.x / 32;
+  const int G = K / 256, S = (int)T / 32;
   const float s = cscales[tgid.y];
 #pragma clang loop unroll(full)
-  for (int nb = 0; nb < 2; ++nb) {
+  for (int nb = 0; nb < NB; ++nb) {
     const int b = (int)sgid + nb * S;
     if (b < G) {
       const int64_t at = (int64_t)tgid.y * K + b * 256 + (int)lane * 8;
@@ -2027,6 +2043,401 @@ kernel void i8pt_dequant_r(
     }
   }
 }
+
+kernel void i8pt_dequant_r(
+    const device char* q [[buffer(0)]],
+    const device float* cscales [[buffer(1)]],
+    device VPIPE_ELT* w [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  i8pt_dequant_r_impl<2>(q, cscales, w, K, tgid, T2.x, sgid, lane);
+}
+
+// THE TOKEN TIER PAST K 16384 (_k32): the same rows twice as deep, to
+// K 32768 -- a thread holds 32 values (the plain twins: T = K / 32), a
+// simdgroup four 256-blocks (the rotated: S = ceil(K / 1024)). Their
+// sums and roundings are the narrow kernels' value for value, so a row
+// either can take reads the same codes and scale from both. Optional
+// contract entries: a toolkit on an older host keeps such a K off the
+// token tier (I8GemmContext::token_k32_available()).
+kernel void quant_i8_tok_k32(
+    const device VPIPE_ELT* x [[buffer(0)]],
+    device char* q [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_impl<2 * kI8ptNV>(x, q, scales, K, tgid.y, lid, T2.x, sgid,
+                                 lane, sm);
+}
+
+kernel void swiglu_quant_i8_tok_k32(
+    const device VPIPE_ELT* gate [[buffer(0)]],
+    const device VPIPE_ELT* up [[buffer(1)]],
+    device char* q [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  swiglu_quant_i8_tok_impl<2 * kI8ptNV>(gate, up, q, scales, K, tgid.y, lid,
+                                        T2.x, sgid, lane, sm);
+}
+
+kernel void affine_to_i8pt_w8_k32(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  affine_to_i8pt_impl<8, 2 * kI8ptNV>(codes, scales, biases, q, cscales, K,
+                                      tgid.y, lid, T2.x, sgid, lane, sm);
+}
+
+kernel void affine_to_i8pt_w4_k32(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  affine_to_i8pt_impl<4, 2 * kI8ptNV>(codes, scales, biases, q, cscales, K,
+                                      tgid.y, lid, T2.x, sgid, lane, sm);
+}
+
+kernel void quant_i8_tok_r_k32(
+    const device VPIPE_ELT* x [[buffer(0)]],
+    device char* q [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_impl<0, 8, 4>(x, x, nullptr, nullptr, nullptr, q,
+                               scales + tgid.y, K, tgid.y, T2.x, sgid, lane,
+                               sm);
+}
+
+kernel void swiglu_quant_i8_tok_r_k32(
+    const device VPIPE_ELT* gate [[buffer(0)]],
+    const device VPIPE_ELT* up [[buffer(1)]],
+    device char* q [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_impl<1, 8, 4>(gate, up, nullptr, nullptr, nullptr, q,
+                               scales + tgid.y, K, tgid.y, T2.x, sgid, lane,
+                               sm);
+}
+
+kernel void affine_to_i8pt_w8_r_k32(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_impl<2, 8, 4>(nullptr, nullptr, codes, scales, biases, q,
+                               cscales + tgid.y, K, tgid.y, T2.x, sgid, lane,
+                               sm);
+}
+
+kernel void affine_to_i8pt_w4_r_k32(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_impl<2, 4, 4>(nullptr, nullptr, codes, scales, biases, q,
+                               cscales + tgid.y, K, tgid.y, T2.x, sgid, lane,
+                               sm);
+}
+
+kernel void i8pt_dequant_r_k32(
+    const device char* q [[buffer(0)]],
+    const device float* cscales [[buffer(1)]],
+    device VPIPE_ELT* w [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  i8pt_dequant_r_impl<4>(q, cscales, w, K, tgid, T2.x, sgid, lane);
+}
+// THE TOKEN TIER AT ANY K (_kl): the row in steps, READ TWICE -- once
+// for its amax, once to quantize -- by one threadgroup of 1024 threads
+// (rotated: 32 simdgroups, a 256-block each a step), so nothing of the
+// row is held and K is bounded only by the token GEMM's int32 sum
+// (I8GemmContext::kTokenMaxKAny). Every value is the narrow kernels' --
+// the same loads, products and roundings, and a max is the same in any
+// order -- so a row reads the same codes and scale from these as from
+// them (gemm_i8.the_token_tier_takes_any_k). The w8 converters may run
+// in place, as their twins: each position is read and then written by
+// the one thread that owns it. Optional contract entries, newer than
+// the _k32 twins. Buffers their twins'; dispatch {1024, rows}, tg {1024}.
+template <int MODE, int BITS>
+static inline float4 i8pt_in4_(const device VPIPE_ELT* x,
+                               const device VPIPE_ELT* up,
+                               const device uchar* codes,
+                               const device VPIPE_ELT* sc,
+                               const device VPIPE_ELT* bi, int64_t at,
+                               int64_t g)
+{
+  if (MODE == 0) {
+    return float4(
+        *reinterpret_cast<const device vec<VPIPE_ELT, 4>*>(x + at));
+  } else if (MODE == 1) {
+    const float4 gg = float4(
+        *reinterpret_cast<const device vec<VPIPE_ELT, 4>*>(x + at));
+    const float4 u = float4(
+        *reinterpret_cast<const device vec<VPIPE_ELT, 4>*>(up + at));
+    return float4(vec<VPIPE_ELT, 4>(gg / (1.0f + exp(-gg)) * u));
+  } else {
+    const float4 c = affine_codes4<BITS>(codes, at);
+    const float s = (float)sc[g];
+    const float b = (float)bi[g];
+    return float4(vec<VPIPE_ELT, 4>(c * s + b));
+  }
+}
+
+template <int MODE, int BITS>
+static inline void quant_i8_tok_kl_impl(
+    const device VPIPE_ELT* x, const device VPIPE_ELT* up,
+    const device uchar* codes, const device VPIPE_ELT* sc,
+    const device VPIPE_ELT* bi, device char* q, device float* scale, int K,
+    uint row, uint lid, uint T, uint sgid, uint lane, threadgroup float* sm)
+{
+  const int64_t base = (int64_t)row * K;
+  const int64_t gbase = (int64_t)row * (K / 64);
+  float am = 0.0f;
+  for (int k = (int)lid * 4; k < K; k += (int)T * 4) {
+    const float4 a = fabs(i8pt_in4_<MODE, BITS>(x, up, codes, sc, bi,
+                                                base + k, gbase + k / 64));
+    am = max(am, max(max(a.x, a.y), max(a.z, a.w)));
+  }
+  am = i8pt_row_amax(am, sgid, lane, (T + 31) / 32, sm);
+  const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+  for (int k = (int)lid * 4; k < K; k += (int)T * 4) {
+    const float4 v = i8pt_in4_<MODE, BITS>(x, up, codes, sc, bi, base + k,
+                                           gbase + k / 64);
+    const int4 r = clamp(int4(rint(v * inv)), int4(-127), int4(127));
+    *reinterpret_cast<device char4*>(q + base + k) = char4(r);
+  }
+  if (lid == 0) { *scale = am * (1.0f / 127.0f); }
+}
+
+template <int MODE, int BITS>
+static inline void i8pt_r_block_(thread float (&v)[8],
+                                 const device VPIPE_ELT* x,
+                                 const device VPIPE_ELT* up,
+                                 const device uchar* codes,
+                                 const device VPIPE_ELT* sc,
+                                 const device VPIPE_ELT* bi, int64_t at,
+                                 int64_t g)
+{
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 8; i += 4) {
+    const float4 a = i8pt_in4_<MODE, BITS>(x, up, codes, sc, bi, at + i, g);
+    v[i] = a.x; v[i + 1] = a.y; v[i + 2] = a.z; v[i + 3] = a.w;
+  }
+}
+
+template <int MODE, int BITS>
+static inline void quant_i8_tok_r_kl_impl(
+    const device VPIPE_ELT* x, const device VPIPE_ELT* up,
+    const device uchar* codes, const device VPIPE_ELT* sc,
+    const device VPIPE_ELT* bi, device char* q, device float* scale, int K,
+    uint row, uint T, uint sgid, uint lane, threadgroup float* sm)
+{
+  const int G = K / 256, S = (int)T / 32;
+  const int64_t base = (int64_t)row * K;
+  const int64_t gbase = (int64_t)row * (K / 64);
+  float am = 0.0f;
+  for (int b = (int)sgid; b < G; b += S) {
+    const int off = b * 256 + (int)lane * 8;
+    float v[8];
+    i8pt_r_block_<MODE, BITS>(v, x, up, codes, sc, bi, base + off,
+                              gbase + off / 64);
+    i8c_fwht<256>(v, lane);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; ++i) { am = max(am, fabs(v[i])); }
+  }
+  am = i8pt_row_amax(am, sgid, lane, (T + 31) / 32, sm);
+  const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+  for (int b = (int)sgid; b < G; b += S) {
+    const int off = b * 256 + (int)lane * 8;
+    float v[8];
+    i8pt_r_block_<MODE, BITS>(v, x, up, codes, sc, bi, base + off,
+                              gbase + off / 64);
+    i8c_fwht<256>(v, lane);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i += 4) {
+      const int4 r = clamp(int4(rint(float4(v[i], v[i + 1], v[i + 2],
+                                            v[i + 3]) * inv)),
+                           int4(-127), int4(127));
+      *reinterpret_cast<device char4*>(q + base + off + i) = char4(r);
+    }
+  }
+  if (sgid == 0 && lane == 0) { *scale = am * (1.0f / 127.0f); }
+}
+
+kernel void quant_i8_tok_kl(
+    const device VPIPE_ELT* x [[buffer(0)]],
+    device char* q [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_kl_impl<0, 8>(x, x, nullptr, nullptr, nullptr, q,
+                             scales + tgid.y, K, tgid.y, lid, T2.x, sgid,
+                             lane, sm);
+}
+
+kernel void swiglu_quant_i8_tok_kl(
+    const device VPIPE_ELT* gate [[buffer(0)]],
+    const device VPIPE_ELT* up [[buffer(1)]],
+    device char* q [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_kl_impl<1, 8>(gate, up, nullptr, nullptr, nullptr, q,
+                             scales + tgid.y, K, tgid.y, lid, T2.x, sgid,
+                             lane, sm);
+}
+
+kernel void affine_to_i8pt_w8_kl(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_kl_impl<2, 8>(nullptr, nullptr, codes, scales, biases, q,
+                             cscales + tgid.y, K, tgid.y, lid, T2.x, sgid,
+                             lane, sm);
+}
+
+kernel void affine_to_i8pt_w4_kl(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_kl_impl<2, 4>(nullptr, nullptr, codes, scales, biases, q,
+                             cscales + tgid.y, K, tgid.y, lid, T2.x, sgid,
+                             lane, sm);
+}
+
+kernel void quant_i8_tok_r_kl(
+    const device VPIPE_ELT* x [[buffer(0)]],
+    device char* q [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_kl_impl<0, 8>(x, x, nullptr, nullptr, nullptr, q,
+                               scales + tgid.y, K, tgid.y, T2.x, sgid, lane,
+                               sm);
+}
+
+kernel void swiglu_quant_i8_tok_r_kl(
+    const device VPIPE_ELT* gate [[buffer(0)]],
+    const device VPIPE_ELT* up [[buffer(1)]],
+    device char* q [[buffer(2)]],
+    device float* scales [[buffer(3)]],
+    const constant int& K [[buffer(4)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_kl_impl<1, 8>(gate, up, nullptr, nullptr, nullptr, q,
+                               scales + tgid.y, K, tgid.y, T2.x, sgid, lane,
+                               sm);
+}
+
+kernel void affine_to_i8pt_w8_r_kl(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_kl_impl<2, 8>(nullptr, nullptr, codes, scales, biases, q,
+                               cscales + tgid.y, K, tgid.y, T2.x, sgid,
+                               lane, sm);
+}
+
+kernel void affine_to_i8pt_w4_r_kl(
+    const device uchar* codes [[buffer(0)]],
+    const device VPIPE_ELT* scales [[buffer(1)]],
+    const device VPIPE_ELT* biases [[buffer(2)]],
+    device char* q [[buffer(3)]],
+    device float* cscales [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    I8PT_ARGS)
+{
+  threadgroup float sm[32];
+  quant_i8_tok_r_kl_impl<2, 4>(nullptr, nullptr, codes, scales, biases, q,
+                               cscales + tgid.y, K, tgid.y, T2.x, sgid,
+                               lane, sm);
+}
+
+kernel void i8pt_dequant_r_kl(
+    const device char* q [[buffer(0)]],
+    const device float* cscales [[buffer(1)]],
+    device VPIPE_ELT* w [[buffer(2)]],
+    const constant int& K [[buffer(3)]],
+    I8PT_ARGS)
+{
+  const int G = K / 256, S = (int)T2.x / 32;
+  const float s = cscales[tgid.y];
+  for (int b = (int)sgid; b < G; b += S) {
+    const int64_t at = (int64_t)tgid.y * K + b * 256 + (int)lane * 8;
+    float v[8];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i += 4) {
+      const float4 c =
+          float4(*reinterpret_cast<const device char4*>(q + at + i)) * s;
+      v[i] = c.x; v[i + 1] = c.y; v[i + 2] = c.z; v[i + 3] = c.w;
+    }
+    i8c_fwht<256>(v, lane);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i += 4) {
+      *reinterpret_cast<device vec<VPIPE_ELT, 4>*>(w + at + i) =
+          vec<VPIPE_ELT, 4>(float4(v[i], v[i + 1], v[i + 2], v[i + 3]));
+    }
+  }
+}
+
 kernel void i8pt_dequant(
     const device char* q [[buffer(0)]],
     const device float* cscales [[buffer(1)]],

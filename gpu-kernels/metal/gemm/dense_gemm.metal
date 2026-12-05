@@ -695,61 +695,7 @@ kernel void dense_gemm_t_pvcausal_f16(
 // exactly once, no staging, no barriers) for the e4b PLE's two f16
 // projections (per_layer_model_projection + per_layer_projection). Dispatch
 // matches the qmv grid: {32, N/RPS, 1} / threadgroup {32, NSG, 1}.
-#ifndef DG_SIMD_SIZE
-#define DG_SIMD_SIZE 32
-#endif
-
-template <typename T, int RPS, int VPT, int NSG>
-METAL_FUNC void dense_gemv_t_impl(
-    const device T*     x,
-    const device T*     W,
-    device T*           y,
-    const constant int& K,
-    const constant int& N,
-    uint3 tid,
-    uint  simd_gid,
-    uint  simd_lid) {
-  typedef float U;
-  constexpr int block_size = VPT * DG_SIMD_SIZE;
-  thread U x_thread[VPT];
-  U result[RPS] = {0};
-
-  const int out_row = tid.y * (NSG * RPS) + simd_gid * RPS;
-  W += (int64_t)out_row * K + simd_lid * VPT;
-  x += simd_lid * VPT;
-  y += out_row;
-
-  for (int k = 0; k < K; k += block_size) {
-    const int v = K - (k + (int)simd_lid * VPT);   // valid els this lane
-    if (v >= VPT) {
-#pragma clang loop unroll(full)
-      for (int i = 0; i < VPT; i++) { x_thread[i] = (U)x[i]; }
-      for (int row = 0; row < RPS; row++) {
-        const device T* wl = W + (int64_t)row * K;
-        U acc = 0;
-#pragma clang loop unroll(full)
-        for (int i = 0; i < VPT; i++) { acc += x_thread[i] * (U)wl[i]; }
-        result[row] += acc;
-      }
-    } else if (v > 0) {
-      for (int i = 0; i < VPT; i++) {
-        x_thread[i] = (i < v) ? (U)x[i] : (U)0;
-      }
-      for (int row = 0; row < RPS; row++) {
-        const device T* wl = W + (int64_t)row * K;
-        U acc = 0;
-        for (int i = 0; i < v; i++) { acc += x_thread[i] * (U)wl[i]; }
-        result[row] += acc;
-      }
-    }
-    W += block_size;
-    x += block_size;
-  }
-  for (int row = 0; row < RPS; row++) {
-    U r = simd_sum(result[row]);
-    if (simd_lid == 0 && (out_row + row) < N) { y[row] = (T)r; }
-  }
-}
+#include "gemm/dense_rows.h"
 
 kernel void dense_gemv_t_f16(
     const device VPIPE_ELT* x        [[buffer(0)]],
@@ -932,6 +878,57 @@ kernel void dense_moe_gather_down_f16(
     const constant int&     K         [[buffer(3)]],   // inner
     const constant int&     N         [[buffer(4)]],   // H
     const device int*       pair_eid  [[buffer(5)]],   // [npair]
+    uint3 tid      [[threadgroup_position_in_grid]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  simd_lid [[thread_index_in_simdgroup]])
+{
+  const int p = (int)tid.z;
+  const uint e = (uint)pair_eid[p];
+  const device VPIPE_ELT* we = w + (int64_t)e * (int64_t)N * (int64_t)K;
+  const device VPIPE_ELT* xr = x + (int64_t)p * (int64_t)K;
+  dense_gemv_t_impl<VPIPE_ELT, /*RPS=*/4, /*VPT=*/8, /*NSG=*/2>(
+      xr, we, y + (int64_t)p * (int64_t)N, K, N, tid, simd_gid, simd_lid);
+}
+
+// ---- Unquantized experts read where they lie (Qwen4's release) ---------
+// The pair gathers over Hugging Face's stacked layout: `experts.gate_up_proj`
+// [E, 2I, K] SPLIT (gate rows [0, I), up rows [I, 2I)) and
+// `experts.down_proj` [E, H, I], resident or in the expert cache's slots,
+// with the AFFINE gathers' buffer layout (0 w, 3 x, 4 y, 5 K, 6 N, 7
+// pair_eid, 8 top_k; 1 and 2 unread) so one dispatch serves either format.
+// Each pair's arithmetic is dense_moe_gather_swiglu_f16's / _down_f16's:
+// the split twin reads gate g and up g from their own rows where that
+// kernel read them interleaved.
+// swiglu: grid {32, I/2, npair} threads, tg {32, 2, 1} (8 rows, 4 features
+// a threadgroup); down: grid {32, H/4, npair}, tg {32, 2, 1}.
+kernel void dense_moe_gather_swiglu_split(
+    const device VPIPE_ELT* w        [[buffer(0)]],   // [E, 2*inner, K]
+    const device VPIPE_ELT* x        [[buffer(3)]],   // [M, K] input rows
+    device VPIPE_ELT*       y        [[buffer(4)]],   // [npair, inner]
+    const constant int&     K        [[buffer(5)]],
+    const constant int&     N        [[buffer(6)]],   // 2*inner
+    const device int*       pair_eid [[buffer(7)]],   // [npair]
+    const constant int&     top_k    [[buffer(8)]],
+    uint3 tid      [[threadgroup_position_in_grid]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  simd_lid [[thread_index_in_simdgroup]])
+{
+  const int p = (int)tid.z;
+  const uint e = (uint)pair_eid[p];
+  dense_swiglu_split_rows_<8>(
+      w + (int64_t)e * (int64_t)N * (int64_t)K,
+      x + (int64_t)(p / top_k) * (int64_t)K,
+      y + (int64_t)p * (int64_t)(N / 2), K, N, (int)tid.y, simd_gid,
+      simd_lid);
+}
+
+kernel void dense_moe_gather_down_x(
+    const device VPIPE_ELT* w        [[buffer(0)]],   // [E, H, inner]
+    const device VPIPE_ELT* x        [[buffer(3)]],   // [npair, inner]
+    device VPIPE_ELT*       y        [[buffer(4)]],   // [npair, H]
+    const constant int&     K        [[buffer(5)]],   // inner
+    const constant int&     N        [[buffer(6)]],   // H
+    const device int*       pair_eid [[buffer(7)]],   // [npair]
     uint3 tid      [[threadgroup_position_in_grid]],
     uint  simd_gid [[simdgroup_index_in_threadgroup]],
     uint  simd_lid [[thread_index_in_simdgroup]])

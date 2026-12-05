@@ -43,9 +43,30 @@ class GgufFile;
 struct ModelConfig;
 
 // A `qwen4exp` GGUF's config, as the safetensors release's config.json
-// would give it (architecture Qwen4ExpForConditionalGeneration, its
-// text_config, the w8 group).
+// would give it (architecture Qwen4ExpForConditionalGeneration -- or
+// Qwen4MoeForConditionalGeneration where the file is Qwen4's, see
+// gguf_is_qwen4 -- its text_config, the w8 group). A file carrying its
+// MTP head as llama.cpp's `nextn` blocks (qwen4exp.nextn_predict_layers)
+// states the model's layers without them and mtp_num_hidden_layers.
 bool gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out);
+
+// Whether a `qwen4exp` GGUF is Qwen4's (Qwen/Qwen4-35B-A3B and its
+// series) rather than Qwen3.8-Flash-Next: llama.cpp names its
+// pre-tokenizer "qwen4", and its chat template is Qwen4's protocol (the
+// reasoning-effort system turn). The two are one architecture; what
+// differs is the conversation format.
+bool gguf_is_qwen4(const GgufFile& g);
+
+// The layers a `qwen4exp` GGUF's model has: block_count less its MTP
+// head's nextn blocks.
+int gguf_qwen4exp_main_layers(const GgufFile& g);
+
+// A part of one fused GGUF tensor: rows [r0, r0 + nrows) and columns
+// [c0, c0 + ncols) of it (0 rows / cols: the rest), columns on the
+// format's block grid.
+struct GgufQwen4ExpSlice {
+  std::int64_t r0 = 0, nrows = 0, c0 = 0, ncols = 0;
+};
 
 class GgufQwen4ExpConverter : public GgufConverterBase {
 public:
@@ -82,10 +103,22 @@ private:
     int vcols = 0;      // permute v-head column blocks (out_proj)
     int vunit = 0;      // rows (cols) a v-head (0: no permutation)
     int bits = 8;       // kExpert
+    // A SLICE of one source (a fused tensor's part): rows [r0, r0 +
+    // nrows) and columns [c0, c0 + ncols) of it; 0 rows / cols = all.
+    // Columns on the format's block grid.
+    std::int64_t r0 = 0, nrows = 0, c0 = 0, ncols = 0;
   };
+  using Slice = GgufQwen4ExpSlice;
   void build_();
   void add_w8_(const std::string& hf, std::vector<std::string> gguf,
-               int vrows = -1, int vunit = 0, bool vcols = false);
+               int vrows = -1, int vunit = 0, bool vcols = false,
+               Slice slice = {});
+  // One layer's tensors: block `l` under the Hugging Face prefix `p`
+  // (a main layer's, or the MTP head's "mtp.layers.0.").
+  void add_layer_(int l, const std::string& p, bool full);
+  // A hyper-connection block `hf` from the GGUF's `g` + _norm / _down /
+  // _up (/ _inject) -- or down and inject fused (`g`_down_inject).
+  void add_hc_(const std::string& hf, const std::string& g, bool inject);
   void add_f32_(const std::string& hf, const std::string& gguf,
                 bool minus_one = false, int vunit = 0, int vrow0 = 0,
                 bool a_log = false);
@@ -146,6 +179,9 @@ private:
   std::unordered_set<std::string> _xparts_left;
   void release_experts_();
   int _nk = 16, _nv = 48;                     // GDN key / value heads
+  int _vd = 128, _kd = 128;                   // their dims
+  int _hc_s = 4, _hc_r = 0;                   // hyper-connection S, rank
+  int _interval = 4;
   int _gb = 0, _db = 0;                       // the experts' widths
 };
 

@@ -7,6 +7,7 @@
 #include "common/lmdb-env.h"
 #include "common/lmdb-txn.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "generative-models/lora-fusion.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
@@ -41,6 +42,7 @@ link_or_copy_tree_(const std::filesystem::path& src,
     fs::create_directories(dst, ec);
     if (ec) { return false; }
     for (const auto& e : fs::directory_iterator(src, ec)) {
+      if (is_appledouble(e.path())) { continue; }   // the volume's, not ours
       if (!link_or_copy_tree_(e.path(), dst / e.path().filename(), ec, stop)) {
         return false;
       }

@@ -3082,10 +3082,21 @@ directly at the last step, so the clip skips the VAE decoder too.
 
 | record | steps | video out |
 |---|---|---|
-| `Lakonik/pi-H3-4step-dwd` | 4 | the adapter's pixel head (recommended) |
+| `Lakonik/pi-H3-4step-dwd` | 4 | the adapter's pixel head |
 | `Lakonik/pi-H3-2step-dwd` | 2 | the adapter's pixel head |
 | `Lakonik/pi-H3-4step` | 4 | the video VAE |
 | `Lakonik/pi-H3-2step` | 2 | the video VAE |
+| `Lakonik/pi-H3-1.5-4step-dwd` | 4 | pi-H3 1.5: the adapter's pixel head (recommended) |
+| `Lakonik/pi-H3-1.5-2step-dwd` | 2 | pi-H3 1.5: the adapter's pixel head |
+| `Lakonik/pi-H3-1.5-4step` | 4 | pi-H3 1.5: the video VAE |
+| `Lakonik/pi-H3-1.5-2step` | 2 | pi-H3 1.5: the video VAE |
+
+**pi-H3 1.5** retrains the four adapters: image-to-video drifts less from
+its picture, and DWD flickers less (self-distilled). The release finds it
+more sensitive to the prompt -- H3's own prompt format works best -- and
+samples it on a grid of its own (below). Its folders
+(`pi_h3_1_5_4step_dwd_adapter/` ...) sit beside 1.0's in the same
+repository, which keeps 1.0's.
 
 The adapters are trained on H3's **pruned** form (see
 [Pruned files](#pruned-files)), so they run on a pruned DiT —
@@ -3130,24 +3141,39 @@ and on `generate-video`:
 
 **You do not set a step count, a grid or a decoder.** The adapter's header
 names its policy (pi-Flow's DX policy on a grid: one evaluation a step, which
-is an Euler step), its folder names its step count, and vpipe runs the
-release's grid at the model's shifts (12 for video, 3 for audio):
+is an Euler step), its folder names its step count and its release, and
+vpipe runs that release's grid at the model's shifts (12 for video, 3 for
+audio). 1.0's starts below pure noise (`max_raw_t` 0.96 at 4 steps, 0.93
+at 2) and ends its last step at 0.6 of a step; 1.5's starts at 1.0 and
+ends at 0.5 of one, at either count:
 
-| steps | video sigmas | audio sigmas |
-|---|---|---|
-| 4 | 0.99654, 0.96445, 0.89930, 0.69565, 0 | 0.98630, 0.87151, 0.69065, 0.36364, 0 |
-| 2 | 0.99377, 0.86534, 0 | 0.97552, 0.61635, 0 |
+| release | steps | video sigmas | audio sigmas |
+|---|---|---|---|
+| 1.0 | 4 | 0.99654, 0.96445, 0.89930, 0.69565, 0 | 0.98630, 0.87151, 0.69065, 0.36364, 0 |
+| 1.0 | 2 | 0.99377, 0.86534, 0 | 0.97552, 0.61635, 0 |
+| 1.5 | 4 | 1, 0.96774, 0.90000, 0.66667, 0 | 1, 0.88235, 0.69231, 0.33333, 0 |
+| 1.5 | 2 | 1, 0.85714, 0 | 1, 0.60000, 0 |
+
+The two releases' headers are alike. A RELEASED file is told by its weights
+-- its `audio_proj_out.bias`, which differs between the releases and the
+step counts -- whatever it is called. Any other file is told by its path:
+the step count is the last `<N>step`, and the release a version token right
+before it in the same name -- `1_5`, `1.5`, `1-5` or `v1.5`
+(`pi_h3_1_5_4step_dwd_adapter/`, `pi-h3-v1.5-2step-dwd/...`); none is 1.0.
+A version with no grid here (`pi_h3_1_6_4step...`) is refused, as below.
 
 The log says so:
 
 ```
 MetalMiniMaxH3Transformer: '.../pi_h3_4step_dwd_adapter/...' states a
-sampling contract (pi-H3 4-step): 4 steps on its own grid, Euler, shifts 12/3
+sampling contract (pi-H3 1.0 4-step): 4 steps on its own grid, Euler, shifts 12/3
 ```
 
 A file renamed so its path no longer says `2step` or `4step` is refused;
 name its grid with the model config's `sigmas` then (the video's sigmas
-above, the audio follows).
+above, the audio follows). So is a path naming a release vpipe has no grid
+for. A released file is itself under any name; a file of your own that is
+1.5 must say `1_5` before its step count, or name its `sigmas`.
 
 #### What the adapter changes
 

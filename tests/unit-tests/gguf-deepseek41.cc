@@ -2275,6 +2275,449 @@ TEST(ggml_native, qwen_moe_native_kernels_are_the_cpus)
   }
 }
 
+// A prefill's experts from a GGUF's own blocks on the matrix cores
+// (qwen_moe_native_nax: the grouped swiglu / down over 64-row items of one
+// expert) at Qwen4's widths (H 2048, I 512): four experts of uneven pair
+// counts (items of one tile and of two, pad rows), the types pinned and
+// once read from the arguments, a fallback type (w32), gate and up of
+// different types. The activations against f64 over the CPU's decode of
+// the same blocks; the down launch reads the CPU's activations, so each
+// half is judged alone. A gate row staged as an up row, a pair scattered
+// to another's partial, a piece widened from the wrong half are O(1).
+// Skipped without matrix cores.
+TEST(ggml_native, qwen_moe_native_nax_prefill_is_the_cpus)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->supports_matrix_cores()) { return; }
+  auto lib = mc->load_library("qwen_moe_native_nax");
+  EXPECT_TRUE(lib.valid());
+  if (!lib.valid()) { return; }
+  const std::vector<std::uint64_t> tab = ggml::gpu_iq_tables_native();
+  auto btab = mc->make_shared_buffer(tab.size() * 8);
+  std::memcpy(btab.contents(), tab.data(), tab.size() * 8);
+  std::mt19937 rng(31);
+  constexpr int H = 2048, I = 512, E = 4, R = 96;
+  const int cnt[E] = {70, 33, 0, 130};         // pairs an expert
+  std::uniform_real_distribution<float> U(-1.0f, 1.0f);
+  struct Set { std::uint32_t tg, tu, td; bool pin; };
+  const Set sets[] = {{12u, 12u, 14u, true},     // Q4_K, Q4_K, Q6_K
+                      {23u, 23u, 13u, true},     // IQ4_XS, IQ4_XS, Q5_K
+                      {8u, 8u, 8u, true},        // Q8_0
+                      {13u, 12u, 14u, true},     // Q5_K gate, Q4_K up
+                      {21u, 18u, 14u, true},     // IQ3_S, IQ3_XXS: w32
+                      {12u, 12u, 14u, false}};   // ...types read
+  // x: R rows; pair q of expert e reads row (7 q + 3 e) % R
+  std::vector<float> x((std::size_t)R * H);
+  auto bx = mc->make_shared_buffer(x.size() * 2);
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    x[i] = (float)(_Float16)(U(rng) * 0.25f);
+    static_cast<_Float16*>(bx.contents())[i] = (_Float16)x[i];
+  }
+  // the sort's layout: an expert's pairs in 32-row tiles, pads -1; items
+  // two tiles of one expert, or its odd last one
+  std::vector<int> srow, sdst, t2e, pe;    // pe: a pair's expert
+  std::vector<int> prow;                          // a pair's input row
+  for (int e = 0; e < E; ++e) {
+    const int tiles = (cnt[e] + 31) / 32;
+    const int t0 = (int)t2e.size();
+    for (int t = 0; t < tiles; ++t) { t2e.push_back(e); }
+    for (int i = 0; i < tiles * 32; ++i) {
+      if (i < cnt[e]) {
+        const int p = (int)prow.size();
+        prow.push_back((7 * i + 3 * e) % R);
+        pe.push_back(e);
+        srow.push_back(prow.back());
+        sdst.push_back(p);
+      } else {
+        srow.push_back(-1);
+        sdst.push_back(-1);
+      }
+    }
+    (void)t0;
+  }
+  const int npad = (int)srow.size(), np = (int)prow.size();
+  auto ibuf = [&](const std::vector<int>& v) {
+    auto b = mc->make_shared_buffer(v.size() * 4);
+    std::memcpy(b.contents(), v.data(), v.size() * 4);
+    return b;
+  };
+  auto bsrow = ibuf(srow), bsdst = ibuf(sdst), bt2e = ibuf(t2e);
+  int ran = 0;
+  for (const Set& st : sets) {
+    metal_compute::FunctionConstants fu, fd;
+    if (st.pin) {
+      fu.set_uint(0, st.tg).set_uint(1, st.tu);
+      fd.set_uint(2, st.td);
+    }
+    for (const int bm : {64, 128}) {
+    const std::string sfx = std::to_string(bm);
+    auto f_up =
+        mc->function(lib, "qwen_native_grouped_swiglu_nax" + sfx, fu);
+    auto f_dn = mc->function(lib, "qwen_native_grouped_down_nax" + sfx, fd);
+    ASSERT_TRUE(f_up.valid() && f_dn.valid());
+    if (!f_up.valid() || !f_dn.valid()) { return; }
+    std::vector<int> items;
+    for (std::size_t t = 0; t < t2e.size();) {
+      std::size_t k = 1;
+      while (t + k < t2e.size() && t2e[t + k] == t2e[t] &&
+             (int)k < bm / 32) {
+        ++k;
+      }
+      items.push_back(((int)t << 2) | (int)(k - 1));
+      t += k;
+    }
+    items.push_back(-1);                          // an unused item
+    const int ni = (int)items.size();
+    auto bitems = ibuf(items);
+    std::vector<std::vector<float>> wg(E), wu(E), wd(E);
+    std::vector<std::uint8_t> pg, pu, pd;
+    long cw[3] = {0, 0, 0};
+    for (int e = 0; e < E; ++e) {
+      const auto rg = random_ggml_rows_(st.tg, I, H, rng);
+      const auto ru = random_ggml_rows_(st.tu, I, H, rng);
+      const auto rd = random_ggml_rows_(st.td, H, I, rng);
+      cw[0] = (long)rg.size(); cw[1] = (long)ru.size();
+      cw[2] = (long)rd.size();
+      pg.insert(pg.end(), rg.begin(), rg.end());
+      pu.insert(pu.end(), ru.begin(), ru.end());
+      pd.insert(pd.end(), rd.begin(), rd.end());
+      wg[e].resize((std::size_t)I * H); wu[e].resize(wg[e].size());
+      wd[e].resize((std::size_t)H * I);
+      EXPECT_TRUE(ggml::decode(st.tg, rg.data(), (std::int64_t)I * H,
+                               wg[e].data()));
+      EXPECT_TRUE(ggml::decode(st.tu, ru.data(), (std::int64_t)I * H,
+                               wu[e].data()));
+      EXPECT_TRUE(ggml::decode(st.td, rd.data(), (std::int64_t)H * I,
+                               wd[e].data()));
+    }
+    auto ubuf = [&](const std::vector<std::uint8_t>& v) {
+      auto b = mc->make_shared_buffer(v.size());
+      std::memcpy(b.contents(), v.data(), v.size());
+      return b;
+    };
+    auto bg = ubuf(pg), bu = ubuf(pu), bd = ubuf(pd);
+    // the CPU: a slot's activations (rounded as the kernel's store), and a
+    // pair's partial from them
+    std::vector<float> act((std::size_t)npad * I, 0.0f);
+    std::vector<float> out((std::size_t)np * H, 0.0f);
+    for (int s = 0; s < npad; ++s) {
+      const int r = srow[(std::size_t)s];
+      if (r < 0) { continue; }
+      const int e = pe[(std::size_t)sdst[(std::size_t)s]];
+      for (int f = 0; f < I; ++f) {
+        double g = 0, u = 0;
+        for (int k = 0; k < H; ++k) {
+          const double xv = x[(std::size_t)r * H + k];
+          g += (double)wg[e][(std::size_t)f * H + k] * xv;
+          u += (double)wu[e][(std::size_t)f * H + k] * xv;
+        }
+        act[(std::size_t)s * I + f] =
+            (float)(_Float16)(float)(g / (1 + std::exp(-g)) * u);
+      }
+      const int p = sdst[(std::size_t)s];
+      for (int o = 0; o < H; ++o) {
+        double a = 0;
+        for (int k = 0; k < I; ++k) {
+          a += (double)wd[e][(std::size_t)o * I + k] *
+               act[(std::size_t)s * I + k];
+        }
+        out[(std::size_t)p * H + o] = (float)a;
+      }
+    }
+    auto bacpu = mc->make_shared_buffer(act.size() * 2);
+    for (std::size_t i = 0; i < act.size(); ++i) {
+      static_cast<_Float16*>(bacpu.contents())[i] = (_Float16)act[i];
+    }
+    auto bgact = mc->make_shared_buffer(act.size() * 2);
+    auto bpart = mc->make_shared_buffer(out.size() * 2);
+    auto sm = mc->make_command_stream();
+    {
+      auto enc = sm.begin_compute();
+      enc.set_function(f_up);
+      enc.set_buffer(0, bg); enc.set_buffer(1, bu); enc.set_buffer(2, btab);
+      enc.set_buffer(3, bx); enc.set_buffer(4, bgact);
+      enc.set_buffer(5, bsrow); enc.set_buffer(6, bt2e);
+      enc.set_buffer(7, bitems);
+      enc.set_constant(8, H); enc.set_constant(9, I);
+      enc.set_constant(10, st.tg); enc.set_constant(11, st.tu);
+      enc.set_constant(12, cw[0]); enc.set_constant(13, cw[1]);
+      enc.dispatch({(unsigned)((2 * I / 64) * 32), 8u * (unsigned)ni, 1},
+                   {32, 8, 1});
+      enc.set_function(f_dn);
+      enc.set_buffer(0, bd); enc.set_buffer(1, btab);
+      enc.set_buffer(2, bacpu); enc.set_buffer(3, bpart);
+      enc.set_buffer(4, bsdst); enc.set_buffer(5, bt2e);
+      enc.set_buffer(6, bitems);
+      enc.set_constant(7, I); enc.set_constant(8, H);
+      enc.set_constant(9, st.td); enc.set_constant(10, cw[2]);
+      enc.dispatch({(unsigned)((H / 64) * 32), 8u * (unsigned)ni, 1},
+                   {32, 8, 1});
+    }
+    EXPECT_TRUE(sm.commit().wait_ok());
+    auto l2 = [](const _Float16* got, const std::vector<float>& want,
+                 const std::vector<int>* live, int width) {
+      double n = 0, d = 0;
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        if (live != nullptr && (*live)[i / (std::size_t)width] < 0) {
+          continue;
+        }
+        const double g = (double)got[i], w = want[i];
+        n += (g - w) * (g - w);
+        d += w * w;
+      }
+      return std::sqrt(n / std::max(d, 1e-30));
+    };
+    const double ea =
+        l2(static_cast<const _Float16*>(bgact.contents()), act, &srow, I);
+    const double eo =
+        l2(static_cast<const _Float16*>(bpart.contents()), out, nullptr, H);
+    std::fprintf(stderr, "  %s/%s/%s%s, %d-row items: activations %.2e, "
+                         "partials %.2e from f64\n",
+                 ggml::name(st.tg), ggml::name(st.tu), ggml::name(st.td),
+                 st.pin ? "" : " (types read)", bm, ea, eo);
+    // half staging of the weights and the inputs: ~1e-3
+    EXPECT_TRUE(ea < 4e-3 && eo < 4e-3);
+    ++ran;
+    }
+  }
+  EXPECT_TRUE(ran == 12);
+}
+
+// A decode step's and a verify's MoE in two launches over a GGUF's own
+// blocks (qwen_native_moe_up_fused / _down_fused, Qwen4's GGUFs): at
+// Qwen4's widths (H 2048, I 512, the shared expert 512, top 8), each type
+// triple pinned as function constants and once read from the arguments,
+// 1 and 3 rows: the pairs' activations, the shared expert's, its gate
+// and the combined rows against f64 over the CPU's decode of the same
+// blocks. A gate row read as an up row, a pair on another's expert, the
+// shared expert ungated, a type misread are each O(1).
+TEST(ggml_native, qwen_moe_native_fused_decode_is_the_cpus)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto lib = mc->load_library("qwen_moe_native");
+  const std::vector<std::uint64_t> tab = ggml::gpu_iq_tables_native();
+  auto btab = mc->make_shared_buffer(tab.size() * 8);
+  std::memcpy(btab.contents(), tab.data(), tab.size() * 8);
+  std::mt19937 rng(29);
+  constexpr int H = 2048, I = 512, Sh = 512, TK = 8, E = 10, G = 32;
+  std::uniform_real_distribution<float> U(-1.0f, 1.0f);
+  auto half_buf = [&](const std::vector<float>& v) {
+    auto b = mc->make_shared_buffer(v.size() * 2);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      static_cast<_Float16*>(b.contents())[i] = (_Float16)v[i];
+    }
+    return b;
+  };
+  auto rh = [](double d) { return (double)(_Float16)(float)d; };
+  // the shared expert and gate: w8 at group 32, codes a byte, scales and
+  // biases in half; their values for the CPU
+  auto w8 = [&](int N, int K, std::vector<float>& vals,
+                metal_compute::SharedBuffer& bw,
+                metal_compute::SharedBuffer& bs,
+                metal_compute::SharedBuffer& bb) {
+    std::vector<float> sc((std::size_t)N * (K / G)), bi(sc.size());
+    for (auto& v : sc) { v = (float)(_Float16)(0.0004f * (1.0f + U(rng))); }
+    for (auto& v : bi) { v = (float)(_Float16)(-0.05f * U(rng)); }
+    bw = mc->make_shared_buffer((std::size_t)N * K);
+    auto* q = static_cast<std::uint8_t*>(bw.contents());
+    vals.resize((std::size_t)N * K);
+    for (int n = 0; n < N; ++n) {
+      for (int k = 0; k < K; ++k) {
+        const std::size_t i = (std::size_t)n * K + k;
+        q[i] = (std::uint8_t)rng();
+        const std::size_t g = (std::size_t)n * (K / G) + k / G;
+        vals[i] = sc[g] * (float)q[i] + bi[g];
+      }
+    }
+    bs = half_buf(sc);
+    bb = half_buf(bi);
+  };
+  std::vector<float> sgu, sdn, sgate;
+  metal_compute::SharedBuffer sgw, sgs, sgb, sdw, sds, sdb, ggw, ggs, ggb;
+  w8(2 * Sh, H, sgu, sgw, sgs, sgb);    // gate | up interleaved rows
+  w8(H, Sh, sdn, sdw, sds, sdb);
+  w8(1, H, sgate, ggw, ggs, ggb);
+  struct Set { std::uint32_t tg, tu, td; bool pin; };
+  const Set sets[] = {{12u, 12u, 14u, true},     // Q4_K, Q4_K, Q6_K
+                      {23u, 23u, 13u, true},     // IQ4_XS, IQ4_XS, Q5_K
+                      {13u, 13u, 13u, true},     // Q5_K
+                      {14u, 14u, 14u, true},     // Q6_K
+                      {8u, 8u, 8u, true},        // Q8_0
+                      {12u, 12u, 14u, false}};   // ...types read
+  int ran = 0;
+  for (const Set& st : sets) {
+    metal_compute::FunctionConstants fu, fd;
+    if (st.pin) {
+      fu.set_uint(0, st.tg).set_uint(1, st.tu);
+      fd.set_uint(2, st.td);
+    }
+    auto f_up = mc->function(lib, "qwen_native_moe_up_fused", fu);
+    auto f_dn = mc->function(lib, "qwen_native_moe_down_fused", fd);
+    ASSERT_TRUE(f_up.valid() && f_dn.valid());
+    if (!f_up.valid() || !f_dn.valid()) { return; }
+    // E experts a pool, slot e at e * the part's bytes
+    std::vector<std::vector<float>> wg(E), wu(E), wd(E);
+    std::vector<std::uint8_t> pg, pu, pd;
+    for (int e = 0; e < E; ++e) {
+      const auto rg = random_ggml_rows_(st.tg, I, H, rng);
+      const auto ru = random_ggml_rows_(st.tu, I, H, rng);
+      const auto rd = random_ggml_rows_(st.td, H, I, rng);
+      wg[e].resize((std::size_t)I * H);
+      wu[e].resize(wg[e].size());
+      wd[e].resize((std::size_t)H * I);
+      EXPECT_TRUE(ggml::decode(st.tg, rg.data(), (std::int64_t)I * H,
+                               wg[e].data()));
+      EXPECT_TRUE(ggml::decode(st.tu, ru.data(), (std::int64_t)I * H,
+                               wu[e].data()));
+      EXPECT_TRUE(ggml::decode(st.td, rd.data(), (std::int64_t)H * I,
+                               wd[e].data()));
+      pg.insert(pg.end(), rg.begin(), rg.end());
+      pu.insert(pu.end(), ru.begin(), ru.end());
+      pd.insert(pd.end(), rd.begin(), rd.end());
+    }
+    const long cwg = (long)(pg.size() / E), cwu = (long)(pu.size() / E),
+               cwd = (long)(pd.size() / E);
+    auto up = [&](const std::vector<std::uint8_t>& v) {
+      auto b = mc->make_shared_buffer(v.size());
+      std::memcpy(b.contents(), v.data(), v.size());
+      return b;
+    };
+    auto bpg = up(pg), bpu = up(pu), bpd = up(pd);
+    for (const int M : {1, 3}) {
+      const int np = M * TK;
+      std::vector<float> x((std::size_t)M * H), pw(np);
+      for (auto& v : x) { v = (float)(_Float16)(U(rng) * 0.25f); }
+      for (auto& v : pw) { v = (float)(_Float16)(0.05f + 0.2f * U(rng)); }
+      std::vector<std::int32_t> eid(np);
+      for (int m = 0; m < M; ++m) {
+        for (int j = 0; j < TK; ++j) {
+          eid[m * TK + j] = (m * 3 + j) % E;    // distinct within a row
+        }
+      }
+      auto bx = half_buf(x), bpw = half_buf(pw);
+      auto beid = mc->make_shared_buffer((std::size_t)np * 4);
+      std::memcpy(beid.contents(), eid.data(), (std::size_t)np * 4);
+      auto bact = mc->make_shared_buffer((std::size_t)np * I * 2);
+      auto bsy = mc->make_shared_buffer((std::size_t)M * Sh * 2);
+      auto bgate = mc->make_shared_buffer((std::size_t)M * 2);
+      auto bout = mc->make_shared_buffer((std::size_t)M * H * 2);
+      auto stm = mc->make_command_stream();
+      {
+        auto enc = stm.begin_compute();
+        const int Y = std::max({(I + 7) / 8, (Sh + 7) / 8, M});
+        enc.set_function(f_up);
+        enc.set_buffer(0, bpg); enc.set_buffer(1, bpu);
+        enc.set_buffer(2, btab);
+        enc.set_buffer(3, bx); enc.set_buffer(4, bact);
+        enc.set_buffer(5, beid);
+        enc.set_constant(6, H); enc.set_constant(7, I);
+        enc.set_constant(8, TK);
+        enc.set_constant(9, st.tg); enc.set_constant(10, st.tu);
+        enc.set_constant(11, cwg); enc.set_constant(12, cwu);
+        enc.set_buffer(13, sgw); enc.set_buffer(14, sgs);
+        enc.set_buffer(15, sgb); enc.set_buffer(16, bsy);
+        enc.set_constant(17, Sh);
+        enc.set_buffer(18, ggw); enc.set_buffer(19, ggs);
+        enc.set_buffer(20, ggb); enc.set_buffer(21, bgate);
+        enc.set_constant(22, M); enc.set_constant(23, G);
+        enc.dispatch({32u * (unsigned)(np + M + 1), 4u * (unsigned)Y, 1u},
+                     {32, 4, 1});
+        enc.set_function(f_dn);
+        enc.set_buffer(0, bpd); enc.set_buffer(1, btab);
+        enc.set_buffer(2, bact); enc.set_buffer(3, beid);
+        enc.set_buffer(4, bpw);
+        enc.set_buffer(5, sdw); enc.set_buffer(6, sds);
+        enc.set_buffer(7, sdb); enc.set_buffer(8, bsy);
+        enc.set_buffer(9, bgate); enc.set_buffer(10, bout);
+        enc.set_constant(11, I); enc.set_constant(12, H);
+        enc.set_constant(13, Sh); enc.set_constant(14, TK);
+        enc.set_constant(15, st.td); enc.set_constant(16, cwd);
+        enc.set_constant(17, G);
+        const unsigned sgn = 2u * (TK + 1);
+        enc.dispatch({32u * (unsigned)M, sgn * (unsigned)(H / 8), 1u},
+                     {32, sgn, 1});
+      }
+      EXPECT_TRUE(stm.commit().wait_ok());
+      const auto* ga = static_cast<const _Float16*>(bact.contents());
+      const auto* gy = static_cast<const _Float16*>(bsy.contents());
+      const auto* gg = static_cast<const _Float16*>(bgate.contents());
+      const auto* go = static_cast<const _Float16*>(bout.contents());
+      // f64 over the CPU's decode; the downs over the GPU's rounded
+      // activations, so each launch is judged alone
+      double an = 0, ad = 0, sn = 0, sd = 0, on = 0, od = 0, gmax = 0;
+      for (int m = 0; m < M; ++m) {
+        const float* xr = &x[(std::size_t)m * H];
+        auto silu_mul = [](double g, double u) {
+          return g / (1.0 + std::exp(-g)) * u;
+        };
+        for (int j = 0; j < TK; ++j) {
+          const int p = m * TK + j, e = eid[p];
+          for (int f = 0; f < I; ++f) {
+            double g = 0, u = 0;
+            for (int k = 0; k < H; ++k) {
+              g += (double)wg[e][(std::size_t)f * H + k] * xr[k];
+              u += (double)wu[e][(std::size_t)f * H + k] * xr[k];
+            }
+            const double want = silu_mul(g, u);
+            const double got = (double)ga[(std::size_t)p * I + f];
+            an += (got - want) * (got - want);
+            ad += want * want;
+          }
+        }
+        for (int f = 0; f < Sh; ++f) {
+          double g = 0, u = 0;
+          for (int k = 0; k < H; ++k) {
+            g += (double)sgu[(std::size_t)(2 * f) * H + k] * xr[k];
+            u += (double)sgu[(std::size_t)(2 * f + 1) * H + k] * xr[k];
+          }
+          const double want = silu_mul(g, u);
+          const double got = (double)gy[(std::size_t)m * Sh + f];
+          sn += (got - want) * (got - want);
+          sd += want * want;
+        }
+        double gl = 0;
+        for (int k = 0; k < H; ++k) { gl += (double)sgate[k] * xr[k]; }
+        const double gref = 1.0 / (1.0 + std::exp(-gl));
+        gmax = std::max(gmax, std::fabs((double)gg[m] - gref));
+        for (int o = 0; o < H; ++o) {
+          double moe = 0;
+          for (int j = 0; j < TK; ++j) {
+            const int p = m * TK + j, e = eid[p];
+            double part = 0;
+            for (int k = 0; k < I; ++k) {
+              part += (double)wd[e][(std::size_t)o * I + k] *
+                      (double)ga[(std::size_t)p * I + k];
+            }
+            moe += (double)pw[p] * rh(part);
+          }
+          double sh = 0;
+          for (int k = 0; k < Sh; ++k) {
+            sh += (double)sdn[(std::size_t)o * Sh + k] *
+                  (double)gy[(std::size_t)m * Sh + k];
+          }
+          const double want = rh(moe) + rh((double)gg[m] * rh(sh));
+          const double got = (double)go[(std::size_t)m * H + o];
+          on += (got - want) * (got - want);
+          od += want * want;
+        }
+      }
+      const double ea = std::sqrt(an / ad), es = std::sqrt(sn / sd),
+                   eo = std::sqrt(on / od);
+      std::fprintf(stderr, "  %s/%s/%s%s, %d rows: pairs %.2e, shared "
+                           "%.2e, gate %.1e, out %.2e from f64\n",
+                   ggml::name(st.tg), ggml::name(st.tu), ggml::name(st.td),
+                   st.pin ? "" : " (types read)", M, ea, es, gmax, eo);
+      EXPECT_TRUE(ea < 2e-3 && es < 2e-3 && eo < 2e-3);
+      EXPECT_TRUE(gmax < 1e-3);
+      ++ran;
+    }
+  }
+  EXPECT_TRUE(ran == 12);
+}
+
 // VPIPE_DSV41_IQ_BENCH=1: a prefill's grouped GEMMs from a GGUF's own
 // blocks, each thread widening its own 8 values (w8) against the whole
 // sub-block (w32, four times over): 64 tiles of 32 rows at
@@ -2361,3 +2804,4 @@ TEST(ggml_native, qwen_grouped_prefill_bench)
                  ms[1] / ms[0]);
   }
 }
+

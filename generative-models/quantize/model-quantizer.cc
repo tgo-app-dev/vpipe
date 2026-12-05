@@ -6,6 +6,7 @@
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/ui-delegate-intf.h"
 #include "generative-models/llama3/metal-llama-weights.h"
@@ -413,8 +414,19 @@ write_output_config_(const std::string& in_dir, const std::string& out_dir,
   return true;
 }
 
+// A weight file by its extension (what a sidecar folder must not hold).
+bool
+weight_file_(const std::filesystem::path& p)
+{
+  const std::string x = p.extension().string();
+  return x == ".safetensors" || x == ".bin" || x == ".pth" || x == ".pt" ||
+         x == ".gguf" || x == ".ckpt" || x == ".npz";
+}
+
 // Copy sidecar files (tokenizer, processor, etc.) -- everything that is
-// not a weight file or config.json (already rewritten). A single-file
+// not a weight file or config.json (already rewritten) -- and the
+// sidecar FOLDERS, those holding no weight file at any depth (Qwen4's
+// tokenizer-compat/, where its tokenizer.json lives). A single-file
 // source has no sidecars, and iterating it as a directory would fail.
 void
 copy_sidecars_(const std::string& in_dir, const std::string& out_dir)
@@ -423,7 +435,22 @@ copy_sidecars_(const std::string& in_dir, const std::string& out_dir)
   std::error_code ec;
   if (!fs::is_directory(fs::path(in_dir), ec)) { return; }
   for (const auto& de : fs::directory_iterator(in_dir, ec)) {
-    if (!de.is_regular_file()) { continue; }
+    if (de.is_directory() && !is_appledouble(de.path())) {
+      std::error_code we;
+      bool weights = false;
+      for (const auto& f : fs::recursive_directory_iterator(de.path(), we)) {
+        if (f.is_regular_file() && weight_file_(f.path())) {
+          weights = true;
+          break;
+        }
+      }
+      const fs::path dst = fs::path(out_dir) / de.path().filename();
+      if (weights || we || fs::equivalent(de.path(), dst, we)) { continue; }
+      fs::remove_all(dst, we);
+      fs::copy(de.path(), dst, fs::copy_options::recursive, we);
+      continue;
+    }
+    if (!de.is_regular_file() || is_appledouble(de.path())) { continue; }
     const std::string fn = de.path().filename().string();
     if (fn == "config.json" || fn.find(".safetensors") != std::string::npos) {
       continue;
@@ -602,7 +629,28 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
     return true;
   }
 
-  std::unordered_set<std::string> quant_set;
+  // The leaves to quantize: exact names, and prefixes (an entry ending in
+  // `*`).
+  struct LeafSet {
+    std::unordered_set<std::string> exact;
+    std::vector<std::string> prefixes;
+    void insert(const std::string& s) {
+      if (!s.empty() && s.back() == '*') {
+        prefixes.push_back(s.substr(0, s.size() - 1));
+      } else {
+        exact.insert(s);
+      }
+    }
+    bool has(const std::string& leaf) const {
+      if (exact.count(leaf) > 0) { return true; }
+      for (const auto& p : prefixes) {
+        if (leaf.size() > p.size() && leaf.compare(0, p.size(), p) == 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+  } quant_set;
   for (const auto& s :
        (opt.quant_linears.empty() ? default_quant_linears()
                                   : opt.quant_linears)) {
@@ -777,7 +825,7 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
           ex_hit = true; break;
         }
       }
-      if (ex_hit || leaf.empty() || quant_set.count(leaf) == 0 ||
+      if (ex_hit || leaf.empty() || !quant_set.has(leaf) ||
           ti->shape.size() != 2 || !fp || ti->shape[1] % opt.group != 0) {
         continue;
       }
@@ -831,7 +879,7 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
       if (ti == nullptr) { continue; }
       const std::string leaf = weight_leaf_(name);
       const bool fp = is_fp_dtype_(ti->dtype);
-      if (leaf.empty() || quant_set.count(leaf) == 0 ||
+      if (leaf.empty() || !quant_set.has(leaf) ||
           ti->shape.size() != 2 || !fp ||
           ti->shape[1] % opt.group != 0 ||
           name.rfind(opt.layer_prefix, 0) != 0 ||
@@ -1911,7 +1959,7 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
     // +1 fold) so the loader's load-time +1 is correct.
     if ((name.rfind("mtp.", 0) == 0 ||
          name.find(".mtp.") != std::string::npos) &&
-        (opt.bits != 4 || opt.group != 64)) {
+        !opt.mtp_any_bits && (opt.bits != 4 || opt.group != 64)) {
       continue;
     }
 
@@ -2120,7 +2168,7 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
     // opt.bits, so the loader's qtri reads them as 8-bit affine. Both read the
     // shared post_attention_layernorm output, so they take the same s[H] input
     // col fold as the experts (fp-equivalent; K==H guard).
-    if (ends_with(name, ".mlp.gate.weight") ||
+    if ((ends_with(name, ".mlp.gate.weight") && !opt.router_dense) ||
         ends_with(name, ".mlp.shared_expert_gate.weight")) {
       const int L = layer_of(name);
       const float* cs = (L >= 0 && moe_s_in.count(L) > 0 &&
@@ -2236,7 +2284,7 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
       quant = in_scope && wholesale();
     } else {
       quant = in_scope && !excluded && !leaf.empty() &&
-              quant_set.count(leaf) > 0 && shape_ok;
+              quant_set.has(leaf) && shape_ok;
     }
     // Extra wholesale submodules, ORed on top: a multimodal encoder
     // quantizes its language backbone by leaf and its towers wholesale
@@ -2266,7 +2314,7 @@ ModelQuantizer::run(const std::string& in_dir, const std::string& out_dir,
               : (opt.quant_all_in_scope && !opt.quant_scope.empty()
                      ? in_scope
                      : (in_scope && !leaf.empty() &&
-                        quant_set.count(leaf) > 0));
+                        quant_set.has(leaf)));
       if (wanted && leaf.find("norm") == std::string::npos &&
           leaf.find("embed") == std::string::npos) {
         ++n_group_skip;

@@ -72,6 +72,12 @@ class MetalFlux2Vae {
     // which leaves the whitening to the bn tensors).
     float shift_factor   = 0.0f;
     float scaling_factor = 0.0f;
+    // Whether the whitening subtracts shift_factor. A model trained on
+    // z * scale ALONE sets it false: Kandinsky ImageSR 2.0's pipeline
+    // multiplies by FLUX.1's scaling_factor and ignores the shift its
+    // config.json still states. Not read from config.json (load() keeps
+    // the caller's).
+    bool apply_shift     = true;
     // Channels the DiT sees = prod(patch)*latent_channels.
     int dit_channels() const { return patch * patch * latent_channels; }
   };

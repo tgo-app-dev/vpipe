@@ -17,9 +17,13 @@
 #include "generative-models/tokenizer.h"
 #include "stages/qwen-asr-tokenizer.h"
 #include "common/media-line.h"
+#include "common/flex-data.h"
 #include "common/session.h"
 
+#include <chrono>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -397,4 +401,29 @@ TEST(llm_tokenizer, empty_input_round_trips)
   auto ids = tok->encode("");
   EXPECT_TRUE(ids.empty());
   EXPECT_TRUE(tok->decode(ids).empty());
+}
+
+// A tokenizer.json's load, timed in two halves: the JSON read into a
+// FlexData, then the tokenizer built from it. VPIPE_TOKENIZER_BENCH=<a
+// tokenizer.json> (Qwen4's: ~13 MB, 248K tokens, 247K merges).
+TEST(llm_tokenizer, load_rate)
+{
+  const char* p = std::getenv("VPIPE_TOKENIZER_BENCH");
+  if (p == nullptr) { return; }
+  std::ifstream in(p, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  for (int r = 0; r < 3; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    FlexData fd = FlexData::from_json(text);
+    const auto t1 = std::chrono::steady_clock::now();
+    auto tok = genai::Tokenizer::from_huggingface_string(text, "bench",
+                                                         nullptr);
+    const auto t2 = std::chrono::steady_clock::now();
+    std::printf("[tok-load] %zu bytes: JSON %.1f ms; whole load %.1f ms "
+                "(%s)\n", text.size(),
+                std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                std::chrono::duration<double, std::milli>(t2 - t1).count(),
+                tok ? "ok" : "FAILED");
+  }
 }

@@ -4,6 +4,7 @@
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/shared/gguf-read.h"
+#include "generative-models/lm-pending-tokenizer.h"
 #include "generative-models/lm-memory-limit.h"
 #include "generative-models/lm-vision-dir.h"
 #include "generative-models/lm-run-memory.h"
@@ -19,6 +20,7 @@
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 
+#include <future>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -2215,33 +2217,60 @@ GenerativeModelManager::load(const LoadSpec& spec)
               std::chrono::duration<double, std::milli>(t1 - t0).count()));
         }
         // Tokenizer: HF tokenizer.json when present, else (pure-GGUF dirs)
-        // reconstruct it from the GGUF's embedded vocab/merges.
+        // reconstruct it from the GGUF's embedded vocab/merges. PARSED
+        // BESIDE THE WEIGHTS: on a worker, handed to the constructor
+        // still pending (LmPendingTokenizer), which takes it after its
+        // weights load -- a Hugging Face tokenizer.json of a 248K
+        // vocabulary is ~0.2 s that no longer waits in front of them.
         filesystem::path tok_path =
             filesystem::path(dir) / "tokenizer.json";
-        std::unique_ptr<Tokenizer> tok;
-        if (filesystem::exists(tok_path)) {
-          tok = Tokenizer::from_huggingface_json(
-              tok_path.string(), session());
-        } else if (std::string gp = find_gguf_in_dir(dir); !gp.empty()) {
-          if (auto gf = GgufFile::open(gp)) {
-            tok = Tokenizer::from_gguf(*gf, session());
-          }
+        // (Qwen4's release ships its HF tokenizer in tokenizer-compat/ --
+        // the reference's own is tiktoken + Python; the vocabulary and the
+        // added tokens are the same.)
+        if (!filesystem::exists(tok_path) &&
+            filesystem::exists(filesystem::path(dir) / "tokenizer-compat" /
+                               "tokenizer.json")) {
+          tok_path =
+              filesystem::path(dir) / "tokenizer-compat" / "tokenizer.json";
         }
-        if (!tok) {
+        const bool tok_json = filesystem::exists(tok_path);
+        std::string tok_gguf;
+        if (!tok_json) { tok_gguf = find_gguf_in_dir(dir); }
+        if (!tok_json && tok_gguf.empty()) {
           return nullptr;
         }
+        const SessionContextIntf* const sess = session();
+        auto tok_future = std::async(
+            std::launch::async,
+            [tok_json, tok_path, tok_gguf, sess,
+             profile_load]() -> std::unique_ptr<Tokenizer> {
+              const auto ta = ProfClock::now();
+              std::unique_ptr<Tokenizer> tok;
+              if (tok_json) {
+                tok = Tokenizer::from_huggingface_json(tok_path.string(),
+                                                       sess);
+              } else if (auto gf = GgufFile::open(tok_gguf)) {
+                tok = Tokenizer::from_gguf(*gf, sess);
+              }
+              if (profile_load && sess != nullptr) {
+                sess->info(fmt(
+                    "[load-profile] tokenizer (beside the weights): "
+                    "{:.1f} ms", std::chrono::duration<double, std::milli>(
+                                     ProfClock::now() - ta).count()));
+              }
+              return tok;
+            });
         auto t2 = ProfClock::now();
-        if (profile_load && session()) {
-          session()->info(fmt(
-              "[load-profile] Tokenizer::from_huggingface_json: {:.1f} ms",
-              std::chrono::duration<double, std::milli>(t2 - t1).count()));
-        }
         // `rt` is always null; the LM ctor's dispatch_() runs inline
         // on this thread.
-        auto built = make_shared<LoadedLanguageModel>(
-            std::move(*loaded), std::move(tok),
-            compute_dtype, page_tokens, max_pages,
-            rt, session(), std::string(dir), mtp_dir);
+        shared_ptr<LoadedLanguageModel> built;
+        {
+          LmPendingTokenizer pending(std::move(tok_future));
+          built = make_shared<LoadedLanguageModel>(
+              std::move(*loaded), nullptr,
+              compute_dtype, page_tokens, max_pages,
+              rt, session(), std::string(dir), mtp_dir);
+        }
         if (!built->valid()) {
           return nullptr;
         }

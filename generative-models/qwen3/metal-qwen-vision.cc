@@ -483,11 +483,13 @@ MetalQwenVisionEncoder::load(std::shared_ptr<WeightSet> ws_in,
 
   // The prefix the caller names -- else, when the checkpoint holds no
   // tower under it, the first known layout that does: MLX's
-  // "vision_tower.", HF's Qwen3_5ForConditionalGeneration "model.visual."
-  // (what a ModelOpt export keeps), a bare Qwen3-VL "visual.".
+  // "vision_tower." (its Qwen4 packs' "model.vision_tower."), HF's
+  // Qwen3_5ForConditionalGeneration "model.visual." (what a ModelOpt
+  // export keeps), a bare Qwen3-VL "visual.".
   std::string r = cfg.weight_prefix;
   if (!gguf && wts->src().info(r + "patch_embed.proj.weight") == nullptr) {
-    for (const char* p : {"vision_tower.", "model.visual.", "visual."}) {
+    for (const char* p : {"vision_tower.", "model.vision_tower.",
+                          "model.visual.", "visual."}) {
       if (wts->src().info(std::string(p) + "patch_embed.proj.weight") !=
           nullptr) {
         r = p;
@@ -511,9 +513,14 @@ MetalQwenVisionEncoder::load(std::shared_ptr<WeightSet> ws_in,
     const int Hh = cfg.hidden, Ci = 3, Tt = cfg.temporal_patch, Pp = cfg.patch_size;
     const auto* pinfo =
         wts ? wts->src().info(r + "patch_embed.proj.weight") : nullptr;
+    // (MLX's packs of Qwen4 store it 2-D, [hidden, C T P P]: the Conv3d
+    // weight flattened as it lies, channels first.)
     const bool channels_first =
-        pinfo != nullptr && pinfo->shape.size() == 5 &&
-        (int)pinfo->shape[1] == Ci && (int)pinfo->shape[2] == Tt;
+        pinfo != nullptr &&
+        ((pinfo->shape.size() == 5 && (int)pinfo->shape[1] == Ci &&
+          (int)pinfo->shape[2] == Tt) ||
+         (pinfo->shape.size() == 2 &&
+          (int)pinfo->shape[1] == Ci * Tt * Pp * Pp));
     if (channels_first &&
         (std::size_t)Hh * Ci * Tt * Pp * Pp * 2 == m->_pe_w.byte_size()) {
       // Cached under its own key: the permute is a pure function of the

@@ -97,6 +97,25 @@ expert_row_(std::uint32_t type, const std::uint8_t* src, int K, int bits,
 // ---- config ------------------------------------------------------------
 
 bool
+gguf_is_qwen4(const GgufFile& g)
+{
+  if (g.get_string("tokenizer.ggml.pre").value_or("") == "qwen4") {
+    return true;
+  }
+  const std::string t = g.get_string("tokenizer.chat_template").value_or("");
+  return t.find("Reasoning effort is set to") != std::string::npos;
+}
+
+int
+gguf_qwen4exp_main_layers(const GgufFile& g)
+{
+  const std::int64_t L = g.get_int("qwen4exp.block_count").value_or(0);
+  const std::int64_t mtp =
+      g.get_int("qwen4exp.nextn_predict_layers").value_or(0);
+  return (int)std::max<std::int64_t>(0, L - std::max<std::int64_t>(0, mtp));
+}
+
+bool
 gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out)
 {
   const std::string a = "qwen4exp.";
@@ -108,7 +127,13 @@ gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out)
     const auto v = g.get_float(a + k);
     return v ? *v : d;
   };
-  const std::int64_t L = I("block_count", 0), H = I("embedding_length", 0);
+  // The model's layers: llama.cpp counts its MTP head's (nextn) blocks
+  // in block_count.
+  const std::int64_t L = gguf_qwen4exp_main_layers(g);
+  const std::int64_t H = I("embedding_length", 0);
+  const std::int64_t mtp = std::max<std::int64_t>(
+      0, I("nextn_predict_layers", 0));
+  const bool qwen4 = gguf_is_qwen4(g);
   const std::int64_t D = I("attention.key_length", 256);
   const std::int64_t nv = I("ssm.time_step_rank", 0);
   const std::int64_t interval = I("full_attention_interval", 4);
@@ -149,15 +174,19 @@ gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out)
   const auto tok_eos = g.get_int("tokenizer.ggml.eos_token_id");
   std::ostringstream js;
   js.precision(17);
-  js << "{\"architectures\": [\"Qwen4ExpForConditionalGeneration\"], "
-     << "\"model_type\": \"qwen4_exp\", \"tie_word_embeddings\": false, "
+  js << "{\"architectures\": [\""
+     << (qwen4 ? "Qwen4MoeForConditionalGeneration"
+               : "Qwen4ExpForConditionalGeneration")
+     << "\"], \"model_type\": \"" << (qwen4 ? "qwen4_moe" : "qwen4_exp")
+     << "\", \"tie_word_embeddings\": false, "
      << "\"image_token_id\": " << I("ple.image_token_id", 248056) << ", "
      << "\"eos_token_id\": [" << (tok_eos ? *tok_eos : 248046) << ", " << eos
      << "], "
      // Every non-expert projection is presented as affine w8 at group 32.
      << "\"quantization\": {\"group_size\": 32, \"bits\": 8, "
      << "\"mode\": \"affine\"}, "
-     << "\"text_config\": {\"model_type\": \"qwen4_exp_text\", "
+     << "\"text_config\": {\"model_type\": \""
+     << (qwen4 ? "qwen4_moe_text" : "qwen4_exp_text") << "\", "
      << "\"hidden_size\": " << H << ", \"num_hidden_layers\": " << L << ", "
      << "\"num_attention_heads\": " << I("attention.head_count", 0) << ", "
      << "\"num_key_value_heads\": " << I("attention.head_count_kv", 0)
@@ -196,7 +225,8 @@ gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out)
      << "\"ple_embed_dim\": " << H << ", "
      << "\"eos_token_id\": " << eos << ", \"bos_token_id\": " << eos << ", "
      << "\"output_gate_type\": \"sigmoid\", \"hidden_act\": \"silu\", "
-     << "\"mtp_num_hidden_layers\": 0, \"tie_word_embeddings\": false}}";
+     << "\"mtp_num_hidden_layers\": " << mtp
+     << ", \"tie_word_embeddings\": false}}";
   std::istringstream in(js.str());
   FlexData cfg;
   try {
@@ -217,6 +247,13 @@ GgufQwen4ExpConverter::GgufQwen4ExpConverter(const GgufFile* gguf) : _g(gguf)
   _rd = std::make_unique<GgufReader>(_g);
   _nk = (int)_g->get_int("qwen4exp.ssm.group_count").value_or(16);
   _nv = (int)_g->get_int("qwen4exp.ssm.time_step_rank").value_or(48);
+  _vd = (int)(_g->get_int("qwen4exp.ssm.inner_size").value_or(0) /
+              std::max(_nv, 1));
+  _kd = (int)_g->get_int("qwen4exp.ssm.state_size").value_or(128);
+  _hc_s = (int)_g->get_int("qwen4exp.hyper_connection.count").value_or(4);
+  _hc_r = (int)_g->get_int("qwen4exp.hyper_connection.low_rank").value_or(0);
+  _interval =
+      (int)_g->get_int("qwen4exp.full_attention_interval").value_or(4);
   build_();
   for (const auto& kv : _src) {
     if (kv.second.kind == Kind::kExpert) { _xparts_left.insert(kv.first); }
@@ -275,7 +312,7 @@ GgufQwen4ExpConverter::v_src_(int h) const
 void
 GgufQwen4ExpConverter::add_w8_(const std::string& hf,
                                std::vector<std::string> gguf, int vrows,
-                               int vunit, bool vcols)
+                               int vunit, bool vcols, Slice slice)
 {
   std::int64_t N = 0, K = -1;
   for (const auto& n : gguf) {
@@ -286,10 +323,33 @@ GgufQwen4ExpConverter::add_w8_(const std::string& hf,
     K = k;
     N += t->dims.size() == 2 ? t->dims[1] : 1;
   }
+  const bool sliced = slice.nrows > 0 || slice.ncols > 0 || slice.r0 > 0 ||
+                      slice.c0 > 0;
+  if (sliced) {
+    // one source, the part on its block grid
+    const GgufFile::Tensor* t = gguf.size() == 1 ? _g->tensor(gguf[0])
+                                                 : nullptr;
+    const ggml::Geom geo = t != nullptr ? ggml::geom(t->type) : ggml::Geom{};
+    const std::int64_t nr = slice.nrows > 0 ? slice.nrows : N - slice.r0;
+    const std::int64_t nc = slice.ncols > 0 ? slice.ncols : K - slice.c0;
+    if (t == nullptr || geo.elems == 0 || slice.r0 + nr > N ||
+        slice.c0 + nc > K || slice.c0 % geo.elems != 0 ||
+        nc % geo.elems != 0) {
+      return;
+    }
+    N = nr;
+    K = nc;
+  }
   if (K <= 0 || K % kW8Group != 0) { return; }
   Src s;
   s.kind = Kind::kW8;
   s.gguf = std::move(gguf);
+  if (sliced) {
+    s.r0 = slice.r0;
+    s.nrows = N;
+    s.c0 = slice.c0;
+    s.ncols = K;
+  }
   if (vunit > 0) {
     s.vunit = vunit;
     if (vcols) {
@@ -402,97 +462,158 @@ GgufQwen4ExpConverter::add_expert_(const std::string& hf,
 }
 
 void
+GgufQwen4ExpConverter::add_hc_(const std::string& hf, const std::string& g,
+                               bool inject)
+{
+  add_f32_(hf + "hc_norm.weight", g + "_norm.weight", true);
+  add_w8_(hf + "input_mix_weight_up", {g + "_up.weight"});
+  if (_g->tensor(g + "_down_inject.weight") != nullptr) {
+    // Qwen4's files: down and inject one matrix, the inject rows last.
+    const std::string t = g + "_down_inject.weight";
+    add_w8_(hf + "input_mix_weight_down", {t}, -1, 0, false,
+            Slice{0, _hc_r, 0, 0});
+    if (inject) {
+      add_w8_(hf + "block_inject_weight", {t}, -1, 0, false,
+              Slice{_hc_r, _hc_s, 0, 0});
+    }
+    return;
+  }
+  add_w8_(hf + "input_mix_weight_down", {g + "_down.weight"});
+  if (inject) {
+    add_w8_(hf + "block_inject_weight", {g + "_inject.weight"});
+  }
+}
+
+void
+GgufQwen4ExpConverter::add_layer_(int l, const std::string& p, bool full)
+{
+  const std::string b = "blk." + std::to_string(l) + ".";
+  const int qk_rows = 2 * _nk * _kd;    // q | k ahead of v in the conv
+  const int v_rows = _nv * _vd;         // v (and z) rows
+  add_hc_(p + "attn_hyper_connection.", b + "hc_attn", true);
+  add_hc_(p + "mlp_hyper_connection.", b + "hc_ffn", true);
+  if (full) {
+    const std::string a = p + "self_attn.";
+    add_w8_(a + "q_proj", {b + "attn_q.weight"});
+    add_w8_(a + "k_proj", {b + "attn_k.weight"});
+    add_w8_(a + "v_proj", {b + "attn_v.weight"});
+    add_w8_(a + "o_proj", {b + "attn_output.weight"});
+    add_f32_(a + "q_norm.weight", b + "attn_q_norm.weight", true);
+    add_f32_(a + "k_norm.weight", b + "attn_k_norm.weight", true);
+    add_w8_(a + "indexer.index_qk_proj",
+            {b + "indexer.q_proj.weight", b + "indexer.k_proj.weight"});
+    add_f32_(a + "indexer.q_layernorm.weight", b + "indexer.q_norm.weight",
+             true);
+    add_f32_(a + "indexer.k_layernorm.weight", b + "indexer.k_norm.weight",
+             true);
+  } else {
+    const std::string a = p + "linear_attn.";
+    if (_g->tensor(b + "attn_qkv_gate.weight") != nullptr) {
+      // Qwen4's files: q | k | v then z one matrix, beta then alpha
+      // another (each part's v-heads strided as in the separate ones).
+      const std::string qz = b + "attn_qkv_gate.weight";
+      const std::string ba = b + "ssm_beta_alpha.weight";
+      add_w8_(a + "in_proj_qkv", {qz}, qk_rows, _vd, false,
+              Slice{0, qk_rows + v_rows, 0, 0});
+      add_w8_(a + "in_proj_z", {qz}, 0, _vd, false,
+              Slice{qk_rows + v_rows, v_rows, 0, 0});
+      add_w8_(a + "in_proj_b", {ba}, 0, 1, false, Slice{0, _nv, 0, 0});
+      add_w8_(a + "in_proj_a", {ba}, 0, 1, false, Slice{_nv, _nv, 0, 0});
+    } else {
+      add_w8_(a + "in_proj_qkv", {b + "attn_qkv.weight"}, qk_rows, _vd);
+      add_w8_(a + "in_proj_z", {b + "attn_gate.weight"}, 0, _vd);
+      add_w8_(a + "in_proj_a", {b + "ssm_alpha.weight"}, 0, 1);
+      add_w8_(a + "in_proj_b", {b + "ssm_beta.weight"}, 0, 1);
+    }
+    add_w8_(a + "out_proj", {b + "ssm_out.weight"}, -1, _vd, true);
+    add_f32_(a + "conv1d.weight", b + "ssm_conv1d.weight", false, _vd,
+             qk_rows);
+    add_f32_(a + "A_log", b + "ssm_a", false, 1, 0, true);
+    add_f32_(a + "dt_bias", b + "ssm_dt.bias", false, 1, 0);
+    add_f32_(a + "norm.weight", b + "ssm_norm.weight");
+  }
+  const std::string m = p + "mlp.";
+  add_f32_(m + "gate.weight", b + "ffn_gate_inp.weight");
+  add_w8_(m + "shared_expert.gate_proj", {b + "ffn_gate_shexp.weight"});
+  add_w8_(m + "shared_expert.up_proj", {b + "ffn_up_shexp.weight"});
+  add_w8_(m + "shared_expert.down_proj", {b + "ffn_down_shexp.weight"});
+  add_w8_(m + "shared_expert_gate", {b + "ffn_gate_inp_shexp.weight"});
+  add_expert_(m + "switch_mlp.gate_proj", b + "ffn_gate_exps.weight", _gb);
+  add_expert_(m + "switch_mlp.up_proj", b + "ffn_up_exps.weight", _gb);
+  add_expert_(m + "switch_mlp.down_proj", b + "ffn_down_exps.weight", _db);
+  if (_g->tensor(b + "ple_key.weight") != nullptr) {
+    const std::string q = p + "ple.";
+    add_w8_(q + "key_proj", {b + "ple_key.weight"});
+    add_w8_(q + "value_proj", {b + "ple_value.weight"});
+    add_f32_(q + "conv1d.weight", b + "ple_conv1d.weight");
+    add_f32_(q + "norm_conv.weight", b + "ple_norm_conv.weight", true);
+    add_f32_(q + "norm_key.weight", b + "ple_norm_key.weight", true);
+    add_f32_(q + "norm_query.weight", b + "ple_norm_query.weight", true);
+    const std::string e = q + "ple_embedding.";
+    add_i64_(e + "layer_multipliers", "qwen4exp.ple.layer_multipliers");
+    add_i64_(e + "ngram_heads_vocab_sizes", "qwen4exp.ple.head_vocab_sizes");
+    add_i64_(e + "ngram_heads_offsets", "qwen4exp.ple.head_offsets");
+  }
+}
+
+void
 GgufQwen4ExpConverter::build_()
 {
   const int L = (int)_g->get_int("qwen4exp.block_count").value_or(0);
-  const int interval =
-      (int)_g->get_int("qwen4exp.full_attention_interval").value_or(4);
-  const int vd = (int)(_g->get_int("qwen4exp.ssm.inner_size").value_or(0) /
-                       std::max(_nv, 1));
-  const int kd = (int)_g->get_int("qwen4exp.ssm.state_size").value_or(128);
-  const int qk_rows = 2 * _nk * kd;    // q | k ahead of v in the conv
-  // The experts' widths: the widest exact form any layer's format needs.
+  const int Lm = gguf_qwen4exp_main_layers(*_g);
+  // The experts' widths: the widest exact form any layer's format needs
+  // (the MTP head's blocks included: the expert cache's last layer). A
+  // format with no exact affine form (Q6_K: unsloth's Q5_K_M and Q6_K
+  // down stacks) takes 8 bits, rounded as its projections are -- where
+  // the expert kernels read the file's own blocks (the default), that
+  // view is only the converter's.
+  auto width = [](std::uint32_t t) {
+    const int b = ggml::affine_bits(t);
+    return b > 0 ? b : (ggml::geom(t).elems > 0 ? 8 : 0);
+  };
   for (int l = 0; l < L; ++l) {
     const std::string b = "blk." + std::to_string(l) + ".";
     for (const char* r : {"ffn_gate_exps.weight", "ffn_up_exps.weight"}) {
       if (const auto* t = _g->tensor(b + r)) {
-        _gb = std::max(_gb, ggml::affine_bits(t->type));
+        _gb = std::max(_gb, width(t->type));
       }
     }
     if (const auto* t = _g->tensor(b + "ffn_down_exps.weight")) {
-      _db = std::max(_db, ggml::affine_bits(t->type));
+      _db = std::max(_db, width(t->type));
     }
   }
   // An expert width the kernels take: 4, 5, 6 or 8.
   auto kernel_bits = [](int b) { return b == 7 ? 8 : b; };
   _gb = kernel_bits(_gb);
   _db = kernel_bits(_db);
-  auto hc = [&](const std::string& hf, const std::string& g, bool inject) {
-    add_f32_(hf + "hc_norm.weight", g + "_norm.weight", true);
-    add_w8_(hf + "input_mix_weight_down", {g + "_down.weight"});
-    add_w8_(hf + "input_mix_weight_up", {g + "_up.weight"});
-    if (inject) {
-      add_w8_(hf + "block_inject_weight", {g + "_inject.weight"});
-    }
-  };
-  for (int l = 0; l < L; ++l) {
-    const std::string b = "blk." + std::to_string(l) + ".";
-    const std::string p = kRoot + "layers." + std::to_string(l) + ".";
-    hc(p + "attn_hyper_connection.", b + "hc_attn", true);
-    hc(p + "mlp_hyper_connection.", b + "hc_ffn", true);
-    if ((l + 1) % interval == 0) {
-      const std::string a = p + "self_attn.";
-      add_w8_(a + "q_proj", {b + "attn_q.weight"});
-      add_w8_(a + "k_proj", {b + "attn_k.weight"});
-      add_w8_(a + "v_proj", {b + "attn_v.weight"});
-      add_w8_(a + "o_proj", {b + "attn_output.weight"});
-      add_f32_(a + "q_norm.weight", b + "attn_q_norm.weight", true);
-      add_f32_(a + "k_norm.weight", b + "attn_k_norm.weight", true);
-      add_w8_(a + "indexer.index_qk_proj",
-              {b + "indexer.q_proj.weight", b + "indexer.k_proj.weight"});
-      add_f32_(a + "indexer.q_layernorm.weight", b + "indexer.q_norm.weight",
-               true);
-      add_f32_(a + "indexer.k_layernorm.weight", b + "indexer.k_norm.weight",
-               true);
-    } else {
-      const std::string a = p + "linear_attn.";
-      add_w8_(a + "in_proj_qkv", {b + "attn_qkv.weight"}, qk_rows, vd);
-      add_w8_(a + "in_proj_z", {b + "attn_gate.weight"}, 0, vd);
-      add_w8_(a + "in_proj_a", {b + "ssm_alpha.weight"}, 0, 1);
-      add_w8_(a + "in_proj_b", {b + "ssm_beta.weight"}, 0, 1);
-      add_w8_(a + "out_proj", {b + "ssm_out.weight"}, -1, vd, true);
-      add_f32_(a + "conv1d.weight", b + "ssm_conv1d.weight", false, vd,
-               qk_rows);
-      add_f32_(a + "A_log", b + "ssm_a", false, 1, 0, true);
-      add_f32_(a + "dt_bias", b + "ssm_dt.bias", false, 1, 0);
-      add_f32_(a + "norm.weight", b + "ssm_norm.weight");
-    }
-    const std::string m = p + "mlp.";
-    add_f32_(m + "gate.weight", b + "ffn_gate_inp.weight");
-    add_w8_(m + "shared_expert.gate_proj", {b + "ffn_gate_shexp.weight"});
-    add_w8_(m + "shared_expert.up_proj", {b + "ffn_up_shexp.weight"});
-    add_w8_(m + "shared_expert.down_proj", {b + "ffn_down_shexp.weight"});
-    add_w8_(m + "shared_expert_gate", {b + "ffn_gate_inp_shexp.weight"});
-    add_expert_(m + "switch_mlp.gate_proj", b + "ffn_gate_exps.weight", _gb);
-    add_expert_(m + "switch_mlp.up_proj", b + "ffn_up_exps.weight", _gb);
-    add_expert_(m + "switch_mlp.down_proj", b + "ffn_down_exps.weight", _db);
-    if (_g->tensor(b + "ple_key.weight") != nullptr) {
-      const std::string q = p + "ple.";
-      add_w8_(q + "key_proj", {b + "ple_key.weight"});
-      add_w8_(q + "value_proj", {b + "ple_value.weight"});
-      add_f32_(q + "conv1d.weight", b + "ple_conv1d.weight");
-      add_f32_(q + "norm_conv.weight", b + "ple_norm_conv.weight", true);
-      add_f32_(q + "norm_key.weight", b + "ple_norm_key.weight", true);
-      add_f32_(q + "norm_query.weight", b + "ple_norm_query.weight", true);
-      const std::string e = q + "ple_embedding.";
-      add_i64_(e + "layer_multipliers", "qwen4exp.ple.layer_multipliers");
-      add_i64_(e + "ngram_heads_vocab_sizes", "qwen4exp.ple.head_vocab_sizes");
-      add_i64_(e + "ngram_heads_offsets", "qwen4exp.ple.head_offsets");
-    }
+  for (int l = 0; l < Lm; ++l) {
+    add_layer_(l, kRoot + "layers." + std::to_string(l) + ".",
+               (l + 1) % _interval == 0);
   }
   add_w8_(kRoot + "embed_tokens", {"token_embd.weight"});
   add_w8_("language_model.lm_head", {"output.weight"});
-  hc(kRoot + "hyper_connection_mixer.", "output_hc", false);
+  add_hc_(kRoot + "hyper_connection_mixer.", "output_hc", false);
+  // The MTP head (llama.cpp's first nextn block): a full-attention layer
+  // as the model's, eh_proj = [fc_embedding | fc_hidden] along its
+  // inputs, enorm / hnorm the two pre-fc norms (1 + w), hc_head its
+  // mixer -- MEASURED against the release's mtp.* (Qwen4-35B-A3B).
+  if (L > Lm) {
+    const std::string b = "blk." + std::to_string(Lm) + ".";
+    const GgufFile::Tensor* eh = _g->tensor(b + "nextn.eh_proj.weight");
+    if (eh != nullptr && eh->dims.size() == 2 && eh->dims[0] % 2 == 0) {
+      const std::int64_t H = eh->dims[0] / 2;
+      add_layer_(Lm, "mtp.layers.0.", true);
+      add_w8_("mtp.fc_embedding", {b + "nextn.eh_proj.weight"}, -1, 0, false,
+              Slice{0, 0, 0, H});
+      add_w8_("mtp.fc_hidden", {b + "nextn.eh_proj.weight"}, -1, 0, false,
+              Slice{0, 0, H, H});
+      add_f32_("mtp.pre_fc_norm_embedding.weight", b + "nextn.enorm.weight",
+               true);
+      add_f32_("mtp.pre_fc_norm_hidden.weight", b + "nextn.hnorm.weight",
+               true);
+      add_hc_("mtp.hyper_connection_mixer.", b + "nextn.hc_head", false);
+    }
+  }
 }
 
 bool
@@ -512,6 +633,17 @@ GgufQwen4ExpConverter::build_w8_(const Src& s, W8& o,
     row0.push_back(N);
     K = t->dims[0];
     N += t->dims.size() == 2 ? t->dims[1] : 1;
+  }
+  // A slice of one source: its rows from s.r0, its columns from s.c0 (a
+  // whole number of blocks into each row).
+  const std::int64_t K_src = K;
+  std::int64_t col_bytes = 0;
+  if (s.nrows > 0) {
+    const ggml::Geom geo = ggml::geom(ts.front()->type);
+    if (ts.size() != 1 || geo.elems == 0) { return false; }
+    N = s.nrows;
+    K = s.ncols;
+    col_bytes = s.c0 / geo.elems * geo.bytes;
   }
   if (s.vcols != 0 && (s.vunit % kW8Group != 0 || K != (std::int64_t)_nv *
                                                          s.vunit)) {
@@ -555,12 +687,13 @@ GgufQwen4ExpConverter::build_w8_(const Src& s, W8& o,
       std::size_t ti = ts.size() - 1;
       while (ti > 0 && row0[ti] > sr) { --ti; }
       const GgufFile::Tensor* t = ts[ti];
-      const std::int64_t rb = row_bytes_(t->type, K);
+      const std::int64_t rb = row_bytes_(t->type, K_src);
       if (rb == 0) {
         ok = false;
         break;
       }
-      const std::uint8_t* src = blocks[ti] + (sr - row0[ti]) * rb;
+      const std::uint8_t* src =
+          blocks[ti] + (s.r0 + sr - row0[ti]) * rb + col_bytes;
       // Exact where the block format's own grid takes 8 bits (its scale,
       // and a symmetric format's bias from it, in bf16), else rounded.
       if (!ggml::row_affine32(t->type, src, (int)K, 8, /*bf16=*/true,

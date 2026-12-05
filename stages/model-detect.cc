@@ -1,6 +1,7 @@
 #include "stages/model-detect.h"
 
 #include "generative-models/bs-roformer/bs-roformer-config.h"
+#include "generative-models/kandinsky-sr/kandinsky-sr.h"
 #include "generative-models/relayvsr/relayvsr-stream.h"
 #include "generative-models/rife/metal-rife.h"
 #include "generative-models/krea2/krea2-native-checkpoint.h"
@@ -17,8 +18,10 @@
 #include "generative-models/wan/metal-wan-vae.h"
 
 #include "common/flex-data.h"
+#include "common/fs-scan.h"
 #include "generative-models/shared/comfy-checkpoint.h"
 #include "generative-models/shared/gguf-file.h"
+#include "generative-models/shared/gguf-qwen4exp.h"
 #include "stages/model-catalog.h"
 #include "stages/model-registry.h"
 
@@ -190,6 +193,7 @@ family_version_(const std::string& mt, std::string& family,
       {"qwen3.5",                "Qwen",        "3.5"},
       {"qwen3.6",                "Qwen",        "3.6"},
       {"qwen3.8-flash",          "Qwen",        "3.8 Flash-Next"},
+      {"qwen4",                  "Qwen",        "4"},
       {"deepseek-v4.1",          "DeepSeek",    "4.1"},
       {"qwen3-asr",              "Qwen",        "3-ASR"},
       {"qwen3.5-vision-encoder", "Qwen",        "3.5"},
@@ -243,6 +247,7 @@ family_version_(const std::string& mt, std::string& family,
       {"bs-roformer",            "BS-RoFormer", "MSST"},
       {"rife",                   "RIFE",        "Practical-RIFE 4"},
       {"relayvsr",               "RelayVSR",    "1.0"},
+      {"kandinsky-image-sr",     "Kandinsky",   "ImageSR 2.0"},
       {"magi2",                  "MAGI-2",      "preview"},
       {"dflash",                 "DFlash",      "1"},
       {"dflash2",                "DFlash",      "2"},
@@ -291,6 +296,8 @@ lm_tag_(const std::string& cfg_type, const std::string& name_lc,
   // Qwen3.8-Flash-Next: the Qwen3.5-MoE backbone under hyper-connections
   // (metal-qwen-hc.cc), a model_type of its own.
   if (starts("qwen4_exp")) { return "qwen3.8-flash"; }
+  // Qwen4 (Qwen4-35B-A3B ...): Flash-Next's modules, its own protocol.
+  if (starts("qwen4_moe")) { return "qwen4"; }
   // DeepSeek-V4.1-Flash (generative-models/deepseek-v41/).
   if (starts("deepseek_v41")) { return "deepseek-v4.1"; }
   if (starts("qwen3_5") || starts("qwen3_6")) {
@@ -628,7 +635,9 @@ has_ext_(const fs::path& dir, const char* ext, std::string* found = nullptr)
   if (ec) { return false; }
   for (const auto& e : it) {
     std::error_code fec;
-    if (!e.is_regular_file(fec) || fec) { continue; }
+    if (!e.is_regular_file(fec) || fec || is_appledouble(e.path())) {
+      continue;
+    }
     if (lower_(e.path().extension().string()) == ext) {
       if (found) { *found = e.path().filename().string(); }
       return true;
@@ -801,6 +810,7 @@ coreml_artifact(const std::string& path)
   for (const auto& e : fs::directory_iterator(root, ec)) {
     if (ec) { break; }
     const fs::path& p = e.path();
+    if (is_appledouble(p)) { continue; }
     const std::string x = lower_(p.extension().string());
     if (x == ".mlpackage") { return p.string(); }
     if (x == ".mlmodelc" && compiled.empty()) { compiled = p; }
@@ -873,6 +883,14 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
   if (d.is_dir && genai::ph3::is_root(dir)) {
     d.model_type  = "p-h3-image";
     d.detected_by = "p-h3-image-manifest";
+    catalog_default_io(d.model_type, d.inputs, d.outputs);
+  }
+  // Kandinsky ImageSR, by its model_index.json (KandinskyImageSRPipeline):
+  // its transformer/ is a baked Kandinsky 5 DiT no class table knows.
+  if (d.is_dir && d.model_type.empty() &&
+      genai::kandinsky_sr::is_root(dir)) {
+    d.model_type  = "kandinsky-image-sr";
+    d.detected_by = "kandinsky-image-sr-manifest";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
   }
   // MiniMax-H3-Image, by its model_index.json: an audio-less H3 DiT whose
@@ -1164,7 +1182,8 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
       std::error_code ec;
       for (const auto& e : fs::directory_iterator(
                d.is_dir ? root : fs::path(), ec)) {
-        if (lower_(e.path().extension().string()) == ".gguf") {
+        if (lower_(e.path().extension().string()) == ".gguf" &&
+            !is_appledouble(e.path())) {
           files.push_back(e.path());
         }
       }
@@ -1176,8 +1195,11 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
         // a projector ("clip") or a drafter ("dflash") is not the model
         if (!a || *a == "clip" || *a == "dflash") { continue; }
         if (*a == "qwen35" || *a == "qwen35moe") { d.model_type = "qwen3.5"; }
-        // Qwen3.8-Flash-Next as llama.cpp writes it.
-        if (*a == "qwen4exp") { d.model_type = "qwen3.8-flash"; }
+        // Qwen3.8-Flash-Next as llama.cpp writes it -- and Qwen4, the
+        // same architecture under its own protocol (gguf_is_qwen4).
+        if (*a == "qwen4exp") {
+          d.model_type = genai::gguf_is_qwen4(*g) ? "qwen4" : "qwen3.8-flash";
+        }
         // DeepSeek-V4.1-Flash as its GGUFs write it (the engram table's
         // own file names no architecture and is passed over).
         if (*a == "deepseek41") { d.model_type = "deepseek-v4.1"; }
@@ -1508,7 +1530,7 @@ resolve_vae_weights_path(const std::string& vae_dir)
   std::error_code lec;
   for (const auto& de : fs::directory_iterator(dir, lec)) {
     const fs::path& p = de.path();
-    if (p.extension() != ".safetensors") { continue; }
+    if (p.extension() != ".safetensors" || is_appledouble(p)) { continue; }
     const std::string fn = p.filename().string();
     // A numbered shard is the index-less sharded layout, which
     // open_model globs on its own.

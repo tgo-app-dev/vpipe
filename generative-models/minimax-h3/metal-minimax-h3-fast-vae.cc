@@ -5,6 +5,7 @@
 #include "apple-silicon/metal-compute/compute-library.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
 #include "generative-models/shared/i8-gemm.h"
@@ -226,7 +227,8 @@ MetalMiniMaxH3FastVae::resolve_weights(const std::string& path,
   auto st_in = [&](const fs::path& d) {
     std::vector<fs::path> v;
     for (const auto& e : fs::directory_iterator(d, ec)) {
-      if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") {
+      if (e.is_regular_file(ec) && !is_appledouble(e.path()) &&
+          e.path().extension() == ".safetensors") {
         v.push_back(e.path());
       }
     }

@@ -20,10 +20,12 @@
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "interfaces/ui-delegate-intf.h"
 #include "generative-models/shared/streamed-refill.h"
 #include "generative-models/weight-set.h"
 
+#include <functional>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -567,6 +569,94 @@ TEST(weight_set, derived_builds_once_and_is_shared) {
   SharedBuffer c = ws->derived("t/hwio|trunk.w", build);
   EXPECT_TRUE(builds == 2);
   EXPECT_TRUE(c.mtl_buffer() != a.mtl_buffer());
+}
+
+// tensor() and derived() READ OUTSIDE THE SET'S LOCK (a tower converting
+// its weights there had held every other read of the set behind it, ~0.24 s
+// of a Qwen4 load on an M5 Ultra), with an in-flight marker: callers of one
+// name racing still read it once and share one entry; a builder that
+// reads the set (another tensor, another derived) runs while other
+// threads take tensors of the set; and a builder that re-enters the same
+// key on its own thread builds rather than waiting on itself.
+TEST(weight_set, reads_outside_the_lock_share_one_entry) {
+  Session s;
+  MetalCompute* mc = mc_(s);
+  if (mc == nullptr) { return; }
+  TempCheckpoint ck;
+  auto ws = WeightSet::open(ck.dir(), nullptr);
+  ASSERT_TRUE(ws != nullptr);
+
+  // eight threads, one name: one entry, one buffer
+  {
+    std::vector<SharedBuffer> got(8);
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 8; ++i) {
+      ts.emplace_back([&, i] {
+        got[(std::size_t)i] = ws->tensor("trunk.w", mc);
+      });
+    }
+    for (auto& t : ts) { t.join(); }
+    for (const auto& b : got) {
+      ASSERT_TRUE(!b.empty());
+      EXPECT_TRUE(b.mtl_buffer() == got[0].mtl_buffer());
+    }
+    EXPECT_TRUE(ws->stats().entries == 1u);
+  }
+  // eight threads, one key: built once, while the set stays readable
+  std::atomic<int> builds{0};
+  std::atomic<bool> release{false};
+  std::atomic<bool> read_during{false};
+  auto build = [&]() -> SharedBuffer {
+    ++builds;
+    SharedBuffer src = ws->tensor("trunk.w", mc);   // reads the set
+    while (!release.load()) { std::this_thread::yield(); }
+    SharedBuffer b = mc->make_shared_buffer(16);
+    std::memcpy(b.contents(), src.contents(), 16);
+    return b;
+  };
+  std::vector<SharedBuffer> got(8);
+  std::vector<std::thread> ts;
+  for (int i = 0; i < 8; ++i) {
+    ts.emplace_back([&, i] {
+      got[(std::size_t)i] = ws->derived("t/copy|trunk.w", build);
+    });
+  }
+  // a builder is parked in its build: another read of the set goes
+  // through (under the lock it would wait for the build: 2 s, then the
+  // build is let go and the read is late)
+  while (builds.load() == 0) { std::this_thread::yield(); }
+  std::thread reader([&] {
+    read_during = !ws->read("trunk.w", mc, WeightSet::Residency::Copied)
+                       .empty();
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!read_during.load() &&
+         std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+    std::this_thread::yield();
+  }
+  const bool read_in_time = read_during.load();
+  release = true;
+  reader.join();
+  for (auto& t : ts) { t.join(); }
+  EXPECT_TRUE(read_in_time);
+  EXPECT_TRUE(builds.load() == 1);
+  for (const auto& b : got) {
+    ASSERT_TRUE(!b.empty());
+    EXPECT_TRUE(b.mtl_buffer() == got[0].mtl_buffer());
+  }
+  EXPECT_TRUE(static_cast<const float*>(got[0].contents())[2] ==
+              ck.trunk()[2]);
+  EXPECT_TRUE(ws->stats().entries == 2u);
+  // a builder asking for its own key on its own thread builds again
+  // rather than waiting on itself
+  int inner = 0;
+  std::function<SharedBuffer()> self;
+  self = [&]() -> SharedBuffer {
+    if (++inner == 1) { (void)ws->derived("t/self", self); }
+    return mc->make_shared_buffer(16);
+  };
+  EXPECT_TRUE(!ws->derived("t/self", self).empty());
+  EXPECT_TRUE(inner == 2);
 }
 
 // A derived tensor has no retained transform to rebuild it with, so it
@@ -1642,6 +1732,52 @@ TEST(weight_set, a_component_directory_opens_its_one_file) {
   EXPECT_FALSE(MetalLlamaWeights::open_model(two.string()).has_value());
 
   fs::remove_all(base, ec);
+}
+
+// AN APPLEDOUBLE COMPANION IS NOT A SECOND FILE. On a volume without
+// extended attributes (exFAT: an external SSD as it ships) macOS writes
+// "._<name>" beside every file, binary, under the same extension. The
+// component directory above would count it as a second .safetensors and
+// refuse a directory that holds one.
+TEST(weight_set, an_appledouble_companion_is_not_a_second_file) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / "vpipe-weight-set-appledouble";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+  {
+    std::string hdr =
+        "{\"enc.w\":{\"dtype\":\"F32\",\"shape\":[2],"
+        "\"data_offsets\":[0,8]}}";
+    while (hdr.size() % 8 != 0) { hdr += ' '; }
+    ofstream f(dir / "qwen3vl_4b_bf16.safetensors", ios::binary);
+    const std::uint64_t len = hdr.size();
+    f.write(reinterpret_cast<const char*>(&len), sizeof(len));
+    f.write(hdr.data(), (std::streamsize)hdr.size());
+    const float z[2] = {0.0f, 0.0f};
+    f.write(reinterpret_cast<const char*>(z), sizeof(z));
+  }
+  ofstream(dir / "config.json") << "{}";
+  // AppleDouble's header (magic 0x00051607, version 2, "Mac OS X"), 4 KB.
+  for (const char* n : {"._qwen3vl_4b_bf16.safetensors", "._config.json"}) {
+    std::string b(4096, '\0');
+    const unsigned char hd[] = {0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00,
+                                0x00};
+    b.replace(0, sizeof(hd), (const char*)hd, sizeof(hd));
+    b.replace(8, 16, "Mac OS X        ");
+    ofstream(dir / n, ios::binary) << b;
+  }
+  EXPECT_TRUE(vpipe::is_appledouble(dir / "._config.json"));
+  EXPECT_FALSE(vpipe::is_appledouble(dir / "config.json"));
+  EXPECT_FALSE(vpipe::is_appledouble(dir / "._"));
+  const auto st = vpipe::files_with_extension(dir, ".safetensors");
+  EXPECT_TRUE(st.size() == 1 &&
+              st[0].filename() == "qwen3vl_4b_bf16.safetensors");
+  auto w = MetalLlamaWeights::open_model(dir.string());
+  ASSERT_TRUE(w.has_value());
+  if (w.has_value()) { EXPECT_TRUE(w->has("enc.w")); }
+  fs::remove_all(dir, ec);
 }
 
 // A TENSOR READ IN PIECES LANDS BYTE FOR BYTE, WHATEVER THE ALIGNMENT.

@@ -22,6 +22,7 @@
 #include "generative-models/lm-vision-tower.h"
 #include "generative-models/tokenizer.h"
 #include "generative-models/tokenizer-stream.h"
+#include "generative-models/i8-prefill-tier.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/tensor-beat-bridge.h"
 #include "apple-silicon/tensor-beat.h"
@@ -99,6 +100,17 @@ VisualQaStage::VisualQaStage(const SessionContextIntf* s,
   }
   _batched_decode          = attr_bool("batched_decode");
   _i8_prefill              = attr_bool("i8_prefill");
+  {
+    const std::string t = attr_str("i8_prefill_tier");
+    _i8_prefill_tier = t.empty() ? genai::i8_prefill_tier::kDefault
+                                 : genai::i8_prefill_tier::parse(t);
+    if (_i8_prefill_tier < 0) {
+      _i8_prefill_tier = genai::i8_prefill_tier::kDefault;
+      fail_config(fmt("VisualQaStage('{}'): i8_prefill_tier must be "
+                      "'accurate', 'fast', 'token' or 'token_plain' "
+                      "(got '{}')", this->id(), t));
+    }
+  }
   _pre_image_prompt        = attr_str("pre_image_prompt");
   _post_image_prompt       = attr_str("post_image_prompt");
   _decode_after_post_image = attr_bool("decode_after_post_image");
@@ -224,11 +236,26 @@ constexpr ConfigKey kAttrs[] = {
    .doc = "batch question branches that share the prefix",
    .def_bool = true},
   {.key = "i8_prefill", .type = ConfigType::Bool,
-   .doc = "accelerated mode (LOSSY): dynamic-int8 prefill GEMMs, ~2x their "
-          "f16 rate on matrix-core GPUs at int8 quality (prefill is NOT "
-          "token-exact with this on; IGNORED without NAX matmul2d -- matrix-core GPU + kernels). Default false; VPIPE_I8_GEMM "
-          "overrides.",
+   .doc = "accelerated mode (LOSSY): dynamic-int8 prefill GEMMs from 1024 "
+          "prompt rows on matrix-core GPUs, at int8 quality (prefill is "
+          "NOT token-exact with this on; IGNORED without NAX matmul2d "
+          "-- matrix-core GPU + kernels). i8_prefill_tier says which "
+          "int8. Default false; VPIPE_I8_GEMM overrides.",
    .def_bool = false},
+  {.key = "i8_prefill_tier", .type = ConfigType::String,
+   .doc = "which int8 i8_prefill runs (the Qwen family -- Qwen3.5 / 3.6 / "
+          "3.8, Qwen4, Flash-Next; others keep their own): 'token' "
+          "(default: int8 per weight row x per token after a 256-wide "
+          "Hadamard rotation, ~1.7-1.9x the 16-bit GEMMs, as close to "
+          "the 16-bit prefill as 'accurate' on every model measured), "
+          "'accurate' (both operands quantized per call at groups of 64: "
+          "~1.1x), 'fast' (groups of 512, rotated: ~1.4x) or "
+          "'token_plain' (token unrotated: as fast, less accurate). The "
+          "layouts are converted from each weight as it is used, so "
+          "nothing more is held. Stages of one launch sharing a model run "
+          "the most accurate any of them names. Env VPIPE_I8_TIER "
+          "overrides.",
+   .def_str = "token"},
   {.key = "pre_image_prompt", .type = ConfigType::String,
    .doc = "user-turn text before the image block", .def_str = ""},
   {.key = "post_image_prompt", .type = ConfigType::String,
@@ -334,6 +361,7 @@ VisualQaStage::declare_resources() const
   run.contexts = 1 + (int)_questions.size();
   run.branch_tokens = (std::int64_t)_max_new_tokens + kQuestionTurnTokens;
   run.i8_prefill = _i8_prefill;
+  run.i8_tier = _i8_prefill_tier;
   return model_memory::lm_claims(
       session(), resolve_model_dir(session(), _hf_dir), id(), run);
 }
@@ -372,7 +400,8 @@ VisualQaStage::initialize(RuntimeContext& ctx)
   // Accelerated mode (LOSSY, opt-in): dynamic-int8 prefill GEMMs. No-op
   // on backends without the route; env VPIPE_I8_GEMM overrides. Asked off
   // too: a warm model comes as the last stage left it (text-chat's note).
-  _lm->request_i8_prefill(_i8_prefill, mgr->launch_epoch());
+  _lm->request_i8_prefill(_i8_prefill, mgr->launch_epoch(),
+                          _i8_prefill_tier);
   _chat_tpl = genai::make_chat_template(
       _lm->config(), _lm->tokenizer(), _disable_thinking);
   if (!_chat_tpl) {
@@ -775,7 +804,10 @@ VisualQaStage::m_run_round_()
     image_grids.emplace_back(r.mh, r.mw);
   }
 
+  // A family whose protocol opens every conversation with its own system
+  // turn (Qwen4: "Reasoning effort is set to ..."; nothing for the rest).
   std::vector<std::int32_t> prefix_ids;
+  (void)tpl->render_reasoning_system_turn(&prefix_ids);
   if (!tpl->render_vlm_prefix_ex(image_token_counts,
                                  /*is_first_turn=*/true,
                                  _pre_image_prompt, _post_image_prompt,

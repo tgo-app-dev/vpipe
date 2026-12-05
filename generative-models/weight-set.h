@@ -424,6 +424,10 @@ private:
   // Remembered from the first materialisation so reload_weights() can
   // re-read without the caller passing a backend back in.
   metal_compute::MetalCompute*         _mc = nullptr;
+  // Tensors tensor() is reading outside _mu: a second caller of one
+  // waits for the first's read instead of reading it again.
+  struct Inflight;
+  std::unordered_map<std::string, std::shared_ptr<Inflight>> _inflight;
   // Declared LAST: dropping the registration must happen before the
   // cache it walks is destroyed.
   WeightRegistry::Registration         _reg;

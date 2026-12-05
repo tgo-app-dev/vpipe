@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -879,6 +880,24 @@ TEST(flexdata, bin_throws_on_truncated_payload) {
     EXPECT_TRUE(e.byte_offset() > 0);
   }
   EXPECT_TRUE(threw);
+}
+
+// A BINARY FILE READ AS JSON names its first byte by value: the message
+// had carried the byte itself, and a NUL (an AppleDouble "._*.json"'s
+// first byte) ended it, as read, at "unexpected character '".
+TEST(flexdata, a_binary_files_first_byte_is_named) {
+  std::string msg;
+  try {
+    (void)FlexData::from_json(std::string_view("\0\x05\x16\x07", 4));
+  } catch (const std::exception& e) {
+    msg = e.what();
+  }
+  EXPECT_TRUE(msg.find("unexpected byte 0x00") != std::string::npos);
+  EXPECT_TRUE(std::strlen(msg.c_str()) == msg.size());
+  msg.clear();
+  try { (void)FlexData::from_json(std::string_view("@")); }
+  catch (const std::exception& e) { msg = e.what(); }
+  EXPECT_TRUE(msg.find("unexpected character '@'") != std::string::npos);
 }
 
 TEST(flexdata, bin_throws_on_unknown_tag) {

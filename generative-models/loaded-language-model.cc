@@ -1,4 +1,6 @@
 #include "generative-models/loaded-language-model.h"
+#include "generative-models/lm-pending-tokenizer.h"
+#include "generative-models/i8-prefill-tier.h"
 
 #include "generative-models/chat-template.h"
 #include "generative-models/context-io.h"
@@ -28,6 +30,8 @@
 #include "generative-models/sampler.h"
 #include "generative-models/token-muxer.h"
 #include "generative-models/weight-set.h"
+#include "apple-silicon/metal-compute/wire-on-alloc.h"
+#include "common/memory-owner.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/flex-bag.h"
 #include "common/perf-scope.h"
@@ -35,6 +39,7 @@
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 
+#include <thread>
 #include <random>
 
 
@@ -97,6 +102,10 @@ struct LoadedLanguageModel::Impl {
   bool          i8_on = false;
   bool          i8_tagged = false;
   std::uint64_t i8_epoch = 0;
+  // The launch's tier (i8_prefill_tier::Tier): the most accurate any
+  // stage asking for the int8 prefill named; -1 while none has (the
+  // default tier, i8_prefill_tier::kDefault, runs).
+  int           i8_tier = -1;
   // Image rows take 1-D RoPE positions: the grids a caller passes to
   // prefill_multimodal_metal are for mROPE families only (Mistral3).
   bool image_rope_1d = false;
@@ -396,7 +405,11 @@ LoadedLanguageModel::LoadedLanguageModel(
   _impl->model_dir = model_dir;
   _impl->session   = session;
 
-  if (!_impl->tokenizer) {
+  // A tokenizer still being parsed (LmPendingTokenizer: the manager's
+  // load) is taken where first needed, after the weights load.
+  const bool tok_deferred =
+      !_impl->tokenizer && LmPendingTokenizer::pending();
+  if (!_impl->tokenizer && !tok_deferred) {
     if (session) {
       session->warn(fmt(
           "LoadedLanguageModel: tokenizer is null; cannot proceed"));
@@ -426,15 +439,18 @@ LoadedLanguageModel::LoadedLanguageModel(
   // make_chat_template returns nullptr for unknown architectures;
   // raw prefill still works, only the lm->chat_template() accessor
   // returns nullptr in that case.
-  _impl->chat_tpl =
-      make_chat_template(_impl->weights.config, *_impl->tokenizer);
-  phase_log("chat_tpl");
-  if (!_impl->chat_tpl && session) {
-    session->warn(fmt(
-        "LoadedLanguageModel: no chat template for architecture "
-        "'{}'; chat_template() will return nullptr",
-        _impl->weights.config.architecture));
-  }
+  auto make_tpl = [&] {
+    _impl->chat_tpl =
+        make_chat_template(_impl->weights.config, *_impl->tokenizer);
+    phase_log("chat_tpl");
+    if (!_impl->chat_tpl && session) {
+      session->warn(fmt(
+          "LoadedLanguageModel: no chat template for architecture "
+          "'{}'; chat_template() will return nullptr",
+          _impl->weights.config.architecture));
+    }
+  };
+  if (!tok_deferred) { make_tpl(); }
 
 
   // Build ContextManager + LlamaModelExec + TokenMuxer through the
@@ -464,6 +480,13 @@ LoadedLanguageModel::LoadedLanguageModel(
         session ? session->services()->metal_compute() : nullptr;
     const char* be_env = std::getenv("VPIPE_LLM_BACKEND");
     const std::string& arch_be = _impl->weights.config.architecture;
+    // A tower loaded on a worker beside the weights (below), joined on
+    // every way out of this lambda.
+    struct VisionBeside {
+      std::thread t;
+      std::unique_ptr<MetalQwenVisionEncoder> got;
+      ~VisionBeside() { if (t.joinable()) { t.join(); } }
+    } vision_beside;
     // The built-in families, by the one list the run-memory figure keys on
     // too (lm-run-memory.h).
     const LmFamily family = lm_family(arch_be);
@@ -680,6 +703,34 @@ LoadedLanguageModel::LoadedLanguageModel(
           }
         }
         _impl->metal_bf16 = mcfg.use_bf16;
+        // THE VISION TOWER BESIDE THE WEIGHTS: its load is reads and
+        // small tensors (~0.27 s of a Qwen4 load on an M5 Ultra) that
+        // need nothing of the LM's, so it runs on a worker in this
+        // thread's WireOnAlloc scope and memory owner while the LM's
+        // weights load; collected below. VPIPE_LM_VISION_BESIDE=0 the A/B.
+        static const bool kBeside = [] {
+          const char* e = std::getenv("VPIPE_LM_VISION_BESIDE");
+          return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (kBeside && _impl->weights.config.vision.present &&
+            arch_be != "Mistral3ForConditionalGeneration") {
+          const auto vcfg = make_metal_vision_cfg_(_impl->weights.config);
+          auto vws = vcfg.gguf_mmproj.empty()
+                         ? open_weight_set(model_dir, session)
+                         : nullptr;
+          const metal_compute::WireOnAlloc::Share share =
+              metal_compute::WireOnAlloc::share();
+          const MemoryOwnerId owner = memory_owner_now();
+          const MemoryUse use = memory_use_now();
+          vision_beside.t = std::thread(
+              [&, vcfg, vws, share, owner, use]() mutable {
+                metal_compute::WireOnAlloc::Join join(share);
+                MemoryOwnerScope own(owner);
+                MemoryUseScope as(use);
+                vision_beside.got =
+                    MetalQwenVisionEncoder::load(std::move(vws), mc_be, vcfg);
+              });
+        }
         _impl->exec = make_unique<MetalQwenModelExec>(
             model_dir, mc_be, mcfg, session);
       } else {
@@ -694,6 +745,19 @@ LoadedLanguageModel::LoadedLanguageModel(
       }
       _impl->metal_backend = true;
       phase_log("metal_model_exec (load + bind, no MLX)");
+      // The tokenizer parsed beside the weights: first needed from here.
+      if (tok_deferred) {
+        _impl->tokenizer = LmPendingTokenizer::take();
+        phase_log("tokenizer (parsed beside the weights; waited)");
+        if (!_impl->tokenizer) {
+          if (session) {
+            session->warn(fmt("LoadedLanguageModel: the tokenizer did not "
+                              "load; cannot proceed"));
+          }
+          return false;
+        }
+        make_tpl();
+      }
       // Gemma-4 text decoders must NEVER emit the multimodal STRUCTURAL
       // control tokens -- the end-of-image / end-of-audio markers
       // (<image|>/<audio|>). The QAT-4bit 12B intermittently assigns them
@@ -717,7 +781,15 @@ LoadedLanguageModel::LoadedLanguageModel(
       // metal multimodal splice. No MLX in the forward.
       const bool pixtral =
           arch_be == "Mistral3ForConditionalGeneration";
-      if (_impl->weights.config.vision.present && metal_qwen && !pixtral) {
+      if (vision_beside.t.joinable()) {
+        vision_beside.t.join();
+        _impl->metal_vision = std::move(vision_beside.got);
+        if (_impl->metal_vision) {
+          _impl->metal_vision->set_session(session);
+          phase_log("metal_vision_encoder (loaded beside the weights)");
+        }
+      } else if (_impl->weights.config.vision.present && metal_qwen &&
+                 !pixtral) {
         // The tower's weights live in the LM's own checkpoint, so it
         // goes through the manager's set for that directory -- the same
         // one the exec above is holding. Without this the ViT opened a
@@ -2356,11 +2428,18 @@ LoadedLanguageModel::set_i8_prefill(bool on)
   std::lock_guard<std::mutex> lk(_impl->i8_mu);
   _impl->i8_on = on;
   _impl->i8_tagged = false;   // the next request starts a launch afresh
-  if (_impl->exec) { _impl->exec->set_i8_gemm(on); }
+  _impl->i8_tier = -1;        // ...at the default tier
+  if (!_impl->exec) { return; }
+  if (auto* t = static_cast<I8PrefillTierExt*>(_impl->exec->query_extension(
+          i8_prefill_tier::kExtensionId))) {
+    t->set_i8_prefill_tier(i8_prefill_tier::kDefault);
+  }
+  _impl->exec->set_i8_gemm(on);
 }
 
 void
-LoadedLanguageModel::request_i8_prefill(bool on, std::uint64_t epoch)
+LoadedLanguageModel::request_i8_prefill(bool on, std::uint64_t epoch,
+                                        int tier)
 {
   if (!_impl) { return; }
   std::lock_guard<std::mutex> lk(_impl->i8_mu);
@@ -2368,11 +2447,31 @@ LoadedLanguageModel::request_i8_prefill(bool on, std::uint64_t epoch)
     _impl->i8_tagged = true;
     _impl->i8_epoch = epoch;
     _impl->i8_on = on;
+    _impl->i8_tier = on ? tier : -1;
   } else {
     _impl->i8_on = _impl->i8_on || on;
+    if (on) {
+      _impl->i8_tier = _impl->i8_tier < 0 ? tier
+                                          : std::min(_impl->i8_tier, tier);
+    }
   }
-  // The models keep their context when the flag does not move.
-  if (_impl->exec) { _impl->exec->set_i8_gemm(_impl->i8_on); }
+  if (!_impl->exec) { return; }
+  // The tier first, so a context the flag makes is built at it; the
+  // models keep their context when the flag does not move.
+  if (auto* t = static_cast<I8PrefillTierExt*>(_impl->exec->query_extension(
+          i8_prefill_tier::kExtensionId))) {
+    t->set_i8_prefill_tier(_impl->i8_tier < 0 ? i8_prefill_tier::kDefault
+                                              : _impl->i8_tier);
+  }
+  _impl->exec->set_i8_gemm(_impl->i8_on);
+}
+
+int
+LoadedLanguageModel::i8_prefill_tier_requested() const
+{
+  if (!_impl) { return i8_prefill_tier::kDefault; }
+  std::lock_guard<std::mutex> lk(_impl->i8_mu);
+  return _impl->i8_tier < 0 ? i8_prefill_tier::kDefault : _impl->i8_tier;
 }
 
 bool

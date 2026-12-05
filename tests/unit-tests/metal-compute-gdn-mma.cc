@@ -143,7 +143,11 @@ TEST(gdn_mma, bmm_correctness_and_throughput) {
 
   // ---- throughput at GDN chunkwise shapes (T=1711, BT=64) ----
   const int BT = 64, Dk = 128, Dv = 128, Hv = 32;
-  const int n_chunks = (1711 + BT - 1) / BT;       // 27
+  // VPIPE_GDN_T: another prompt length (Qwen4 prefills 4096-row pieces)
+  const int Tt = std::getenv("VPIPE_GDN_T") != nullptr
+                     ? std::max(64, std::atoi(std::getenv("VPIPE_GDN_T")))
+                     : 1711;
+  const int n_chunks = (Tt + BT - 1) / BT;         // 27 at 1711
   const int Bb = Hv * n_chunks;                     // 864 batched matmuls
   struct MM { ComputeFunction* fn; int M, N, K; const char* tag; };
   MM mms[] = {
@@ -358,8 +362,11 @@ TEST(gdn_mma, recurrent_baseline) {
   const int Hk = 16, Hv = 32, Dk = 128, Dv = 128;
   const int gdn_layers = 24;     // Qwen3.5-4B: ~24 GDN layers
   struct Cfg { int T; const char* tag; };
-  const Cfg cfgs[] = {{64, "T64"}, {256, "T256"}, {512, "T512"},
-                      {1024, "T1024"}, {1711, "T1711"}};
+  std::vector<Cfg> cfgs = {{64, "T64"}, {256, "T256"}, {512, "T512"},
+                           {1024, "T1024"}, {1711, "T1711"}};
+  if (const char* e = std::getenv("VPIPE_GDN_T")) {
+    cfgs.push_back({std::max(64, std::atoi(e)), "Tenv"});
+  }
 
   for (const auto& cf : cfgs) {
     const int T = cf.T;
@@ -444,7 +451,10 @@ TEST(gdn_mma, recurrent_v2_sweep) {
     std::printf("[gdn_v2] kernels unavailable -- skipped.\n"); return;
   }
   const int Hk = 16, Hv = 32, Dk = 128, Dv = 128, GL = 24;
-  const int Ts[] = {512, 1024, 1711};
+  std::vector<int> Ts = {512, 1024, 1711};
+  if (const char* e = std::getenv("VPIPE_GDN_T")) {
+    Ts.push_back(std::max(64, std::atoi(e)));
+  }
   const int ndvs[] = {2, 4, 8};
   // Always validate ndv token-exactness (one T); the timing sweep across T
   // is heavy -> gate it on VPIPE_GDN_BENCH.

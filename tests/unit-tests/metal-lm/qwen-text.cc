@@ -1371,6 +1371,35 @@ TEST(metal_lm_smoke, i8_prefill_follows_the_launch_not_the_last_stage) {
     const bool outright = asked();
     lm->request_i8_prefill(false, launch());
     const bool after = asked();
+    // THE TIER (i8-prefill-tier.h): a launch runs the most accurate any
+    // stage ASKING named, whatever their order; a stage not asking names
+    // none; the next launch starts afresh.
+    auto tier = [&]() { return lm->i8_prefill_tier_requested(); };
+    const std::uint64_t e6 = launch();
+    lm->request_i8_prefill(true, e6, 2);    // token
+    lm->request_i8_prefill(false, e6, 0);   // not asking: no say
+    const int t_token = tier();
+    lm->request_i8_prefill(true, e6, 1);    // fast: more accurate
+    const int t_fast = tier();
+    lm->request_i8_prefill(true, e6, 3);    // token_plain: less
+    const int t_kept = tier();
+    lm->request_i8_prefill(true, launch(), 3);
+    const int t_next = tier();
+    std::printf("[i8-flag] tiers: token then a stage not asking %d, + fast "
+                "%d, + token_plain %d; the next launch at token_plain %d\n",
+                t_token, t_fast, t_kept, t_next);
+    EXPECT_TRUE(t_token == 2 && t_fast == 1 && t_kept == 1 && t_next == 3);
+    // THE DEFAULT (i8_prefill_tier::kDefault): token where no stage names
+    // a tier -- a request naming none, and the flag set outright after a
+    // launch that named another.
+    lm->request_i8_prefill(true, launch());
+    const int t_unnamed = tier();
+    lm->request_i8_prefill(true, launch(), 0);
+    lm->set_i8_prefill(true);
+    const int t_outright = tier();
+    std::printf("[i8-flag] the default: a request naming none %d, the flag "
+                "set outright after accurate %d\n", t_unnamed, t_outright);
+    EXPECT_TRUE(t_unnamed == 2 && t_outright == 2);
     std::printf("[i8-flag] %s: launch 1 asked %d, + a stage not asking %d; "
                 "handed over warm %d, launch 2 not asking %d; launch 3 in "
                 "the other order %d; 8 together, one asking %d, none %d; "

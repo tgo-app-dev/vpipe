@@ -2065,3 +2065,121 @@ kernel void affine_qmm_swiglu_w2g128(
       w, scales, biases, x, y, Xs, Ws, K, N, M,
       tid, simd_gid, simd_lid);
 }
+
+// ===================================================================
+// The grouped expert GEMMs over UNQUANTIZED experts (Qwen4's release:
+// bf16 `experts.gate_up_proj` [E, 2I, H] -- gate rows then up rows -- and
+// `experts.down_proj` [E, H, I], read where they lie, resident or in the
+// expert cache's slots). The affine twins' sorted tiles, buffers and
+// stores; the weight tile staged by DenseRowLoader, which reads the split
+// gate|up as the interleaved rows the SwiGLU store wants.
+//   0:w  3:x  4:y  5:K  6:N  7:M (= npad)  8:tile2e  9:srow / sdst
+// (buffers 1 and 2, the affine scales and biases, are not read).
+// dispatch (threads): {ceil(N / 32) * 32, npad / 32 * 2, 2}, tg {32, 2, 2}.
+// ===================================================================
+template <typename T, bool kSwiglu, const int BM = 32, const int BK = 32,
+          const int BN = 32>
+METAL_FUNC void dense_grouped_impl(
+    const device T* w, const device T* x, device T* y, threadgroup T* Xs,
+    threadgroup T* Ws, const int K, const int N, const int M,
+    const device int* tile2e, const device int* rows, uint3 tid,
+    uint simd_gid, uint simd_lid) {
+  constexpr int WM = 2;
+  constexpr int WN = 2;
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using mma_t = mlx::steel::
+      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_w_t =
+      DenseRowLoader<T, BN, BK, BK_padded, WM * WN * SIMD_SIZE>;
+  const int e = tile2e[tid.y];
+  if (e < 0) { return; }
+  const int y_row = tid.y * BM;
+  const int y_col = tid.x * BN;
+  const device T* we = w + (int64_t)e * N * K;
+  loader_w_t loader_w(we, K, y_col, kSwiglu ? N / 2 : 0, Ws,
+                      (ushort)simd_gid, (ushort)simd_lid);
+  mma_t mma_op(simd_gid, simd_lid);
+  const short num_els = min(BM, M - y_row);
+  if (kSwiglu) {
+    using loader_x_t =
+        GatherBlockLoader<T, BM, BK, BK_padded, WM * WN * SIMD_SIZE>;
+    loader_x_t loader_x(x, K, rows, y_row, Xs, simd_gid, simd_lid);
+    for (int k = 0; k < K; k += BK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      loader_x.load_unsafe();
+      loader_w.load_unsafe();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      mma_op.mma(Xs, Ws);
+      loader_x.next();
+      loader_w.next();
+    }
+  } else {
+    using loader_x_t =
+        mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+    loader_x_t loader_x(x + y_row * static_cast<int64_t>(K), K, Xs,
+                        simd_gid, simd_lid);
+    for (int k = 0; k < K; k += BK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (num_els < BM) {
+        loader_x.load_safe(short2(BK, num_els));
+      } else {
+        loader_x.load_unsafe();
+      }
+      loader_w.load_unsafe();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      mma_op.mma(Xs, Ws);
+      loader_x.next();
+      loader_w.next();
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr int FS = 8;
+  constexpr int TM = BM / (FS * WM);
+  constexpr int TN = BN / (FS * WN);
+  const short sm = mma_op.sm;
+  const short sn = mma_op.sn;
+  for (short ti = 0; ti < TM; ti++) {
+    const int row = y_row + sm + ti * FS * WM;
+    if (row >= M) { continue; }
+    const int dr = kSwiglu ? row : rows[row];
+    if (dr < 0) { continue; }
+    for (short tj = 0; tj < TN; tj++) {
+      const int col = y_col + sn + tj * FS * WN;
+      const thread auto& fr = mma_op.Ctile.frag_at(ti, tj);
+      if (kSwiglu) {
+        const float ga = (float)fr[0];
+        const float up = (float)fr[1];
+        const float s = ga / (1.0f + metal::exp(-ga));
+        y[(int64_t)row * (N / 2) + (col >> 1)] = (T)(s * up);
+      } else {
+        y[(int64_t)dr * N + col] = (T)fr[0];
+        y[(int64_t)dr * N + col + 1] = (T)fr[1];
+      }
+    }
+  }
+}
+
+#define VPIPE_DENSE_GROUPED(name, swiglu)                                    \
+  kernel void name(                                                          \
+      const device VPIPE_ELT* w  [[buffer(0)]],                              \
+      const device VPIPE_ELT* x  [[buffer(3)]],                              \
+      device VPIPE_ELT*       y  [[buffer(4)]],                              \
+      const constant int& K      [[buffer(5)]],                              \
+      const constant int& N      [[buffer(6)]],                              \
+      const constant int& M      [[buffer(7)]],                              \
+      const device int* tile2e   [[buffer(8)]],                              \
+      const device int* rows     [[buffer(9)]],                              \
+      uint3 tid      [[threadgroup_position_in_grid]],                       \
+      uint  simd_gid [[simdgroup_index_in_threadgroup]],                     \
+      uint  simd_lid [[thread_index_in_simdgroup]])                          \
+  {                                                                          \
+    constexpr int BM = 32, BK = 32, BN = 32;                                 \
+    constexpr int BK_padded = (BK + 16 / sizeof(VPIPE_ELT));                 \
+    threadgroup VPIPE_ELT Xs[BM * BK_padded];                                \
+    threadgroup VPIPE_ELT Ws[BN * BK_padded];                                \
+    dense_grouped_impl<VPIPE_ELT, swiglu, BM, BK, BN>(                       \
+        w, x, y, Xs, Ws, K, N, M, tile2e, rows, tid, simd_gid, simd_lid);    \
+  }
+
+VPIPE_DENSE_GROUPED(dense_grouped_swiglu_split, true)
+VPIPE_DENSE_GROUPED(dense_grouped_down, false)

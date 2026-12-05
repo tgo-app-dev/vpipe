@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "generative-models/shared/metal-sage-attention.h"
 #include "generative-models/shared/metal-sol-attention.h"
@@ -778,18 +779,42 @@ class MetalMiniMaxH3Transformer {
   // manifest states: its header's `policy_config` names a DX policy on
   // a grid for both modalities -- one evaluation a step, which is an
   // Euler step -- and the grid is the release's own (LakonLab's
-  // FlowEulerODEScheduler): linspace(m, 0.6 m / (N - 0.4), N) in float32
-  // for N steps, m 0.93 at 2 and 0.96 at 4, shifted 12 / 3, terminal 0.
-  // N is read off the file's path (`pi_h3_4step_...`), the only place
-  // the release says it. False with `err` empty for a file that states
-  // no such policy; false with a reason for one that does and cannot be
-  // run (no step count in its name, one the release has no grid for, a
-  // policy other than DX).
+  // FlowEulerODEScheduler): linspace(m, (m - 0) f / (N - 1 + f), N) in
+  // float32 for N steps, shifted 12 / 3, terminal 0. pi-H3 1.0: m 0.93
+  // at 2 and 0.96 at 4, f 0.6; pi-H3 1.5: m 1.0 and f 0.5 at both. The
+  // two releases' headers are alike, so N and the release are told by
+  // the WEIGHTS of the eight released files (pi_flow_known_file) -- a
+  // released file renamed is still itself -- else by the path
+  // (pi_flow_name_of). False with `err` empty for a file that states no
+  // such policy; false with a reason for one that does and cannot be
+  // run (no step count in its name, a release or count the release has
+  // no grid for, a policy other than DX).
   static bool pi_flow_contract_of(const std::string& adapter_file,
                                   SamplingContract* out, std::string* err);
   // The release's raw pi-Flow grid for `steps` (2 or 4), float32 values,
-  // terminal 0 included; empty for another count.
-  static std::vector<float> pi_flow_raw_grid(int steps);
+  // terminal 0 included; empty for another count. `release` "1.0" or
+  // "1.5"; another is 1.0's.
+  static std::vector<float> pi_flow_raw_grid(int steps,
+                                             std::string_view release = "1.0");
+  // What an adapter's PATH names, as the release names its folders and
+  // files: the step count, the last `<N>step` in the path
+  // (`pi_h3_4step_dwd_adapter/`), and the release, a version token
+  // right before it in the same name -- `1_5`, `1.5`, `1-5`, `v1.5`
+  // (`pi_h3_1_5_4step_...`), none for 1.0. `steps` 0 where no count is
+  // named; `why` set for a version vpipe has no grid for (`1_6`), so
+  // the next release is refused, not run on another's grid.
+  struct PiFlowName {
+    int steps = 0;
+    std::string release = "1.0";
+    std::string why;
+  };
+  static PiFlowName pi_flow_name_of(const std::string& adapter_file);
+  // A RELEASED adapter, known by its weights: the SHA-256 of its
+  // `audio_proj_out.bias` (F16 [32]) differs between the releases and
+  // the step counts and is shared by an adapter's DWD and VAE-decoded
+  // forms. True with `steps` and `release` set for one of them.
+  static bool pi_flow_known_file(const std::string& adapter_file,
+                                 int* steps, std::string* release);
   // The contract an adapter FILE states, read from the `manifest.json`
   // in its directory. False with `err` empty when there is none (no
   // manifest, or one without `sampling`); false with a reason when one

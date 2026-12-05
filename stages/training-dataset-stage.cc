@@ -8,6 +8,7 @@
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 #include "common/media-decode.h"
+#include "common/fs-scan.h"
 #include "generative-models/minimax-h3/minimax-h3-references.h"
 #include "generative-models/train/sample-cache.h"
 #include "generative-models/generative-model-manager.h"
@@ -730,7 +731,9 @@ TrainingDatasetStage::scan(std::vector<Sample>* out, std::string* err) const
       it.disable_recursion_pending();
       continue;
     }
-    if (!it->is_regular_file(ec)) { continue; }
+    // An AppleDouble "._<name>" beside each picture on an exFAT volume is
+    // not a picture, whatever its extension says.
+    if (!it->is_regular_file(ec) || is_appledouble(it->path())) { continue; }
     const bool pic = is_image_(it->path()), clip = is_clip_(it->path());
     if ((pic && _media != "clips") || (clip && _media != "pictures")) {
       files.push_back(it->path());

@@ -1,0 +1,37 @@
+{
+  "id": "prepare-qwen4-35b-a3b-w8",
+  "stages": [
+    {
+      "id": "fetch",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Qwen/Qwen4-35B-A3B",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "quant",
+      "type": "model-quantize",
+      "iports": [
+        {
+          "src": "fetch",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "src_model": "Qwen/Qwen4-35B-A3B",
+        "output_name": "local/Qwen4-35B-A3B-w8g64",
+        "bits": 8,
+        "group_size": 64,
+        "run_dtype": "bf16",
+        "skip_existing": true
+      }
+    }
+  ],
+  "subpipelines": []
+}

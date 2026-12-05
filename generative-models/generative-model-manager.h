@@ -123,7 +123,8 @@ inline constexpr std::string_view kMemoryLimitMb = "memory_limit_mb";
 // the size it was loaded at, and the plan books it at what it holds.
 inline constexpr std::string_view kExpertCacheMb = "expert_cache_mb";
 // bool: a model with an n-gram embedding table read by row from disk
-// (Qwen3.8-Flash-Next's, tens of GB) holds it in memory instead -- filled
+// (Qwen3.8-Flash-Next's and Qwen4's -- a GGUF's table file too -- tens of
+// GB) holds it in memory instead -- filled
 // after the load, so loading takes no longer, and a prompt's rows then
 // come from memory rather than a few hundred thousand disk reads. Taken
 // only where the model with every routed expert resident and the table

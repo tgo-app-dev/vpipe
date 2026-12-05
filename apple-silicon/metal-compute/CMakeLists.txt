@@ -152,6 +152,11 @@ add_vpipe_metal_kernel(rife SRC ops/rife.metal)
 add_vpipe_metal_kernel(relayvsr SRC ops/relayvsr.metal)
 add_vpipe_metal_kernel(relayvsr_bf16 SRC ops/relayvsr.metal
                        DEFINES VPIPE_ELT=bfloat)
+# Kandinsky ImageSR 2.0 (generative-models/kandinsky-sr/): the latent tile's
+# patch rows, the per-head q / k norm with the rotary embedding, the baked
+# cross-attention bias and the one step. bf16 only: the model runs bf16.
+add_vpipe_metal_kernel(kandinsky_sr_bf16 SRC ops/kandinsky_sr.metal
+                       DEFINES VPIPE_ELT=bfloat)
 # MAGI-2-preview (generative-models/magi2/): its f32 GEMM (adapters, router,
 # hyper-connection projections), the hyper-connections' pre / post steps,
 # per-modality norms, q/k norm + element-wise rope, the attention gate,
@@ -203,9 +208,20 @@ add_vpipe_metal_kernel(vdn_solve SRC gated-delta/vdn_solve.metal)
 # solve above inverts, and its symmetry only holds to the working
 # precision.
 add_vpipe_metal_kernel(vdn_branch SRC gated-delta/vdn_branch.metal)
-add_vpipe_metal_kernel(dense_gemm SRC gemm/dense_gemm.metal)
+add_vpipe_metal_kernel(dense_gemm SRC gemm/dense_gemm.metal
+                       DEPENDS gemm/dense_rows.h)
 add_vpipe_metal_kernel(dense_gemm_bf16 SRC gemm/dense_gemm.metal
-                       DEFINES VPIPE_ELT=bfloat)
+                       DEFINES VPIPE_ELT=bfloat
+                       DEPENDS gemm/dense_rows.h)
+# A hyper-connection model's decode over unquantized weights (Qwen4's
+# release): the 32-values-a-lane GEMV and the MoE's two fused launches, the
+# rows dense_gemm's pair gathers share (gemm/dense_rows.h). A library of
+# its own, loaded only where such a model runs.
+add_vpipe_metal_kernel(dense_decode SRC gemm/dense_decode.metal
+                       DEPENDS gemm/dense_rows.h)
+add_vpipe_metal_kernel(dense_decode_bf16 SRC gemm/dense_decode.metal
+                       DEFINES VPIPE_ELT=bfloat
+                       DEPENDS gemm/dense_rows.h)
 # Dense GEMM on the steel BlockMMA (simdgroup_multiply_accumulate), the dense
 # twin of affine_qmm_steel. Runs on EVERY Apple GPU -- unlike dense_gemm_mma,
 # which needs M5 matmul2d -- because simdgroup matrices go back to Apple7.
@@ -347,6 +363,28 @@ add_vpipe_metal_kernel(affine_qmm_grouped_nax_bf16
                        STD metal4.0 DEFINES VPIPE_ELT=bfloat
                        FLAGS ${VPIPE_NAX_MIN_OS}
                        DEPENDS ${GROUPED_NAX_HDRS})
+# A decode step's row and a verify's few rows of a projection on the
+# matrix units (rows padded to one 16-row tile: a row and sixteen the same
+# matrix work), affine w4 / w8 or dense: a library of its own, loaded only
+# by a model that runs its rows there.
+add_vpipe_metal_kernel(qmv_nax_rows SRC quant/qmv_nax_rows.metal
+                       STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS})
+add_vpipe_metal_kernel(qmv_nax_rows_bf16 SRC quant/qmv_nax_rows.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS})
+# A Qwen MoE's routed experts from a GGUF's own blocks, a prefill's
+# grouped GEMMs on the matrix cores (a library of its own: only a GGUF's
+# prefill on an M5 loads it).
+add_vpipe_metal_kernel(qwen_moe_native_nax SRC ops/qwen_moe_native_nax.metal
+                       STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS} ops/ggml_native.h)
+add_vpipe_metal_kernel(qwen_moe_native_nax_bf16
+                       SRC ops/qwen_moe_native_nax.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS} ops/ggml_native.h)
 # DeepSeek-V4.1's routed experts (affine 2-8 bits, MXFP4) as grouped GEMMs
 # on the matrix cores: the twins of deepseek_v41's _grouped kernels.
 add_vpipe_metal_kernel(deepseek_v41_nax SRC ops/deepseek_v41_nax.metal

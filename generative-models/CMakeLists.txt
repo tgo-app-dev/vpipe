@@ -137,6 +137,8 @@ set(LOCAL_SOURCES
   relayvsr/metal-relayvsr-wan.cc
   relayvsr/metal-relayvsr-decoder.cc
   relayvsr/relayvsr-stream.cc
+  kandinsky-sr/metal-kandinsky-sr-dit.cc
+  kandinsky-sr/kandinsky-sr.cc
   magi2/metal-magi2-dit.cc
   magi2/metal-magi2-refiner.cc
   magi2/magi2-accel.cc
@@ -273,6 +275,8 @@ set(LOCAL_HEADERS
   relayvsr/metal-relayvsr-wan.h
   relayvsr/metal-relayvsr-decoder.h
   relayvsr/relayvsr-stream.h
+  kandinsky-sr/metal-kandinsky-sr-dit.h
+  kandinsky-sr/kandinsky-sr.h
   magi2/metal-magi2-dit.h
   magi2/metal-magi2-refiner.h
   magi2/magi2-accel.h

@@ -14,6 +14,7 @@
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/flex-bag.h"
 #include "common/flex-data.h"
+#include "common/fs-scan.h"
 #include "common/perf-flops.h"
 #include "common/session.h"
 #include "common/vpipe-format.h"
@@ -937,6 +938,117 @@ TEST(magi2, text_condition_matches_reference)
     }
   }
   EXPECT_TRUE(bad == 0);
+}
+
+// THE TURBO DECODER'S CONFIG ON AN exFAT VOLUME. macOS writes an
+// AppleDouble "._<name>" beside every file on a volume without extended
+// attributes -- binary, first byte 0x00, the same extension -- and the
+// loader took the FIRST .json the directory listed: "._config.json"
+// could come first, its parse threw out of plan(), and the graph failed
+// at launch with a parser message ending in a NUL. Model-free: a
+// checkpoint that does not open stands for the weights, so "checkpoint"
+// in the error means the config was read and accepted. With
+// VPIPE_MAGI2_TURBO_DIR (the release's turbo_vae/) the decoys sit beside
+// its real files too, and it loads.
+TEST(magi2, the_turbo_config_passes_over_appledouble_files)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path base =
+      fs::temp_directory_path() / "vpipe-magi2-turbo-appledouble";
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  const std::string cfg =
+      "{\"decoder_block_out_channels\": [64, 128, 256, 512],"
+      " \"decoder_causal\": false, \"latent_channels\": 48,"
+      " \"decoder_layers_per_block\": [2, 2, 2, 3, 3],"
+      " \"patch_size\": 2,"
+      " \"decoder_spatio_temporal_scaling\": [false, true, true, true],"
+      " \"decoder_spatio_only\": [false, true, false, false],"
+      " \"decoder_is_dw_conv\": [false, false, false, false, false],"
+      " \"first_chunk_size\": 7, \"step_size\": 7,"
+      " \"use_unpatchify\": true}";
+  auto decoy = [](const fs::path& p) {
+    std::string b(4096, '\0');
+    const unsigned char hd[] = {0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00,
+                                0x00};
+    b.replace(0, sizeof(hd), (const char*)hd, sizeof(hd));
+    b.replace(8, 16, "Mac OS X        ");
+    std::ofstream(p, std::ios::binary) << b;
+  };
+  auto load = [&](const fs::path& d) {
+    std::string err;
+    auto m = genai::MetalMagi2Turbo::load(d.string(), mc, &err);
+    // plan() reads the same config at launch: it must answer, not throw.
+    bool threw = false;
+    try {
+      (void)genai::MetalMagi2Turbo::plan(d.string(), 3, 4, 4, nullptr,
+                                         nullptr);
+    } catch (...) {
+      threw = true;
+    }
+    EXPECT_FALSE(threw);
+    std::printf("[magi2] %s: %s\n", d.filename().string().c_str(),
+                m ? "loaded" : err.c_str());
+    return m ? std::string() : err;
+  };
+  const char* kRel = "TurboV3-Wan22-TinyShallow_7_7.json";
+
+  // The release's name, with both its companion and a stray one beside.
+  const fs::path rel = base / "release";
+  fs::create_directories(rel);
+  std::ofstream(rel / kRel) << cfg;
+  decoy(rel / (std::string("._") + kRel));
+  decoy(rel / "._config.json");
+  std::ofstream(rel / "checkpoint.ckpt") << "x";
+  std::string e = load(rel);
+  EXPECT_TRUE(e.find("checkpoint") != std::string::npos);
+
+  // Another name: the first JSON in name order -- "._config.json" sorts
+  // ahead of "config.json", and is passed over.
+  const fs::path other = base / "other";
+  fs::create_directories(other);
+  std::ofstream(other / "config.json") << cfg;
+  decoy(other / "._config.json");
+  std::ofstream(other / "checkpoint.ckpt") << "x";
+  const auto js = files_with_extension(other, ".json");
+  EXPECT_TRUE(js.size() == 1 && js[0].filename() == "config.json");
+  e = load(other);
+  EXPECT_TRUE(e.find("checkpoint") != std::string::npos);
+
+  // A config that is not JSON is refused naming the file.
+  const fs::path bad = base / "bad";
+  fs::create_directories(bad);
+  decoy(bad / "config.json");
+  e = load(bad);
+  EXPECT_TRUE(e.find((bad / "config.json").string()) != std::string::npos);
+  EXPECT_TRUE(e.find("not JSON") != std::string::npos);
+  EXPECT_TRUE(e.find("0x00") != std::string::npos);
+
+  // Companions alone are no config.
+  const fs::path none = base / "none";
+  fs::create_directories(none);
+  decoy(none / "._config.json");
+  e = load(none);
+  EXPECT_TRUE(e.find("no config JSON") != std::string::npos);
+
+  const char* d = std::getenv("VPIPE_MAGI2_TURBO_DIR");
+  if (d != nullptr && *d != '\0') {
+    const fs::path real = base / "real";
+    fs::create_directories(real);
+    fs::create_symlink(fs::path(d) / "checkpoint.ckpt",
+                       real / "checkpoint.ckpt", ec);
+    fs::create_symlink(fs::path(d) / kRel, real / kRel, ec);
+    decoy(real / (std::string("._") + kRel));
+    decoy(real / "._checkpoint.ckpt");
+    EXPECT_TRUE(load(real).empty());
+    std::size_t w = 0;
+    EXPECT_TRUE(genai::MetalMagi2Turbo::plan(real.string(), 3, 4, 4, &w,
+                                             nullptr));
+    EXPECT_TRUE(w > 0);
+  }
+  fs::remove_all(base, ec);
 }
 
 // THE TURBO DECODER against tools/dump_magi2_golden.py `turbo`

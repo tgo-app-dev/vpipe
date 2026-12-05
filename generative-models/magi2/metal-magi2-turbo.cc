@@ -3,6 +3,7 @@
 #include "generative-models/magi2/magi2-latent.h"
 
 #include "common/flex-data.h"
+#include "common/fs-scan.h"
 #include "common/vpipe-format.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/weight-set.h"
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <map>
 #include <fstream>
+#include <vector>
 
 namespace vpipe {
 namespace genai {
@@ -46,6 +48,9 @@ to_bf16(float v)
 
 // The GEMM's im2col staging is cut to stay under this (bytes).
 constexpr std::size_t kColBudget = 256u << 20;
+
+// The release's config, beside checkpoint.ckpt in turbo_vae/.
+constexpr const char* kTurboConfig = "TurboV3-Wan22-TinyShallow_7_7.json";
 
 }  // namespace
 
@@ -220,16 +225,29 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
     _k->hw32w = _k->conv.function("conv3d_hw_3x3x3_bias_whole_c32_f16");
     _hw = _k->hw64.valid() && _k->hw32.valid();
   }
-  // The config: the release's file name, or any one JSON beside the ckpt.
-  fs::path cfgp;
+  // The config: the release's file name, else the first JSON beside the
+  // ckpt in name order -- never an AppleDouble "._*.json", which a volume
+  // without extended attributes (exFAT) writes beside every file, and
+  // which a scan in the volume's own order can meet first.
+  fs::path cfgp = fs::path(dir) / kTurboConfig;
   std::error_code ec;
-  for (const auto& e : fs::directory_iterator(dir, ec)) {
-    if (e.path().extension() == ".json") { cfgp = e.path(); break; }
+  if (!fs::is_regular_file(cfgp, ec)) {
+    const std::vector<fs::path> js = files_with_extension(dir, ".json");
+    cfgp = js.empty() ? fs::path() : js.front();
   }
+  if (cfgp.empty()) { return fail("no config JSON in " + dir); }
   std::ifstream in(cfgp);
-  if (!in) { return fail("no config JSON in " + dir); }
-  const FlexData cfg = FlexData::from_json(in);
-  if (!cfg.is_object()) { return fail("an unreadable config"); }
+  if (!in) { return fail("cannot read " + cfgp.string()); }
+  FlexData cfg;
+  try {
+    cfg = FlexData::from_json(in);
+  } catch (const std::exception& x) {
+    return fail("the config " + cfgp.string() + " is not JSON (" +
+                x.what() + ")");
+  }
+  if (!cfg.is_object()) {
+    return fail("the config " + cfgp.string() + " is not a JSON object");
+  }
   auto co = cfg.as_object();
   auto ints = [&](const char* k) {
     std::vector<int> v;

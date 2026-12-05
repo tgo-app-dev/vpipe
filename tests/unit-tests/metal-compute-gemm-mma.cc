@@ -9992,3 +9992,609 @@ TEST(gemm_i8, a_fresh_stream_per_commit_costs) {
     }
   }
 }
+
+// THE TOKEN TIER PAST K 16384 (the _k32 twins). At K 16384, where both
+// sets run, every wide twin's codes and scales are the narrow kernel's
+// BYTE FOR BYTE (plain, rotated, swiglu, w8 / w4 packs, the rotated
+// dequant); past it, through the context: the rotated round trip
+// (quantize, dequantize) as close as at 16384, a w8 pack's conversion
+// the same codes as its dequantized weight quantized, and the GEMM as
+// close to f64 at K 17408 and 32768 as at 16384 -- the 27B's down
+// projection is 17408 deep. Without set_token_k32 such a K stays off the
+// tier. The kernels on any GPU; the context on matrix cores.
+TEST(gemm_i8, the_token_tier_takes_k_past_16384) {
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (mc == nullptr) { return; }
+  ComputeLibrary lq = mc->load_library("affine_dequant_bf16");
+  auto bf16 = [](float f) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (std::uint16_t)(u >> 16);
+  };
+  auto from_bf16 = [](std::uint16_t h) {
+    const std::uint32_t u = (std::uint32_t)h << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto buf = [&](std::size_t n) {
+    SharedBuffer b = mc->make_shared_buffer(n);
+    if (!b.empty()) { std::memset(b.contents(), 0, n); }
+    return b;
+  };
+  auto run = [&](const std::function<void(ComputeEncoder&)>& f) {
+    CommandStream st = mc->make_command_stream();
+    { ComputeEncoder e = st.begin_compute(); f(e); }
+    st.commit().wait();
+  };
+  auto same = [](const SharedBuffer& a, const SharedBuffer& b,
+                 std::size_t n) {
+    return std::memcmp(a.contents(), b.contents(), n) == 0;
+  };
+  // Rows with outlier channels (the case the rotation is for).
+  auto fill = [&](SharedBuffer& b, std::size_t rows, int K, unsigned seed,
+                  float sd) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, sd);
+    auto* p = static_cast<std::uint16_t*>(b.contents());
+    for (std::size_t i = 0; i < rows * (std::size_t)K; ++i) {
+      p[i] = bf16(nd(rng) * ((i % (std::size_t)K) % 97 == 0 ? 16.0f : 1.0f));
+    }
+  };
+  // ---- the kernels, narrow against wide at K 16384 ----------------------
+  {
+    const int K = 16384, R = 8, G = K / 64;
+    const char* plain[][2] = {{"quant_i8_tok", "quant_i8_tok_k32"},
+                              {"quant_i8_tok_r", "quant_i8_tok_r_k32"}};
+    bool all = true;
+    for (const auto& pr : plain) {
+      ComputeFunction fn = lq.function(pr[0]), fw = lq.function(pr[1]);
+      ASSERT_TRUE(fn.valid() && fw.valid());
+      if (!fn.valid() || !fw.valid()) { return; }
+      const bool rot = std::strstr(pr[0], "_r") != nullptr;
+      SharedBuffer x = buf((std::size_t)R * K * 2);
+      fill(x, R, K, 11u, 0.5f);
+      SharedBuffer qn = buf((std::size_t)R * K), qw = buf((std::size_t)R * K);
+      SharedBuffer sn = buf(R * 4), sw = buf(R * 4);
+      for (int w = 0; w < 2; ++w) {
+        const unsigned T = rot ? 32u * (unsigned)((K / 256 + (w ? 3 : 1)) /
+                                                  (w ? 4 : 2))
+                               : (unsigned)(K / (w ? 32 : 16));
+        run([&](ComputeEncoder& e) {
+          e.set_function(w ? fw : fn);
+          e.set_buffer(0, x); e.set_buffer(1, w ? qw : qn);
+          e.set_buffer(2, w ? sw : sn); e.set_constant(3, K);
+          e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+        });
+      }
+      const bool ok = same(qn, qw, (std::size_t)R * K) && same(sn, sw, R * 4);
+      std::printf("[gemm_i8tok32] %-14s narrow == wide at K %d: %s\n",
+                  pr[0], K, ok ? "yes" : "NO");
+      all = all && ok;
+    }
+    // swiglu: gate and up
+    for (int rot = 0; rot < 2; ++rot) {
+      ComputeFunction fn = lq.function(rot ? "swiglu_quant_i8_tok_r"
+                                           : "swiglu_quant_i8_tok");
+      ComputeFunction fw = lq.function(rot ? "swiglu_quant_i8_tok_r_k32"
+                                           : "swiglu_quant_i8_tok_k32");
+      ASSERT_TRUE(fn.valid() && fw.valid());
+      if (!fn.valid() || !fw.valid()) { return; }
+      SharedBuffer g = buf((std::size_t)R * K * 2);
+      SharedBuffer u = buf((std::size_t)R * K * 2);
+      fill(g, R, K, 21u, 1.0f);
+      fill(u, R, K, 22u, 1.0f);
+      SharedBuffer qn = buf((std::size_t)R * K), qw = buf((std::size_t)R * K);
+      SharedBuffer sn = buf(R * 4), sw = buf(R * 4);
+      for (int w = 0; w < 2; ++w) {
+        const unsigned T = rot ? 32u * (unsigned)((K / 256 + (w ? 3 : 1)) /
+                                                  (w ? 4 : 2))
+                               : (unsigned)(K / (w ? 32 : 16));
+        run([&](ComputeEncoder& e) {
+          e.set_function(w ? fw : fn);
+          e.set_buffer(0, g); e.set_buffer(1, u);
+          e.set_buffer(2, w ? qw : qn); e.set_buffer(3, w ? sw : sn);
+          e.set_constant(4, K);
+          e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+        });
+      }
+      const bool ok = same(qn, qw, (std::size_t)R * K) && same(sn, sw, R * 4);
+      std::printf("[gemm_i8tok32] swiglu%-8s narrow == wide at K %d: %s\n",
+                  rot ? " (rot)" : "", K, ok ? "yes" : "NO");
+      all = all && ok;
+    }
+    // a w8 / w4 g64 pack, plain and rotated
+    for (int bits : {8, 4}) {
+      for (int rot = 0; rot < 2; ++rot) {
+        const std::string b = bits == 8 ? "w8" : "w4";
+        ComputeFunction fn = lq.function(
+            ("affine_to_i8pt_" + b + (rot ? "_r" : "")).c_str());
+        ComputeFunction fw = lq.function(
+            ("affine_to_i8pt_" + b + (rot ? "_r_k32" : "_k32")).c_str());
+        ASSERT_TRUE(fn.valid() && fw.valid());
+        if (!fn.valid() || !fw.valid()) { return; }
+        SharedBuffer codes = buf((std::size_t)R * K * bits / 8);
+        SharedBuffer sc = buf((std::size_t)R * G * 2);
+        SharedBuffer bi = buf((std::size_t)R * G * 2);
+        std::mt19937 rng(31u + (unsigned)bits);
+        for (std::size_t i = 0; i < codes.byte_size(); ++i) {
+          static_cast<std::uint8_t*>(codes.contents())[i] =
+              (std::uint8_t)(rng() & 0xff);
+        }
+        std::uniform_real_distribution<float> ud(0.001f, 0.01f);
+        for (std::size_t i = 0; i < (std::size_t)R * G; ++i) {
+          static_cast<std::uint16_t*>(sc.contents())[i] = bf16(ud(rng));
+          static_cast<std::uint16_t*>(bi.contents())[i] = bf16(-ud(rng) * 100);
+        }
+        SharedBuffer qn = buf((std::size_t)R * K), qw = buf((std::size_t)R * K);
+        SharedBuffer sn = buf(R * 4), sw = buf(R * 4);
+        for (int w = 0; w < 2; ++w) {
+          const unsigned T = rot ? 32u * (unsigned)((K / 256 + (w ? 3 : 1)) /
+                                                    (w ? 4 : 2))
+                                 : (unsigned)(K / (w ? 32 : 16));
+          run([&](ComputeEncoder& e) {
+            e.set_function(w ? fw : fn);
+            e.set_buffer(0, codes); e.set_buffer(1, sc); e.set_buffer(2, bi);
+            e.set_buffer(3, w ? qw : qn); e.set_buffer(4, w ? sw : sn);
+            e.set_constant(5, K);
+            e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+          });
+        }
+        const bool ok =
+            same(qn, qw, (std::size_t)R * K) && same(sn, sw, R * 4);
+        std::printf("[gemm_i8tok32] %s pack%-7s narrow == wide at K %d: "
+                    "%s\n", b.c_str(), rot ? " (rot)" : "", K,
+                    ok ? "yes" : "NO");
+        all = all && ok;
+      }
+    }
+    // the rotated dequant
+    {
+      ComputeFunction fn = lq.function("i8pt_dequant_r");
+      ComputeFunction fw = lq.function("i8pt_dequant_r_k32");
+      ASSERT_TRUE(fn.valid() && fw.valid());
+      if (!fn.valid() || !fw.valid()) { return; }
+      SharedBuffer q = buf((std::size_t)R * K), s = buf(R * 4);
+      std::mt19937 rng(41u);
+      for (std::size_t i = 0; i < (std::size_t)R * K; ++i) {
+        static_cast<std::int8_t*>(q.contents())[i] =
+            (std::int8_t)((int)(rng() % 255) - 127);
+      }
+      for (int r = 0; r < R; ++r) {
+        static_cast<float*>(s.contents())[r] = 0.01f * (float)(r + 1);
+      }
+      SharedBuffer wn = buf((std::size_t)R * K * 2);
+      SharedBuffer ww = buf((std::size_t)R * K * 2);
+      for (int w = 0; w < 2; ++w) {
+        const unsigned T = 32u * (unsigned)((K / 256 + (w ? 3 : 1)) /
+                                            (w ? 4 : 2));
+        run([&](ComputeEncoder& e) {
+          e.set_function(w ? fw : fn);
+          e.set_buffer(0, q); e.set_buffer(1, s);
+          e.set_buffer(2, w ? ww : wn); e.set_constant(3, K);
+          e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+        });
+      }
+      const bool ok = same(wn, ww, (std::size_t)R * K * 2);
+      std::printf("[gemm_i8tok32] i8pt_dequant_r narrow == wide at K %d: "
+                  "%s\n", K, ok ? "yes" : "NO");
+      all = all && ok;
+    }
+    EXPECT_TRUE(all);
+  }
+  // ---- through the context, on matrix cores ----------------------------
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[gemm_i8tok32] no matrix cores: the context's arms skip\n");
+    return;
+  }
+  using Ctx = vpipe::genai::I8GemmContext;
+  for (int rot = 0; rot < 2; ++rot) {
+    Ctx ctx(mc, true, true);
+    ctx.set_tier(Ctx::Tier::kToken);
+    ctx.set_token_rotation(rot != 0);
+    if (ctx.tier() != Ctx::Tier::kToken || ctx.token_rotated() != (rot != 0)) {
+      std::printf("[gemm_i8tok32] VPIPE_I8_TIER / _TOKEN_ROT set -- skip\n");
+      return;
+    }
+    ASSERT_TRUE(ctx.token_k32_available());
+    const bool off = ctx.fast_group(17408) == 0;
+    ctx.set_token_k32(true);
+    const bool on = ctx.fast_group(17408) == Ctx::kTokenGroup &&
+                    ctx.fast_group(32768) == Ctx::kTokenGroup &&
+                    ctx.fast_group(Ctx::kTokenMaxKAny + 256) == 0;
+    std::printf("[gemm_i8tok32] %s: K 17408 off the tier unasked %d, on "
+                "asked %d\n", rot ? "rotated" : "plain", off, on);
+    EXPECT_TRUE(off && on);
+    const int M = 1024, N = 128;
+    double err16 = 0.0, rt16 = 0.0;
+    for (int K : {16384, 17408, 32768}) {
+      SharedBuffer x = buf((std::size_t)M * K * 2);
+      SharedBuffer w = buf((std::size_t)N * K * 2);
+      fill(x, M, K, 51u, 0.5f);
+      fill(w, N, K, 52u, 0.02f);
+      SharedBuffer c = buf((std::size_t)N * K);
+      SharedBuffer s = buf(Ctx::fast_scale_bytes(N, K, Ctx::kTokenGroup));
+      SharedBuffer y = buf((std::size_t)M * N * 2);
+      SharedBuffer back = buf((std::size_t)N * K * 2);
+      const SharedBuffer none;
+      bool ok = true;
+      run([&](ComputeEncoder& e) {
+        ok = ctx.encode_quant_fast(e, w, c, s, Ctx::kTokenGroup, N, K) &&
+             ctx.gemm_fast(e, x, 0, c, s, Ctx::kTokenGroup, none, y, 0, M,
+                           N, K) &&
+             ctx.encode_dequant_fast(e, c, s, Ctx::kTokenGroup, back, N, K);
+      });
+      ASSERT_TRUE(ok);
+      if (!ok) { return; }
+      const auto* px = static_cast<const std::uint16_t*>(x.contents());
+      const auto* pw = static_cast<const std::uint16_t*>(w.contents());
+      const auto* py = static_cast<const std::uint16_t*>(y.contents());
+      const auto* pb = static_cast<const std::uint16_t*>(back.contents());
+      double num = 0.0, den = 0.0;
+      for (int m = 0; m < M; m += 7) {
+        for (int n = 0; n < N; ++n) {
+          double t = 0.0;
+          for (int k = 0; k < K; ++k) {
+            t += (double)from_bf16(px[(std::size_t)m * K + k]) *
+                 from_bf16(pw[(std::size_t)n * K + k]);
+          }
+          const double d = from_bf16(py[(std::size_t)m * N + n]) - t;
+          num += d * d;
+          den += t * t;
+        }
+      }
+      double rn = 0.0, rd = 0.0;
+      for (std::size_t i = 0; i < (std::size_t)N * K; ++i) {
+        const double d = (double)from_bf16(pb[i]) - from_bf16(pw[i]);
+        rn += d * d;
+        rd += (double)from_bf16(pw[i]) * from_bf16(pw[i]);
+      }
+      const double eg = std::sqrt(num / den), er = std::sqrt(rn / rd);
+      if (K == 16384) { err16 = eg; rt16 = er; }
+      std::printf("[gemm_i8tok32] %s K %5d: GEMM %.3e from f64, weight "
+                  "round trip %.3e\n", rot ? "rotated" : "plain  ", K, eg,
+                  er);
+      // (unrotated, the outlier channels set a row's scale: its round
+      // trip reads ~6e-2 at every K)
+      EXPECT_TRUE(eg < 1.5 * err16 + 1e-4 && eg < 3e-2 &&
+                  er < 1.5 * rt16 + 1e-4);
+      // A w8 g64 pack converted straight from its codes: the codes and
+      // scales its own dequantized weight quantizes to.
+      if (K == 17408) {
+        const int G = K / 64;
+        SharedBuffer pc = buf((std::size_t)N * K);
+        SharedBuffer ps = buf((std::size_t)N * G * 2);
+        SharedBuffer pbi = buf((std::size_t)N * G * 2);
+        std::mt19937 rng(61u);
+        for (std::size_t i = 0; i < (std::size_t)N * K; ++i) {
+          static_cast<std::uint8_t*>(pc.contents())[i] =
+              (std::uint8_t)(rng() & 0xff);
+        }
+        for (std::size_t i = 0; i < (std::size_t)N * G; ++i) {
+          static_cast<std::uint16_t*>(ps.contents())[i] = bf16(0.0004f);
+          static_cast<std::uint16_t*>(pbi.contents())[i] = bf16(-0.05f);
+        }
+        // the pack's own bf16 dequant, on the host
+        SharedBuffer dq = buf((std::size_t)N * K * 2);
+        for (std::size_t i = 0; i < (std::size_t)N * K; ++i) {
+          const std::size_t g = (i / (std::size_t)K) * G + (i % K) / 64;
+          const float v =
+              (float)static_cast<std::uint8_t*>(pc.contents())[i] *
+                  from_bf16(static_cast<std::uint16_t*>(ps.contents())[g]) +
+              from_bf16(static_cast<std::uint16_t*>(pbi.contents())[g]);
+          static_cast<std::uint16_t*>(dq.contents())[i] = bf16(v);
+        }
+        SharedBuffer c1 = buf((std::size_t)N * K), c2 = buf((std::size_t)N * K);
+        SharedBuffer s1 = buf(Ctx::fast_scale_bytes(N, K, Ctx::kTokenGroup));
+        SharedBuffer s2 = buf(Ctx::fast_scale_bytes(N, K, Ctx::kTokenGroup));
+        bool ok2 = true;
+        run([&](ComputeEncoder& e) {
+          ok2 = ctx.encode_to_fast(e, pc, ps, pbi, c1, s1, Ctx::kTokenGroup,
+                                   N, K, 8) &&
+                ctx.encode_quant_fast(e, dq, c2, s2, Ctx::kTokenGroup, N, K);
+        });
+        const bool eq = ok2 && same(c1, c2, (std::size_t)N * K) &&
+                        same(s1, s2, s1.byte_size());
+        std::printf("[gemm_i8tok32] %s w8 pack at K %d == its dequant "
+                    "quantized: %s\n", rot ? "rotated" : "plain  ", K,
+                    eq ? "yes" : "NO");
+        EXPECT_TRUE(eq);
+      }
+    }
+  }
+}
+
+// THE TOKEN TIER AT ANY K (the _kl twins): a row read twice in steps by
+// 1024 threads, so K is bounded by the token GEMM's int32 sum alone
+// (kTokenMaxKAny). Every looped twin's codes and scales are the narrow
+// kernel's at K 16384 and the wide one's at 32768 BYTE FOR BYTE (plain,
+// rotated, swiglu, w8 / w4 packs, the rotated dequant). Through the
+// context: asked (set_token_k32), K 49152 / 65536 / 131072 / 133120 take
+// the tier, 133376 does not, nothing past 16384 unasked; the GEMM as
+// close to f64 at 65536 and 131072 as at 16384, the round trip too, and
+// a w8 pack converted at 65536 the codes its dequantized weight
+// quantizes to. The kernels on any GPU; the context on matrix cores.
+TEST(gemm_i8, the_token_tier_takes_any_k) {
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (mc == nullptr) { return; }
+  ComputeLibrary lq = mc->load_library("affine_dequant_bf16");
+  auto bf16 = [](float f) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (std::uint16_t)(u >> 16);
+  };
+  auto from_bf16 = [](std::uint16_t h) {
+    const std::uint32_t u = (std::uint32_t)h << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto buf = [&](std::size_t n) {
+    SharedBuffer b = mc->make_shared_buffer(n);
+    if (!b.empty()) { std::memset(b.contents(), 0, n); }
+    return b;
+  };
+  auto run = [&](const std::function<void(ComputeEncoder&)>& f) {
+    CommandStream st = mc->make_command_stream();
+    { ComputeEncoder e = st.begin_compute(); f(e); }
+    st.commit().wait();
+  };
+  auto same = [](const SharedBuffer& a, const SharedBuffer& b,
+                 std::size_t n) {
+    return std::memcmp(a.contents(), b.contents(), n) == 0;
+  };
+  auto fill = [&](SharedBuffer& b, std::size_t rows, int K, unsigned seed,
+                  float sd) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, sd);
+    auto* p = static_cast<std::uint16_t*>(b.contents());
+    for (std::size_t i = 0; i < rows * (std::size_t)K; ++i) {
+      p[i] = bf16(nd(rng) * ((i % (std::size_t)K) % 97 == 0 ? 16.0f : 1.0f));
+    }
+  };
+  // A twin's dispatch: narrow (0), wide (1), looped (2).
+  auto threads = [](int K, bool rot, bool dq, int var) -> unsigned {
+    if (var == 2) { return 1024u; }
+    if (rot || dq) {
+      return 32u * (unsigned)((K / 256 + (var ? 3 : 1)) / (var ? 4 : 2));
+    }
+    return (unsigned)(K / (var ? 32 : 16));
+  };
+  // ---- the kernels: looped against narrow at 16384, wide at 32768 ----
+  bool all = true;
+  for (int K : {16384, 32768}) {
+    const int R = 4, G = K / 64, var = K > 16384 ? 1 : 0;
+    const std::string sfx = var ? "_k32" : "";
+    auto pair = [&](const std::string& base) {
+      return std::make_pair(lq.function((base + sfx).c_str()),
+                            lq.function((base + "_kl").c_str()));
+    };
+    auto check = [&](const char* what, bool ok) {
+      std::printf("[gemm_i8tokl] %-22s looped == %s at K %d: %s\n", what,
+                  var ? "wide" : "narrow", K, ok ? "yes" : "NO");
+      all = all && ok;
+    };
+    for (int rot = 0; rot < 2; ++rot) {
+      auto [fa, fb] = pair(rot ? "quant_i8_tok_r" : "quant_i8_tok");
+      ASSERT_TRUE(fa.valid() && fb.valid());
+      if (!fa.valid() || !fb.valid()) { return; }
+      SharedBuffer x = buf((std::size_t)R * K * 2);
+      fill(x, R, K, 11u, 0.5f);
+      SharedBuffer q[2] = {buf((std::size_t)R * K), buf((std::size_t)R * K)};
+      SharedBuffer sc[2] = {buf(R * 4), buf(R * 4)};
+      for (int v = 0; v < 2; ++v) {
+        const unsigned T = threads(K, rot != 0, false, v ? 2 : var);
+        run([&](ComputeEncoder& e) {
+          e.set_function(v ? fb : fa);
+          e.set_buffer(0, x); e.set_buffer(1, q[v]);
+          e.set_buffer(2, sc[v]); e.set_constant(3, K);
+          e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+        });
+      }
+      check(rot ? "quant (rotated)" : "quant",
+            same(q[0], q[1], (std::size_t)R * K) && same(sc[0], sc[1], R * 4));
+      auto [ga, gb] = pair(rot ? "swiglu_quant_i8_tok_r"
+                               : "swiglu_quant_i8_tok");
+      ASSERT_TRUE(ga.valid() && gb.valid());
+      if (!ga.valid() || !gb.valid()) { return; }
+      SharedBuffer g = buf((std::size_t)R * K * 2);
+      SharedBuffer u = buf((std::size_t)R * K * 2);
+      fill(g, R, K, 21u, 1.0f);
+      fill(u, R, K, 22u, 1.0f);
+      for (int v = 0; v < 2; ++v) {
+        const unsigned T = threads(K, rot != 0, false, v ? 2 : var);
+        run([&](ComputeEncoder& e) {
+          e.set_function(v ? gb : ga);
+          e.set_buffer(0, g); e.set_buffer(1, u);
+          e.set_buffer(2, q[v]); e.set_buffer(3, sc[v]);
+          e.set_constant(4, K);
+          e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+        });
+      }
+      check(rot ? "swiglu (rotated)" : "swiglu",
+            same(q[0], q[1], (std::size_t)R * K) && same(sc[0], sc[1], R * 4));
+      for (int bits : {8, 4}) {
+        const std::string b = bits == 8 ? "w8" : "w4";
+        auto [pa, pb] = pair("affine_to_i8pt_" + b + (rot ? "_r" : ""));
+        ASSERT_TRUE(pa.valid() && pb.valid());
+        if (!pa.valid() || !pb.valid()) { return; }
+        SharedBuffer codes = buf((std::size_t)R * K * bits / 8);
+        SharedBuffer ps = buf((std::size_t)R * G * 2);
+        SharedBuffer pbi = buf((std::size_t)R * G * 2);
+        std::mt19937 rng(31u + (unsigned)bits);
+        for (std::size_t i = 0; i < codes.byte_size(); ++i) {
+          static_cast<std::uint8_t*>(codes.contents())[i] =
+              (std::uint8_t)(rng() & 0xff);
+        }
+        std::uniform_real_distribution<float> ud(0.001f, 0.01f);
+        for (std::size_t i = 0; i < (std::size_t)R * G; ++i) {
+          static_cast<std::uint16_t*>(ps.contents())[i] = bf16(ud(rng));
+          static_cast<std::uint16_t*>(pbi.contents())[i] =
+              bf16(-ud(rng) * 100);
+        }
+        for (int v = 0; v < 2; ++v) {
+          const unsigned T = threads(K, rot != 0, false, v ? 2 : var);
+          run([&](ComputeEncoder& e) {
+            e.set_function(v ? pb : pa);
+            e.set_buffer(0, codes); e.set_buffer(1, ps);
+            e.set_buffer(2, pbi); e.set_buffer(3, q[v]);
+            e.set_buffer(4, sc[v]); e.set_constant(5, K);
+            e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+          });
+        }
+        check((b + (rot ? " pack (rotated)" : " pack")).c_str(),
+              same(q[0], q[1], (std::size_t)R * K) &&
+                  same(sc[0], sc[1], R * 4));
+      }
+    }
+    {
+      auto [da, db] = pair("i8pt_dequant_r");
+      ASSERT_TRUE(da.valid() && db.valid());
+      if (!da.valid() || !db.valid()) { return; }
+      SharedBuffer q = buf((std::size_t)R * K), s = buf(R * 4);
+      std::mt19937 rng(41u);
+      for (std::size_t i = 0; i < (std::size_t)R * K; ++i) {
+        static_cast<std::int8_t*>(q.contents())[i] =
+            (std::int8_t)((int)(rng() % 255) - 127);
+      }
+      for (int r = 0; r < R; ++r) {
+        static_cast<float*>(s.contents())[r] = 0.01f * (float)(r + 1);
+      }
+      SharedBuffer w[2] = {buf((std::size_t)R * K * 2),
+                           buf((std::size_t)R * K * 2)};
+      for (int v = 0; v < 2; ++v) {
+        const unsigned T = threads(K, true, true, v ? 2 : var);
+        run([&](ComputeEncoder& e) {
+          e.set_function(v ? db : da);
+          e.set_buffer(0, q); e.set_buffer(1, s);
+          e.set_buffer(2, w[v]); e.set_constant(3, K);
+          e.dispatch({T, (unsigned)R, 1}, {T, 1, 1});
+        });
+      }
+      check("dequant (rotated)", same(w[0], w[1], (std::size_t)R * K * 2));
+    }
+  }
+  EXPECT_TRUE(all);
+  // ---- through the context, on matrix cores ----------------------------
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[gemm_i8tokl] no matrix cores: the context's arms skip\n");
+    return;
+  }
+  using Ctx = vpipe::genai::I8GemmContext;
+  for (int rot = 0; rot < 2; ++rot) {
+    Ctx ctx(mc, true, true);
+    ctx.set_tier(Ctx::Tier::kToken);
+    ctx.set_token_rotation(rot != 0);
+    ctx.set_min_rows(1);
+    if (ctx.tier() != Ctx::Tier::kToken || ctx.token_rotated() != (rot != 0)) {
+      std::printf("[gemm_i8tokl] VPIPE_I8_TIER / _TOKEN_ROT set -- skip\n");
+      return;
+    }
+    ASSERT_TRUE(ctx.token_long_available());
+    const bool off = ctx.fast_group(65536) == 0;
+    ctx.set_token_k32(true);
+    bool on = ctx.fast_group(Ctx::kTokenMaxKAny + 256) == 0;
+    for (int K : {49152, 65536, 131072, Ctx::kTokenMaxKAny}) {
+      on = on && ctx.fast_group(K) == Ctx::kTokenGroup;
+    }
+    std::printf("[gemm_i8tokl] %s: K 65536 off the tier unasked %d; asked, "
+                "up to %d on and past it off %d\n",
+                rot ? "rotated" : "plain", off, Ctx::kTokenMaxKAny, on);
+    EXPECT_TRUE(off && on);
+    const int M = 256, N = 64;
+    double err16 = 0.0, rt16 = 0.0;
+    for (int K : {16384, 65536, 131072}) {
+      SharedBuffer x = buf((std::size_t)M * K * 2);
+      SharedBuffer w = buf((std::size_t)N * K * 2);
+      fill(x, M, K, 51u, 0.5f);
+      fill(w, N, K, 52u, 0.02f);
+      SharedBuffer c = buf((std::size_t)N * K);
+      SharedBuffer s = buf(Ctx::fast_scale_bytes(N, K, Ctx::kTokenGroup));
+      SharedBuffer y = buf((std::size_t)M * N * 2);
+      SharedBuffer back = buf((std::size_t)N * K * 2);
+      const SharedBuffer none;
+      bool ok = true;
+      run([&](ComputeEncoder& e) {
+        ok = ctx.encode_quant_fast(e, w, c, s, Ctx::kTokenGroup, N, K) &&
+             ctx.gemm_fast(e, x, 0, c, s, Ctx::kTokenGroup, none, y, 0, M,
+                           N, K) &&
+             ctx.encode_dequant_fast(e, c, s, Ctx::kTokenGroup, back, N, K);
+      });
+      ASSERT_TRUE(ok);
+      if (!ok) { return; }
+      const auto* px = static_cast<const std::uint16_t*>(x.contents());
+      const auto* pw = static_cast<const std::uint16_t*>(w.contents());
+      const auto* py = static_cast<const std::uint16_t*>(y.contents());
+      const auto* pb = static_cast<const std::uint16_t*>(back.contents());
+      double num = 0.0, den = 0.0;
+      for (int m = 0; m < M; m += 9) {
+        for (int n = 0; n < N; ++n) {
+          double t = 0.0;
+          for (int k = 0; k < K; ++k) {
+            t += (double)from_bf16(px[(std::size_t)m * K + k]) *
+                 from_bf16(pw[(std::size_t)n * K + k]);
+          }
+          const double d = from_bf16(py[(std::size_t)m * N + n]) - t;
+          num += d * d;
+          den += t * t;
+        }
+      }
+      double rn = 0.0, rd = 0.0;
+      for (std::size_t i = 0; i < (std::size_t)N * K; ++i) {
+        const double d = (double)from_bf16(pb[i]) - from_bf16(pw[i]);
+        rn += d * d;
+        rd += (double)from_bf16(pw[i]) * from_bf16(pw[i]);
+      }
+      const double eg = std::sqrt(num / den), er = std::sqrt(rn / rd);
+      if (K == 16384) { err16 = eg; rt16 = er; }
+      std::printf("[gemm_i8tokl] %s K %6d: GEMM %.3e from f64, weight "
+                  "round trip %.3e\n", rot ? "rotated" : "plain  ", K, eg,
+                  er);
+      EXPECT_TRUE(eg < 1.5 * err16 + 1e-4 && eg < 3e-2 &&
+                  er < 1.5 * rt16 + 1e-4);
+      if (K == 65536) {
+        const int G = K / 64;
+        SharedBuffer pc = buf((std::size_t)N * K);
+        SharedBuffer ps = buf((std::size_t)N * G * 2);
+        SharedBuffer pbi = buf((std::size_t)N * G * 2);
+        std::mt19937 rng(61u);
+        for (std::size_t i = 0; i < (std::size_t)N * K; ++i) {
+          static_cast<std::uint8_t*>(pc.contents())[i] =
+              (std::uint8_t)(rng() & 0xff);
+        }
+        for (std::size_t i = 0; i < (std::size_t)N * G; ++i) {
+          static_cast<std::uint16_t*>(ps.contents())[i] = bf16(0.0004f);
+          static_cast<std::uint16_t*>(pbi.contents())[i] = bf16(-0.05f);
+        }
+        SharedBuffer dq = buf((std::size_t)N * K * 2);
+        for (std::size_t i = 0; i < (std::size_t)N * K; ++i) {
+          const std::size_t g = (i / (std::size_t)K) * G + (i % K) / 64;
+          const float v =
+              (float)static_cast<std::uint8_t*>(pc.contents())[i] *
+                  from_bf16(static_cast<std::uint16_t*>(ps.contents())[g]) +
+              from_bf16(static_cast<std::uint16_t*>(pbi.contents())[g]);
+          static_cast<std::uint16_t*>(dq.contents())[i] = bf16(v);
+        }
+        SharedBuffer c1 = buf((std::size_t)N * K), c2 = buf((std::size_t)N * K);
+        SharedBuffer s1 = buf(Ctx::fast_scale_bytes(N, K, Ctx::kTokenGroup));
+        SharedBuffer s2 = buf(Ctx::fast_scale_bytes(N, K, Ctx::kTokenGroup));
+        bool ok2 = true;
+        run([&](ComputeEncoder& e) {
+          ok2 = ctx.encode_to_fast(e, pc, ps, pbi, c1, s1, Ctx::kTokenGroup,
+                                   N, K, 8) &&
+                ctx.encode_quant_fast(e, dq, c2, s2, Ctx::kTokenGroup, N, K);
+        });
+        const bool eq = ok2 && same(c1, c2, (std::size_t)N * K) &&
+                        same(s1, s2, s1.byte_size());
+        std::printf("[gemm_i8tokl] %s w8 pack at K %d == its dequant "
+                    "quantized: %s\n", rot ? "rotated" : "plain  ", K,
+                    eq ? "yes" : "NO");
+        EXPECT_TRUE(eq);
+      }
+    }
+  }
+}

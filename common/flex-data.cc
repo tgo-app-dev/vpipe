@@ -1253,6 +1253,15 @@ private:
     if (c == '-' || c == '+' || (c >= '0' && c <= '9') || c == '.') {
       return parse_number();
     }
+    // A byte that is not printable is named by its value: a NUL (the
+    // first byte of a binary file read as JSON) would end the message
+    // wherever it is read as a C string.
+    const unsigned char u = (unsigned char)c;
+    if (u < 0x20 || u >= 0x7f) {
+      char hex[8];
+      std::snprintf(hex, sizeof(hex), "0x%02X", (unsigned)u);
+      fail(string{"unexpected byte "} + hex);
+    }
     fail(string{"unexpected character '"} + c + "'");
   }
 

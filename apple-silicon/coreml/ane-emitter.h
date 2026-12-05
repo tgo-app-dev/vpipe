@@ -105,6 +105,11 @@ struct AneGraphSpec {
   // bu [1,N] and bd [1,K], each added to its projection's output -- for a
   // feed-forward whose Linears carry biases.
   bool biases = false;
+  // GeluFfn only: the EXACT (erf) GELU, x Phi(x), in place of torch's
+  // tanh approximation -- for a feed-forward trained with nn.GELU()'s
+  // default (Kandinsky 5's). Spelled out as elementwise ops, like the
+  // tanh form, from Abramowitz & Stegun 7.1.26 (the GPU's gelu_erf_f16).
+  bool gelu_exact = false;
   // ROTATED INT8 (W8A8), with runtime_weights and weights_out_in, for
   // Matmul and SwiGluFfn without biases, every reduction width a multiple
   // of 256. Each weight is an int8 INPUT [out, in] whose rows were

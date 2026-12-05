@@ -36,6 +36,13 @@ MetalQwenModelExec::MetalQwenModelExec(
                                 cfg);
   _mc = mc;
   _session = session;
+  // A language model's int8 prefill, however it is turned on (a stage's
+  // request, the flag set outright, VPIPE_I8_GEMM), runs the default
+  // tier until one is named. (The model's own default stays accurate for
+  // its other holders -- a speech backbone, a conditioning encoder.)
+  if (_model != nullptr) {
+    _model->set_i8_tier(i8_prefill_tier::kDefault);
+  }
 }
 
 MetalQwenModelExec::CtxState*
@@ -490,6 +497,9 @@ MetalQwenModelExec::query_extension(std::string_view id) noexcept
   }
   if (id == prefill_progress::kExtensionId) {
     return static_cast<PrefillProgressExt*>(this);
+  }
+  if (id == i8_prefill_tier::kExtensionId) {
+    return static_cast<I8PrefillTierExt*>(this);
   }
   return ModelExec::query_extension(id);
 }

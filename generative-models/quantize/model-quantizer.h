@@ -20,7 +20,9 @@ struct QuantizeOptions {
   // quantize; every other tensor passes through verbatim. Empty => the
   // default set (standard attention + MLP projections shared by the
   // Llama / Qwen / MOSS backbones). Prefix-agnostic, so it works across
-  // checkpoints regardless of the module path.
+  // checkpoints regardless of the module path. An entry ending in `*`
+  // matches every leaf that starts with the rest ("shard_*": Qwen4's
+  // n-gram table, shard_0 .. shard_127).
   std::vector<std::string> quant_linears;
   std::uint64_t shard_max_bytes = 5ull << 30;
 
@@ -93,6 +95,18 @@ struct QuantizeOptions {
   // whose wrapper keeps a bf16 embed for its host-side gather + audio embeds)
   // are unaffected.
   bool quant_embeddings = false;
+
+  // Keep the MTP head (mtp.*) at ANY width. By default it is written only
+  // at 4 bits group 64, which the dense Qwen3.5 MTP loader decodes, and
+  // dropped otherwise; a hyper-connection model's head (Qwen4, Flash-Next)
+  // loads through the same affine reader as its layers, any width.
+  bool mtp_any_bits = false;
+
+  // Keep every MoE router (`<layer>.mlp.gate.weight`) in its source dtype
+  // instead of the w8 a Qwen3.5 MoE pack holds: the expert picks are
+  // near-tie decisions, and a hyper-connection model's loader takes a
+  // dense router (llama.cpp's GGUFs keep it F32, the oQ5e pack bf16).
+  bool router_dense = false;
 
   // Scales and biases in BF16, with the codes fit to the ROUNDED pair --
   // what a bf16-compute model holds in memory -- rather than F16. For a

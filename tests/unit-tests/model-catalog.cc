@@ -153,6 +153,49 @@ TEST(model_catalog, gguf_entry_pins_quant_and_companions) {
   EXPECT_TRUE(mlx->files.empty());
 }
 
+// Qwen4-35B-A3B's llama.cpp GGUFs (unsloth's, AtomicChat's uncensored
+// ones): each record registers its model's first file (local_subdir, one
+// of its files), fetches every split and the BF16 projector (the vision
+// tower; the MTP head is in the model), and a model_variant handle picks
+// exactly it within its repo.
+TEST(model_catalog, qwen4_ggufs_fetch_their_tower_and_select_by_quant) {
+  struct Want { const char* repo; const char* alias; int files; };
+  const Want wants[] = {
+      {"unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_M", 3},
+      {"unsloth/Qwen4-35B-A3B-GGUF", "Q8_0", 3},
+      {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q4_K_M", 2},
+      {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q6_K", 3},
+      {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Q8_0", 3}};
+  for (const Want& w : wants) {
+    std::vector<const ModelCatalogEntry*> hits;
+    const ModelCatalogEntry* e =
+        catalog_pick_variant(catalog_all_by_path(w.repo), w.alias, &hits);
+    ASSERT_TRUE(e != nullptr);
+    if (e == nullptr) {
+      std::printf("[catalog] %s %s: %zu hits\n", w.repo, w.alias,
+                  hits.size());
+      continue;
+    }
+    EXPECT_TRUE(e->model_type == "qwen4");
+    EXPECT_TRUE((int)e->files.size() == w.files);
+    EXPECT_FALSE(e->needs_tokenizer_json);
+    bool tower = false;
+    for (const std::string& f : e->files) {
+      tower = tower || f.find("mmproj") != std::string::npos;
+    }
+    EXPECT_TRUE(tower);
+    FlexData extra = e->extra;
+    ASSERT_TRUE(extra.is_object());
+    if (!extra.is_object()) { continue; }
+    auto o = extra.as_object();
+    ASSERT_TRUE(o.contains(catalog_extra::kLocalSubdir));
+    const std::string sub(o.at(catalog_extra::kLocalSubdir).as_string());
+    EXPECT_TRUE(sub == e->files.front());
+    EXPECT_TRUE(sub.size() > 5 &&
+                sub.compare(sub.size() - 5, 5, ".gguf") == 0);
+  }
+}
+
 // The supplementary CoreML models (vpipe-supplement) share ONE hf_path, so
 // each pins its .tar, sets extract_archive, and carries a distinct `name`
 // (the registration key) plus a compatibility model_type. catalog_by_path

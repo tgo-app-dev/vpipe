@@ -2,6 +2,7 @@
 
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "interfaces/session-context-intf.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/shared/dit-gpu-progress.h"
@@ -256,7 +257,10 @@ MetalVosrTransformer::weights_dir(const std::string& root)
   auto holds = [&](const fs::path& d) {
     if (!fs::is_directory(d, ec)) { return false; }
     for (const auto& e : fs::directory_iterator(d, ec)) {
-      if (e.path().extension() == ".safetensors") { return true; }
+      if (e.path().extension() == ".safetensors" &&
+          !is_appledouble(e.path())) {
+        return true;
+      }
     }
     return false;
   };
@@ -288,7 +292,8 @@ MetalVosrTransformer::weights_path(const std::string& root)
   }
   std::vector<std::string> hits;
   for (const auto& e : fs::directory_iterator(d, ec)) {
-    if (e.path().extension() == ".safetensors") {
+    if (e.path().extension() == ".safetensors" &&
+        !is_appledouble(e.path())) {
       hits.push_back(e.path().string());
     }
   }

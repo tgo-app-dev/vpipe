@@ -7,6 +7,7 @@
 #include "common/lmdb-env.h"
 #include "common/lmdb-txn.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "generative-models/flux3/metal-flux3-transformer.h"
 #include "generative-models/shared/comfy-checkpoint.h"
 #include "generative-models/boogu/metal-boogu-calibration.h"
@@ -430,6 +431,7 @@ link_or_copy_tree_(const std::filesystem::path& src,
   if (fs::is_directory(src)) {
     fs::create_directories(dst, ec);
     for (const auto& e : fs::directory_iterator(src, ec)) {
+      if (is_appledouble(e.path())) { continue; }   // the volume's, not ours
       if (!link_or_copy_tree_(e.path(), dst / e.path().filename(), ec, stop,
                               on_file)) {
         return false;
@@ -1342,6 +1344,26 @@ ModelQuantizeStage::quantize_once(const std::function<bool()>& stop)
     opt.quant_linears.push_back("embed_tokens_per_layer");
     opt.quant_linears.push_back("per_layer_input_gate");
     opt.quant_linears.push_back("per_layer_projection");
+  }
+  // Qwen4 (qwen4_moe) and Flash-Next (qwen4_exp) as Hugging Face stores
+  // them: besides the standard projections, the hyper-connections' down,
+  // up and inject matrices, the n-gram projections and the n-gram table
+  // (shard_<i>), the MTP head's two fc and the shared expert's gate --
+  // the loader runs a shared expert w8 only with its gate w8 -- as MLX's
+  // packs of Flash-Next and llama.cpp's GGUFs hold them. The router
+  // (mlp.gate) and the indexer's index_qk_proj stay dense, as llama.cpp
+  // keeps them; the vision tower passes through. The routed experts go
+  // to switch_mlp triples (the experts.gate_up_proj branch).
+  if (eff_arch == "qwen4_moe" || eff_arch == "qwen4_exp") {
+    opt.quant_linears = genai::ModelQuantizer::default_quant_linears();
+    for (const char* leaf :
+         {"input_mix_weight_down", "input_mix_weight_up",
+          "block_inject_weight", "key_proj", "value_proj", "fc_embedding",
+          "fc_hidden", "shared_expert_gate", "shard_*"}) {
+      opt.quant_linears.push_back(leaf);
+    }
+    opt.mtp_any_bits = true;
+    opt.router_dense = true;
   }
   if (_awq) {
     opt.smoothquant  = true;       // the SQ pass runs the AWQ scale search

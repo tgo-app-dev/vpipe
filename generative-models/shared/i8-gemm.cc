@@ -180,6 +180,26 @@ I8GemmContext::I8GemmContext(MetalCompute* mc, bool want, bool bf16)
     _fast[4].to_fast = _lib_q.function("affine_to_i8pt_w8_r");
     _fast[4].to_fast4 = _lib_q.function("affine_to_i8pt_w4_r");
     _fast[4].dequant = _lib_q.function("i8pt_dequant_r");
+    _fast_w[0].quant = _lib_q.function("quant_i8_tok_k32");
+    _fast_w[0].swiglu = _lib_q.function("swiglu_quant_i8_tok_k32");
+    _fast_w[0].to_fast = _lib_q.function("affine_to_i8pt_w8_k32");
+    _fast_w[0].to_fast4 = _lib_q.function("affine_to_i8pt_w4_k32");
+    _fast_w[0].dequant = _lib_q.function("i8pt_dequant");  // any K
+    _fast_w[1].quant = _lib_q.function("quant_i8_tok_r_k32");
+    _fast_w[1].swiglu = _lib_q.function("swiglu_quant_i8_tok_r_k32");
+    _fast_w[1].to_fast = _lib_q.function("affine_to_i8pt_w8_r_k32");
+    _fast_w[1].to_fast4 = _lib_q.function("affine_to_i8pt_w4_r_k32");
+    _fast_w[1].dequant = _lib_q.function("i8pt_dequant_r_k32");
+    _fast_l[0].quant = _lib_q.function("quant_i8_tok_kl");
+    _fast_l[0].swiglu = _lib_q.function("swiglu_quant_i8_tok_kl");
+    _fast_l[0].to_fast = _lib_q.function("affine_to_i8pt_w8_kl");
+    _fast_l[0].to_fast4 = _lib_q.function("affine_to_i8pt_w4_kl");
+    _fast_l[0].dequant = _lib_q.function("i8pt_dequant");  // any K
+    _fast_l[1].quant = _lib_q.function("quant_i8_tok_r_kl");
+    _fast_l[1].swiglu = _lib_q.function("swiglu_quant_i8_tok_r_kl");
+    _fast_l[1].to_fast = _lib_q.function("affine_to_i8pt_w8_r_kl");
+    _fast_l[1].to_fast4 = _lib_q.function("affine_to_i8pt_w4_r_kl");
+    _fast_l[1].dequant = _lib_q.function("i8pt_dequant_r_kl");
     _fn_tok_cr = _lib_q.function("quant_i8_tok_cr");
     set_token_kernel(false, false);
     bool db = false, wide = false, env = false;
@@ -276,6 +296,10 @@ I8GemmContext::set_token_kernel(bool double_buffered, bool wide_n)
       : (wide_n ? "gemm_i8pt_m64x128" : "gemm_i8pt_m128x64");
   _fast[3].gemm = _lib_g.function(name);
   _fast[4].gemm = _lib_g.function(name);
+  _fast_w[0].gemm = _lib_g.function(name);
+  _fast_w[1].gemm = _lib_g.function(name);
+  _fast_l[0].gemm = _lib_g.function(name);
+  _fast_l[1].gemm = _lib_g.function(name);
   _tok_db = double_buffered;
   _tok_wm = wide_n ? 2 : 4;
   _tok_wn = wide_n ? 4 : 2;
@@ -809,13 +833,54 @@ I8GemmContext::fast_fns_(int gc) const
              ? &f : nullptr;
 }
 
+const I8GemmContext::FastFns*
+I8GemmContext::fast_fns_(int gc, int K) const
+{
+  if (gc != kTokenGroup || K <= kTokenMaxK) { return fast_fns_(gc); }
+  if (!_tok_k32 || K > kTokenMaxKAny) { return nullptr; }
+  auto ok = [](const FastFns& f) {
+    return f.quant.valid() && f.swiglu.valid() && f.to_fast.valid() &&
+           f.dequant.valid() && f.gemm.valid();
+  };
+  // The wide twins where they reach (one read of the row), else the
+  // looped ones (also in their place on a host without them).
+  const FastFns& w = _fast_w[_tok_rot ? 1 : 0];
+  if (K <= kTokenMaxKWide && ok(w)) { return &w; }
+  const FastFns& l = _fast_l[_tok_rot ? 1 : 0];
+  return ok(l) ? &l : nullptr;
+}
+
+bool
+I8GemmContext::token_long_available() const
+{
+  for (const FastFns& f : _fast_l) {
+    if (!f.quant.valid() || !f.swiglu.valid() || !f.to_fast.valid() ||
+        !f.dequant.valid()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+I8GemmContext::token_k32_available() const
+{
+  for (const FastFns& f : _fast_w) {
+    if (!f.quant.valid() || !f.swiglu.valid() || !f.to_fast.valid() ||
+        !f.dequant.valid()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 int
 I8GemmContext::fast_group(int K) const
 {
   if (!_on || _tier == Tier::kAccurate || K <= 0) { return 0; }
   if (_tier == Tier::kToken) {
-    return (K % (_tok_rot ? 256 : 64)) == 0 && K <= 16384 &&
-                   fast_fns_(kTokenGroup) != nullptr
+    return (K % (_tok_rot ? 256 : 64)) == 0 &&
+                   fast_fns_(kTokenGroup, K) != nullptr
                ? kTokenGroup : 0;
   }
   for (int gc : {1024, 512, 256}) {
@@ -830,12 +895,14 @@ namespace {
 
 // Whether K splits into whole groups of gc: any K the token tier's
 // kernels take (a multiple of their 64-deep step, of 256 rotated) at
-// kTokenGroup.
+// kTokenGroup -- past kTokenMaxK only through the wide or looped twins,
+// which fast_fns_(gc, K) hands out where they are on.
 bool
 group_fits_(int K, int gc, bool rot)
 {
   return gc == I8GemmContext::kTokenGroup
-             ? (K % (rot ? 256 : 64)) == 0 && K <= 16384
+             ? (K % (rot ? 256 : 64)) == 0 &&
+                   K <= I8GemmContext::kTokenMaxKAny
              : gc > 0 && (K % gc) == 0;
 }
 
@@ -847,13 +914,23 @@ group_fits_(int K, int gc, bool rot)
 // and base M5).
 void
 encode_rows_gc_(ComputeEncoder& enc, int rows, int K, int gc,
-                bool dequant = false, bool rot = false)
+                bool dequant = false, bool rot = false, bool lng = false)
 {
   if (gc == I8GemmContext::kTokenGroup) {
+    // The looped twins (`lng`): 1024 threads a row, whatever K (the
+    // plain dequant loops at 256 as ever).
+    if (lng && !(dequant && !rot)) {
+      enc.dispatch({1024u, (unsigned)rows, 1}, {1024, 1, 1});
+      return;
+    }
+    // Past kTokenMaxK the wide twins: 32 values a thread, four blocks a
+    // simdgroup.
+    const bool wide = K > I8GemmContext::kTokenMaxK;
+    const int nb = wide ? 4 : 2, per = wide ? 32 : 16;
     const unsigned T =
-        rot       ? 32u * (unsigned)std::max(1, (K / 256 + 1) / 2)
+        rot       ? 32u * (unsigned)std::max(1, (K / 256 + nb - 1) / nb)
         : dequant ? 256u
-                  : (unsigned)std::max(32, (K / 16 + 31) / 32 * 32);
+                  : (unsigned)std::max(32, (K / per + 31) / 32 * 32);
     enc.dispatch({T, (unsigned)rows, 1}, {T, 1, 1});
     return;
   }
@@ -902,7 +979,7 @@ I8GemmContext::gemm_fast(ComputeEncoder& enc, const SharedBuffer& x,
                          const SharedBuffer& b, const SharedBuffer& y,
                          std::size_t ye, int M, int N, int K)
 {
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || !fast_accepts(M, N, K) || !group_fits_(K, gc, _tok_rot)) {
     return false;
   }
@@ -921,7 +998,7 @@ I8GemmContext::gemm_fast(ComputeEncoder& enc, const SharedBuffer& x,
   enc.set_buffer(1, _xq);
   enc.set_buffer(2, _as);
   enc.set_constant(3, K);
-  encode_rows_gc_(enc, M, K, gc, false, _tok_rot);
+  encode_rows_gc_(enc, M, K, gc, false, _tok_rot, tok_long_(f));
   _fq_m = _fq_k = _fq_gc = 0;
   encode_fast_gemm_(enc, f->gemm, _xq, codes, _as, scales, b, y, ye, M, N,
                     K, _fast_bm, _fast_bn, tok_wm_(gc), _tok_wn);
@@ -933,7 +1010,7 @@ I8GemmContext::quantize_fast(ComputeEncoder& enc, const SharedBuffer& x,
                              std::size_t xe, int M, int K, int gc)
 {
   _fq_m = _fq_k = _fq_gc = 0;
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || M <= 0 || K <= 0 || !group_fits_(K, gc, _tok_rot)) {
     return false;
   }
@@ -952,7 +1029,7 @@ I8GemmContext::quantize_fast(ComputeEncoder& enc, const SharedBuffer& x,
   enc.set_buffer(1, _xq);
   enc.set_buffer(2, _as);
   enc.set_constant(3, K);
-  encode_rows_gc_(enc, M, K, gc, false, _tok_rot);
+  encode_rows_gc_(enc, M, K, gc, false, _tok_rot, tok_long_(f));
   _fq_m = M;
   _fq_k = K;
   _fq_gc = gc;
@@ -966,7 +1043,8 @@ I8GemmContext::quantize_token_convrot(ComputeEncoder& enc,
 {
   _fq_m = _fq_k = _fq_gc = 0;
   if (!_fn_tok_cr.valid() || fast_fns_(kTokenGroup) == nullptr || M <= 0 ||
-      K <= 0 || K % 256 != 0 || fast_group(K) != kTokenGroup) {
+      K <= 0 || K % 256 != 0 || K > kTokenMaxK ||
+      fast_group(K) != kTokenGroup) {
     return false;
   }
   auto need = [&](SharedBuffer& sb, std::size_t bytes) {
@@ -1000,7 +1078,7 @@ I8GemmContext::gemm_fast_quantized(ComputeEncoder& enc,
                                    const SharedBuffer& y, std::size_t ye,
                                    int M, int N, int K)
 {
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || M != _fq_m || K != _fq_k || gc != _fq_gc ||
       !fast_accepts(M, N, K)) {
     return false;
@@ -1018,7 +1096,7 @@ I8GemmContext::gemm_fast_swiglu(ComputeEncoder& enc, const SharedBuffer& gate,
                                 const SharedBuffer& y, std::size_t ye, int M,
                                 int N, int K)
 {
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || !fast_accepts(M, N, K) || !group_fits_(K, gc, _tok_rot)) {
     return false;
   }
@@ -1039,7 +1117,7 @@ I8GemmContext::gemm_fast_swiglu(ComputeEncoder& enc, const SharedBuffer& gate,
   enc.set_buffer(2, _xq);
   enc.set_buffer(3, _as);
   enc.set_constant(4, K);
-  encode_rows_gc_(enc, M, K, gc, false, _tok_rot);
+  encode_rows_gc_(enc, M, K, gc, false, _tok_rot, tok_long_(f));
   encode_fast_gemm_(enc, f->gemm, _xq, codes, _as, scales, SharedBuffer{}, y,
                     ye, M, N, K, _fast_bm, _fast_bn, tok_wm_(gc), _tok_wn);
   return true;
@@ -1060,7 +1138,7 @@ I8GemmContext::encode_to_fast(ComputeEncoder& enc, const SharedBuffer& codes_in,
                               const SharedBuffer& out_scales, int gc, int N,
                               int K, int bits) const
 {
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || N <= 0 || K <= 0 || !group_fits_(K, gc, _tok_rot) ||
       !fast_converts(bits, gc) ||
       codes_in.byte_size() < (std::size_t)N * K * bits / 8 ||
@@ -1087,7 +1165,7 @@ I8GemmContext::encode_to_fast(ComputeEncoder& enc, const SharedBuffer& codes_in,
   enc.set_buffer(3, codes_out);
   enc.set_buffer(4, out_scales);
   enc.set_constant(5, K);
-  encode_rows_gc_(enc, N, K, gc, false, _tok_rot);
+  encode_rows_gc_(enc, N, K, gc, false, _tok_rot, tok_long_(f));
   return true;
 }
 
@@ -1118,7 +1196,7 @@ I8GemmContext::encode_quant_fast(ComputeEncoder& enc, const SharedBuffer& w,
                                  const SharedBuffer& out_scales, int gc,
                                  int N, int K) const
 {
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || N <= 0 || K <= 0 || !group_fits_(K, gc, _tok_rot) ||
       w.byte_size() < (std::size_t)N * K * 2 ||
       codes_out.byte_size() < (std::size_t)N * K ||
@@ -1130,7 +1208,7 @@ I8GemmContext::encode_quant_fast(ComputeEncoder& enc, const SharedBuffer& w,
   enc.set_buffer(1, codes_out);
   enc.set_buffer(2, out_scales);
   enc.set_constant(3, K);
-  encode_rows_gc_(enc, N, K, gc, false, _tok_rot);
+  encode_rows_gc_(enc, N, K, gc, false, _tok_rot, tok_long_(f));
   return true;
 }
 
@@ -1141,7 +1219,7 @@ I8GemmContext::encode_dequant_fast(ComputeEncoder& enc,
                                    const SharedBuffer& out, int N,
                                    int K) const
 {
-  const FastFns* f = fast_fns_(gc);
+  const FastFns* f = fast_fns_(gc, K);
   if (f == nullptr || N <= 0 || K <= 0 || !group_fits_(K, gc, _tok_rot) ||
       out.byte_size() < (std::size_t)N * K * 2) {
     return false;
@@ -1151,7 +1229,8 @@ I8GemmContext::encode_dequant_fast(ComputeEncoder& enc,
   enc.set_buffer(1, scales);
   enc.set_buffer(2, out);
   enc.set_constant(3, K);
-  encode_rows_gc_(enc, N, K, gc, /*dequant=*/true, _tok_rot);
+  encode_rows_gc_(enc, N, K, gc, /*dequant=*/true, _tok_rot,
+                  tok_long_(f));
   return true;
 }
 

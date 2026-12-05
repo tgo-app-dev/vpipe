@@ -100,7 +100,7 @@ lm_family(const std::string& a)
   if (a == "LlamaForCausalLM") { return LmFamily::kLlama; }
   if (a == "Qwen3_5ForConditionalGeneration" ||
       a == "Qwen3_5MoeForConditionalGeneration" ||
-      a == "Qwen4ExpForConditionalGeneration" ||
+      qwen4_hc_architecture(a) ||
       a == "Qwen3ASRForConditionalGeneration" || a == "MossTTSLocalModel" ||
       a == "MossTTSRealtime" || a == "Mistral3ForConditionalGeneration") {
     return LmFamily::kQwen;
@@ -140,9 +140,24 @@ lm_run_bytes(const SessionContextIntf* session, const std::string& dir,
       c.max_pages = (int)shape.max_pages;
       const std::int64_t kv = kv_bound_(shape, c.max_seq);
       const bool affine = uniform_affine_(dir, *mc);
+      // the int8 prefill as its context decides (VPIPE_I8_GEMM and
+      // VPIPE_I8_TIER win)
+      bool i8 = shape.i8_prefill;
+      if (const char* e = std::getenv("VPIPE_I8_GEMM")) {
+        i8 = std::atoi(e) != 0;
+      }
+      int tier = shape.i8_tier;
+      if (const char* e = std::getenv("VPIPE_I8_TIER")) {
+        const std::string t = e;   // the context's spellings
+        tier = t == "accurate" || t == "0" ? 0
+               : t == "fast" || t == "1"   ? 1
+               : t == "token" || t == "2"  ? 2
+                                           : tier;
+      }
       return MetalQwenModel::run_bytes(c, kv, ctxs, shape.one_pass, !affine,
                                        cores, 0,
-                                       !affine && dense_qwen_(dir, c));
+                                       !affine && dense_qwen_(dir, c), i8,
+                                       tier);
     }
     case LmFamily::kGemma: {
       // as LoadedLanguageModel loads it: the pool capped at 128 pages, the

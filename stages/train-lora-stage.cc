@@ -16,6 +16,7 @@
 #include "common/lmdb-db.h"
 #include "common/lmdb-env.h"
 #include "common/lmdb-txn.h"
+#include "common/fs-scan.h"
 #include "generative-models/gen-input.h"
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/weight-set.h"
@@ -609,12 +610,10 @@ TrainLoraStage::run_paths_() const
     std::string p = resolve_model_dir(session(), b);
     std::error_code ec;
     if (fs::is_directory(p, ec)) {
-      for (const auto& e : fs::directory_iterator(p, ec)) {
-        if (e.path().extension() == ".safetensors") {
-          p = e.path().string();
-          break;
-        }
-      }
+      // The first in name order, never an AppleDouble companion.
+      const std::vector<fs::path> st =
+          files_with_extension(p, ".safetensors");
+      if (!st.empty()) { p = st.front().string(); }
     }
     r.base_loras.push_back(p);
   }

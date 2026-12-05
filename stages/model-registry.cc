@@ -7,6 +7,7 @@
 #include "common/lmdb-env.h"
 #include "common/lmdb-txn.h"
 #include "common/vpipe-format.h"
+#include "common/fs-scan.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 
@@ -251,7 +252,8 @@ resolve_adapter_file(const SessionContextIntf* session,
   // names them and refuses rather than picking.
   std::vector<std::string> hits;
   for (const auto& e : fs::directory_iterator(fs::path(rm.dir), ec)) {
-    if (e.path().extension() == ".safetensors") {
+    if (e.path().extension() == ".safetensors" &&
+        !is_appledouble(e.path())) {
       hits.push_back(e.path().string());
     }
   }

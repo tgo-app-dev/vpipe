@@ -366,6 +366,7 @@ private:
   // Enable when answers finish at similar lengths (short capped answers).
   bool                     _pipelined_batched_decode{};
   bool                     _i8_prefill{};   // LOSSY int8 prefill (opt-in)
+  int                      _i8_prefill_tier{2};  // i8_prefill_tier::Tier (token)
   std::optional<bool>      _disable_thinking;
   std::vector<std::string> _questions;
   // Instruction prepended to EVERY per-question user turn (after the scene

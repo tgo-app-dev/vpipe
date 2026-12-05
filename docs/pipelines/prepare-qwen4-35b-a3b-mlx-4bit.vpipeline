@@ -1,0 +1,35 @@
+{
+  "id": "prepare-qwen4-35b-a3b-mlx-4bit",
+  "stages": [
+    {
+      "id": "fetch",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "mlx-community/Qwen4-35B-A3B-4bit",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-dflash2",
+      "type": "model-fetch",
+      "iports": [
+        {
+          "src": "fetch",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "model_path": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

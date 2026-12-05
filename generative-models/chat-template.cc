@@ -1873,6 +1873,489 @@ private:
 };
 
 // ---------------------------------------------------------------------
+// Qwen4 (Qwen4-35B-A3B and its series), as its reference encoder renders a
+// conversation (the repo's encoding_qwen4.py, Qwen4ChatEncoder -- read, not
+// run): every conversation OPENS with the effort instruction as a system
+// turn of its own -- "Reasoning effort is set to <xhigh | high | low |
+// off>." (high by default; thinking off is "off") -- which also carries
+// the tools when there are any:
+//
+//   <|im_start|>system\nReasoning effort is set to high.[\n\n# Tools ...]
+//     <|im_end|>\n
+//   <|im_start|>system\n{a host's system text}<|im_end|>\n   (its own turn)
+//   <|im_start|>user\n{text}<|im_end|>\n
+//   <|im_start|>assistant\n<think>{reasoning}</think>{content}
+//     [<tool_call>\n<function=NAME>\n...</function>\n</tool_call>]<|im_end|>\n
+//   <|im_start|>tool\n{result}\n<|im_end|>\n               (one a result)
+//   <|im_start|>assistant\n<think>          to decode on ([</think>]: off)
+//
+// No newline after `<think>`. A message's DATA -- user text, tool results,
+// reasoning, content -- is tokenized with no control tokens recognized
+// (the reference's allow_special=False: a literal "<think>" a user writes
+// stays text), which is what Tokenizer::encode does; only the scaffolding
+// pushes control ids. Pictures are `<|vision_start|>` + the pads +
+// `<|vision_end|>`, as Qwen3-VL's; video frames take the same blocks
+// behind `<t seconds>` markers.
+class Qwen4ChatTemplate final : public ChatMLChatTemplate {
+public:
+  Qwen4ChatTemplate(const Tokenizer&    tok,
+                    std::optional<bool> disable_thinking,
+                    std::string_view    reasoning_effort)
+    : ChatMLChatTemplate(tok)
+    , _effort(resolve_effort_(disable_thinking, reasoning_effort))
+    , _instr("Reasoning effort is set to " + _effort + ".")
+    , _think_open  (sp_(tok, "<think>"))
+    , _think_close (sp_(tok, "</think>"))
+    , _call_open   (sp_(tok, "<tool_call>"))
+    , _call_close  (sp_(tok, "</tool_call>"))
+    , _vision_start(sp_(tok, "<|vision_start|>"))
+    , _vision_end  (sp_(tok, "<|vision_end|>"))
+    , _image_pad   (sp_(tok, "<|image_pad|>"))
+  {}
+
+  std::string_view family_name() const override { return "qwen4-chatml"; }
+
+  // The effort the encoder resolves from the two controls
+  // (Qwen4ChatEncoder.THINKING_MAPPING): unasked, high; thinking off,
+  // off; an effort that contradicts the thinking switch takes the
+  // switch's side (the reference raises -- a stage reports it). vpipe's
+  // Qwen3.8 spelling "medium" reads as high.
+  static std::string
+  resolve_effort_(std::optional<bool> disable_thinking,
+                  std::string_view    asked)
+  {
+    std::string e(asked);
+    if (e == "medium") { e = "high"; }
+    if (e != "xhigh" && e != "high" && e != "low" && e != "off") {
+      e.clear();
+    }
+    if (disable_thinking.has_value() && *disable_thinking) { return "off"; }
+    if (disable_thinking.has_value() && !*disable_thinking &&
+        (e.empty() || e == "off")) {
+      return "high";
+    }
+    return e.empty() ? "high" : e;
+  }
+
+  std::string_view reasoning_instructions() const noexcept override
+  { return _instr; }
+  std::string_view reasoning_effort() const noexcept override
+  { return _effort; }
+
+  bool
+  render_reasoning_system_turn(std::vector<std::int32_t>* dst) const override
+  {
+    if (dst == nullptr) { return false; }
+    render_system_turn_(_instr, dst);
+    return true;
+  }
+
+  bool assistant_prompt_opens_thinking() const noexcept override
+  { return _effort != "off"; }
+
+  std::int32_t image_pad_token_id() const noexcept override
+  { return _image_pad; }
+
+  // ---- tools: the instruction's turn, the tools after it -------------
+  bool
+  render_tools_system_turn(std::string_view              tools_json,
+                           bool                          is_first_turn,
+                           std::vector<std::int32_t>*    dst) const override
+  {
+    (void)is_first_turn;
+    (void)push_sp_(im_start_(), dst);
+    append_text_(tok_(), "system\n", dst);
+    append_text_(tok_(), _instr, dst);
+    if (!tools_json.empty()) {
+      append_text_(tok_(), "\n\n", dst);
+      append_tools_(tools_json, dst);
+    }
+    (void)push_sp_(im_end_(), dst);
+    append_text_(tok_(), "\n", dst);
+    return true;
+  }
+
+  bool
+  render_system_message(std::string_view           text,
+                        std::string_view           tools_json,
+                        bool                       is_first_turn,
+                        std::vector<std::int32_t>* dst) const override
+  {
+    (void)render_tools_system_turn(tools_json, is_first_turn, dst);
+    if (!text.empty()) { render_system_turn_(text, dst); }
+    return true;
+  }
+
+  bool
+  render_message(std::string_view           role,
+                 std::string_view           content,
+                 bool                       is_first_turn,
+                 std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    if (role == "system") {
+      render_system_turn_(content, dst);
+      return true;
+    }
+    if (role == "user") {
+      (void)push_sp_(im_start_(), dst);
+      append_text_(tok_(), "user\n", dst);
+      append_text_(tok_(), content, dst);
+      (void)push_sp_(im_end_(), dst);
+      append_text_(tok_(), "\n", dst);
+      return true;
+    }
+    if (role == "tool") {
+      tool_turn_(content, dst);
+      return true;
+    }
+    if (role != "assistant") { return false; }
+    (void)push_sp_(im_start_(), dst);
+    append_text_(tok_(), "assistant\n", dst);
+    assistant_body_(content, dst);
+    (void)push_sp_(im_end_(), dst);
+    append_text_(tok_(), "\n", dst);
+    return true;
+  }
+
+  bool
+  render_tool_results_message(std::span<const std::string>  results,
+                              std::vector<std::int32_t>*    dst) const override
+  {
+    if (results.empty()) { return false; }
+    for (const auto& r : results) { tool_turn_(r, dst); }
+    return true;
+  }
+
+  bool
+  render_tool_results_turn(std::span<const std::string>  tool_names,
+                           std::span<const std::string>  results,
+                           std::vector<std::int32_t>*    dst) const override
+  {
+    (void)tool_names;
+    if (!render_tool_results_message(results, dst)) { return false; }
+    return render_generation_prompt(dst);
+  }
+
+  std::vector<vpipe::McpToolCall>
+  parse_tool_calls(const std::string& assistant_text,
+                   std::string_view   tools_json = {}) const override
+  {
+    return vpipe::parse_xml_tool_calls(assistant_text, tools_json);
+  }
+
+  // ---- pictures and frames ----------------------------------------
+  void
+  render_user_turn_vlm(std::string_view              content,
+                       std::span<const int>          image_token_counts,
+                       bool                          is_first_turn,
+                       std::vector<std::int32_t>*    dst) const override
+  {
+    (void)render_vlm_prefix(image_token_counts, is_first_turn, dst);
+    (void)render_vlm_completion(content, dst);
+  }
+
+  bool
+  render_user_turn_media(std::span<const MediaChunk>   chunks,
+                         bool                          is_first_turn,
+                         std::vector<std::int32_t>*    dst) const override
+  {
+    (void)is_first_turn;
+    if (_image_pad < 0) { return false; }
+    for (const auto& c : chunks) {
+      if (c.kind == MediaChunk::Kind::Audio) { return false; }
+    }
+    (void)push_sp_(im_start_(), dst);
+    append_text_(tok_(), "user\n", dst);
+    for (const auto& c : chunks) {
+      if (c.kind == MediaChunk::Kind::Text) {
+        if (!c.text.empty()) { append_text_(tok_(), c.text, dst); }
+      } else if (c.n_tokens > 0) {
+        picture_(c.n_tokens, dst);
+      }
+    }
+    (void)push_sp_(im_end_(), dst);
+    append_text_(tok_(), "\n", dst);
+    return render_generation_prompt(dst);
+  }
+
+  bool
+  render_vlm_prefix(std::span<const int>          image_token_counts,
+                    bool                          is_first_turn,
+                    std::vector<std::int32_t>*    dst) const override
+  {
+    return render_vlm_prefix_ex(image_token_counts, is_first_turn, {}, {},
+                                false, dst);
+  }
+
+  bool
+  render_vlm_completion(std::string_view              content,
+                        std::vector<std::int32_t>*    dst) const override
+  {
+    append_text_(tok_(), content, dst);
+    (void)push_sp_(im_end_(), dst);
+    append_text_(tok_(), "\n", dst);
+    return render_generation_prompt(dst);
+  }
+
+  bool
+  render_vlm_prefix_ex(
+      std::span<const int>          image_token_counts,
+      bool                          /*is_first_turn*/,
+      std::string_view              pre_image_prompt,
+      std::string_view              post_image_prompt,
+      bool                          close_turn,
+      std::vector<std::int32_t>*    dst) const override
+  {
+    (void)push_sp_(im_start_(), dst);
+    append_text_(tok_(), "user\n", dst);
+    if (!pre_image_prompt.empty()) {
+      append_text_(tok_(), pre_image_prompt, dst);
+    }
+    for (int n : image_token_counts) {
+      if (n > 0) { picture_(n, dst); }
+    }
+    if (!post_image_prompt.empty()) {
+      append_text_(tok_(), post_image_prompt, dst);
+    }
+    if (close_turn) {
+      (void)push_sp_(im_end_(), dst);
+      append_text_(tok_(), "\n", dst);
+      (void)render_generation_prompt(dst);
+    }
+    return true;
+  }
+
+  void
+  render_user_turn_video(
+      std::string_view              content,
+      std::span<const float>        frame_timestamps_seconds,
+      std::span<const int>          image_token_counts,
+      bool                          is_first_turn,
+      std::vector<std::int32_t>*    dst) const override
+  {
+    render_user_turn_video(content, frame_timestamps_seconds,
+                           image_token_counts, is_first_turn,
+                           std::string_view{}, dst);
+  }
+
+  void
+  render_user_turn_video(
+      std::string_view              content,
+      std::span<const float>        frame_timestamps_seconds,
+      std::span<const int>          image_token_counts,
+      bool                          is_first_turn,
+      std::string_view              pre_image_prompt,
+      std::vector<std::int32_t>*    dst) const override
+  {
+    if (!render_video_prefix(frame_timestamps_seconds, image_token_counts,
+                             is_first_turn, pre_image_prompt, dst)) {
+      render_user_turn_vlm(content, image_token_counts, is_first_turn, dst);
+      return;
+    }
+    (void)render_vlm_completion(content, dst);
+  }
+
+  bool
+  render_video_prefix(
+      std::span<const float>        frame_timestamps_seconds,
+      std::span<const int>          image_token_counts,
+      bool                          is_first_turn,
+      std::vector<std::int32_t>*    dst) const override
+  {
+    return render_video_prefix(frame_timestamps_seconds, image_token_counts,
+                               is_first_turn, std::string_view{}, dst);
+  }
+
+  bool
+  render_video_prefix(
+      std::span<const float>        frame_timestamps_seconds,
+      std::span<const int>          image_token_counts,
+      bool                          /*is_first_turn*/,
+      std::string_view              pre_image_prompt,
+      std::vector<std::int32_t>*    dst) const override
+  {
+    if (frame_timestamps_seconds.size() != image_token_counts.size()) {
+      return false;
+    }
+    (void)push_sp_(im_start_(), dst);
+    append_text_(tok_(), "user\n", dst);
+    if (!pre_image_prompt.empty()) {
+      append_text_(tok_(), pre_image_prompt, dst);
+    }
+    for (std::size_t i = 0; i < image_token_counts.size(); ++i) {
+      const int n = image_token_counts[i];
+      if (n <= 0) { continue; }
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "<%.1f seconds>",
+                    static_cast<double>(frame_timestamps_seconds[i]));
+      append_text_(tok_(), buf, dst);
+      picture_(n, dst);
+    }
+    return true;
+  }
+
+protected:
+  // The generation turn's `<think>`, and `</think>` after it with
+  // thinking off (the reference's prefill: no newline either way).
+  void
+  append_assistant_extras_(std::vector<std::int32_t>* dst) const override
+  {
+    if (!push_sp_(_think_open, dst)) {
+      append_text_(tok_(), "<think>", dst);
+    }
+    if (_effort == "off" && !push_sp_(_think_close, dst)) {
+      append_text_(tok_(), "</think>", dst);
+    }
+  }
+
+private:
+  void
+  picture_(int n, std::vector<std::int32_t>* dst) const
+  {
+    (void)push_sp_(_vision_start, dst);
+    dst->insert(dst->end(), static_cast<std::size_t>(n), _image_pad);
+    (void)push_sp_(_vision_end, dst);
+  }
+
+  void
+  tool_turn_(std::string_view result, std::vector<std::int32_t>* dst) const
+  {
+    (void)push_sp_(im_start_(), dst);
+    append_text_(tok_(), "tool\n", dst);
+    append_text_(tok_(), result, dst);
+    append_text_(tok_(), "\n", dst);
+    (void)push_sp_(im_end_(), dst);
+    append_text_(tok_(), "\n", dst);
+  }
+
+  // `# Tools` and the call format, a tool a line as the reference's
+  // json.dumps writes {"type": "function", "function": {...}} (a bare
+  // function wrapped so).
+  void
+  append_tools_(std::string_view tools_json,
+                std::vector<std::int32_t>* dst) const
+  {
+    append_text_(tok_(),
+                 "# Tools\n\nYou may call one or more functions to assist "
+                 "with the user query.\n\nYou are provided with function "
+                 "signatures within <tools></tools> XML tags:\n<tools>\n",
+                 dst);
+    std::size_t pos = 0;
+    while (pos < tools_json.size()) {
+      const std::size_t nl = tools_json.find('\n', pos);
+      const std::string_view line = tools_json.substr(
+          pos, nl == std::string_view::npos ? std::string_view::npos
+                                            : nl - pos);
+      pos = nl == std::string_view::npos ? tools_json.size() : nl + 1;
+      if (trim_sv_(line).empty()) { continue; }
+      std::string one;
+      try {
+        FlexData t = FlexData::from_json(line);
+        if (t.is_object()) {
+          const auto o = t.as_object();
+          const bool typed = o.contains("type") && o.contains("function") &&
+                             o.at("type").is_string() &&
+                             o.at("type").as_string("") == "function";
+          if (!typed) {
+            FlexData fn = o.contains("function") ? o.at("function") : t;
+            FlexData w = FlexData::make_object();
+            auto wo = w.as_object();
+            wo.insert_or_assign("type", FlexData::make_string("function"));
+            wo.insert_or_assign("function", fn);
+            t = w;
+          }
+        }
+        hf_tojson_(t, &one);
+      } catch (const std::exception&) {
+        one.assign(line);
+      }
+      append_text_(tok_(), one, dst);
+      append_text_(tok_(), "\n", dst);
+    }
+    append_text_(tok_(),
+                 "</tools>\n\nIf you choose to call a function, use exactly "
+                 "this format:\n", dst);
+    (void)push_sp_(_call_open, dst);
+    append_text_(tok_(), "\n", dst);
+    append_text_(tok_(),
+                 "<function={function-name}>\n<parameter={parameter-name}>"
+                 "\n{parameter-value}\n</parameter>\n</function>\n", dst);
+    (void)push_sp_(_call_close, dst);
+  }
+
+  // An assistant message as the reference renders it: `<think>`, the
+  // reasoning (outer whitespace stripped), `</think>`, the content
+  // (likewise), then its calls -- each `<tool_call>` + "\n" + its body
+  // + `</tool_call>`, with nothing between. The stage's decoded reply
+  // reads `{reasoning}<think end>{answer}` (the markers media_line's);
+  // a reply with no end marker is all answer.
+  void
+  assistant_body_(std::string_view content,
+                  std::vector<std::int32_t>* dst) const
+  {
+    std::string text(content);
+    for (std::size_t p = text.find(media_line::kThinkStart);
+         p != std::string::npos; p = text.find(media_line::kThinkStart)) {
+      text.erase(p, media_line::kThinkStart.size());
+    }
+    std::string reasoning, answer;
+    std::size_t te = text.find(media_line::kThinkEnd);
+    std::size_t tl = media_line::kThinkEnd.size();
+    if (te == std::string::npos) {
+      te = text.find("</think>");
+      tl = 8;
+    }
+    if (te != std::string::npos) {
+      reasoning = text.substr(0, te);
+      answer = text.substr(te + tl);
+    } else {
+      answer = std::move(text);
+    }
+    if (!push_sp_(_think_open, dst)) {
+      append_text_(tok_(), "<think>", dst);
+    }
+    append_text_(tok_(), trim_sv_(reasoning), dst);
+    if (!push_sp_(_think_close, dst)) {
+      append_text_(tok_(), "</think>", dst);
+    }
+    constexpr std::string_view kOpen = "<tool_call>";
+    constexpr std::string_view kClose = "</tool_call>";
+    const std::size_t c0 = answer.find(kOpen);
+    const std::string_view head =
+        c0 == std::string::npos ? std::string_view(answer)
+                                : std::string_view(answer).substr(0, c0);
+    append_text_(tok_(), trim_sv_(head), dst);
+    std::size_t p = c0;
+    while (p != std::string::npos) {
+      const std::size_t b = p + kOpen.size();
+      const std::size_t e = answer.find(kClose, b);
+      std::string_view body = std::string_view(answer).substr(
+          b, e == std::string::npos ? std::string_view::npos : e - b);
+      (void)push_sp_(_call_open, dst);
+      if (!body.empty() && body.front() == '\n') {
+        append_text_(tok_(), "\n", dst);
+        body.remove_prefix(1);
+      }
+      append_text_(tok_(), body, dst);
+      (void)push_sp_(_call_close, dst);
+      if (e == std::string::npos) { break; }
+      p = answer.find(kOpen, e + kClose.size());
+    }
+  }
+
+  std::string        _effort;
+  std::string        _instr;
+  const std::int32_t _think_open;
+  const std::int32_t _think_close;
+  const std::int32_t _call_open;
+  const std::int32_t _call_close;
+  const std::int32_t _vision_start;
+  const std::int32_t _vision_end;
+  const std::int32_t _image_pad;
+};
+
+// ---------------------------------------------------------------------
 // LFM3-VL (Liquid AI), as its chat_template.jinja renders a conversation:
 //
 //   <|startoftext|>                         the conversation's first
@@ -4004,6 +4487,11 @@ make_chat_template(const std::string&    architecture,
         disable_thinking.has_value() && !disable_thinking.value();
     return std::make_unique<GemmaChatTemplate>(
         tokenizer, /*thinking_variant=*/true, thinking_on);
+  }
+  // Qwen4 (model_type qwen4_moe): its own protocol (Qwen4ChatTemplate).
+  if (architecture == "Qwen4MoeForConditionalGeneration") {
+    return std::make_unique<Qwen4ChatTemplate>(tokenizer, disable_thinking,
+                                               reasoning_effort);
   }
   if (architecture == "Qwen3_5ForConditionalGeneration"
       || architecture == "Qwen3_5MoeForConditionalGeneration"

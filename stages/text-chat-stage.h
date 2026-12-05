@@ -414,6 +414,7 @@ private:
   // decode speed. The MLX path has no MTP head, hence no-MLX only.
   bool _mtp_enabled{};
   bool _i8_prefill{};   // LOSSY dynamic-int8 prefill GEMMs (opt-in)
+  int  _i8_prefill_tier{2};  // i8_prefill_tier::Tier (token)
   // MTP prefix-seed preference (config "mtp_prefix_seed", default true; read in
   // the ctor, applied to the LM at launch). Decode- vs prefill-throughput.
   bool _mtp_prefix_seed{};

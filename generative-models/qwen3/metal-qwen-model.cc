@@ -25,10 +25,12 @@
 #include "generative-models/shared/mma-tile.h"
 #include "generative-models/shared/stream-sizing.h"
 #include "generative-models/shared/tuned-answers.h"
+#include "apple-silicon/metal-compute/wire-on-alloc.h"
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/event.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
+#include "common/memory-owner.h"
 #include "common/flex-bag.h"
 #include "common/vpipe-format.h"
 #include "interfaces/session-context-intf.h"
@@ -53,6 +55,9 @@
 #include <thread>
 
 namespace vpipe::genai {
+
+std::string hc_load_profile_take();   // metal-qwen-hc.cc
+void hc_load_scratch_release();       // metal-qwen-hc.cc
 
 using metal_compute::ComputeEncoder;
 using metal_compute::SharedBuffer;
@@ -82,6 +87,12 @@ public:
     KsScopeGuard ks_scope(m, KsScope::kVerify);
     const int H = m._cfg.hidden, V = m._cfg.vocab;
     const SharedBuffer xv = x.subview(x_off, (std::size_t)n * H * 2);
+    if (m._cfg.hc() && !m._tied &&
+        m.hc_nax_rows_(enc, m._lm_w, m._lm_s, m._lm_b, xv, logits, H, V,
+                       n)) {
+      // the forward's own head rows (hc_nax_rows_)
+      return;
+    }
     if (m._kquant) {
       m.kqmv_batch_(enc, m.lm_head_kqt_(), m.lm_head_kq_(), xv, logits, H,
                     V, n, V, 0);
@@ -96,6 +107,11 @@ public:
     const SharedBuffer& w = m._tied ? m._embed_w : m._lm_w;
     const SharedBuffer& s = m._tied ? m._embed_s : m._lm_s;
     const SharedBuffer& b = m._tied ? m._embed_b : m._lm_b;
+    if (m._cfg.hc() && hc_is_w4_(w, s, H, V)) {
+      // a 4-bit pack's head, kept as stored: the forward's own GEMV rows
+      m.hc_mm4_(enc, w, s, b, xv, logits, H, V, n);
+      return;
+    }
     if (s.empty()) {     // a head the pack left unquantized
       m.dense_gemm_(enc, w, xv, logits, H, V, n);
     } else if (!m._mixed && lb == m._cfg.quant_bits) {
@@ -110,6 +126,17 @@ private:
 };
 
 namespace {
+// The rows a GGUF prefill's matrix-core expert item spans (64 or 128):
+// VPIPE_QWEN_XN_NAX_ROWS, read once.
+int
+xn_nax_rows_()
+{
+  static const int v = [] {
+    const char* e = std::getenv("VPIPE_QWEN_XN_NAX_ROWS");
+    return e != nullptr && std::atoi(e) == 64 ? 64 : 128;
+  }();
+  return v;
+}
 // Q4_K -> affine-g32 decode/prefill repack: ON by default (lossless, faster
 // decode + prefill, and net memory-NEGATIVE since the raw kq is freed after
 // repack). VPIPE_QWEN_Q4K_AFFINE=0 opts out (A/B + safety hatch).
@@ -1258,6 +1285,26 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
   if (mc == nullptr || !mc->valid() || !ws_in) {
     return nullptr;
   }
+  // The load's scratch on this thread (hc_load_scratch_release) goes with
+  // it, whichever way out -- a hyper-connection model's MTP head, built
+  // after the layers here, had refilled it and kept it (544 MB on Qwen4's
+  // w8 pack) for the thread's life.
+  struct ScratchGone {
+    ~ScratchGone() { hc_load_scratch_release(); }
+  } scratch_gone;
+  // VPIPE_LOAD_PROFILE: each stretch of the load, timed.
+  static const bool kLoadProf = std::getenv("VPIPE_LOAD_PROFILE") != nullptr;
+  auto lp_t = std::chrono::steady_clock::now();
+  auto lp = [&](const char* what) {
+    if (!kLoadProf) { return; }
+    const auto now = std::chrono::steady_clock::now();
+    if (const SessionContextIntf* s = mc->session()) {
+      s->info(fmt("[load-profile] qwen {}: {:.1f} ms", what,
+                  std::chrono::duration<double, std::milli>(now - lp_t)
+                      .count()));
+    }
+    lp_t = now;
+  };
   // Held for the model's lifetime below (m->_ws). This model reads its
   // tensors as owned COPIES (see the Copied residency below), so the
   // hold is not about keeping views alive -- it is the reference count
@@ -1285,8 +1332,13 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
     // (the 27B's 1-layer MTP draft head lives at "mtp.layers.0."). Falls back
     // to layer 0 only if n_layers is unknown.
     const int aL = cfg.n_layers > 0 ? cfg.n_layers - 1 : 0;
+    // (A hyper-connection model has no input norm: its layers' attention
+    // gated residual -- MLX's "language_model.model.", Hugging Face's
+    // "model.language_model.".)
     const std::string anchor =
-        "layers." + std::to_string(aL) + ".input_layernorm.weight";
+        "layers." + std::to_string(aL) +
+        (cfg.hc() ? ".attn_hyper_connection.hc_norm.weight"
+                  : ".input_layernorm.weight");
     if (!wts->has(cfg.weight_prefix + cfg.model_seg + anchor)) {
       for (const std::string& n : wts->tensor_names()) {
         if (n.size() > anchor.size() &&
@@ -1478,7 +1530,9 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
     const bool embed_bf16 = (eb != 4 && eb != 8) &&
         wts->has(ebn + ".weight") && !wts->has(ebn + ".scales") &&
         !wts->has(ebn + ".q6k") && !wts->has(ebn + ".q4k");
-    m->_dense_embed = embed_bf16 && (saw4 || saw8);
+    // ...and a hyper-connection model's unquantized table and head (Qwen4's
+    // release): the dense gather and GEMV head, whatever its layers are.
+    m->_dense_embed = embed_bf16 && (saw4 || saw8 || cfg.hc());
     // A hyper-connection model re-encodes its table and head to w8 at its
     // group (load_hc_table_), whatever their stored width.
     m->_embed_bits =
@@ -1791,22 +1845,34 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
     m->_fn_hc_act_fused = m->_lib_hc.function("hc_act_fused_f16");
     m->_fn_hc_mix = m->_lib_hc.function("hc_mix_f16");
     m->_fn_hc_inject = m->_lib_hc.function("hc_inject_f16");
+    // The fused blocks at the model's width (Flash-Next's 2560 unnamed,
+    // Qwen4's 2048 `_b4`): w8 at the model's group, and dense.
+    const std::string bs = cfg.hidden == 2048 ? "_b4" : "";
     for (int a = 0; a < 3; ++a) {
       const std::string w = std::to_string(1 << a);
       // ...at the model's group (the fused kernels read w8 codes).
       const std::string gs = cfg.hc_group == 32 ? "_g32" : "";
       m->_fn_hcf_pre[a] =
-          m->_lib_hc.function("hc_pre_down_r" + w + gs + "_f16");
+          m->_lib_hc.function("hc_pre_down_r" + w + gs + bs + "_f16");
       m->_fn_hcf_up[a] =
           m->_lib_hc.function("hc_up_mix_h" + w + gs + "_f16");
+      m->_fn_hcf_pre_d[a] =
+          m->_lib_hc.function("hc_pre_down_r" + w + "_dense" + bs + "_f16");
+      m->_fn_hcf_up_d[a] =
+          m->_lib_hc.function("hc_up_mix_h" + w + "_dense_f16");
     }
     {
       const std::string gs = cfg.hc_group == 32 ? "_g32" : "";
       m->_fn_hcf_pre_half[0] =
-          m->_lib_hc.function("hc_pre_half_m1" + gs + "_f16");
+          m->_lib_hc.function("hc_pre_half_m1" + gs + bs + "_f16");
       m->_fn_hcf_pre_half[1] =
-          m->_lib_hc.function("hc_pre_half_m2" + gs + "_f16");
+          m->_lib_hc.function("hc_pre_half_m2" + gs + bs + "_f16");
       m->_fn_hcf_up_all = m->_lib_hc.function("hc_up_all_m2" + gs + "_f16");
+      m->_fn_hcf_pre_half_d[0] =
+          m->_lib_hc.function("hc_pre_half_m1_dense" + bs + "_f16");
+      m->_fn_hcf_pre_half_d[1] =
+          m->_lib_hc.function("hc_pre_half_m2_dense" + bs + "_f16");
+      m->_fn_hcf_up_all_d = m->_lib_hc.function("hc_up_all_m2_dense_f16");
     }
     m->_fn_hc_tile = m->_lib_hc.function("hc_tile_f16");
     m->_fn_hc_attn_prework = m->_lib_hc.function("hc_attn_prework_f16");
@@ -1842,6 +1908,39 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
     // A few rows (a speculative verify, a short prefill) take the batched
     // GEMV, every row computed as the one-row qmv computes it.
     m->_fn_hc_qmv8_b4 = m->_lib_qmv.function("affine_qmv_batch4_" + g8);
+    // ...and a 4-bit pack's projections kept as stored (hc_w4_set_).
+    m->_fn_hc_qmv4 = m->_lib_qmv.function("affine_qmv_w4g64");
+    // ...and a decode's and a verify's few rows of every projection on
+    // the matrix units, where the GPU has them (hc_nax_rows_).
+    static const bool kNaxRows = [] {
+      const char* e = std::getenv("VPIPE_QWEN_NAX_ROWS");
+      return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (kNaxRows && mc->supports_matrix_cores()) {
+      m->_lib_nax_rows = mc->load_library("qmv_nax_rows" + sfx);
+      // (a dense row a thread's 32 values a step unless
+      // VPIPE_QWEN_NAX_DENSE128=0: the 16 of the other formats -- an A/B)
+      static const bool kD128 = [] {
+        const char* e = std::getenv("VPIPE_QWEN_NAX_DENSE128");
+        return e == nullptr || std::atoi(e) != 0;
+      }();
+      const char* kFmt[4] = {"w4g64", "w8g64", "w8g32",
+                             kD128 ? "dense128" : "dense"};
+      bool all = m->_lib_nax_rows.valid();
+      for (int f = 0; f < 4 && all; ++f) {
+        for (int k = 0; k < 4; ++k) {
+          for (int r = 0; r < 2; ++r) {
+            m->_fn_nax_rows[f][k][r] = m->_lib_nax_rows.function(
+                std::string("qmv_nax_") + kFmt[f] + "_s" +
+                std::to_string(1 << k) + (r != 0 ? "_r16" : ""));
+            all = all && m->_fn_nax_rows[f][k][r].valid();
+          }
+        }
+      }
+      m->_nax_rows = all;
+    }
+    m->_fn_hc_qmv4_b4 = m->_lib_qmv.function("affine_qmv_batch4_w4g64");
+    m->_fn_hc_qmm4 = m->_lib_qmm.function("affine_qmm_steel_w4g64");
     m->_fn_hc_qmv8_sk8 = m->_lib_qmv.function("affine_qmv_splitk8_" + g8);
     m->_fn_hc_qmv8_sk16 = m->_lib_qmv.function("affine_qmv_splitk16_" + g8);
     m->_fn_moe_up_fused = m->_lib_qmv.function("affine_moe_up_fused_w5g64");
@@ -1963,6 +2062,8 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
   // on every GPU). Used only for prefill (T large); decode (T=1) keeps v1.
   m->_fn_gdn_step_ndv4 =
       m->_lib_gdn.function("qwen3_5_gated_delta_step_ndv4_f16");
+  m->_fn_gdn_step_ndv2 =
+      m->_lib_gdn.function("qwen3_5_gated_delta_step_ndv2_f16");
   if (const char* e = std::getenv("VPIPE_QWEN_GDN_V1")) {
     m->_gdn_force_v1 = (std::atoi(e) != 0);   // diagnostic A/B
   }
@@ -2002,6 +2103,9 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
                                                  : "affine_dequant_w4g64");
     if (cfg.quant_bits == 8) {
       m->_fn_dequant8 = m->_lib_dequant.function("affine_dequant_" + g8);
+    }
+    if (cfg.hc()) {
+      m->_fn_hc_dequant4 = m->_lib_dequant.function("affine_dequant_w4g64");
     }
     // Tile-adaptive dense matmul2d: 128x128 (8 simdgroups) for K <= 4096,
     // 128x256 for deeper K (down_proj) -- the 128x128 tile degrades past
@@ -2314,7 +2418,9 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
       dp = base + "mlp.experts.down_proj";
       moe_raw = wts->has(dp) && !wts->has(dp + ".scales");
     }
-    if (!m->_kquant &&
+    // (A hyper-connection model's loader takes a dense module or dense
+    // experts per tensor -- build_hc_layer_ -- inside its own forward.)
+    if (!m->_kquant && !cfg.hc() &&
         ((wts->has(dp + ".weight") && !wts->has(dp + ".scales")) || moe_raw)) {
       m->_dense = true;
       m->_kquant = false;
@@ -2718,11 +2824,19 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
       m->_cfg.expert_cache_bytes = std::numeric_limits<std::size_t>::max() / 4;
     }
   }
+  // A hyper-connection model's UNQUANTIZED routed experts (Qwen4's release:
+  // experts.gate_up_proj / down_proj, Hugging Face's stacks), read as
+  // stored, resident or cached (Layer::e_dense).
+  m->_x_dense =
+      cfg.hc() && cfg.is_moe() &&
+      wts->has(cfg.weight_prefix + cfg.model_seg +
+               "layers.0.mlp.experts.gate_up_proj");
   if (m->_cfg.expert_cache_bytes > 0 && cfg.is_moe()) {
     std::string why;
     if (m->_kquant || m->_raw || m->_stream_layers || cfg.calib_stream) {
       why = "this load already streams or converts its layers another way";
-    } else if (m->_fp8_experts || m->_gptq_experts || m->_x_native) {
+    } else if (m->_fp8_experts || m->_gptq_experts || m->_x_native ||
+               m->_x_dense) {
       // One tensor per expert, or a GGUF's own blocks: nothing more to ask.
     } else if (m->_dense) {
       why = "a dense (bf16) MoE has no expert-cache layout yet";
@@ -2770,40 +2884,257 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
     m->_cfg.expert_cache_bytes = asked_cache;
   }
 
+  lp("config + kernels");
+  // THE ATTENTION SETS' TUNERS BESIDE THE LAYER READS: they time their
+  // candidates on synthetic buffers, not the weights, and the reads leave
+  // the GPU idle -- ~0.5 s of a Qwen4 load's first forward on an M5
+  // Ultra, now under its reads. Joined on the way out of load(), every
+  // early return included (declared after `m`, so destroyed first).
+  // VPIPE_QWEN_TUNE_BG=0 runs them at the first forward, as before.
+  struct Joiner {
+    std::thread t;
+    ~Joiner() { if (t.joinable()) { t.join(); } }
+  } attn_tune;
+  {
+    static const bool kBg = [] {
+      const char* e = std::getenv("VPIPE_QWEN_TUNE_BG");
+      return e == nullptr || std::atoi(e) != 0;
+    }();
+    // ...and the GPU<->host handshake's probe, once a process (~0.28 s
+    // on an M5 Ultra, most of it a timed wait nobody answers -- it spins
+    // the GPU, so before the tuners, not beside them), for a model whose
+    // expert cache will take turns through it.
+    const bool probe = m->_xstream && [] {
+      const char* e = std::getenv("VPIPE_QWEN_HANDSHAKE");
+      return e == nullptr || std::atoi(e) != 0;
+    }();
+    const bool tune = m->_gqa_attn && !m->_stream_layers;
+    if (kBg && (tune || probe)) {
+      MetalQwenModel* mp = m.get();
+      const metal_compute::WireOnAlloc::Share share =
+          metal_compute::WireOnAlloc::share();
+      const MemoryOwnerId owner = memory_owner_now();
+      attn_tune.t = std::thread([mp, mc, share, owner, tune, probe] {
+        metal_compute::WireOnAlloc::Join join(share);
+        MemoryOwnerScope own(owner);
+        if (probe) { (void)host_handshake::probe(mc); }
+        if (tune) { mp->prepare_attn_sets_(); }
+      });
+    }
+  }
+  // THE EXPERT CACHE BESIDE THE LAYERS: its setup and fill read the
+  // routed experts (a GGUF's own blocks, through its own descriptors)
+  // and need nothing of the layers but whether an MTP head comes, so
+  // they run on a worker in this thread's scopes while the layers, the
+  // tables and the head build; joined before the wiring. Not where a
+  // layer streams (it calls back into the builder). VPIPE_QWEN_XC_BESIDE
+  // =0 sets it up after them, as before.
+  m->_hc_mtp_planned = cfg.hc() && wts->has("mtp.fc_hidden.weight") &&
+                       std::getenv("VPIPE_QWEN_HC_NO_MTP") == nullptr;
+  struct XcBeside {
+    std::thread t;
+    bool ran = false, ok = false;
+    std::string err;
+    ~XcBeside() { if (t.joinable()) { t.join(); } }
+  } xc_beside;
+  {
+    static const bool kXcBeside = [] {
+      const char* e = std::getenv("VPIPE_QWEN_XC_BESIDE");
+      return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (kXcBeside && m->_xstream && cfg.hc() && !m->_stream_layers) {
+      MetalQwenModel* mp = m.get();
+      const metal_compute::WireOnAlloc::Share share =
+          metal_compute::WireOnAlloc::share();
+      const MemoryOwnerId owner = memory_owner_now();
+      const MemoryUse use = memory_use_now();
+      xc_beside.ran = true;
+      xc_beside.t = std::thread([mp, share, owner, use, &xc_beside] {
+        metal_compute::WireOnAlloc::Join join(share);
+        MemoryOwnerScope own(owner);
+        MemoryUseScope as(use);
+        xc_beside.ok = mp->setup_expert_cache_(&xc_beside.err);
+      });
+    }
+  }
   m->_layers.resize(cfg.n_layers);
   // Pinned prefix (streaming only): as many leading layers as fit resident
   // beside the in-flight one, so a roomy box re-reads only the tail.
   if (m->_stream_layers && !m->_raw) {
     m->_pinned_layers = pinned_layer_count(*wts, cfg);
   }
-  for (int L = 0; L < cfg.n_layers; ++L) {
-    Layer& ly = m->_layers[(std::size_t)L];
-    ly.is_full = cfg.layer_is_full(L);
-    // Streaming calibration: leave the layer's weights EMPTY (loaded one at a
-    // time later by calib_build_layer) so the full model never resides.
-    if (cfg.calib_stream) { continue; }
-    if (m->_raw) {
-      // Streaming: every layer starts streamed and residency grows the
-      // kept set by measurement. Preloaded: built here, from the raw
-      // tensors, by the same builder a streamed use runs.
-      if (m->_rs->streaming) { continue; }
-      if (!m->_rs->build_resident(L)) { return nullptr; }
-      continue;
-    }
-    // Streamed tail: built on demand by the prefill, freed after use.
-    if (m->_stream_layers && L >= m->_pinned_layers) { continue; }
-    if (cfg.hc()) {
-      std::string err;
-      if (!m->build_layer_hc_(L, &err)) {
-        if (const SessionContextIntf* s = mc->session()) {
-          s->warn(fmt("[qwen] layer {}: {} -- model not loaded", L, err));
-        }
-        return nullptr;
+  // THE LAYERS ON SEVERAL THREADS (a resident hyper-connection stack):
+  // a layer's build reads its tensors one at a time and converts between
+  // reads, so one thread leaves the drive short of its rate and the CPU
+  // work in line with it. Layer 0 first, on this thread -- it settles the
+  // lazily loaded kernel tables and the norm reading -- then the rest
+  // shared by kLoadThreads workers, each in this thread's WireOnAlloc
+  // scope (its buffers wired and counted as the load's). The same
+  // buffers, the same bytes, whichever thread builds a layer.
+  // VPIPE_QWEN_LOAD_THREADS=1 is the A/B.
+  const int kLoadThreads = [] {   // read per load: a test's A/B
+    const char* e = std::getenv("VPIPE_QWEN_LOAD_THREADS");
+    return e == nullptr ? 4 : std::clamp(std::atoi(e), 1, 16);
+  }();
+  const bool par_layers = cfg.hc() && !m->_stream_layers &&
+                          kLoadThreads > 1 && cfg.n_layers > 2;
+  // ...AND THE TOKEN TABLE, THE HEAD AND THE MODEL-LEVEL HYPER-CONNECTION
+  // TENSORS (the final mixer, the n-gram PLE) beside them, on a thread of
+  // their own: read after the layers they were ~0.14 s of a load with the
+  // drive otherwise idle (an M5 Ultra, an MLX 4-bit Qwen4's 0.55 GB).
+  // Taken where the HC path below would read them; the results are used
+  // there. VPIPE_QWEN_REST_BESIDE=0 reads them after the layers (an A/B).
+  // (And the MTP head, a layer of its own.)
+  struct RestBeside {
+    std::thread t;
+    bool ran = false, embed_ok = false, glob_ok = false, head_ok = false;
+    bool mtp_ran = false, mtp_ok = false;
+    std::string embed_err, glob_err, head_err, mtp_err;
+    void join() { if (t.joinable()) { t.join(); } }
+    ~RestBeside() { join(); }
+  } rest;
+  // the routes below, decided as they decide them: an HC table, or a
+  // dense one in the compute dtype (the bf16 release)
+  const bool rest_dense = m->_dense || m->_dense_embed;
+  const bool rest_tied = cfg.tie_embeddings && lm_head_base.empty();
+  const bool rest_head_dense =
+      !rest_tied && rest_dense && !lm_head_base.empty() &&
+      wts->has(lm_head_base + ".weight") &&
+      !wts->has(lm_head_base + ".scales");
+  const bool rest_beside =
+      par_layers && !cfg.backbone_only && !m->_nvfp4 && !m->_kquant &&
+      (rest_tied || rest_head_dense || !rest_dense) && [] {
+        const char* e = std::getenv("VPIPE_QWEN_REST_BESIDE");
+        return e == nullptr || std::atoi(e) != 0;
+      }();
+  if (rest_beside) {
+    const metal_compute::WireOnAlloc::Share share =
+        metal_compute::WireOnAlloc::share();
+    const MemoryOwnerId owner = memory_owner_now();
+    const MemoryUse use = memory_use_now();
+    MetalQwenModel* mp = m.get();
+    const std::string table =
+        cfg.weight_prefix + cfg.model_seg + "embed_tokens";
+    rest.ran = true;
+    rest.mtp_ran = m->_hc_mtp_planned;
+    rest.t = std::thread([&rest, &to_f16, mp, table, rest_dense,
+                          rest_tied, rest_head_dense, lm_head_base, share,
+                          owner, use] {
+      metal_compute::WireOnAlloc::Join join(share);
+      MemoryOwnerScope own(owner);
+      MemoryUseScope as(use);
+      if (rest_dense) {
+        mp->_embed_w = to_f16(table + ".weight");
+        rest.embed_ok = !mp->_embed_w.empty();
+      } else {
+        rest.embed_ok = mp->load_hc_table_(table, mp->_embed_w,
+                                           mp->_embed_s, mp->_embed_b,
+                                           &rest.embed_err) &&
+                        !mp->_embed_s.empty();
       }
-      continue;
-    }
-    if (!H.build_layer(L)) { return nullptr; }
+      rest.glob_ok = mp->load_hc_globals_(&rest.glob_err);
+      if (rest_tied) {
+        rest.head_ok = true;
+      } else if (rest_head_dense) {
+        mp->_lm_w = to_f16(lm_head_base + ".weight");
+        rest.head_ok = !mp->_lm_w.empty();
+      } else {
+        rest.head_ok = mp->load_hc_table_(lm_head_base, mp->_lm_w,
+                                          mp->_lm_s, mp->_lm_b,
+                                          &rest.head_err, /*head=*/true);
+      }
+      if (rest.mtp_ran) {
+        rest.mtp_ok = mp->load_hc_mtp_(&rest.mtp_err);
+        hc_load_scratch_release();
+      }
+    });
   }
+  if (par_layers) {
+    for (int L = 0; L < cfg.n_layers; ++L) {
+      m->_layers[(std::size_t)L].is_full = cfg.layer_is_full(L);
+    }
+    std::atomic<int> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex emu;
+    std::string ferr;
+    int fl = -1;
+    // ...and as this thread's in the memory counters (owner, use).
+    const metal_compute::WireOnAlloc::Share share =
+        metal_compute::WireOnAlloc::share();
+    const MemoryOwnerId owner = memory_owner_now();
+    const MemoryUse use = memory_use_now();
+    std::vector<std::thread> ts;
+    const int nt = std::min(kLoadThreads, cfg.n_layers);
+    for (int t = 0; t < nt; ++t) {
+      ts.emplace_back([&] {
+        metal_compute::WireOnAlloc::Join join(share);
+        MemoryOwnerScope own(owner);
+        MemoryUseScope as(use);
+        for (int L = next.fetch_add(1); L < cfg.n_layers && !failed.load();
+             L = next.fetch_add(1)) {
+          std::string e;
+          const bool built = m->build_layer_hc_(L, &e);
+          if (!built) {
+            std::lock_guard<std::mutex> lk(emu);
+            if (!failed.exchange(true)) {
+              ferr = std::move(e);
+              fl = L;
+            }
+          }
+        }
+        hc_load_scratch_release();
+      });
+    }
+    for (auto& t : ts) { t.join(); }
+    if (failed.load()) {
+      if (const SessionContextIntf* s = mc->session()) {
+        s->warn(fmt("[qwen] layer {}: {} -- model not loaded", fl, ferr));
+      }
+      return nullptr;
+    }
+  } else {
+    for (int L = 0; L < cfg.n_layers; ++L) {
+      Layer& ly = m->_layers[(std::size_t)L];
+      ly.is_full = cfg.layer_is_full(L);
+      // Streaming calibration: leave the layer's weights EMPTY (loaded one at a
+      // time later by calib_build_layer) so the full model never resides.
+      if (cfg.calib_stream) { continue; }
+      if (m->_raw) {
+        // Streaming: every layer starts streamed and residency grows the
+        // kept set by measurement. Preloaded: built here, from the raw
+        // tensors, by the same builder a streamed use runs.
+        if (m->_rs->streaming) { continue; }
+        if (!m->_rs->build_resident(L)) { return nullptr; }
+        continue;
+      }
+      // Streamed tail: built on demand by the prefill, freed after use.
+      if (m->_stream_layers && L >= m->_pinned_layers) { continue; }
+      if (cfg.hc()) {
+        std::string err;
+        if (!m->build_layer_hc_(L, &err)) {
+          if (const SessionContextIntf* s = mc->session()) {
+            s->warn(fmt("[qwen] layer {}: {} -- model not loaded", L, err));
+          }
+          return nullptr;
+        }
+        continue;
+      }
+      if (!H.build_layer(L)) { return nullptr; }
+    }
+    hc_load_scratch_release();
+  }
+  if (kLoadProf) {
+    const WeightSet::Stats st = m->_ws->stats();
+    if (const SessionContextIntf* s = mc->session()) {
+      s->info(fmt("[load-profile] qwen layers' reads so far: {} reads, "
+                  "{:.0f} MB, allocating {:.1f} ms, fetching {:.1f} ms; {}",
+                  st.streamed_reads, st.streamed_bytes / 1048576.0,
+                  st.streamed_alloc_ms, st.streamed_fetch_ms,
+                  hc_load_profile_take()));
+    }
+  }
+  rest.join();
+  lp("layers");
 
   bool ok = true;
   if (!cfg.backbone_only) {
@@ -2845,6 +3176,8 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
         }
       }
       ok = m->_embed_is_q6k;
+    } else if ((m->_dense || m->_dense_embed) && rest.ran) {
+      ok = rest.embed_ok;   // read beside the layers
     } else if (m->_dense || m->_dense_embed) {
       // Dense f16 embed table [vocab, H] (scales/biases left empty). The
       // _dense_embed (MOSS-TTS) case keeps the bf16 embed/tied-head in full
@@ -2855,10 +3188,16 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
       ok = !m->_embed_w.empty();
     } else if (cfg.hc()) {
       std::string err;
-      ok = m->load_hc_table_(cfg.weight_prefix + cfg.model_seg +
-                                 "embed_tokens",
-                             m->_embed_w, m->_embed_s, m->_embed_b, &err) &&
-           !m->_embed_s.empty();
+      if (rest.ran) {
+        ok = rest.embed_ok;
+        err = rest.embed_err;
+      } else {
+        ok = m->load_hc_table_(cfg.weight_prefix + cfg.model_seg +
+                                   "embed_tokens",
+                               m->_embed_w, m->_embed_s, m->_embed_b,
+                               &err) &&
+             !m->_embed_s.empty();
+      }
       if (!ok) {
         if (const SessionContextIntf* s = mc->session()) {
           s->warn(fmt("[qwen] embed_tokens: {} -- model not loaded",
@@ -2891,8 +3230,8 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
     return nullptr;
   }
   if (cfg.hc()) {
-    std::string err;
-    if (!m->load_hc_globals_(&err)) {
+    std::string err = rest.glob_err;
+    if (rest.ran ? !rest.glob_ok : !m->load_hc_globals_(&err)) {
       if (const SessionContextIntf* s = mc->session()) {
         s->warn(fmt("[qwen] {} -- model not loaded", err));
       }
@@ -2913,12 +3252,13 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
         !wts->has(lm_head_base + ".scales");
     if (!m->_tied && lm_dense && (m->_dense || m->_dense_embed)) {
       // Dense f16 untied lm_head [vocab, H] (scales/biases empty).
-      m->_lm_w = to_f16(lm_head_base + ".weight");
+      if (!rest.ran) { m->_lm_w = to_f16(lm_head_base + ".weight"); }
       if (m->_lm_w.empty()) { return nullptr; }
     } else if (!m->_tied && !m->_kquant && cfg.hc()) {
-      std::string err;
-      if (!m->load_hc_table_(lm_head_base, m->_lm_w, m->_lm_s, m->_lm_b,
-                             &err)) {
+      std::string err = rest.head_err;
+      if (rest.ran ? !rest.head_ok
+                   : !m->load_hc_table_(lm_head_base, m->_lm_w, m->_lm_s,
+                                        m->_lm_b, &err, /*head=*/true)) {
         if (const SessionContextIntf* s = mc->session()) {
           s->warn(fmt("[qwen] lm_head: {} -- model not loaded", err));
         }
@@ -3111,22 +3451,25 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
   }
   m->_pgtab = mc->make_shared_buffer(
       (std::size_t)m->_ctx->max_pages() * 3 * sizeof(std::int32_t));
+  lp("table + head + context");
   // Qwen3.8-Flash-Next's Lightning MTP head (mtp.* in the checkpoint):
   // loaded where it is carried, before the expert cache, which takes its
   // experts as its last layer. VPIPE_QWEN_HC_NO_MTP leaves it out.
   if (cfg.hc() && wts->has("mtp.fc_hidden.weight") &&
       std::getenv("VPIPE_QWEN_HC_NO_MTP") == nullptr) {
-    std::string err;
-    if (!m->load_hc_mtp_(&err)) {
+    std::string err = rest.mtp_err;   // read beside the layers
+    if (rest.mtp_ran ? !rest.mtp_ok : !m->load_hc_mtp_(&err)) {
       if (const SessionContextIntf* s = mc->session()) {
         s->warn(fmt("[qwen] the MTP head: {} -- model not loaded", err));
       }
       return nullptr;
     }
   }
+  lp("MTP head");
   if (cfg.hc()) {
     if (const SessionContextIntf* s = mc->session()) {
-      s->info(fmt("[qwen] Qwen3.8-Flash-Next weights: {}", m->hc_layout()));
+      s->info(fmt("[qwen] {} weights: {}", cfg.hc_family,
+                  m->hc_layout()));
     }
   }
 
@@ -3656,16 +3999,27 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
   // in via set_i8_gemm (exec) and VPIPE_I8_GEMM=1 force-enables for
   // benches/A-B (the context handles the env override internally).
   m->set_i8_gemm(false);
+  lp("drafters + the rest");
   if (m->_xstream) {
     std::string xerr;
-    if (!m->setup_expert_cache_(&xerr)) {
+    bool xok = false;
+    if (xc_beside.ran) {
+      xc_beside.t.join();
+      xok = xc_beside.ok;
+      xerr = xc_beside.err;
+    } else {
+      xok = m->setup_expert_cache_(&xerr);
+    }
+    if (!xok) {
       if (const SessionContextIntf* s = mc->session()) {
         s->error(fmt("[qwen] the routed-expert cache: {} -- model not "
                      "loaded", xerr));
       }
       return nullptr;
     }
+    lp("expert cache");
     m->wire_for_experts_();
+    lp("wired");
   }
   // A resident stack has no further use for the builder; only a streaming
   // one (layers or experts) calls back into it.
@@ -3791,7 +4145,7 @@ MetalQwenModel::config_from(const ModelConfig& c)
   // under hyper-connections, an n-gram PLE on one linear layer, the QSA
   // indexer on the full ones. The fields the struct has no member for come
   // from the LM's own config section (model_config::kTextConfig).
-  if (c.architecture == "Qwen4ExpForConditionalGeneration") {
+  if (qwen4_hc_architecture(c.architecture)) {
     const FlexData tc = bag::value(c.extra, model_config::kTextConfig);
     // An int array the JSON reader may hold either way.
     auto ints = [](const FlexData& v) {
@@ -3841,6 +4195,9 @@ MetalQwenModel::config_from(const ModelConfig& c)
       }
     }
     m.hc_count = (int)bag::integer(tc, "hc_count", 4);
+    if (c.architecture == "Qwen4MoeForConditionalGeneration") {
+      m.hc_family = "Qwen4";
+    }
     m.hc_lowrank = (int)bag::integer(tc, "hc_lowrank", 0);
     m.gdn_gate_sigmoid =
         bag::text(tc, "output_gate_type", bag::text(tc, "hidden_act")) ==
@@ -3854,6 +4211,8 @@ MetalQwenModel::config_from(const ModelConfig& c)
     m.ple_heads_per_ngram = (int)bag::integer(tc, "heads_per_ngram", 8);
     m.ple_dim = (int)bag::integer(tc, "ple_embed_dim", c.hidden);
     m.ple_conv_kernel = (int)bag::integer(tc, "ple_conv_kernel_size", 4);
+    m.ple_seed = bag::integer(tc, "seed", 1234);
+    m.ple_vocab_base = bag::integer(tc, "ngram_vocab_size_base", 10000000);
     const FlexData eos = bag::value(tc, "eos_token_id");
     const std::vector<std::int64_t> ev = ints(eos);
     m.ple_eos = ev.empty() ? -1 : (int)ev[0];
@@ -4012,9 +4371,23 @@ MetalQwenModel::ensure_decode_scratch_()
     _d_gqa_oacc = _mc->make_shared_buffer(Hq * sp * Dd * sizeof(float));
     _d_gqa_m = _mc->make_shared_buffer(Hq * sp * sizeof(float));
     _d_gqa_l = _mc->make_shared_buffer(Hq * sp * sizeof(float));
+    prepare_attn_sets_();
+  }
+  // Per-machine batched-GEMV ladder probe (one-shot; also triggered by
+  // ensure_bscratch_ for callers that batch without a serial decode).
+  autotune_qmv_ladder_();
+  _dec_ready = !_d_logits.empty();
+  return _dec_ready;
+}
+
+void
+MetalQwenModel::prepare_attn_sets_()
+{
+  std::call_once(_attn_sets_once, [this] {
+    const Config& c = _cfg;
     // Let the decode GQA attention set size its own scratch + autotune
-    // kernel+split for this GPU; debug-log the resolved choice + a tuning-time
-    // summary (more sets append to the same report).
+    // kernel+split for this GPU; debug-log the resolved choice + a
+    // tuning-time summary (more sets append to the same report).
     TuningReport tuning;
     const DecodeGqaAttnSet::Dims dd{c.head_dim, c.n_heads, c.n_kv_heads};
     _decode_set.prepare(_mc, dd, tuning, _cfg.autotune);
@@ -4030,12 +4403,7 @@ MetalQwenModel::ensure_decode_scratch_()
       s->log_debug(fmt("[qwen] load-time kernel tuning {}ms: {}",
           (int)(tuning.total_ms() + 0.5), tuning.summary()));
     }
-  }
-  // Per-machine batched-GEMV ladder probe (one-shot; also triggered by
-  // ensure_bscratch_ for callers that batch without a serial decode).
-  autotune_qmv_ladder_();
-  _dec_ready = !_d_logits.empty();
-  return _dec_ready;
+  });
 }
 
 std::int32_t
@@ -4791,6 +5159,19 @@ MetalQwenModel::gguf_src_(std::string* err)
 bool
 MetalQwenModel::setup_expert_cache_(std::string* err)
 {
+  // VPIPE_LOAD_PROFILE: the setup's stretches, timed.
+  static const bool kXcProf = std::getenv("VPIPE_LOAD_PROFILE") != nullptr;
+  auto xp_t = std::chrono::steady_clock::now();
+  auto xp = [&](const char* what) {
+    if (!kXcProf) { return; }
+    const auto now = std::chrono::steady_clock::now();
+    if (const SessionContextIntf* s = _mc->session()) {
+      s->info(fmt("[load-profile] expert cache {}: {:.1f} ms", what,
+                  std::chrono::duration<double, std::milli>(now - xp_t)
+                      .count()));
+    }
+    xp_t = now;
+  };
   const Config& c = _cfg;
   const int E = c.n_experts, I = c.moe_inner, H = c.hidden;
   LayerLoad* ld = _lload.get();
@@ -4800,7 +5181,8 @@ MetalQwenModel::setup_expert_cache_(std::string* err)
   }
   const std::string root = c.weight_prefix + c.model_seg + "layers.";
   // The MTP head's layer is the cache's last (encode_moe_mlp_).
-  const int nl = c.n_layers + (_hc_mtp != nullptr ? 1 : 0);
+  const int nl =
+      c.n_layers + (_hc_mtp_planned || _hc_mtp != nullptr ? 1 : 0);
   auto prefix = [root, nl0 = c.n_layers](int L) {
     return L < nl0 ? root + std::to_string(L) + "." : "mtp.layers.0.";
   };
@@ -4962,6 +5344,76 @@ MetalQwenModel::setup_expert_cache_(std::string* err)
       return false;
     };
     }
+  } else if (_x_dense) {
+    // UNQUANTIZED experts: an expert's split gate|up [2I, H] and down
+    // [H, I] read where the stacks hold them, as stored when the stored
+    // dtype is the compute dtype, else converted through the thread's
+    // staging (an f16 run of a bf16 release).
+    const std::size_t esz = 2;
+    parts = {(std::size_t)2 * I * H * esz, (std::size_t)H * I * esz};
+    what = "unquantized";
+    const bool bf16 = c.use_bf16;
+    const MetalLlamaWeights& src = _ws->src();
+    fill = [rr, &src, prefix, I, H, bf16](int L, int e,
+                                         std::uint8_t* const* dst,
+                                         std::string* er) {
+      const std::string xp = prefix(L) + "mlp.experts.";
+      const char* nm[2] = {"gate_up_proj", "down_proj"};
+      const std::size_t elems[2] = {(std::size_t)2 * I * H,
+                                    (std::size_t)H * I};
+      for (int k = 0; k < 2; ++k) {
+        const std::string t = xp + nm[k];
+        const auto* ti = src.info(t);
+        if (ti == nullptr) {
+          if (er != nullptr) { *er = t + ": missing"; }
+          return false;
+        }
+        const std::size_t sz = ti->dtype == "F32" ? 4 : 2;
+        const std::size_t n = elems[k] * sz;
+        const bool as_is =
+            (ti->dtype == "BF16" && bf16) || (ti->dtype == "F16" && !bf16);
+        if (as_is) {
+          if (!rr->read(t, (std::size_t)e * n, n, dst[k])) {
+            if (er != nullptr) {
+              *er = fmt("layer {} expert {}: {} did not read", L, e, nm[k])();
+            }
+            return false;
+          }
+          continue;
+        }
+        thread_local std::vector<std::uint8_t> stg;
+        if (stg.size() < n) { stg.resize(n); }
+        if (!rr->read(t, (std::size_t)e * n, n, stg.data())) {
+          if (er != nullptr) {
+            *er = fmt("layer {} expert {}: {} did not read", L, e, nm[k])();
+          }
+          return false;
+        }
+        auto* o = reinterpret_cast<std::uint16_t*>(dst[k]);
+        const std::uint8_t* q = stg.data();
+        for (std::size_t i = 0; i < elems[k]; ++i) {
+          float f;
+          if (ti->dtype == "F32") {
+            std::memcpy(&f, q + i * 4, 4);
+          } else if (ti->dtype == "BF16") {
+            std::uint16_t u;
+            std::memcpy(&u, q + i * 2, 2);
+            f = bf16_to_f32_(u);
+          } else {
+            _Float16 h;
+            std::memcpy(&h, q + i * 2, 2);
+            f = (float)h;
+          }
+          if (bf16) {
+            o[i] = f32_to_bf16_(f);
+          } else {
+            const _Float16 h = (_Float16)f;
+            std::memcpy(&o[i], &h, 2);
+          }
+        }
+      }
+      return true;
+    };
   } else if (_fp8_experts) {
     parts = LayerLoad::fp8_expert_parts(I, H);
     what = "block-FP8";
@@ -5018,7 +5470,8 @@ MetalQwenModel::setup_expert_cache_(std::string* err)
   // The 5-bit expert kernels offset a slot in 64-bit bytes too, as do
   // the 6-bit and group-32 ones (VPIPE_GATHER_*_ANY and the grouped
   // impls) and every fused decode launch.
-  if (_fp8_experts || _x_native ||
+  // (The unquantized experts' kernels too.)
+  if (_fp8_experts || _x_native || _x_dense ||
       (!_gptq_experts && (_x_gb == 5 || _x_gb == 6 || _x_group != 64))) {
     lim = _mc->max_buffer_length();
     if (lim == 0) { lim = (std::size_t)1 << 33; }
@@ -5050,12 +5503,40 @@ MetalQwenModel::setup_expert_cache_(std::string* err)
   o.fill_skips_null = _x_native;
   if (_x_native) {
     // the native kernels and the grids they read
-    auto lib = _mc->load_library(std::string("qwen_moe_native") +
-                                 (c.use_bf16 ? "_bf16" : ""));
+    _lib_xn = _mc->load_library(std::string("qwen_moe_native") +
+                                (c.use_bf16 ? "_bf16" : ""));
+    const metal_compute::ComputeLibrary& lib = _lib_xn;
     _fn_xn_sw = lib.function("qwen_native_gather_swiglu");
     _fn_xn_dn = lib.function("qwen_native_gather_down");
     _fn_xn_gs = lib.function("qwen_native_grouped_swiglu");
     _fn_xn_gd = lib.function("qwen_native_grouped_down");
+    // The fused decode pair, a pipeline a layer's type triple (built here:
+    // not in the middle of a forward). One that does not build leaves its
+    // layers on the gathers.
+    if (_moe_nax) {
+      _lib_xn_nax = _mc->load_library(std::string("qwen_moe_native_nax") +
+                                      (c.use_bf16 ? "_bf16" : ""));
+    }
+    for (const auto& t : _x_types) {
+      const std::uint32_t key = t[0] | (t[1] << 8) | (t[2] << 16);
+      if (_xn_fused.count(key) != 0) { continue; }
+      metal_compute::FunctionConstants fu, fd;
+      fu.set_uint(0, t[0]).set_uint(1, t[1]);
+      fd.set_uint(2, t[2]);
+      XnFused f;
+      f.up = _mc->function(lib, "qwen_native_moe_up_fused", fu);
+      f.down = _mc->function(lib, "qwen_native_moe_down_fused", fd);
+      if (_lib_xn_nax.valid()) {
+        const std::string bm = std::to_string(xn_nax_rows_());
+        f.nax_up = _mc->function(
+            _lib_xn_nax, "qwen_native_grouped_swiglu_nax" + bm, fu);
+        f.nax_down = _mc->function(
+            _lib_xn_nax, "qwen_native_grouped_down_nax" + bm, fd);
+      }
+      if (f.up.valid() && f.down.valid()) {
+        _xn_fused.emplace(key, std::move(f));
+      }
+    }
     const std::vector<std::uint64_t> t = ggml::gpu_iq_tables_native();
     _x_native_tab = _mc->make_shared_buffer(t.size() * 8);
     if (!_fn_xn_sw.valid() || !_fn_xn_dn.valid() || !_fn_xn_gs.valid() ||
@@ -5083,8 +5564,58 @@ MetalQwenModel::setup_expert_cache_(std::string* err)
   _x_ahead = *std::max_element(o.ahead_widths.begin(), o.ahead_widths.end());
   // A far tier (load_spec::kFarMemory) where the experts do not all fit.
   if (o.resident < nl * E) { o.far = LmFarMemory::current(); }
-  _xc = MoeExpertCache::create(_mc, o, std::move(fill), err);
+  xp("plan + kernels");
+  // THE POOLS WIRED BESIDE THE FILL: inside a WireOnAlloc scope (a wired
+  // load: text-chat's default) a pool was wired as it was made -- a
+  // zero-fill and an mlock of every page, serial (mlock does not scale
+  // across threads), ~1 s for a GGUF's 23 GB on an M5 Ultra -- and only
+  // then filled. Made unwired here, and wired by one thread in the
+  // scope (as wired as loaded, charged the same) while the fill's
+  // readers fill them. VPIPE_QWEN_XC_WIRE_BESIDE=0 is the A/B.
+  static const bool kWireBeside = [] {
+    const char* e = std::getenv("VPIPE_QWEN_XC_WIRE_BESIDE");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  const bool wire_beside =
+      kWireBeside && metal_compute::WireOnAlloc::active();
+  {
+    std::optional<metal_compute::WireOnAlloc::Pause> unwired;
+    if (wire_beside) { unwired.emplace(); }
+    _xc = MoeExpertCache::create(_mc, o, std::move(fill), err);
+  }
   if (!_xc) { return false; }
+  struct PoolWire {
+    std::thread t;
+    void join() { if (t.joinable()) { t.join(); } }
+    ~PoolWire() { join(); }
+  } pool_wire;
+  if (wire_beside) {
+    const metal_compute::WireOnAlloc::Share share =
+        metal_compute::WireOnAlloc::share();
+    const MemoryOwnerId owner = memory_owner_now();
+    const MemoryUse use = memory_use_now();
+    MoeExpertCache* xc = _xc.get();
+    pool_wire.t = std::thread([xc, share, owner, use] {
+      metal_compute::WireOnAlloc::Join join(share);
+      MemoryOwnerScope own(owner);
+      MemoryUseScope as(use);
+      using metal_compute::WireOnAlloc;
+      for (int k = 0; k < xc->parts(); ++k) {
+        SharedBuffer& b = xc->pool_mut(k);
+        const std::size_t n = b.empty() ? 0 : b.byte_size();
+        if (n < WireOnAlloc::kMinBytes || b.is_wired() ||
+            !WireOnAlloc::may_wire(n)) {
+          continue;
+        }
+        if (b.set_wired(true)) {
+          WireOnAlloc::note_wired(b.contents(), n);
+        } else {
+          WireOnAlloc::unreserve(n);
+        }
+      }
+    });
+  }
+  xp("pools");
   if (_x_ahead > 0) {
     _x_pred_logits =
         _mc->make_shared_buffer((std::size_t)E * 2 * o.ahead_rows);
@@ -5094,7 +5625,57 @@ MetalQwenModel::setup_expert_cache_(std::string* err)
       return false;
     }
   }
+  // EVERY EXPERT RESIDENT: read them all now, each into the slot of its
+  // key (layer L's at slot L * E), so a step needs nothing of the cache --
+  // no turn a layer, no read-ahead, and no first tokens waiting on disk
+  // reads. A step binds each pool at its layer's slots (_x_views) and the
+  // kernels read the routes' ids as slots: the resident arithmetic.
+  // MEASURED M5 Ultra, Qwen4 UD-Q4_K_M: see docs/QWEN4.md "How fast".
+  // VPIPE_MOE_IN_PLACE=0 keeps the per-step cache (an A/B).
+  static const bool kInPlace = [] {
+    const char* e = std::getenv("VPIPE_MOE_IN_PLACE");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  if (kInPlace && o.resident >= nl * E) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string why;
+    const bool filled = _xc->fill_in_place(&why);
+    pool_wire.join();   // the pools whole again before any view of them
+    if (filled) {
+      const int P = _xc->parts();
+      _x_views.clear();
+      _x_views.reserve((std::size_t)nl * (std::size_t)P);
+      for (int L = 0; L < nl; ++L) {
+        for (int k = 0; k < P; ++k) {
+          const std::size_t pb = parts[(std::size_t)k];
+          _x_views.push_back(_xc->pool(k).subview(
+              (std::size_t)L * (std::size_t)E * pb, (std::size_t)E * pb));
+        }
+      }
+      _x_ident = true;
+      _xhs_ok = false;
+      _x_ahead = 0;
+      if (const SessionContextIntf* s = _mc->session()) {
+        s->info(fmt("[qwen] routed experts ALL IN PLACE ({}): {} MB read "
+                    "in {:.1f} s ({} MB held with the spares); a step asks "
+                    "the cache nothing",
+                    what, (std::size_t)nl * E * slot >> 20,
+                    std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - t0).count(),
+                    _xc->bytes() >> 20));
+      }
+      return true;
+    }
+    if (!why.empty()) {
+      if (err != nullptr) { *err = why; }
+      return false;
+    }
+  }
+  // The turns a layer through the running GPU work: only a cache that
+  // resolves takes them (every expert in place asks nothing), so set up
+  // after the fill -- its probe no longer waits in front of the reads.
   (void)setup_handshake_(err);
+  xp("handshake");
   if (const SessionContextIntf* s = _mc->session()) {
     const double all = (double)nl * E;
     s->info(fmt("[qwen] routed experts CACHED ({}): {} MB -- {} resident "
@@ -5158,12 +5739,48 @@ std::vector<std::uint64_t>
 MetalQwenModel::weight_digests() const
 {
   std::vector<const SharedBuffer*> bufs;
+  // (A hyper-connection layer's blocks and indexer, which the layer walk
+  // leaves out; the model's final mixer, n-gram PLE and MTP head.)
+  auto block = [&](const HcBlock& k) {
+    for (const SharedBuffer* b :
+         {&k.norm, &k.dw, &k.ds, &k.db, &k.uw, &k.us, &k.ub}) {
+      bufs.push_back(b);
+    }
+  };
+  auto hc_layer = [&](const Layer& y) {
+    block(y.hc_attn);
+    block(y.hc_mlp);
+    for (const SharedBuffer* b :
+         {&y.ixw, &y.ixs, &y.ixb, &y.ix_qn, &y.ix_kn}) {
+      bufs.push_back(b);
+    }
+  };
   for (const Layer& y : _layers) {
     each_layer_buffer_(y, [&](const SharedBuffer& b) { bufs.push_back(&b); });
+    hc_layer(y);
   }
   for (const SharedBuffer* b : {&_embed_w, &_embed_s, &_embed_b, &_lm_w,
                                 &_lm_s, &_lm_b, &_final_ln}) {
     bufs.push_back(b);
+  }
+  block(_hc_mix);
+  if (_ple) {
+    for (const SharedBuffer* b : {&_ple->kvw, &_ple->kvs, &_ple->kvb,
+                                  &_ple->nk, &_ple->nq, &_ple->nc,
+                                  &_ple->conv}) {
+      bufs.push_back(b);
+    }
+  }
+  if (_hc_mtp) {
+    each_layer_buffer_(_hc_mtp->ly,
+                       [&](const SharedBuffer& b) { bufs.push_back(&b); });
+    hc_layer(_hc_mtp->ly);
+    block(_hc_mtp->mix);
+    for (const SharedBuffer* b :
+         {&_hc_mtp->few, &_hc_mtp->fes, &_hc_mtp->feb, &_hc_mtp->fhw,
+          &_hc_mtp->fhs, &_hc_mtp->fhb, &_hc_mtp->ne, &_hc_mtp->nh}) {
+      bufs.push_back(b);
+    }
   }
   // Each buffer in 64 MB pieces over the threads, a piece's digest mixed
   // in by its index so the order of the threads does not matter.
@@ -5270,12 +5887,29 @@ MetalQwenModel::unheld_bytes(const MetalLlamaWeights& wts, const Config& c)
   if (!c.hc()) { return 0; }
   std::size_t n = 0;
   for (const std::string& nm : wts.tensor_names()) {
-    if (nm.find(".ple_embedding.ngram_embedding.shards.") !=
-        std::string::npos) {
+    // (MLX's packs name a shard "shards.<i>" -- Qwen4's "<i>" --, Hugging
+    // Face's "shard_<i>"; the table's weight_scale is not one.)
+    constexpr std::string_view kTab = ".ple_embedding.ngram_embedding.";
+    const std::size_t at = nm.find(kTab);
+    if (at == std::string::npos) { continue; }
+    const char ch = at + kTab.size() < nm.size() ? nm[at + kTab.size()] : 0;
+    if (nm.compare(at + kTab.size(), 5, "shard") == 0 ||
+        (ch >= '0' && ch <= '9')) {
       if (const auto* ti = wts.info(nm)) { n += (std::size_t)ti->nbytes; }
     }
   }
   return n;
+}
+
+std::size_t
+MetalQwenModel::gguf_ngram_table_bytes(const std::string& dir)
+{
+  const std::string first = find_gguf_in_dir(dir);
+  if (first.empty()) { return 0; }
+  const auto g = GgufFile::open(first);
+  if (!g) { return 0; }
+  const GgufFile::Tensor* t = g->tensor("per_layer_token_embd.weight");
+  return t != nullptr ? (std::size_t)t->nbytes : 0;
 }
 
 std::size_t
@@ -5293,6 +5927,46 @@ MetalQwenModel::held_growth_bytes(const MetalLlamaWeights& wts,
                                (std::int64_t)c.hc_count * c.hidden,
                                c.hc_lowrank, c.qd(), c.value_dim(),
                                c.moe_shared_inner, c.ple_dim};
+  // The projections a 4-bit pack keeps as stored (hc_w4_set_, the
+  // loader's own question): the set each belongs to, at its input width.
+  auto kept4 = [&](const std::string& base) {
+    auto ends = [&](std::string_view t) {
+      return base.size() >= t.size() &&
+             base.compare(base.size() - t.size(), t.size(), t) == 0;
+    };
+    auto set_of = [&](std::string_view t,
+                      std::initializer_list<const char*> parts, int K) {
+      const std::string pre = base.substr(0, base.size() - t.size());
+      std::vector<std::string> v;
+      for (const char* q : parts) { v.push_back(pre + q); }
+      return hc_w4_set_(wts, v, K, c.hc_group);
+    };
+    for (const char* t : {"self_attn.q_proj", "self_attn.k_proj",
+                          "self_attn.v_proj"}) {
+      if (ends(t)) {
+        return set_of(t, {"self_attn.q_proj", "self_attn.k_proj",
+                          "self_attn.v_proj"}, c.hidden);
+      }
+    }
+    for (const char* t : {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+                          "linear_attn.in_proj_a", "linear_attn.in_proj_b"}) {
+      if (ends(t)) {
+        return set_of(t, {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+                          "linear_attn.in_proj_a", "linear_attn.in_proj_b"},
+                      c.hidden);
+      }
+    }
+    if (ends("self_attn.o_proj")) {
+      return hc_w4_set_(wts, {base}, c.qd(), c.hc_group);
+    }
+    if (ends("self_attn.indexer.index_qk_proj") || ends("lm_head")) {
+      return hc_w4_set_(wts, {base}, c.hidden, c.hc_group);
+    }
+    if (ends("linear_attn.out_proj")) {
+      return hc_w4_set_(wts, {base}, c.value_dim(), c.hc_group);
+    }
+    return false;
+  };
   std::size_t grown = 0;
   for (const std::string& nm : wts.tensor_names()) {
     constexpr std::string_view kSc = ".scales";
@@ -5303,6 +5977,7 @@ MetalQwenModel::held_growth_bytes(const MetalLlamaWeights& wts,
       continue;
     }
     const std::string base = nm.substr(0, nm.size() - kSc.size());
+    if (kept4(base)) { continue; }
     const auto* wi = wts.info(base + ".weight");
     const auto* si = wts.info(nm);
     const auto* bi = wts.info(base + ".biases");
@@ -5312,7 +5987,10 @@ MetalQwenModel::held_growth_bytes(const MetalLlamaWeights& wts,
     }
     const std::int64_t N = wi->shape[0], cols = wi->shape[1];
     const std::int64_t sc = si->shape[1];
-    std::int64_t K = 0;
+    // Several readings may fit (w8 at 64 over 2048 inputs is w4 at 128
+    // over 4096, and Qwen4 has both widths): the model's own group first
+    // -- a uniform pack's -- else the last that fits.
+    std::int64_t K = 0, K_own = 0;
     for (const std::int64_t g : {32, 64, 128}) {
       const std::int64_t k = sc * g;
       if ((cols * 32) % k != 0) { continue; }
@@ -5320,8 +5998,10 @@ MetalQwenModel::held_growth_bytes(const MetalLlamaWeights& wts,
       if (bits < 2 || bits > 8) { continue; }
       if (std::find(std::begin(dims), std::end(dims), k) != std::end(dims)) {
         K = k;
+        if (g == c.hc_group) { K_own = k; }
       }
     }
+    if (K_own != 0) { K = K_own; }
     if (K == 0) { continue; }
     const std::size_t held =
         (std::size_t)N * K + (std::size_t)4 * N * (K / c.hc_group);
@@ -5341,6 +6021,9 @@ namespace {
 struct LmHold {
   bool ok = false;
   std::size_t budget = 0, rest = 0, experts = 0, unheld = 0;
+  // the n-gram table held in memory: `unheld` (among the view's tensors),
+  // or a GGUF's table file, which the view leaves out
+  std::size_t table = 0;
 };
 
 LmHold
@@ -5393,6 +6076,9 @@ lm_hold_(const SessionContextIntf* session, const std::string& dir,
     h.budget = std::min(h.budget, limit > scratch ? limit - scratch : 0);
   }
   h.unheld = MetalQwenModel::unheld_bytes(*w, c);
+  h.table = h.unheld + (w->is_gguf() && c.hc()
+                            ? MetalQwenModel::gguf_ngram_table_bytes(dir)
+                            : 0);
   // A GGUF's vision tower is its projector beside it, which its tensors
   // leave out (a safetensors pack's tower is among them): the tower it
   // loads held in the rest, so the cache is sized beside it -- under
@@ -5416,7 +6102,7 @@ MetalQwenModel::lm_expert_cache_bytes(const SessionContextIntf* session,
   if (!h.ok) { return 0; }
   // A table held in memory is held beside the experts (lm_ngram_resident
   // takes it only where every one of them is resident too).
-  if (c.ple_resident) { h.rest += h.unheld; }
+  if (c.ple_resident) { h.rest += h.table; }
   // The cache the host asks for: the rest and that, at most.
   if (cache > 0) { h.budget = std::min(h.budget, h.rest + cache); }
   return expert_cache_plan(h.budget, h.rest, h.experts,
@@ -5430,11 +6116,11 @@ MetalQwenModel::lm_ngram_resident(const SessionContextIntf* session,
                                   std::size_t cache)
 {
   const LmHold h = lm_hold_(session, dir, c, scratch, limit);
-  if (!h.ok || h.unheld == 0) { return false; }
+  if (!h.ok || h.table == 0) { return false; }
   // Every expert resident first (a cache asked for must hold them all),
   // then the table beside them.
   if (cache > 0 && cache < h.experts) { return false; }
-  return h.rest + h.experts + h.unheld <= h.budget;
+  return h.rest + h.experts + h.table <= h.budget;
 }
 
 std::size_t
@@ -5524,6 +6210,20 @@ MetalQwenModel::set_i8_gemm(bool on)
   auto i8 = std::make_unique<I8GemmContext>(_mc, on, _cfg.use_bf16);
   i8->set_autotune(_cfg.autotune);
   _i8 = i8->enabled() ? std::move(i8) : nullptr;
+  set_i8_tier(_i8_tier);
+}
+
+void
+MetalQwenModel::set_i8_tier(int tier)
+{
+  _i8_tier = tier >= 0 && tier <= 3 ? tier : 0;
+  if (!_i8) { return; }
+  using T = I8GemmContext::Tier;
+  _i8->set_tier(_i8_tier == 0 ? T::kAccurate
+                : _i8_tier == 1 ? T::kFast : T::kToken);
+  _i8->set_token_rotation(_i8_tier == 2);
+  // the 27B's 17408-deep down projection on the token tier too
+  _i8->set_token_k32(true);
 }
 
 void
@@ -5534,7 +6234,8 @@ MetalQwenModel::dense_gemm_(ComputeEncoder& enc, const SharedBuffer& w,
   // Dynamic-int8 accelerated mode (opt-in, LOSSY): quantize activations +
   // the f16 weight on the fly, run the int8 matmul. Prefill-only by
   // construction (the M gate); decode M=1 never qualifies.
-  if (_i8 && _i8->gemm(enc, x, 0, w, y, 0, M, N, K)) {
+  if (_i8 && (i8_fast_dense_(enc, w, x, y, K, N, M) ||
+              _i8->gemm(enc, x, 0, w, y, 0, M, N, K))) {
     ++_i8_count;
     return;
   }
@@ -5593,6 +6294,87 @@ MetalQwenModel::dense_gemm_(ComputeEncoder& enc, const SharedBuffer& w,
   // the N/M tiles (grid.y carries M-tiles via tg.y=2, z=2 is the 4th dim).
   enc.dispatch({(unsigned)(((N + 31) / 32) * 32),
                 (unsigned)(((M + 31) / 32) * 2), 2}, {32, 2, 2});
+}
+
+namespace {
+
+// A GEMM the TOKEN tier refuses -- its quantizers hold a row in one
+// threadgroup, so K <= 16384: the 27B's 17408-deep down projection --
+// runs the FAST tier (rotated, groups of 512: ~1.4x against token's
+// ~1.8x, as close to 16 bits) rather than falling to the accurate one:
+// the context's tier for this call, put back after it.
+struct FastTierFor {
+  I8GemmContext& i8;
+  bool moved = false;
+  FastTierFor(I8GemmContext& c, int K) : i8(c)
+  {
+    if (i8.tier() == I8GemmContext::Tier::kToken && i8.fast_group(K) <= 0) {
+      i8.set_tier(I8GemmContext::Tier::kFast);
+      moved = i8.tier() == I8GemmContext::Tier::kFast;
+    }
+  }
+  ~FastTierFor()
+  {
+    if (moved) { i8.set_tier(I8GemmContext::Tier::kToken); }
+  }
+};
+
+}  // namespace
+
+bool
+MetalQwenModel::i8_fast_scratch_(int N, int K, int gc)
+{
+  const std::size_t cb = (std::size_t)N * (std::size_t)K;
+  const std::size_t sb = I8GemmContext::fast_scale_bytes(N, K, gc);
+  if (_i8f_codes.empty() || _i8f_codes.byte_size() < cb) {
+    _i8f_codes = _mc->make_shared_buffer(cb);
+  }
+  if (_i8f_scales.empty() || _i8f_scales.byte_size() < sb) {
+    _i8f_scales = _mc->make_shared_buffer(sb);
+  }
+  return !_i8f_codes.empty() && !_i8f_scales.empty();
+}
+
+bool
+MetalQwenModel::i8_fast_dense_(ComputeEncoder& enc, const SharedBuffer& w,
+                               const SharedBuffer& x, const SharedBuffer& y,
+                               int K, int N, int M)
+{
+  if (!_i8 || _i8->tier() == I8GemmContext::Tier::kAccurate) {
+    return false;
+  }
+  const FastTierFor tf(*_i8, K);
+  const int gc = _i8->fast_group(K);
+  if (gc <= 0 || !_i8->fast_accepts(M, N, K) ||
+      !i8_fast_scratch_(N, K, gc) ||
+      !_i8->encode_quant_fast(enc, w, _i8f_codes, _i8f_scales, gc, N, K)) {
+    return false;
+  }
+  const SharedBuffer none;
+  return _i8->gemm_fast(enc, x, 0, _i8f_codes, _i8f_scales, gc, none, y, 0,
+                        M, N, K);
+}
+
+bool
+MetalQwenModel::i8_fast_affine_(ComputeEncoder& enc, const SharedBuffer& w,
+                                const SharedBuffer& s, const SharedBuffer& b,
+                                int bits, const SharedBuffer& x,
+                                const SharedBuffer& y, int K, int N, int M)
+{
+  if (!_i8 || _i8->tier() == I8GemmContext::Tier::kAccurate) {
+    return false;
+  }
+  const FastTierFor tf(*_i8, K);
+  const int gc = _i8->fast_group(K);
+  if (gc <= 0 || !_i8->fast_accepts(M, N, K) ||
+      !_i8->fast_converts(bits, gc) || !i8_fast_scratch_(N, K, gc) ||
+      !_i8->encode_to_fast(enc, w, s, b, _i8f_codes, _i8f_scales, gc, N, K,
+                           bits)) {
+    return false;
+  }
+  const SharedBuffer none;
+  return _i8->gemm_fast(enc, x, 0, _i8f_codes, _i8f_scales, gc, none, y, 0,
+                        M, N, K);
 }
 
 void
@@ -5882,6 +6664,93 @@ MetalQwenModel::tune_mma_band_(int n)
                      kMmaBand, (int)us[1], ans > 0 ? "banded" : "whole",
                      (int)std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t0).count()));
+  }
+}
+
+void
+MetalQwenModel::tune_gdn_ndv_(int n)
+{
+  if (_gdn_ndv_tuned || n < 512) { return; }
+  const Config& c = _cfg;
+  const int Hv = c.gdn_v_heads, Hk = c.gdn_k_heads;
+  const int Dk = c.gdn_k_dim, Dv = c.gdn_v_dim;
+  if (Hv <= 0 || Dk != 128 || Dv != 128 || !_fn_gdn_step_ndv4.valid()) {
+    _gdn_ndv_tuned = true;
+    return;
+  }
+  _gdn_ndv_tuned = true;
+  if (const char* e = std::getenv("VPIPE_QWEN_GDN_NDV")) {
+    _gdn_ndv = std::atoi(e) == 2 && _fn_gdn_step_ndv2.valid() ? 2 : 4;
+    return;
+  }
+  if (!c.autotune || !_fn_gdn_step_ndv2.valid()) {
+    _gdn_ndv = 4;
+    return;
+  }
+  // Rows enough to time the step, not the launch (a 1024-row layer runs
+  // 0.5-1.5 ms); the answer is the box's, so one key a head geometry.
+  const int T = 1024;
+  KernelTuningCache* cache = tuning_cache(_mc);
+  const TuneKey key = TuneKey("qwen-gdn-ndv/1")
+      ("bf16", c.use_bf16)("Hk", Hk)("Hv", Hv)("T", T);
+  int ans = 0;
+  if (find_tuned(cache, key, ans)) {
+    _gdn_ndv = ans == 2 ? 2 : 4;
+    return;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::size_t qk = (std::size_t)T * Hk * Dk;
+  const std::size_t vv = (std::size_t)T * Hv * Dv;
+  SharedBuffer q = _mc->make_shared_buffer(qk * 2);
+  SharedBuffer k = _mc->make_shared_buffer(qk * 2);
+  SharedBuffer v = _mc->make_shared_buffer(vv * 2);
+  SharedBuffer y = _mc->make_shared_buffer(vv * 2);
+  SharedBuffer g = _mc->make_shared_buffer((std::size_t)T * Hv * 4);
+  SharedBuffer be = _mc->make_shared_buffer((std::size_t)T * Hv * 4);
+  const std::size_t sb = (std::size_t)Hv * Dv * Dk * 4;
+  SharedBuffer s0 = _mc->make_shared_buffer(sb);
+  SharedBuffer s1 = _mc->make_shared_buffer(sb);
+  if (q.empty() || k.empty() || v.empty() || y.empty() || g.empty() ||
+      be.empty() || s0.empty() || s1.empty()) {
+    _gdn_ndv = 4;
+    return;
+  }
+  // small values (the timing, not the sums, is wanted); decay < 1
+  for (SharedBuffer* b : {&q, &k, &v}) {
+    auto* h = static_cast<std::uint16_t*>(b->contents());
+    for (std::size_t i = 0; i < b->byte_size() / 2; ++i) {
+      h[i] = (std::uint16_t)(0x2000u | (i * 2654435761u >> 22 & 0x3ffu));
+    }
+  }
+  for (SharedBuffer* b : {&g, &be}) {
+    auto* f = static_cast<float*>(b->contents());
+    for (std::size_t i = 0; i < b->byte_size() / 4; ++i) { f[i] = 0.9f; }
+  }
+  std::memset(s0.contents(), 0, sb);
+  metal_compute::CommandStream st = _mc->make_command_stream();
+  auto arm = [&](int ndv) {
+    return autotune_time_on(st, 1, [&](ComputeEncoder& enc) {
+      enc.set_function(ndv == 2 ? _fn_gdn_step_ndv2 : _fn_gdn_step_ndv4);
+      enc.set_buffer(0, q); enc.set_buffer(1, k); enc.set_buffer(2, v);
+      enc.set_buffer(3, g); enc.set_buffer(4, be); enc.set_buffer(5, s0);
+      enc.set_buffer(6, y); enc.set_buffer(7, s1);
+      enc.set_constant(8, T); enc.set_constant(9, Hk);
+      enc.set_constant(10, Hv);
+      enc.dispatch({32, (unsigned)(Dv / ndv), (unsigned)Hv}, {32, 4, 1});
+    });
+  };
+  std::vector<double> us;
+  const int pick = autotune_vote(
+      2, 3, 1, [&](int i) { return arm(i == 0 ? 4 : 2); }, &us);
+  _gdn_ndv = pick == 1 ? 2 : 4;
+  store_tuned(cache, key, _gdn_ndv);
+  const SessionContextIntf* sc = _mc ? _mc->session() : nullptr;
+  if (sc != nullptr) {
+    sc->log_debug(fmt("[qwen] DeltaNet step at {} rows: 4 dv a simdgroup {} "
+                      "us, 2 {} us -> {} ({} ms)", T, (int)us[0], (int)us[1],
+                      _gdn_ndv, (int)std::chrono::duration<double,
+                          std::milli>(std::chrono::steady_clock::now() - t0)
+                          .count()));
   }
 }
 
@@ -7658,8 +8527,11 @@ MetalQwenModel::encode_moe_mlp_(
   // dispatch a row (each a GEMV's latency: ~17 us the router's).
   const bool rowwise = _cfg.hc() && M > 1 && M <= 8;
   // ROUTED EXPERTS IN A CACHE: the layer's index there (the MTP head's is
-  // the cache's layer past the model's own).
-  const bool xs = _xc != nullptr;
+  // the cache's layer past the model's own). With every expert in place
+  // (_x_ident) the pools are bound at the layer's slots and nothing is
+  // resolved: `xs` is the cache that resolves, `xp` the pools in use.
+  const bool xp = _xc != nullptr;
+  const bool xs = xp && !_x_ident;
   const int Lx = _hc_mtp != nullptr && &ly == &_hc_mtp->ly
                      ? c.n_layers
                      : (int)(&ly - _layers.data());
@@ -7765,12 +8637,24 @@ MetalQwenModel::encode_moe_mlp_(
     const char* e = std::getenv("VPIPE_QWEN_MOE_NAX");
     return e == nullptr || std::atoi(e) != 0;
   }();
-  const SharedBuffer& XGW = xs ? _xc->pool(0) : ly.eguw;
-  const SharedBuffer& XGS = xs ? _xc->pool(1) : ly.egus;
-  const SharedBuffer& XGB = xs && !_fp8_experts ? _xc->pool(2) : ly.egub;
-  const SharedBuffer& XDW = xs ? _xc->pool(_fp8_experts ? 2 : 3) : ly.edw;
-  const SharedBuffer& XDS = xs ? _xc->pool(_fp8_experts ? 3 : 4) : ly.eds;
-  const SharedBuffer& XDB = xs && !_fp8_experts ? _xc->pool(5) : ly.edb;
+  // (Unquantized experts: two parts a slot, the split gate|up and down,
+  // and no scales or biases -- the empty buffers bind nothing.)
+  const SharedBuffer kNone;
+  auto xpool = [&](int k) -> const SharedBuffer& {
+    return _x_ident ? _x_views[(std::size_t)Lx * _xc->parts() + k]
+                    : _xc->pool(k);
+  };
+  const bool xd = xp && _x_dense;
+  const SharedBuffer& XGW = xp ? xpool(0) : ly.eguw;
+  const SharedBuffer& XGS = xd ? kNone : xp ? xpool(1) : ly.egus;
+  const SharedBuffer& XGB =
+      xd ? kNone : xp && !_fp8_experts ? xpool(2) : ly.egub;
+  const SharedBuffer& XDW =
+      xd ? xpool(1) : xp ? xpool(_fp8_experts ? 2 : 3) : ly.edw;
+  const SharedBuffer& XDS =
+      xd ? kNone : xp ? xpool(_fp8_experts ? 3 : 4) : ly.eds;
+  const SharedBuffer& XDB =
+      xd ? kNone : xp && !_fp8_experts ? xpool(5) : ly.edb;
   const int Ex = xs ? _xc->slots() : E;
   // The routed experts' kernels at their format (width, group). Every
   // layer's was added to the table as it was built; a width the table has
@@ -7779,6 +8663,12 @@ MetalQwenModel::encode_moe_mlp_(
   const ExpertFns* xf_dn = expert_fns_(ly.ed_bits, ly.e_group);
   if (xf_up == nullptr) { xf_up = expert_fns_(4, 64); }
   if (xf_dn == nullptr) { xf_dn = expert_fns_(4, 64); }
+  // A format with no grouped-GEMV tier (unquantized experts) runs a GEMV
+  // grouping's rows as pairs.
+  if (grp != nullptr && !grp->steel &&
+      (xf_up->grouped_swiglu == nullptr || xf_dn->grouped_down == nullptr)) {
+    grp = nullptr;
+  }
   // A hyper-connection model's decode step and verify rows: the experts,
   // the shared expert and gate, and the combine in two launches (it was
   // six), each value computed as those kernels compute it.
@@ -7857,14 +8747,106 @@ MetalQwenModel::encode_moe_mlp_(
     if (_moe_prof != nullptr) { (*_moe_prof)(2); }
     return;
   }
+  // ...and over UNQUANTIZED experts with a dense shared expert and gate
+  // (Qwen4's release): dense_moe_up_fused / _down_fused, the dense
+  // gathers' arithmetic, a row's values the same whatever the rows. M5
+  // Ultra, a decode step: the routed experts, the shared expert (four
+  // launches) and the combine 4.3 -> ? ms. VPIPE_QWEN_MOE_FUSED=0 keeps
+  // them apart.
+  if (kMoeFused && _cfg.hc() && M <= 8 && grp == nullptr && ly.e_dense &&
+      xf_up->fused_up != nullptr && xf_up->fused_down != nullptr &&
+      ly.se_bits == 0 && ly.sd_bits == 0 && ly.segs.empty() &&
+      !ly.segw.empty() && K <= 15 && H % 8 == 0 && (2 * I) % 8 == 0 &&
+      (2 * Sh) % 8 == 0) {
+    const int Y = std::max({2 * I / 8, 2 * Sh / 8, M});
+    if (_moe_prof != nullptr) { (*_moe_prof)(0); }
+    enc.set_function(*xf_up->fused_up);
+    enc.set_buffer(0, XGW);
+    enc.set_buffer(3, hn); enc.set_buffer(4, act);
+    enc.set_constant(5, H); enc.set_constant(6, 2 * I);
+    enc.set_buffer(7, eid); enc.set_constant(8, K);
+    enc.set_buffer(9, ly.sguw); enc.set_buffer(12, ssg);
+    enc.set_constant(13, 2 * Sh);
+    enc.set_buffer(14, ly.segw); enc.set_buffer(17, gate);
+    enc.set_constant(18, M);
+    const unsigned zu = (unsigned)(np + M + 1);
+    enc.dispatch({32u * zu, (unsigned)(2 * Y), 1u}, {32, 2, 1});
+    if (_moe_prof != nullptr) { (*_moe_prof)(1); }
+    enc.set_function(*xf_up->fused_down);
+    enc.set_buffer(0, XDW);
+    enc.set_buffer(3, act); enc.set_buffer(4, eid); enc.set_buffer(5, w);
+    enc.set_buffer(6, ly.sdw); enc.set_buffer(9, ssg);
+    enc.set_buffer(10, gate); enc.set_buffer(11, x);
+    enc.set_constant(12, I); enc.set_constant(13, H);
+    enc.set_constant(14, Sh); enc.set_constant(15, K);
+    const unsigned sg = 2u * (unsigned)(K + 1);
+    enc.dispatch({32u * (unsigned)M, sg * (unsigned)(H / 8), 1u},
+                 {32, sg, 1});
+    if (_moe_prof != nullptr) { (*_moe_prof)(2); }
+    return;
+  }
   const std::array<std::uint32_t, 3> xt =
       _x_native && (std::size_t)Lx < _x_types.size()
           ? _x_types[(std::size_t)Lx]
           : std::array<std::uint32_t, 3>{};
+  // A GGUF's decode step and a verify's few rows in two launches: the
+  // routed pairs from their own blocks (their types pinned), the w8 shared
+  // expert and gate, the combine as moe_finalize_set_f16's.
+  // VPIPE_QWEN_MOE_FUSED=0 keeps the gathers.
+  if (kMoeFused && grp == nullptr && _x_native && _cfg.hc() && M <= 8 &&
+      ly.se_bits == 8 && ly.sd_bits == 8 && !ly.segs.empty() && K <= 15 &&
+      H % 32 == 0 && I % 32 == 0 && Sh % 32 == 0) {
+    const auto it = _xn_fused.find(xt[0] | (xt[1] << 8) | (xt[2] << 16));
+    if (it != _xn_fused.end()) {
+      const int G = _cfg.hc_group;
+      const int Y = std::max({(I + 7) / 8, (Sh + 7) / 8, M});
+      if (_moe_prof != nullptr) {
+        (*_moe_prof)(0);
+        // (the mark waited: the picks are in)
+        const auto* ep = static_cast<const std::int32_t*>(eid.contents());
+        std::vector<std::int32_t> ids(ep, ep + (std::size_t)M * K);
+        std::sort(ids.begin(), ids.end());
+        _moe_prof_pairs[M] += (double)ids.size();
+        _moe_prof_distinct[M] += (double)(
+            std::unique(ids.begin(), ids.end()) - ids.begin());
+      }
+      enc.set_function(it->second.up);
+      enc.set_buffer(0, xpool(0)); enc.set_buffer(1, xpool(1));
+      enc.set_buffer(2, _x_native_tab);
+      enc.set_buffer(3, hn); enc.set_buffer(4, act); enc.set_buffer(5, eid);
+      enc.set_constant(6, H); enc.set_constant(7, I); enc.set_constant(8, K);
+      enc.set_constant(9, xt[0]); enc.set_constant(10, xt[1]);
+      enc.set_constant(11, _x_cw[0]); enc.set_constant(12, _x_cw[1]);
+      enc.set_buffer(13, ly.sguw); enc.set_buffer(14, ly.sgus);
+      enc.set_buffer(15, ly.sgub); enc.set_buffer(16, ssg);
+      enc.set_constant(17, Sh);
+      enc.set_buffer(18, ly.segw); enc.set_buffer(19, ly.segs);
+      enc.set_buffer(20, ly.segb); enc.set_buffer(21, gate);
+      enc.set_constant(22, M); enc.set_constant(23, G);
+      enc.dispatch({32u * (unsigned)(np + M + 1), 4u * (unsigned)Y, 1u},
+                   {32, 4, 1});
+      if (_moe_prof != nullptr) { (*_moe_prof)(1); }
+      enc.set_function(it->second.down);
+      enc.set_buffer(0, xpool(2)); enc.set_buffer(1, _x_native_tab);
+      enc.set_buffer(2, act); enc.set_buffer(3, eid); enc.set_buffer(4, w);
+      enc.set_buffer(5, ly.sdw); enc.set_buffer(6, ly.sds);
+      enc.set_buffer(7, ly.sdb); enc.set_buffer(8, ssg);
+      enc.set_buffer(9, gate); enc.set_buffer(10, x);
+      enc.set_constant(11, I); enc.set_constant(12, H);
+      enc.set_constant(13, Sh); enc.set_constant(14, K);
+      enc.set_constant(15, xt[2]); enc.set_constant(16, _x_cw[2]);
+      enc.set_constant(17, G);
+      const unsigned sgn = 2u * (unsigned)(K + 1);
+      enc.dispatch({32u * (unsigned)M, sgn * (unsigned)(H / 8), 1u},
+                   {32, sgn, 1});
+      if (_moe_prof != nullptr) { (*_moe_prof)(2); }
+      return;
+    }
+  }
   if (grp == nullptr && _x_native) {
     // the pairs from their own blocks: gate | up + SwiGLU, then down
     enc.set_function(_fn_xn_sw);
-    enc.set_buffer(0, _xc->pool(0)); enc.set_buffer(1, _xc->pool(1));
+    enc.set_buffer(0, xpool(0)); enc.set_buffer(1, xpool(1));
     enc.set_buffer(2, _x_native_tab);
     enc.set_buffer(3, hn); enc.set_buffer(4, act); enc.set_buffer(5, eid);
     enc.set_constant(6, H); enc.set_constant(7, I); enc.set_constant(8, K);
@@ -7873,7 +8855,7 @@ MetalQwenModel::encode_moe_mlp_(
     enc.dispatch({32, (unsigned)(((I + 7) / 8) * 4), (unsigned)np},
                  {32, 4, 1});
     enc.set_function(_fn_xn_dn);
-    enc.set_buffer(0, _xc->pool(2)); enc.set_buffer(1, _x_native_tab);
+    enc.set_buffer(0, xpool(2)); enc.set_buffer(1, _x_native_tab);
     enc.set_buffer(2, act); enc.set_buffer(3, part); enc.set_buffer(4, eid);
     enc.set_constant(5, I); enc.set_constant(6, H); enc.set_constant(7, xt[2]);
     enc.set_constant(8, _x_cw[2]);
@@ -7973,10 +8955,53 @@ MetalQwenModel::encode_moe_mlp_(
     if (_moe_prof != nullptr) { (*_moe_prof)(0); }
     if (_x_native) {
       // the sorted 32-row tiles from their own blocks (grp->steel, maxm 32)
-      if (!grp->abl_gemm) {
+      // -- on the matrix cores, 64-row items of one expert (the layer's
+      // types pinned; VPIPE_QWEN_MOE_NAX=0 the steel tiles)
+      const auto nx = _xn_fused.find(xt[0] | (xt[1] << 8) | (xt[2] << 16));
+      const bool xnax = !grp->abl_gemm && nax_on && nx != _xn_fused.end() &&
+                        nx->second.nax_up.valid() &&
+                        nx->second.nax_down.valid() &&
+                        grp->items != nullptr &&
+                        _fn_moe_tile_items.valid() && grp->maxm == 32 &&
+                        H % 64 == 0 && I % 64 == 0;
+      if (xnax) {
+        // an expert's tiles `per` at a time: at most (tiles + (per - 1)
+        // experts used) / per items
+        const int per = xn_nax_rows_() / 32;
+        const int ni = std::min(
+            mt, (mt + (per - 1) * std::min(E, np) + per - 1) / per);
+        enc.set_function(_fn_moe_tile_items);
+        enc.set_buffer(0, *grp->hist); enc.set_buffer(1, *grp->boff);
+        enc.set_buffer(2, *grp->items);
+        enc.set_constant(3, Ex); enc.set_constant(4, grp->maxm);
+        enc.set_constant(5, ni); enc.set_constant(6, per);
+        enc.dispatch({1, 1, 1}, {1, 1, 1});
+        enc.set_function(nx->second.nax_up);
+        enc.set_buffer(0, xpool(0)); enc.set_buffer(1, xpool(1));
+        enc.set_buffer(2, _x_native_tab);
+        enc.set_buffer(3, hn); enc.set_buffer(4, *grp->gact);
+        enc.set_buffer(5, *grp->srow); enc.set_buffer(6, *grp->t2e);
+        enc.set_buffer(7, *grp->items);
+        enc.set_constant(8, H); enc.set_constant(9, I);
+        enc.set_constant(10, xt[0]); enc.set_constant(11, xt[1]);
+        enc.set_constant(12, _x_cw[0]); enc.set_constant(13, _x_cw[1]);
+        enc.dispatch({(unsigned)((2 * I / 64) * 32), 8u * (unsigned)ni, 1},
+                     {32, 8, 1});
+        enc.set_function(nx->second.nax_down);
+        enc.set_buffer(0, xpool(2)); enc.set_buffer(1, _x_native_tab);
+        enc.set_buffer(2, *grp->gact); enc.set_buffer(3, part);
+        enc.set_buffer(4, *grp->sdst); enc.set_buffer(5, *grp->t2e);
+        enc.set_buffer(6, *grp->items);
+        enc.set_constant(7, I); enc.set_constant(8, H);
+        enc.set_constant(9, xt[2]); enc.set_constant(10, _x_cw[2]);
+        enc.dispatch({(unsigned)((H / 64) * 32), 8u * (unsigned)ni, 1},
+                     {32, 8, 1});
+        _moe_nax_gemms += 2;
+        _moe_nax64_gemms += 2;
+      } else if (!grp->abl_gemm) {
         const unsigned tiles = (unsigned)(npad / 32);
         enc.set_function(_fn_xn_gs);
-        enc.set_buffer(0, _xc->pool(0)); enc.set_buffer(1, _xc->pool(1));
+        enc.set_buffer(0, xpool(0)); enc.set_buffer(1, xpool(1));
         enc.set_buffer(2, _x_native_tab);
         enc.set_buffer(3, hn); enc.set_buffer(4, *grp->gact);
         enc.set_buffer(5, *grp->srow); enc.set_buffer(6, *grp->t2e);
@@ -7985,7 +9010,7 @@ MetalQwenModel::encode_moe_mlp_(
         enc.set_constant(11, _x_cw[0]); enc.set_constant(12, _x_cw[1]);
         enc.dispatch({(unsigned)I, tiles * 2, 2}, {32, 2, 2});
         enc.set_function(_fn_xn_gd);
-        enc.set_buffer(0, _xc->pool(2)); enc.set_buffer(1, _x_native_tab);
+        enc.set_buffer(0, xpool(2)); enc.set_buffer(1, _x_native_tab);
         enc.set_buffer(2, *grp->gact); enc.set_buffer(3, part);
         enc.set_buffer(4, *grp->sdst); enc.set_buffer(5, *grp->t2e);
         enc.set_constant(6, I); enc.set_constant(7, H);
@@ -8785,6 +9810,10 @@ MetalQwenModel::decode_batched_step(
   if (N <= 0 || (int)in_tokens.size() != N) { return false; }
   if (!rope_pos.empty() && (int)rope_pos.size() != N) { return false; }
   if (!_fn_embed.valid()) { return false; }
+  // The batched body is the plain stack's; a hyper-connection model's
+  // forward (forward_hc_) carries one context, so its branches step one
+  // at a time (the exec says so: supports_batched_decode).
+  if (_cfg.hc()) { return false; }
   // Mixed-precision (OptiQ) is supported: encode_batched_step_ de-fuses the
   // projections per-tensor (vqmm_), like the verify/single decode. The affine
   // embed (_embed_w) is built for mixed too. (k-quant batched is a separate
@@ -8849,7 +9878,7 @@ MetalQwenModel::decode_batched_embedding_hidden(
   if (N <= 0 || emb.byte_size() < (std::size_t)N * H * 2) { return nullptr; }
   // The batched forward runs the affine projections only: a stack held
   // dense (bf16 as published) has none, so it steps one context at a time.
-  if (_dense) { return nullptr; }
+  if (_dense || _cfg.hc()) { return nullptr; }
   if (!ensure_bscratch_(_bdec, N)) { return nullptr; }
   BScratch& bs = _bdec;
   const std::size_t pt_stride = (std::size_t)_ctx->max_pages() * 3;
@@ -8954,6 +9983,7 @@ MetalQwenModel::bdecode_begin(std::span<const ContextId> cids,
   const int N = (int)cids.size();
   if (N <= 0 || (int)first_tokens.size() != N) { return false; }
   if (!rope_pos.empty() && (int)rope_pos.size() != N) { return false; }
+  if (_cfg.hc()) { return false; }  // one context a forward (above)
   if (!_fn_embed.valid() || !_fn_argmax.valid()
       || (!sp.greedy && !_fn_sample.valid())) {
     return false;
@@ -10133,13 +11163,13 @@ MetalQwenModel::calib_run_layer(int L, std::vector<SharedBuffer>& resid,
         enc.dispatch({(unsigned)(n * Hv), 1, 1}, {256, 1, 1});
         const bool gdn4 = _fn_gdn_step_ndv4.valid() && (Dv % 4 == 0) &&
                           !_gdn_force_v1;
-        enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+        enc.set_function(gdn_step_fn_(gdn4));
         enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb_off);
         enc.set_buffer(2, convout, vb_off); enc.set_buffer(3, gbuf);
         enc.set_buffer(4, betabuf); enc.set_buffer(5, *ssb);
         enc.set_buffer(6, ygdn); enc.set_buffer(7, *ssb);
         enc.set_constant(8, n); enc.set_constant(9, Hk); enc.set_constant(10, Hv);
-        const unsigned gdn_dvy = gdn4 ? (unsigned)(Dv / 4) : (unsigned)Dv;
+        const unsigned gdn_dvy = gdn_step_ys_(gdn4, Dv);
         enc.dispatch({32, gdn_dvy, (unsigned)Hv}, {32, 4, 1});
         rms(ygdn, 0, ly.gdn_norm, normout, 0, n * Hv, Dv);
         enc.set_function(_fn_swiglu);
@@ -10302,6 +11332,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   ensure_decode_scratch_();   // also tunes the decode + prefill attention sets
   tune_prefill_set_(n);       // ... or, for head dim 128, here
   tune_mma_band_(n);          // and whether a tall GEMM goes in row bands
+  tune_gdn_ndv_(n);           // and the DeltaNet step's dv rows a simdgroup
   // The int8 split's width, for prefill shapes an earlier chunk recorded.
   // HERE because it runs its own command streams and so needs no encoder
   // open, and because a decode step (n == 1) never reaches the i8 gate --
@@ -10430,7 +11461,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   // fills at most n_experts of them -- an empty one takes no tile -- and
   // the tiles keep the expert count's bound (counting slots there had a
   // 16 GB box's cache, 2345 slots, pad 68 MB more at 8192 rows).
-  const int moe_x = _xc ? _xc->slots() : c.n_experts;
+  const int moe_x = _xc && !_x_ident ? _xc->slots() : c.n_experts;
   const int moe_maxtiles = moe_grouped
       ? (moe_np + kMoeMAXM - 1) / kMoeMAXM + std::min(c.n_experts, moe_np)
       : 0;
@@ -10578,8 +11609,11 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         // into the int8 GEMM -- no dequant scratch, the weight quantized
         // once rather than twice. Declines (nothing encoded) below its
         // M / K floors or for a width its policy excludes.
-        if (_i8 && _i8->gemm_affine(enc, xin, 0, w, s, b, c.quant_bits, y, 0,
-                                    n, N, Kk)) {
+        if (_i8 && ((c.quant_group == 64 &&
+                     i8_fast_affine_(enc, w, s, b, c.quant_bits, xin, y, Kk,
+                                     N, n)) ||
+                    _i8->gemm_affine(enc, xin, 0, w, s, b, c.quant_bits, y,
+                                     0, n, N, Kk))) {
           ++_i8_count;
           return;
         }
@@ -10602,7 +11636,8 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         }
         // dense matmul2d: y[n,N] = xin[n,Kk] @ _w_deq[N,Kk]^T (no bias) --
         // or the dynamic-int8 accelerated GEMM when enabled + qualifying.
-        if (_i8 && _i8->gemm(enc, xin, 0, _w_deq, y, 0, n, N, Kk)) {
+        if (_i8 && (i8_fast_dense_(enc, _w_deq, xin, y, Kk, N, n) ||
+                    _i8->gemm(enc, xin, 0, _w_deq, y, 0, n, N, Kk))) {
           ++_i8_count;
         } else {
           dense_mma(xin, _w_deq, y, Kk, N);
@@ -11102,7 +12137,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         // multiple of 4 or the variant is unavailable.
         const bool gdn4 = _fn_gdn_step_ndv4.valid() && (Dv % 4 == 0) &&
                           !_gdn_force_v1;
-        enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+        enc.set_function(gdn_step_fn_(gdn4));
         enc.set_buffer(0, convout, 0);        // q block
         enc.set_buffer(1, convout, kb_off);   // k block
         enc.set_buffer(2, convout, vb_off);   // v block
@@ -11115,7 +12150,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         // strided GQA for a GGUF -- see _gdn_strided_v
         enc.set_constant(9, _gdn_strided_v ? -Hk : Hk);
         enc.set_constant(10, Hv);
-        const unsigned gdn_dvy = gdn4 ? (unsigned)(Dv / 4) : (unsigned)Dv;
+        const unsigned gdn_dvy = gdn_step_ys_(gdn4, Dv);
         if (kSkipMode != 2) {     // VPIPE_QWEN_SKIP_ATTN=gdn step probe
           enc.dispatch({32, gdn_dvy, (unsigned)Hv}, {32, 4, 1});
         }
@@ -11206,8 +12241,11 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
           // matrix units. Byte-identical weight/layout to the uniform branch,
           // so it stays token-exact (verified vs the steel path).
           const int N2 = 2 * ffn;
-          if (_i8 && _i8->gemm_affine(enc, hn, 0, ly.guw, ly.gus, ly.gub,
-                                      4, gu_full, 0, n, N2, H)) {
+          if (_i8 && ((c.quant_group == 64 &&
+                       i8_fast_affine_(enc, ly.guw, ly.gus, ly.gub, 4, hn,
+                                       gu_full, H, N2, n)) ||
+                      _i8->gemm_affine(enc, hn, 0, ly.guw, ly.gus, ly.gub,
+                                       4, gu_full, 0, n, N2, H))) {
             ++_i8_count;
           } else {
             const std::size_t need = (std::size_t)N2 * H * 2;
@@ -11221,7 +12259,10 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
               enc.set_constant(4, H); enc.set_constant(5, N2);
               enc.dispatch({(unsigned)(H / 8), (unsigned)N2, 1}, {64, 1, 1});
             }
-            if (_i8 && _i8->gemm(enc, hn, 0, _w_deq, gu_full, 0, n, N2, H)) {
+            if (_i8 && (i8_fast_dense_(enc, _w_deq, hn, gu_full, H, N2,
+                                       n) ||
+                        _i8->gemm(enc, hn, 0, _w_deq, gu_full, 0, n, N2,
+                                  H))) {
               ++_i8_count;
             } else {
               dense_mma(hn, _w_deq, gu_full, H, N2);   // K=H -> 128x128
@@ -11284,8 +12325,13 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
           // The int8 tier, when on, takes the widest GEMM of the layer here
           // (natively from the codes, else after the dequant).
           const int N2 = 2 * ffn;
-          if (_i8 && _i8->gemm_affine(enc, hn, 0, ly.guw, ly.gus, ly.gub,
-                                      c.quant_bits, gu_full, 0, n, N2, H)) {
+          if (_i8 && ((c.quant_group == 64 &&
+                       i8_fast_affine_(enc, ly.guw, ly.gus, ly.gub,
+                                       c.quant_bits, hn, gu_full, H, N2,
+                                       n)) ||
+                      _i8->gemm_affine(enc, hn, 0, ly.guw, ly.gus, ly.gub,
+                                       c.quant_bits, gu_full, 0, n, N2,
+                                       H))) {
             ++_i8_count;
           } else {
             const std::size_t need = (std::size_t)N2 * H * 2;
@@ -11301,7 +12347,10 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
               enc.dispatch({(unsigned)(H * c.quant_bits / 32), (unsigned)N2,
                             1}, {64, 1, 1});
             }
-            if (_i8 && _i8->gemm(enc, hn, 0, _w_deq, gu_full, 0, n, N2, H)) {
+            if (_i8 && (i8_fast_dense_(enc, _w_deq, hn, gu_full, H, N2,
+                                       n) ||
+                        _i8->gemm(enc, hn, 0, _w_deq, gu_full, 0, n, N2,
+                                  H))) {
               ++_i8_count;
             } else {
               dense_mma(hn, _w_deq, gu_full, H, N2);   // K=H -> 128x128
@@ -12379,7 +13428,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
         }
         const bool gdn4 = _fn_gdn_step_ndv4.valid() && (Dv % 4 == 0) &&
                           !_gdn_force_v1;
-        const unsigned gdn_dvy = gdn4 ? (unsigned)(Dv / 4) : (unsigned)Dv;
+        const unsigned gdn_dvy = gdn_step_ys_(gdn4, Dv);
         // g_beta is position-independent (reads abuf/bbuf, not convout) -> batch
         // it for both the ring and the in-place path.
         enc.set_function(_fn_gdn_g_beta);
@@ -12460,7 +13509,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
             enc.set_constant(8, keyd); enc.set_buffer(9, *cw);
             enc.dispatch({(unsigned)Cd, 1, 1}, {256, 1, 1});
             encode_gdn_qk_norm_(enc, convout, 0, kb1, Hk);
-            enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+            enc.set_function(gdn_step_fn_(gdn4));
             enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb1);
             enc.set_buffer(2, convout, vb1);
             enc.set_buffer(3, gbuf_c, (std::size_t)p * Hv * 4);
@@ -12494,7 +13543,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
           const std::size_t kb_off = (std::size_t)n * keyd * 2;
           const std::size_t vb_off = 2 * kb_off;
           encode_gdn_qk_norm_(enc, convout, 0, kb_off, n * Hk);
-          enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+          enc.set_function(gdn_step_fn_(gdn4));
           enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb_off);
           enc.set_buffer(2, convout, vb_off); enc.set_buffer(3, gbuf_c);
           enc.set_buffer(4, betabuf_c); enc.set_buffer(5, *sr);
@@ -12517,7 +13566,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
           const std::size_t kb_off = (std::size_t)n * keyd * 2;
           const std::size_t vb_off = 2 * kb_off;
           encode_gdn_qk_norm_(enc, convout, 0, kb_off, n * Hk);
-          enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+          enc.set_function(gdn_step_fn_(gdn4));
           enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb_off);
           enc.set_buffer(2, convout, vb_off); enc.set_buffer(3, gbuf_c);
           enc.set_buffer(4, betabuf_c); enc.set_buffer(5, *ssb);
@@ -13045,7 +14094,7 @@ MetalQwenModel::gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc)
       enc.set_constant(8, keyd); enc.set_buffer(9, *csb);
       enc.dispatch({(unsigned)Cd, 1, 1}, {256, 1, 1});
       encode_gdn_qk_norm_(enc, convout, 0, kb_off, keep * Hk);
-      enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+      enc.set_function(gdn_step_fn_(gdn4));
       enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb_off);
       enc.set_buffer(2, convout, vb_off); enc.set_buffer(3, gc.gbuf[gi]);
       enc.set_buffer(4, gc.betabuf[gi]); enc.set_buffer(5, *ssb);
@@ -13054,7 +14103,7 @@ MetalQwenModel::gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc)
       // strided GQA for a GGUF -- see _gdn_strided_v
       enc.set_constant(9, _gdn_strided_v ? -Hk : Hk);
       enc.set_constant(10, Hv);
-      const unsigned gdn_dvy = gdn4 ? (unsigned)(Dv / 4) : (unsigned)Dv;
+      const unsigned gdn_dvy = gdn_step_ys_(gdn4, Dv);
       enc.dispatch({32, gdn_dvy, (unsigned)Hv}, {32, 4, 1});
     }
   }
@@ -14767,6 +15816,33 @@ MetalQwenModel::attach_dflash(std::unique_ptr<MetalDFlashDrafter> drafter,
   if (_cfg.hc() && !_fn_hc_stream_mean.valid()) {
     return fail("the hyper-connection tap kernel did not load");
   }
+  // WHICH ROW A HYPER-CONNECTION MODEL TAPS. Qwen3.8-Flash-Next's DFlash 2
+  // was trained on layer L's output averaged over its four streams (the
+  // capture in sglang's patch, read as data). No source states Qwen4's
+  // (RadixArk/Qwen4-35B-A3B-Dflash2, trained by SpecForge on a private
+  // sglang build): a CUDA port measured it accepting 3.26 tokens a round
+  // on greedy code fed the mixed row layer L + 1's attention reads, 2.58
+  // fed the mean, and the measurement here agrees (docs/QWEN4.md "A
+  // DFlash 2 drafter"). The mixed row: Qwen4's default;
+  // VPIPE_DFLASH_TAP=mean | mixed | moe_in | attn_in picks (an A/B).
+  bool mixed = _cfg.hc() && _cfg.hc_family == "Qwen4";
+  int mode = mixed ? 1 : 0;
+  if (const char* e = std::getenv("VPIPE_DFLASH_TAP")) {
+    const std::string v = e;
+    mode = v == "mean" ? 0 : v == "mixed" ? 1 : v == "moe_in" ? 2
+         : v == "attn_in" ? 3 : mode;
+    mixed = _cfg.hc() && mode == 1;
+  }
+  _dflash_tap_mode = _cfg.hc() ? mode : 0;
+  if (mixed) {
+    for (const int t : dc.target_layer_ids) {
+      if (t + 1 >= _cfg.n_layers) {
+        return fail("a mixed-row tap of layer " + std::to_string(t) +
+                    " needs a layer after it");
+      }
+    }
+  }
+  _dflash_tap_mixed = mixed;
   _dflash = std::move(drafter);
   _dflash_hooks = std::make_unique<DFlashHooks>(this);
   _dflash_cid = {};
@@ -15122,7 +16198,7 @@ MetalQwenModel::encode_gdn_replay2_(ComputeEncoder& enc, ContextId cid,
   const std::size_t vb_off = 2 * kb_off;
   const bool gdn4 =
       _fn_gdn_step_ndv4.valid() && (Dv % 4 == 0) && !_gdn_force_v1;
-  const unsigned gdn_dvy = gdn4 ? (unsigned)(Dv / 4) : (unsigned)Dv;
+  const unsigned gdn_dvy = gdn_step_ys_(gdn4, Dv);
   for (std::size_t gi = 0; gi < gc.layers.size(); ++gi) {
     const int L = gc.layers[gi];
     const Layer& ly = _layers[(std::size_t)L];
@@ -15139,7 +16215,7 @@ MetalQwenModel::encode_gdn_replay2_(ComputeEncoder& enc, ContextId cid,
     enc.set_constant(8, keyd); enc.set_buffer(9, *cw);
     enc.dispatch({(unsigned)Cd, 1, 1}, {256, 1, 1});
     encode_gdn_qk_norm_(enc, convout, 0, kb_off, keep * Hk);
-    enc.set_function(gdn4 ? _fn_gdn_step_ndv4 : _fn_gdn_step);
+    enc.set_function(gdn_step_fn_(gdn4));
     enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb_off);
     enc.set_buffer(2, convout, vb_off); enc.set_buffer(3, gc.gbuf[gi]);
     enc.set_buffer(4, gc.betabuf[gi]); enc.set_buffer(5, *sr);

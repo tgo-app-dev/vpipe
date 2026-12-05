@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <functional>
 #include <filesystem>
 #include <fstream>
@@ -3194,7 +3195,11 @@ TEST(qwen4_exp_flavors, packs_match_reference)
       {"mtplx", 32,
        "projections w8g32 (hyper-connections dense); router w8g32, experts "
        "w4g32"},
-      {"g64", 64, "projections w8g64; router w8g64, experts w4g64"},
+      // (a plain 4-bit pack: the projections the generic GEMV runs, and
+      // the head, kept as stored -- MetalQwenModel::hc_w4_set_)
+      {"g64", 64,
+       "projections w4g64 as stored, head too (hyper-connections w8g64); "
+       "router w8g64, experts w4g64"},
       {"w6", 64, "experts w6g64, shared expert w8g64 (fused decode)"},
       {"w8", 64, "experts w8g64, shared expert w8g64 (fused decode)"},
   };
@@ -3250,7 +3255,14 @@ TEST(qwen4_exp_flavors, packs_match_reference)
     std::printf("[qwen4_exp_flavors] %s: %s; the plan books %.1f MB, the "
                 "load holds %.1f\n", w.recipe, lay.c_str(), plan / 1e6,
                 held / 1e6);
-    EXPECT_TRUE(lay.find(w.layout) != std::string::npos);
+    // (VPIPE_QWEN_HC_W4=0: a 4-bit pack's projections re-encoded to w8)
+    const char* hw4 = std::getenv("VPIPE_QWEN_HC_W4");
+    const bool w4_off = hw4 != nullptr && std::atoi(hw4) == 0;
+    const std::string want =
+        w4_off && std::string(w.recipe) == "g64"
+            ? "projections w8g64; router w8g64, experts w4g64"
+            : w.layout;
+    EXPECT_TRUE(lay.find(want) != std::string::npos);
     EXPECT_TRUE((double)held < 1.10 * (double)plan &&
                 (double)held > 0.85 * (double)plan);
 
@@ -3422,6 +3434,34 @@ TEST(qwen4_exp_flavors, packs_match_reference)
       }
       std::printf("[qwen4_exp_flavors] %s: experts cached: %zu logits of "
                   "%zu differ from resident\n", w.recipe, diff,
+                  got.size() + mgot.size());
+      EXPECT_TRUE(xg.size() == got.size() && diff == 0);
+    }
+    // ...and from a cache that holds every expert: read at load into the
+    // slot of its key, each layer's pools bound at its slots, the routes'
+    // ids the slots -- no turn, the resident bits.
+    {
+      MetalQwenModel::Config cc = c;
+      cc.expert_cache_bytes = std::numeric_limits<std::size_t>::max() / 4;
+      auto mx = MetalQwenModel::load(mp, mc, cc);
+      ASSERT_TRUE(mx != nullptr);
+      if (mx == nullptr) { continue; }
+      EXPECT_TRUE(mx->experts_in_place());
+      std::vector<float> mx_mtp;
+      const auto cx = mx->context_manager()->acquire_root();
+      const std::vector<float> xg =
+          mx->prefill_all_logits(cx, prompt, &mx_mtp);
+      mx->context_manager()->release(cx);
+      std::size_t diff = 0;
+      for (std::size_t i = 0; i < xg.size() && i < got.size(); ++i) {
+        diff += xg[i] != got[i];
+      }
+      for (std::size_t i = 0; i < mx_mtp.size() && i < mgot.size(); ++i) {
+        diff += mx_mtp[i] != mgot[i];
+      }
+      std::printf("[qwen4_exp_flavors] %s: every expert in place (%s): "
+                  "%zu logits of %zu differ from resident\n", w.recipe,
+                  mx->experts_in_place() ? "engaged" : "NOT engaged", diff,
                   got.size() + mgot.size());
       EXPECT_TRUE(xg.size() == got.size() && diff == 0);
     }
@@ -4087,7 +4127,10 @@ TEST(qwen4_exp_kernels, fused_moe_bench)
 namespace {
 
 struct HcfBlocks {
-  static constexpr int S = 4, H = 2560, R = 320, N = R + S, K = S * H;
+  // Flash-Next's shape by default; Qwen4's is H 2048, R 256. G 0: DENSE
+  // blocks (the compute dtype as stored: hc_*_dense*), else w8 at G.
+  static constexpr int S = 4;
+  int H = 2560, R = 320, N = R + S, K = S * H;
   int G = 64;
   struct Blk {
     metal_compute::SharedBuffer norm, dw, ds, db, uw, us, ub;
@@ -4111,25 +4154,44 @@ struct HcfBlocks {
       p[i] = bf16 ? to_bf16_(v) : to_f16_(v);
     }
   }
-  bool make(MetalCompute* mc, int B, int group, bool bf16) {
+  bool make(MetalCompute* mc, int B, int group, bool bf16, int h = 2560,
+            int r = 320) {
     G = group;
+    H = h;
+    R = r;
+    N = R + S;
+    K = S * H;
     bl.resize((std::size_t)B);
     for (Blk& b : bl) {
       b.norm = mc->make_shared_buffer((std::size_t)K * 4);
-      b.dw = mc->make_shared_buffer((std::size_t)N * K);
-      b.ds = mc->make_shared_buffer((std::size_t)N * (K / G) * 2);
-      b.db = mc->make_shared_buffer((std::size_t)N * (K / G) * 2);
-      b.uw = mc->make_shared_buffer((std::size_t)K * R);
-      b.us = mc->make_shared_buffer((std::size_t)K * (R / G) * 2);
-      b.ub = mc->make_shared_buffer((std::size_t)K * (R / G) * 2);
-      if (b.norm.empty() || b.dw.empty() || b.ub.empty()) { return false; }
-      fill_codes(b.dw);
-      fill_codes(b.uw);
-      // Small steps: the codes are random, so a row's sum stays O(1).
-      fill_el(b.ds, bf16, 1e-4f, 2e-4f);
-      fill_el(b.db, bf16, -1.3e-2f, 1e-3f);
-      fill_el(b.us, bf16, 1e-3f, 2e-3f);
-      fill_el(b.ub, bf16, -0.13f, 1e-2f);
+      if (G == 0) {
+        // dense [N, K] and [K, R] of the compute dtype: small values, a
+        // row's sum O(1); the scale slots bind the weights (unread)
+        b.dw = mc->make_shared_buffer((std::size_t)N * K * 2);
+        b.uw = mc->make_shared_buffer((std::size_t)K * R * 2);
+        if (b.norm.empty() || b.dw.empty() || b.uw.empty()) { return false; }
+        fill_el(b.dw, bf16, -0.02f, 0.04f);
+        fill_el(b.uw, bf16, -0.12f, 0.24f);
+        b.ds = b.dw.subview(0, b.dw.byte_size());
+        b.db = b.dw.subview(0, b.dw.byte_size());
+        b.us = b.uw.subview(0, b.uw.byte_size());
+        b.ub = b.uw.subview(0, b.uw.byte_size());
+      } else {
+        b.dw = mc->make_shared_buffer((std::size_t)N * K);
+        b.ds = mc->make_shared_buffer((std::size_t)N * (K / G) * 2);
+        b.db = mc->make_shared_buffer((std::size_t)N * (K / G) * 2);
+        b.uw = mc->make_shared_buffer((std::size_t)K * R);
+        b.us = mc->make_shared_buffer((std::size_t)K * (R / G) * 2);
+        b.ub = mc->make_shared_buffer((std::size_t)K * (R / G) * 2);
+        if (b.norm.empty() || b.dw.empty() || b.ub.empty()) { return false; }
+        fill_codes(b.dw);
+        fill_codes(b.uw);
+        // Small steps: the codes are random, so a row's sum stays O(1).
+        fill_el(b.ds, bf16, 1e-4f, 2e-4f);
+        fill_el(b.db, bf16, -1.3e-2f, 1e-3f);
+        fill_el(b.us, bf16, 1e-3f, 2e-3f);
+        fill_el(b.ub, bf16, -0.13f, 1e-2f);
+      }
       auto* nw = static_cast<float*>(b.norm.contents());
       for (int i = 0; i < K; ++i) {
         nw[i] = 0.8f + 0.4f * (float)((next64() >> 40) & 0xffff) / 65536.0f;
@@ -4168,13 +4230,15 @@ struct HcfBlocks {
     const metal_compute::SharedBuffer& wi = alt ? s.inj2 : s.inj;
     const metal_compute::SharedBuffer& pi = alt ? s.inj : s.inj2;
     const int pend = b > 0 ? 1 : 0;
-    const std::string g = G == 32 ? "_g32" : "";
+    // the kernels' names: w8 at its group or dense, at the width
+    const std::string g = G == 0 ? "_dense" : G == 32 ? "_g32" : "";
+    const std::string bw = H == 2048 ? "_b4" : "";
     const int pm = n <= 2 ? 1 : 2;
     const float eps = 1e-6f;
     if (what != 2) {
       metal_compute::ComputeFunction f = lib.function(
-          pairs ? "hc_pre_half_m" + std::to_string(pm) + g + "_f16"
-                : "hc_pre_down_r1" + g + "_f16");
+          pairs ? "hc_pre_half_m" + std::to_string(pm) + g + bw + "_f16"
+                : "hc_pre_down_r1" + g + bw + "_f16");
       enc.set_function(f);
       enc.set_buffer(0, s.X); enc.set_buffer(1, s.y);
       enc.set_buffer(2, pi); enc.set_buffer(3, w.norm);
@@ -4226,11 +4290,18 @@ TEST(qwen4_exp_kernels, hcf_pairs_are_the_row_kernels)
   MetalCompute* mc = sess.metal_compute();
   if (mc == nullptr) { return; }
   int ran = 0;
+  struct Shape { int h, r, group; };
+  // Flash-Next's (H 2560, R 320, w8 at 64 / 32) and Qwen4's (H 2048, R
+  // 256: w8 at 64 / 32, and dense -- a bf16 release's blocks)
+  const Shape shapes[] = {{2560, 320, 64}, {2560, 320, 32},
+                          {2048, 256, 64}, {2048, 256, 32},
+                          {2048, 256, 0}};
   for (const bool bf16 : {false, true}) {
     auto lib = mc->load_library(bf16 ? "qwen4_hc_bf16" : "qwen4_hc");
-    for (const int group : {64, 32}) {
+    for (const Shape& sh : shapes) {
+      const int group = sh.group;
       HcfBlocks hb;
-      ASSERT_TRUE(hb.make(mc, 3, group, bf16));
+      ASSERT_TRUE(hb.make(mc, 3, group, bf16, sh.h, sh.r));
       for (const int n : {1, 2, 3, 4, 5, 8}) {
         HcfBlocks::State st[2] = {hb.state(mc, n), hb.state(mc, n)};
         hb.fill_el(st[0].X, bf16, -1.0f, 2.0f);
@@ -4262,14 +4333,14 @@ TEST(qwen4_exp_kernels, hcf_pairs_are_the_row_kernels)
         const auto* x0 = static_cast<U16*>(st[0].X.contents());
         const auto* xm = static_cast<U16*>(st[0].xmix.contents());
         double ax = 0.0, am = 0.0;
-        for (int i = 0; i < n * HcfBlocks::H; ++i) {
+        for (int i = 0; i < n * hb.H; ++i) {
           am += std::fabs(bf16 ? from_bf16_(xm[i]) : from_f16_(xm[i]));
           ax += std::fabs(bf16 ? from_bf16_(x0[i]) : from_f16_(x0[i]));
         }
         if (!same || am == 0.0) {
-          std::printf("[hcf] %s g%d n=%d: pairs %s the row kernels (|xmix| "
-                      "%.3g, |X| %.3g)\n", bf16 ? "bf16" : "f16", group, n,
-                      same ? "==" : "!=", am, ax);
+          std::printf("[hcf] %s H %d g%d n=%d: pairs %s the row kernels "
+                      "(|xmix| %.3g, |X| %.3g)\n", bf16 ? "bf16" : "f16",
+                      hb.H, group, n, same ? "==" : "!=", am, ax);
         }
         EXPECT_TRUE(same);
         EXPECT_TRUE(am > 0.0);
@@ -4277,7 +4348,123 @@ TEST(qwen4_exp_kernels, hcf_pairs_are_the_row_kernels)
       }
     }
   }
-  ASSERT_TRUE(ran == 24);
+  ASSERT_TRUE(ran == 60);
+}
+
+// QWEN4'S BLOCKS AS STORED (hc_*_dense_b4: H 2048, R 256, the bf16
+// release's hyper-connections read in the compute dtype) against the
+// block's own arithmetic in f64: a chain of two, the first's injection
+// pending into the second's norm, at one row and three, f16 and bf16 --
+// the residual X and the second block's mixed input. A mutation (the
+// norm off, a stream's weights swapped) reads O(1).
+TEST(qwen4_exp_kernels, hcf_dense_blocks_match_f64)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  constexpr int S = HcfBlocks::S;
+  int ran = 0;
+  for (const bool bf16 : {false, true}) {
+    auto lib = mc->load_library(bf16 ? "qwen4_hc_bf16" : "qwen4_hc");
+    auto el = [&](const metal_compute::SharedBuffer& b, std::size_t i) {
+      const auto* p = static_cast<const std::uint16_t*>(b.contents());
+      return bf16 ? from_bf16_(p[i]) : from_f16_(p[i]);
+    };
+    for (const int n : {1, 3}) {
+      HcfBlocks hb;
+      ASSERT_TRUE(hb.make(mc, 2, 0, bf16, 2048, 256));
+      const int H = hb.H, R = hb.R, N = hb.N, K = hb.K;
+      HcfBlocks::State st = hb.state(mc, n);
+      hb.fill_el(st.X, bf16, -1.0f, 2.0f);
+      hb.fill_el(st.y, bf16, -0.5f, 1.0f);
+      // the reference's state, in f64
+      std::vector<double> X((std::size_t)n * K), y((std::size_t)n * H);
+      for (std::size_t i = 0; i < X.size(); ++i) { X[i] = el(st.X, i); }
+      for (std::size_t i = 0; i < y.size(); ++i) { y[i] = el(st.y, i); }
+      std::vector<double> inj((std::size_t)n * S, 0.0), xmix;
+      for (int b = 0; b < 2; ++b) {
+        const HcfBlocks::Blk& w = hb.bl[(std::size_t)b];
+        const auto* nw = static_cast<const float*>(w.norm.contents());
+        if (b > 0) {        // the pending injection, then the norm
+          for (int r = 0; r < n; ++r) {
+            for (int q = 0; q < S; ++q) {
+              for (int h = 0; h < H; ++h) {
+                X[((std::size_t)r * S + q) * H + h] +=
+                    inj[(std::size_t)r * S + q] * y[(std::size_t)r * H + h];
+              }
+            }
+          }
+        }
+        std::vector<double> nr((std::size_t)n * K), act((std::size_t)n * R);
+        std::vector<double> inj2((std::size_t)n * S);
+        xmix.assign((std::size_t)n * H, 0.0);
+        for (int r = 0; r < n; ++r) {
+          for (int q = 0; q < S; ++q) {
+            double ss = 0.0;
+            const std::size_t o = ((std::size_t)r * S + q) * H;
+            for (int h = 0; h < H; ++h) { ss += X[o + h] * X[o + h]; }
+            const double rr = 1.0 / std::sqrt(ss / H + 1e-6);
+            for (int h = 0; h < H; ++h) {
+              nr[o + h] = X[o + h] * rr * nw[q * H + h];
+            }
+          }
+          for (int o = 0; o < N; ++o) {
+            double d = 0.0;
+            for (int k = 0; k < K; ++k) {
+              d += nr[(std::size_t)r * K + k] *
+                   el(w.dw, (std::size_t)o * K + k);
+            }
+            const double v = d / S;
+            if (o < R) {
+              act[(std::size_t)r * R + o] = v / (1.0 + std::exp(-v));
+            } else {
+              inj2[(std::size_t)r * S + (o - R)] =
+                  2.0 / (1.0 + std::exp(-v));
+            }
+          }
+          for (int h = 0; h < H; ++h) {
+            double acc = 0.0;
+            for (int q = 0; q < S; ++q) {
+              double u = 0.0;
+              for (int i = 0; i < R; ++i) {
+                u += act[(std::size_t)r * R + i] *
+                     el(w.uw, ((std::size_t)q * H + h) * R + i);
+              }
+              acc += nr[((std::size_t)r * S + q) * H + h] /
+                     (1.0 + std::exp(-u));
+            }
+            xmix[(std::size_t)r * H + h] = acc / S;
+          }
+        }
+        inj = inj2;
+      }
+      auto cs = mc->make_command_stream();
+      {
+        metal_compute::ComputeEncoder enc = cs.begin_compute();
+        for (int b = 0; b < 2; ++b) { hb.encode(enc, lib, true, st, n, b, 0); }
+      }
+      ASSERT_TRUE(cs.commit().wait_ok());
+      // the GPU's X carries the first block's pending injection (written by
+      // the second block's up launch), as the reference's does
+      auto rel = [&](const metal_compute::SharedBuffer& g,
+                     const std::vector<double>& ref) {
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+          const double d = el(g, i) - ref[i];
+          num += d * d;
+          den += ref[i] * ref[i];
+        }
+        return std::sqrt(num / den);
+      };
+      const double ex = rel(st.X, X), em = rel(st.xmix, xmix);
+      std::printf("[hcf-dense] %s n=%d: X %.2e, the mixed input %.2e from "
+                  "f64\n", bf16 ? "bf16" : "f16", n, ex, em);
+      const double bar = bf16 ? 1.2e-2 : 2e-3;
+      EXPECT_TRUE(ex < bar && em < bar);
+      ++ran;
+    }
+  }
+  ASSERT_TRUE(ran == 4);
 }
 
 // THE DECODE STEP'S HYPER-CONNECTION BLOCKS, TIMED (VPIPE_HCF_BENCH=
@@ -4344,10 +4531,9 @@ TEST(qwen4_exp_kernels, hcf_bench)
                 "read %.2f us (%.0f GB/s)\n", be, br,
                 (double)words * 16 / br / 1e3);
   }
-  using HB = HcfBlocks;
-  const double wb = (double)HB::N * HB::K + (double)HB::K * HB::R +
-                    4.0 * ((double)HB::N * (HB::K / 64) +
-                           (double)HB::K * (HB::R / 64));
+  const double wb = (double)hb.N * hb.K + (double)hb.K * hb.R +
+                    4.0 * ((double)hb.N * (hb.K / 64) +
+                           (double)hb.K * (hb.R / 64));
   for (const int n : {1, 2, 4, 8}) {
     HcfBlocks::State sts[2] = {hb.state(mc, n), hb.state(mc, n)};
     hb.fill_el(sts[0].y, true, -0.5f, 1.0f);

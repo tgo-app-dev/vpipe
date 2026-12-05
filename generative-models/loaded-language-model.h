@@ -531,7 +531,9 @@ public:
   // GPUs. LOSSY (int8, ~1e-2 rel per GEMM -- prefill is NOT token-exact
   // with this on) and strictly opt-in; decode is untouched. No-op on
   // backends without the route (the metal Qwen and LFM3 execs have it).
-  // Env VPIPE_I8_GEMM=0|1 overrides. Set after load, before prefill.
+  // A backend with tiers runs the default one, token (int8 per token,
+  // each 256-wide block of K rotated); LFM3 its one route. Env
+  // VPIPE_I8_GEMM=0|1 overrides. Set after load, before prefill.
   //
   // The flag is the MODEL's, and the model is shared (the note above): a
   // stage states ITS preference with request_i8_prefill; this sets the
@@ -542,12 +544,19 @@ public:
   // ones of the same launch only turn it on -- on if ANY stage of the
   // launch asked, whatever order their initialize() ran in -- and a model
   // kept warm comes to a launch that does not ask in 16 bits again. A
-  // request that leaves the flag as it was rebuilds nothing. Host-only.
+  // request that leaves the flag as it was rebuilds nothing. `tier` is
+  // which int8 (i8-prefill-tier.h: 0 accurate, 1 fast, 2 token -- the
+  // default -- 3 token_plain); the launch runs the most accurate any
+  // stage asking for the int8 prefill named. Host-only.
   __attribute__((visibility("hidden"))) void
-  request_i8_prefill(bool on, std::uint64_t epoch);
+  request_i8_prefill(bool on, std::uint64_t epoch, int tier = 2);
   // Where the flag stands -- what was asked, whether or not the backend
   // runs it (it needs matrix cores). Host-only (tests).
   __attribute__((visibility("hidden"))) bool i8_prefill_requested() const;
+  // ...and the tier the launch settled on (the default, token, where none
+  // was named).
+  __attribute__((visibility("hidden"))) int
+  i8_prefill_tier_requested() const;
 
   // Speculative decode via the MTP head: token-exact vs the serial decode, but
   // the drafter lets the verifier accept multiple tokens per forward.

@@ -421,6 +421,23 @@ class I8GemmContext {
   void set_tier(Tier t) { _tier = _tier_env >= 0 ? (Tier)_tier_env : t; }
   Tier tier() const { return _tier; }
   // The token tier's rotation; VPIPE_I8_TOKEN_ROT (0 | 1) overrides it.
+  // THE TOKEN TIER PAST K 16384. Its quantizers hold a row in one
+  // threadgroup, so their K stops at kTokenMaxK; twins holding twice the
+  // row (the _k32 entries, newer than the tier: optional contract
+  // entries) reach kTokenMaxKWide, and twins that read the row twice in
+  // steps (the _kl entries, newer still) reach kTokenMaxKAny -- the
+  // token GEMM's own bound, one int32 sum of K products of at most 127^2
+  // (127^2 K < 2^31 for K < 133144; the largest multiple of 256 under
+  // it). Off unless the caller asks (set_token_k32 turns both on) -- a
+  // family whose deep projections ran another route keeps them there
+  // until it is measured on this one; on a host without a set,
+  // token_k32_available() / token_long_available() is false and such a
+  // K keeps its old route.
+  static constexpr int kTokenMaxK = 16384, kTokenMaxKWide = 32768,
+                       kTokenMaxKAny = 133120;
+  void set_token_k32(bool on) { _tok_k32 = on; }
+  bool token_k32_available() const;
+  bool token_long_available() const;
   void set_token_rotation(bool r) { _tok_rot = _tok_rot_env >= 0
                                                    ? _tok_rot_env != 0 : r; }
   bool token_rotated() const { return _tok_rot; }
@@ -460,9 +477,9 @@ class I8GemmContext {
   // The group a K takes on the fast tier: the largest of 1024 / 512 /
   // 256 that is no more than the target (VPIPE_I8_FAST_GROUP, 512) and
   // divides K; on the token tier kTokenGroup where K % 64 == 0 (256
-  // rotated) and K <= 16384 -- 0 where none does, or the tier is
-  // accurate, or its kernels are missing. Such a weight stays on the
-  // accurate tier.
+  // rotated) and K <= kTokenMaxK (past it, with set_token_k32, to
+  // kTokenMaxKAny) -- 0 where none does, or the tier is accurate, or its
+  // kernels are missing. Such a weight stays on the accurate tier.
   int fast_group(int K) const;
   // Bytes of a fast-layout weight's (or activation's) scales, [N, K]
   // at group gc: N * K/gc elements, or N f32 at kTokenGroup.
@@ -945,6 +962,12 @@ class I8GemmContext {
     metal_compute::ComputeFunction to_fast4;   // from a w4 pack; optional
   };
   FastFns _fast[5];                  // [4]: the token tier, rotated
+  // The token tier's rows past K 16384 (the _k32 twins), plain and
+  // rotated; set_token_k32 turns them on.
+  FastFns _fast_w[2];
+  // ...and past kTokenMaxKWide (the _kl twins), plain and rotated.
+  FastFns _fast_l[2];
+  bool _tok_k32 = false;
   int _tok_wm = 4, _tok_wn = 2;      // the token GEMM's simdgroup grid
   bool _tok_db = false;              // ...its double-buffered K loop
   bool _tok_kernel_env = false;      // VPIPE_I8_TOKEN_KERNEL / _TILE set
@@ -955,6 +978,13 @@ class I8GemmContext {
   metal_compute::ComputeFunction _fn_quant_r, _fn_quant_r_pad;
   int tok_wm_(int gc) const { return gc == kTokenGroup ? _tok_wm : 0; }
   const FastFns* fast_fns_(int gc) const;
+  // ...for rows K deep: the token tier's wide twins past kTokenMaxK,
+  // its looped ones past kTokenMaxKWide.
+  const FastFns* fast_fns_(int gc, int K) const;
+  bool tok_long_(const FastFns* f) const
+  {
+    return f == &_fast_l[0] || f == &_fast_l[1];
+  }
   Tier _tier = Tier::kAccurate;
   int _tier_env = -1;                // VPIPE_I8_TIER; -1 = the caller's
   int _fast_group = 512;             // VPIPE_I8_FAST_GROUP

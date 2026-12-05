@@ -109,7 +109,8 @@ TEST(text_chat_stage, config_defaults) {
 TEST(text_chat_stage, reasoning_effort_config) {
   Session sess;
   CerrSilencer hush;
-  for (const char* ok : {"xhigh", "medium", "low"}) {
+  // Qwen3.8's levels, and Qwen4's ("high" its default, "off").
+  for (const char* ok : {"xhigh", "high", "medium", "low", "off"}) {
     FlexData cfg = FlexData::from_json(
         string(R"({"hf_dir":"/tmp/chat-fake-model","reasoning_effort":")")
         + ok + "\"}");
@@ -121,7 +122,7 @@ TEST(text_chat_stage, reasoning_effort_config) {
     TextChatStage s(&sess, "chat", vector<InEdge>{}, basic_cfg_());
     EXPECT_TRUE(s.config_error().empty());
   }
-  for (const char* bad : {"high", "XHIGH", "none", "1"}) {
+  for (const char* bad : {"HIGH", "XHIGH", "none", "1"}) {
     FlexData cfg = FlexData::from_json(
         string(R"({"hf_dir":"/tmp/chat-fake-model","reasoning_effort":")")
         + bad + "\"}");

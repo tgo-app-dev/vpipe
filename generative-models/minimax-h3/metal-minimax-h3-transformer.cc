@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <CommonCrypto/CommonDigest.h>
 #include <cctype>
 #include <fstream>
 #include <functional>
@@ -6901,16 +6902,20 @@ MetalMiniMaxH3Transformer::contract_partition(const SamplingContract& c)
 }
 
 std::vector<float>
-MetalMiniMaxH3Transformer::pi_flow_raw_grid(int steps)
+MetalMiniMaxH3Transformer::pi_flow_raw_grid(int steps,
+                                            std::string_view release)
 {
-  // The release's own (README: MAX_RAW_T = {2: 0.93, 4: 0.96},
-  // final_step_size_scale 0.6, min_raw_t 0): FlowEulerODEScheduler's
-  // np.linspace(max, (max - min) fss / (N - 1 + fss) + min, N,
-  // dtype=float32) -- numpy's in double (i * step + start, the end set
-  // to `stop`), cast once -- and the terminal 0 the scheduler appends.
-  const double m = steps == 2 ? 0.93 : steps == 4 ? 0.96 : 0.0;
-  if (m == 0.0) { return {}; }
-  const double fss = 0.6;
+  // The release's own -- 1.0's README: MAX_RAW_T = {2: 0.93, 4: 0.96},
+  // final_step_size_scale 0.6; 1.5's: max_raw_t 1.0 and
+  // final_step_size_scale 0.5 at both counts; min_raw_t 0 --
+  // FlowEulerODEScheduler's np.linspace(max, (max - min) fss / (N - 1 +
+  // fss) + min, N, dtype=float32) -- numpy's in double (i * step + start,
+  // the end set to `stop`), cast once -- and the terminal 0 the
+  // scheduler appends.
+  if (steps != 2 && steps != 4) { return {}; }
+  const bool v15 = release == "1.5";
+  const double m = v15 ? 1.0 : steps == 2 ? 0.93 : 0.96;
+  const double fss = v15 ? 0.5 : 0.6;
   const double stop = (m - 0.0) * fss / ((double)(steps - 1) + fss) + 0.0;
   const double step = (stop - m) / (double)(steps - 1);
   std::vector<float> g;
@@ -6921,11 +6926,63 @@ MetalMiniMaxH3Transformer::pi_flow_raw_grid(int steps)
   return g;
 }
 
+MetalMiniMaxH3Transformer::PiFlowName
+MetalMiniMaxH3Transformer::pi_flow_name_of(const std::string& file)
+{
+  PiFlowName out;
+  // The step count: the last `<N>step` in the path (the release's folders
+  // and files: pi_h3_2step_adapter/, pi_h3_4step_dwd_adapter_int8_...),
+  // and where its digits start.
+  std::size_t at = std::string::npos;
+  for (std::size_t p = file.find("step"); p != std::string::npos;
+       p = file.find("step", p + 1)) {
+    std::size_t q = p;
+    while (q > 0 && (file[q - 1] == '-' || file[q - 1] == '_')) { --q; }
+    std::size_t d = q;
+    while (d > 0 && std::isdigit((unsigned char)file[d - 1]) != 0) { --d; }
+    if (d < q) {
+      out.steps = std::atoi(file.c_str() + d);
+      at = d;
+    }
+  }
+  if (at == std::string::npos) { return out; }
+  // The release: in the same name, a version token right before the
+  // count -- separators between, nothing else -- itself a whole token
+  // (at the name's start or after a separator, a `v` allowed).
+  const std::size_t slash = file.rfind('/', at);
+  const std::size_t from = slash == std::string::npos ? 0 : slash + 1;
+  auto sep = [](char c) { return c == '_' || c == '-' || c == '.'; };
+  auto digit = [](char c) { return std::isdigit((unsigned char)c) != 0; };
+  std::size_t e = at;
+  while (e > from && sep(file[e - 1])) { --e; }
+  std::size_t b = e;
+  while (b > from && digit(file[b - 1])) { --b; }
+  if (b == e || b == from || !sep(file[b - 1])) { return out; }
+  const std::size_t s = b - 1;
+  std::size_t a = s;
+  while (a > from && digit(file[a - 1])) { --a; }
+  if (a == s) { return out; }
+  std::size_t t = a;
+  if (t > from && (file[t - 1] == 'v' || file[t - 1] == 'V')) { --t; }
+  if (t != from && !sep(file[t - 1])) { return out; }
+  const std::string release =
+      file.substr(a, s - a) + "." + file.substr(b, e - b);
+  if (release == "1.0" || release == "1.5") {
+    out.release = release;
+  } else {
+    out.why = fmt("a pi-Flow adapter whose path names release {}, which "
+                  "has no grid here (1.0 and 1.5 do); name its grid with "
+                  "the model config's `sigmas`", release)();
+  }
+  return out;
+}
+
 namespace {
 
-// A safetensors file's `__metadata__` (strings), or a null FlexData.
+// A safetensors file's header (its tensors and `__metadata__`) and its
+// size, or a null FlexData.
 FlexData
-safetensors_metadata_(const std::string& file)
+safetensors_header_(const std::string& file, std::uint64_t* size = nullptr)
 {
   std::ifstream f(file, std::ios::binary);
   if (!f) { return {}; }
@@ -6935,7 +6992,17 @@ safetensors_metadata_(const std::string& file)
   std::string js((std::size_t)n, '\0');
   f.read(js.data(), (std::streamsize)n);
   if (!f) { return {}; }
-  const FlexData hdr = FlexData::from_json(js);
+  FlexData hdr = FlexData::from_json(js);
+  if (!hdr.is_object()) { return {}; }
+  if (size != nullptr) { *size = n; }
+  return hdr;
+}
+
+// A safetensors file's `__metadata__` (strings), or a null FlexData.
+FlexData
+safetensors_metadata_(const std::string& file)
+{
+  const FlexData hdr = safetensors_header_(file);
   if (!hdr.is_object()) { return {}; }
   const auto o = hdr.as_object();
   if (!o.contains("__metadata__")) { return {}; }
@@ -6944,6 +7011,66 @@ safetensors_metadata_(const std::string& file)
 }
 
 }  // namespace
+
+bool
+MetalMiniMaxH3Transformer::pi_flow_known_file(const std::string& file,
+                                              int* steps,
+                                              std::string* release)
+{
+  // The SHA-256 of `audio_proj_out.bias`'s 64 bytes in Lakonik/pi-H3's
+  // eight released adapters (each pair: DWD and VAE-decoded alike).
+  struct Known {
+    const char* sha;
+    int steps;
+    const char* release;
+  };
+  static const Known kKnown[] = {
+      {"fcd5dc960cdce1f6c56b961980c67d00eb73c2d04ff88f48678d291f35fc7ff7",
+       2, "1.0"},
+      {"1defbc3f65b0693e2b269c90728917db9b0c8a83fb18f5309075f4f9139c56c8",
+       4, "1.0"},
+      {"fb98b5833ac18dccc6333d323e8c134294505cfab11209c350c468118146185e",
+       2, "1.5"},
+      {"c3c2e98d96352f490aa01a4fce1e477ebc97b04e2e90213089573bd99563ad2a",
+       4, "1.5"},
+  };
+  std::uint64_t n = 0;
+  const FlexData hdr = safetensors_header_(file, &n);
+  if (!hdr.is_object()) { return false; }
+  const auto o = hdr.as_object();
+  if (!o.contains("audio_proj_out.bias")) { return false; }
+  const FlexData t = o.at("audio_proj_out.bias");
+  if (!t.is_object()) { return false; }
+  const auto to = t.as_object();   // a view: `t` owns it
+  if (!to.contains("dtype") || !to.contains("data_offsets") ||
+      to.at("dtype").as_string("") != "F16") {
+    return false;
+  }
+  const FlexData off = to.at("data_offsets");
+  if (!off.is_array() || off.as_array().size() != 2) { return false; }
+  const std::int64_t lo = off.as_array()[0].as_int(-1);
+  const std::int64_t hi = off.as_array()[1].as_int(-1);
+  if (lo < 0 || hi - lo != 64) { return false; }
+  std::ifstream f(file, std::ios::binary);
+  unsigned char bytes[64];
+  f.seekg((std::streamoff)(8 + n + (std::uint64_t)lo));
+  f.read(reinterpret_cast<char*>(bytes), 64);
+  if (!f) { return false; }
+  unsigned char md[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(bytes, 64, md);
+  char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+  for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+    std::snprintf(hex + 2 * i, 3, "%02x", md[i]);
+  }
+  for (const Known& k : kKnown) {
+    if (std::string_view(hex) == k.sha) {
+      if (steps != nullptr) { *steps = k.steps; }
+      if (release != nullptr) { *release = k.release; }
+      return true;
+    }
+  }
+  return false;
+}
 
 bool
 MetalMiniMaxH3Transformer::pi_flow_contract_of(const std::string& file,
@@ -6980,29 +7107,27 @@ MetalMiniMaxH3Transformer::pi_flow_contract_of(const std::string& file,
                       "DX policy on a grid", m, type, mode)());
     }
   }
-  // The step count: the last `<N>step` in the path (the release's folders
-  // and files: pi_h3_2step_adapter/, pi_h3_4step_dwd_adapter_int8_...).
+  // A released file by its weights, whatever its name; else its path.
   int steps = 0;
-  for (std::size_t p = file.find("step"); p != std::string::npos;
-       p = file.find("step", p + 1)) {
-    std::size_t q = p;
-    while (q > 0 && (file[q - 1] == '-' || file[q - 1] == '_')) { --q; }
-    std::size_t d = q;
-    while (d > 0 && std::isdigit((unsigned char)file[d - 1]) != 0) { --d; }
-    if (d < q) { steps = std::atoi(file.c_str() + d); }
+  std::string release;
+  if (!pi_flow_known_file(file, &steps, &release)) {
+    const PiFlowName name = pi_flow_name_of(file);
+    if (name.steps == 0) {
+      return fail("a pi-Flow adapter whose path names no step count (the "
+                  "release's `pi_h3_<N>step_...`); name its grid with the "
+                  "model config's `sigmas`");
+    }
+    if (!name.why.empty()) { return fail(name.why); }
+    steps = name.steps;
+    release = name.release;
   }
-  if (steps == 0) {
-    return fail("a pi-Flow adapter whose path names no step count (the "
-                "release's `pi_h3_<N>step_...`); name its grid with the model "
-                "config's `sigmas`");
-  }
-  const std::vector<float> g = pi_flow_raw_grid(steps);
+  const std::vector<float> g = pi_flow_raw_grid(steps, release);
   if (g.empty()) {
     return fail(fmt("a {}-step pi-Flow adapter; the release states grids for "
                     "2 and 4 steps", steps)());
   }
   SamplingContract c;
-  c.release = fmt("pi-H3 {}-step", steps)();
+  c.release = fmt("pi-H3 {} {}-step", release, steps)();
   c.task = "fl2va";
   c.trunk = "transformer";
   for (float s : g) { c.sigmas.push_back((double)s); }

@@ -223,6 +223,31 @@ inline constexpr ToolkitKernel kToolkitKernels[] = {
   // ...and a w4 pack's conversion, as the fast tier's.
   {"affine_dequant", "affine_to_i8pt_w4"},
   {"affine_dequant", "affine_to_i8pt_w4_r"},
+  // ...and its rows past K 16384 (the _k32 twins: 32 values a thread,
+  // four 256-blocks a simdgroup), to K 32768. Optional: on an older host
+  // token_k32_available() is false and such a K keeps its old route.
+  {"affine_dequant", "quant_i8_tok_k32"},
+  {"affine_dequant", "swiglu_quant_i8_tok_k32"},
+  {"affine_dequant", "affine_to_i8pt_w8_k32"},
+  {"affine_dequant", "affine_to_i8pt_w4_k32"},
+  {"affine_dequant", "quant_i8_tok_r_k32"},
+  {"affine_dequant", "swiglu_quant_i8_tok_r_k32"},
+  {"affine_dequant", "affine_to_i8pt_w8_r_k32"},
+  {"affine_dequant", "affine_to_i8pt_w4_r_k32"},
+  {"affine_dequant", "i8pt_dequant_r_k32"},
+  // ...and past K 32768 (the _kl twins: a row read twice in steps by
+  // 1024 threads), to the token GEMM's int32 bound. Optional: on an
+  // older host token_long_available() is false and such a K keeps its
+  // old route.
+  {"affine_dequant", "quant_i8_tok_kl"},
+  {"affine_dequant", "swiglu_quant_i8_tok_kl"},
+  {"affine_dequant", "affine_to_i8pt_w8_kl"},
+  {"affine_dequant", "affine_to_i8pt_w4_kl"},
+  {"affine_dequant", "quant_i8_tok_r_kl"},
+  {"affine_dequant", "swiglu_quant_i8_tok_r_kl"},
+  {"affine_dequant", "affine_to_i8pt_w8_r_kl"},
+  {"affine_dequant", "affine_to_i8pt_w4_r_kl"},
+  {"affine_dequant", "i8pt_dequant_r_kl"},
   // SageAttention's quantization (shared/metal-sage-attention.h).
   {"sage_quant", "sage_k_sum_chunk"},
   {"sage_quant", "sage_k_mean_reduce"},

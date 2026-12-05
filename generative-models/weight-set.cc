@@ -7,9 +7,13 @@
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 
+#include <condition_variable>
+#include <mutex>
+#include <vector>
 #include <chrono>
 #include <cstdlib>
 
+#include <thread>
 #include <utility>
 
 using namespace std;
@@ -27,7 +31,68 @@ integrity_from_env_()
   return e != nullptr && *e != '\0' && *e != '0';
 }
 
+// How deep this thread holds each set's _mu (recursive): tensor() reads
+// outside the lock only where its own hold is the only one -- a caller
+// already inside (a derived() builder, a restore) keeps the read under
+// it, since it could not let go to wait for another thread's read.
+thread_local std::vector<std::pair<const void*, int>> t_held;
+
+int&
+held_(const void* set)
+{
+  for (auto& p : t_held) {
+    if (p.first == set) { return p.second; }
+  }
+  t_held.emplace_back(set, 0);
+  return t_held.back().second;
+}
+
+// _mu, counted.
+class SetLock {
+public:
+  SetLock(std::recursive_mutex& mu, const void* set) : _mu(mu), _set(set)
+  {
+    _mu.lock();
+    ++held_(_set);
+  }
+  ~SetLock()
+  {
+    --held_(_set);
+    _mu.unlock();
+  }
+  SetLock(const SetLock&)            = delete;
+  SetLock& operator=(const SetLock&) = delete;
+  int depth() const { return held_(_set); }
+
+private:
+  std::recursive_mutex& _mu;
+  const void*           _set;
+};
+
+// A Copied tensor read outside the set's lock -- TENSOR() HELD _MU
+// ACROSS ITS READ, so every other read of the set (each takes _mu on its
+// way in) queued behind it: MEASURED on an M5 Ultra, a Qwen4 MLX pack's
+// vision tower loading beside its layers cost the layers 0.24 s, the
+// tower's 0.9 GB read a tensor at a time under the lock.
+// VPIPE_WEIGHT_TENSOR_UNLOCKED=0 keeps it under the lock (an A/B).
+bool
+tensor_unlocked_()
+{
+  static const bool on = [] {
+    const char* e = std::getenv("VPIPE_WEIGHT_TENSOR_UNLOCKED");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
 }  // namespace
+
+struct WeightSet::Inflight {
+  std::mutex              mu;
+  std::condition_variable cv;
+  bool                    done = false;
+  std::thread::id         mine;   // the thread reading / building it
+};
 
 WeightSet::WeightSet(string dir, MetalLlamaWeights wts,
                      const SessionContextIntf* session)
@@ -192,7 +257,7 @@ WeightSet::park_unless_borrowed_since(uint64_t epoch)
   // count visible; one that has not read yet may or may not be seen, and
   // either way is safe -- abandoned here, or reactivating on its first
   // read once the park is done.
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   if (_registry == nullptr ||
       _borrow_epoch.load(std::memory_order_relaxed) != epoch) {
     return 0;
@@ -254,7 +319,7 @@ WeightSet::set_registration(WeightRegistry::Registration reg,
   // but the ordering should not depend on that.
   WeightRegistry::Registration old;
   {
-    lock_guard<recursive_mutex> lk(_mu);
+    SetLock lk(_mu, this);
     old = std::move(_reg);
     _reg = std::move(reg);
     _registry = registry;
@@ -264,7 +329,7 @@ WeightSet::set_registration(WeightRegistry::Registration reg,
 bool
 WeightSet::has(const string& name) const
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   return _wts->has(name);
 }
 
@@ -300,34 +365,93 @@ WeightSet::tensor(const string& name, metal_compute::MetalCompute* mc,
                   Residency res, const string& part)
 {
   if (mc == nullptr) { return {}; }
-  lock_guard<recursive_mutex> lk(_mu);
-  if (_mc == nullptr) { _mc = mc; }
-  ensure_active_();
-
-  auto it = _cache.find(name);
-  if (it != _cache.end()) { return alias_(it->second); }
-
-  OwnedRead own(_dir, MemoryUse::kWeights);
-  metal_compute::SharedBuffer buf =
-      res == Residency::Mapped ? _wts->load_mapped(name, mc)
-                               : _wts->load(name, mc);
-  if (buf.empty()) { return {}; }
-
+  // The load and the cache insert, under _mu (held by the caller).
+  auto locked = [&]() -> metal_compute::SharedBuffer {
+    OwnedRead own(_dir, MemoryUse::kWeights);
+    metal_compute::SharedBuffer buf =
+        res == Residency::Mapped ? _wts->load_mapped(name, mc)
+                                 : _wts->load(name, mc);
+    if (buf.empty()) { return {}; }
+    Entry e;
+    e.src_name = name;
+    e.part     = part;
+    // Record what we actually GOT, not what was asked for: load_mapped
+    // falls back to a copy for GGUF-backed tensors and for file offsets
+    // that are not GPU-bindable. An owned buffer is parkable and
+    // reloadable; filing it as "mapped" would exclude it from both.
+    e.res = buf.is_owned() ? Residency::Copied : Residency::Mapped;
+    e.buf = std::move(buf);
+    // Copied only: a Mapped tensor is already immutable (the shard is
+    // mapped PROT_READ, so a write faults), and hashing one would
+    // fault every page of it in -- the opposite of what mapping is for.
+    e.hash = e.res == Residency::Copied ? hash_(e.buf) : 0;
+    auto ins = _cache.emplace(name, std::move(e));
+    return alias_(ins.first->second);
+  };
+  std::shared_ptr<Inflight> fl;
+  bool mine = false;
+  {
+    SetLock lk(_mu, this);
+    if (_mc == nullptr) { _mc = mc; }
+    ensure_active_();
+    auto it = _cache.find(name);
+    if (it != _cache.end()) { return alias_(it->second); }
+    // Under the lock: a mapped tensor (load_mapped wraps a whole shard
+    // lazily), a GGUF one (its converter is not re-entrant), and any read
+    // by a thread already inside the lock.
+    if (res != Residency::Copied || _wts->is_gguf() || lk.depth() > 1 ||
+        !tensor_unlocked_()) {
+      return locked();
+    }
+    std::shared_ptr<Inflight>& slot = _inflight[name];
+    if (!slot) {
+      slot = std::make_shared<Inflight>();
+      slot->mine = std::this_thread::get_id();
+      mine = true;
+    } else if (slot->mine == std::this_thread::get_id()) {
+      // this thread's own read, re-entered: under the lock, as before
+      return locked();
+    }
+    fl = slot;
+  }
+  if (!mine) {
+    // Another thread is reading it: its read, not a second one.
+    {
+      std::unique_lock<std::mutex> w(fl->mu);
+      fl->cv.wait(w, [&] { return fl->done; });
+    }
+    return tensor(name, mc, res, part);
+  }
+  // Read outside the lock, as read() does.
   Entry e;
-  e.src_name = name;
-  e.part     = part;
-  // Record what we actually GOT, not what was asked for: load_mapped
-  // falls back to a copy for GGUF-backed tensors and for file offsets
-  // that are not GPU-bindable. An owned buffer is parkable and
-  // reloadable; filing it as "mapped" would exclude it from both.
-  e.res = buf.is_owned() ? Residency::Copied : Residency::Mapped;
-  e.buf = std::move(buf);
-  // Copied only: a Mapped tensor is already immutable (the shard is
-  // mapped PROT_READ, so a write faults), and hashing one would
-  // fault every page of it in -- the opposite of what mapping is for.
-  e.hash = e.res == Residency::Copied ? hash_(e.buf) : 0;
-  auto ins = _cache.emplace(name, std::move(e));
-  return alias_(ins.first->second);
+  {
+    OwnedRead own(_dir, MemoryUse::kWeights);
+    e.buf = _wts->load(name, mc);
+  }
+  if (!e.buf.empty()) {
+    e.src_name = name;
+    e.part     = part;
+    e.res      = e.buf.is_owned() ? Residency::Copied : Residency::Mapped;
+    e.hash     = e.res == Residency::Copied ? hash_(e.buf) : 0;
+  }
+  metal_compute::SharedBuffer out;
+  {
+    SetLock lk(_mu, this);
+    _inflight.erase(name);
+    auto it = _cache.find(name);   // a reader under the lock got there
+    if (it != _cache.end()) {
+      out = alias_(it->second);
+    } else if (!e.buf.empty()) {
+      auto ins = _cache.emplace(name, std::move(e));
+      out = alias_(ins.first->second);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> g(fl->mu);
+    fl->done = true;
+  }
+  fl->cv.notify_all();
+  return out;
 }
 
 metal_compute::SharedBuffer
@@ -339,7 +463,7 @@ WeightSet::read(const string& name, metal_compute::MetalCompute* mc,
                           ? MemoryUse::kBlocks
                           : MemoryUse::kWeights);
   {
-    lock_guard<recursive_mutex> lk(_mu);
+    SetLock lk(_mu, this);
     if (_mc == nullptr) { _mc = mc; }
     ensure_active_();
     // Two kinds of load mutate state shared through this set and so
@@ -390,7 +514,7 @@ WeightSet::stream_into(const string& name, void* dst, std::size_t cap)
   if (dst == nullptr) { return false; }
   std::size_t nbytes = 0;
   {
-    lock_guard<recursive_mutex> lk(_mu);
+    SetLock lk(_mu, this);
     if (!_wts) { return false; }
     ensure_active_();
     // GGUF converts on the way out, so there are no raw bytes to place.
@@ -438,30 +562,85 @@ WeightSet::derived(const string&                                  key,
                    const function<metal_compute::SharedBuffer()>& build,
                    const string&                                  part)
 {
-  lock_guard<recursive_mutex> lk(_mu);
-  ensure_active_();
-  auto it = _cache.find(key);
-  if (it != _cache.end()) { return alias_(it->second); }
-  if (!build) { return {}; }
-
-  OwnedRead own(_dir, MemoryUse::kWeights);
-  metal_compute::SharedBuffer buf = build();
-  if (buf.empty()) { return {}; }
-
+  // The build runs outside the lock, as tensor()'s read does (a tower
+  // converting its weights here held every other read of the set behind
+  // it), with the same in-flight marker: a second caller of one key waits
+  // for the first's build. A thread already inside the lock builds under
+  // it, as before.
+  std::shared_ptr<Inflight> fl;
+  {
+    SetLock lk(_mu, this);
+    ensure_active_();
+    auto it = _cache.find(key);
+    if (it != _cache.end()) { return alias_(it->second); }
+    if (!build) { return {}; }
+    const auto fit = _inflight.find(key);
+    const bool reentered = fit != _inflight.end() &&
+                           fit->second->mine == std::this_thread::get_id();
+    if (lk.depth() > 1 || reentered || !tensor_unlocked_()) {
+      OwnedRead own(_dir, MemoryUse::kWeights);
+      metal_compute::SharedBuffer buf = build();
+      if (buf.empty()) { return {}; }
+      Entry e;
+      e.src_name = {};                 // no name to re-read: never parked
+      e.part     = part;
+      e.res      = Residency::Copied;
+      e.buf      = std::move(buf);
+      e.hash     = hash_(e.buf);
+      auto ins = _cache.emplace(key, std::move(e));
+      return alias_(ins.first->second);
+    }
+    std::shared_ptr<Inflight>& slot = _inflight[key];
+    if (slot) {
+      fl = slot;
+    } else {
+      slot = std::make_shared<Inflight>();
+      fl = slot;
+      fl->mine = std::this_thread::get_id();
+    }
+  }
+  if (fl->mine != std::this_thread::get_id()) {
+    {
+      std::unique_lock<std::mutex> w(fl->mu);
+      fl->cv.wait(w, [&] { return fl->done; });
+    }
+    return derived(key, build, part);
+  }
   Entry e;
-  e.src_name = {};                 // no name to re-read: never parked
-  e.part     = part;
-  e.res      = Residency::Copied;
-  e.buf      = std::move(buf);
-  e.hash     = hash_(e.buf);
-  auto ins = _cache.emplace(key, std::move(e));
-  return alias_(ins.first->second);
+  {
+    OwnedRead own(_dir, MemoryUse::kWeights);
+    e.buf = build();
+  }
+  if (!e.buf.empty()) {
+    e.src_name = {};                 // no name to re-read: never parked
+    e.part     = part;
+    e.res      = Residency::Copied;
+    e.hash     = hash_(e.buf);
+  }
+  metal_compute::SharedBuffer out;
+  {
+    SetLock lk(_mu, this);
+    _inflight.erase(key);
+    auto it = _cache.find(key);   // a builder under the lock got there
+    if (it != _cache.end()) {
+      out = alias_(it->second);
+    } else if (!e.buf.empty()) {
+      auto ins = _cache.emplace(key, std::move(e));
+      out = alias_(ins.first->second);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> g(fl->mu);
+    fl->done = true;
+  }
+  fl->cv.notify_all();
+  return out;
 }
 
 bool
 WeightSet::part_ready(const string& part) const
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   auto it = _parts.find(part);
   return it != _parts.end() && it->second;
 }
@@ -469,7 +648,7 @@ WeightSet::part_ready(const string& part) const
 bool
 WeightSet::ensure_part(const string& part, const function<bool()>& load)
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   auto it = _parts.find(part);
   if (it != _parts.end()) { return it->second; }
   const bool ok = load ? load() : false;
@@ -485,7 +664,7 @@ WeightSet::ensure_part(const string& part, const function<bool()>& load)
 size_t
 WeightSet::release_part(const string& part)
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   size_t freed = 0;
   for (auto it = _cache.begin(); it != _cache.end();) {
     if (it->second.part == part) {
@@ -509,7 +688,7 @@ void
 WeightSet::for_each_weight(
     const function<void(metal_compute::SharedBuffer&)>& cb)
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   for (auto& [k, e] : _cache) {
     (void)k;
     // Only tensors we can put back: an owned buffer whose source name we
@@ -523,7 +702,7 @@ WeightSet::for_each_weight(
 bool
 WeightSet::reload_weights()
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   if (!_wts || _mc == nullptr) { return false; }
   bool all_ok = true;
   size_t n = 0;
@@ -565,6 +744,7 @@ WeightSet::begin_restore()
   // _mu is recursive, so reload_weights() re-locking on this same
   // thread is fine.
   _mu.lock();
+  ++held_(this);
   _restoring.store(true, std::memory_order_relaxed);
 }
 
@@ -580,13 +760,14 @@ WeightSet::end_restore(bool ok)
         "contents and every model built from this set must be rebuilt",
         _dir));
   }
+  --held_(this);
   _mu.unlock();
 }
 
 size_t
 WeightSet::verify_integrity() const
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   if (!_integrity) { return 0; }
   size_t bad = 0;
   for (const auto& [k, e] : _cache) {
@@ -612,7 +793,7 @@ WeightSet::weight_label() const
 WeightSet::Stats
 WeightSet::stats() const
 {
-  lock_guard<recursive_mutex> lk(_mu);
+  SetLock lk(_mu, this);
   Stats s;
   s.entries = _cache.size();
   for (const auto& [k, e] : _cache) {

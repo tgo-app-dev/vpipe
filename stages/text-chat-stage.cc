@@ -17,6 +17,7 @@
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
 #include "generative-models/chat-template.h"
+#include "generative-models/i8-prefill-tier.h"
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/gemma4/gemma4-unified-embedder.h"
 #include "generative-models/gemma4/metal-gemma4-audio.h"
@@ -518,11 +519,13 @@ TextChatStage::TextChatStage(const SessionContextIntf* s,
   // effort renders as no instruction, which looks exactly like the
   // default and would hide the typo for the life of the pipeline.
   _reasoning_effort = attr_str("reasoning_effort");
+  // (Qwen3.8 takes xhigh / medium / low; Qwen4 xhigh / high / low / off.)
   if (!_reasoning_effort.empty() && _reasoning_effort != "xhigh"
-      && _reasoning_effort != "medium" && _reasoning_effort != "low") {
+      && _reasoning_effort != "high" && _reasoning_effort != "medium"
+      && _reasoning_effort != "low" && _reasoning_effort != "off") {
     fail_config(fmt(
         "TextChatStage('{}'): reasoning_effort must be \"xhigh\", "
-        "\"medium\" or \"low\" (got '{}')",
+        "\"high\", \"medium\", \"low\" or \"off\" (got '{}')",
         this->id(), _reasoning_effort));
   }
   _enable_tools = attr_bool("enable_tools");
@@ -559,6 +562,17 @@ TextChatStage::TextChatStage(const SessionContextIntf* s,
   // false to force the pdecode loop.
   _mtp_enabled = attr_bool("mtp");
   _i8_prefill = attr_bool("i8_prefill");
+  {
+    const std::string t = attr_str("i8_prefill_tier");
+    _i8_prefill_tier = t.empty() ? genai::i8_prefill_tier::kDefault
+                                 : genai::i8_prefill_tier::parse(t);
+    if (_i8_prefill_tier < 0) {
+      _i8_prefill_tier = genai::i8_prefill_tier::kDefault;
+      fail_config(fmt("TextChatStage('{}'): i8_prefill_tier must be "
+                      "'accurate', 'fast', 'token' or 'token_plain' "
+                      "(got '{}')", this->id(), t));
+    }
+  }
   // Prefix-seed the MTP drafter's KV (decode- vs prefill-throughput tradeoff).
   // Default on for chat; applied to the LM at launch (only when MTP is used).
   _mtp_prefix_seed = attr_bool("mtp_prefix_seed");
@@ -603,17 +617,19 @@ constexpr ConfigKey kAttrs[] = {
   {.key = "disable_thinking", .type = ConfigType::Bool,
    .doc = "override chat-template thinking default", .def_bool = false},
   {.key = "reasoning_effort", .type = ConfigType::String,
-   .doc = "how much thinking to ask the model for: \"xhigh\", "
-          "\"medium\" or \"low\". Qwen3.8's chat-template control -- it "
+   .doc = "how much thinking to ask the model for. Qwen3.8: \"xhigh\", "
+          "\"medium\" or \"low\" -- its chat-template control "
           "prepends an instruction paragraph to the system turn (merged "
           "into the tools turn when tools are on), verbatim from the "
-          "published template. \"medium\" is the un-instructed "
-          "rendering, exactly as the reference defines it, so it emits "
-          "nothing. Empty (the default) is \"medium\" on a checkpoint "
-          "whose own chat template takes the control (Qwen3.8; the "
-          "reference's own default is \"xhigh\"). Ignored, with a "
-          "warning, when thinking is off or the checkpoint's template "
-          "has no such control (Qwen3.5 / 3.6)",
+          "published template; \"medium\" is the un-instructed "
+          "rendering, so it emits nothing, and is the default here (the "
+          "reference's own is \"xhigh\"). Qwen4: \"xhigh\", \"high\" "
+          "(the default, as the reference's), \"low\" or \"off\" -- "
+          "its protocol's \"Reasoning effort is set to ...\" system "
+          "turn; \"off\" is thinking off, and disable_thinking reads as "
+          "\"off\" there. Ignored, with a warning, when thinking is off "
+          "or the checkpoint's template has no such control (Qwen3.5 / "
+          "3.6)",
    .def_str = ""},
   {.key = "enable_tools", .type = ConfigType::Bool,
    .doc = "enable MCP tool calling: advertise the built-in tools "
@@ -722,7 +738,8 @@ constexpr ConfigKey kAttrs[] = {
    .def_int = 0},
   {.key = "ngram_resident", .type = ConfigType::Bool,
    .doc = "a model with an n-gram embedding table read by row from disk "
-          "(Qwen3.8-Flash-Next's, tens of GB) holds it in memory instead: "
+          "(Qwen3.8-Flash-Next's and Qwen4's -- a GGUF's table file too "
+          "-- tens of GB) holds it in memory instead: "
           "filled after the load, so loading takes no longer, and a "
           "prompt's rows then come from memory -- the first part of a "
           "long prompt no longer waits on a few hundred thousand disk "
@@ -768,7 +785,8 @@ constexpr ConfigKey kAttrs[] = {
           "tokens from the target's hidden states, which the model then "
           "verifies in one forward -- incoai's Qwen3.8-27B-DFlash2 for "
           "mlx-community's Qwen3.8-27B-4bit, its Qwen3.8-Flash-Next-"
-          "DFlash2 for Qwen3.8-Flash-Next. Greedy output is the model's "
+          "DFlash2 for Qwen3.8-Flash-Next, RadixArk's Qwen4-35B-A3B-"
+          "Dflash2 for Qwen4-35B-A3B. Greedy output is the model's "
           "own (sampled: its own per-slot samples); perf only. Takes over "
           "from mtp when set. Empty: none",
    .def_str = "", .suggest_db = kModelRegistryDb},
@@ -792,11 +810,27 @@ constexpr ConfigKey kAttrs[] = {
           "set false to favor prefill throughput. No effect unless mtp is on.",
    .def_bool = true},
   {.key = "i8_prefill", .type = ConfigType::Bool,
-   .doc = "accelerated mode (LOSSY): dynamic-int8 prefill GEMMs, ~2x their "
-          "f16 rate on matrix-core GPUs at int8 quality (prefill is NOT "
-          "token-exact with this on; decode untouched; IGNORED without NAX matmul2d -- matrix-core GPU + kernels). Default false; env "
+   .doc = "accelerated mode (LOSSY): dynamic-int8 prefill GEMMs from 1024 "
+          "prompt rows on matrix-core GPUs, at int8 quality (prefill is "
+          "NOT token-exact with this on; decode untouched; IGNORED "
+          "without NAX matmul2d -- matrix-core GPU + kernels). "
+          "i8_prefill_tier says which int8. Default false; env "
           "VPIPE_I8_GEMM overrides.",
    .def_bool = false},
+  {.key = "i8_prefill_tier", .type = ConfigType::String,
+   .doc = "which int8 i8_prefill runs (the Qwen family -- Qwen3.5 / 3.6 / "
+          "3.8, Qwen4, Flash-Next; others keep their own): 'token' "
+          "(default: int8 per weight row x per token after a 256-wide "
+          "Hadamard rotation, ~1.7-1.9x the 16-bit GEMMs, as close to "
+          "the 16-bit prefill as 'accurate' on every model measured), "
+          "'accurate' (both operands quantized per call at groups of 64: "
+          "~1.1x), 'fast' (groups of 512, rotated: ~1.4x) or "
+          "'token_plain' (token unrotated: as fast, less accurate). The "
+          "layouts are converted from each weight as it is used, so "
+          "nothing more is held. Stages of one launch sharing a model run "
+          "the most accurate any of them names. Env VPIPE_I8_TIER "
+          "overrides.",
+   .def_str = "token"},
 };
 const PortSpec kIports[] = {
   {.name = "user",
@@ -978,6 +1012,7 @@ TextChatStage::run_shape_(const std::string& dir) const
   r.one_pass = _mtp_enabled || !_draft_model.empty();
   r.draft_head = own_draft_head_(dir);
   r.i8_prefill = _i8_prefill;
+  r.i8_tier = _i8_prefill_tier;
   return r;
 }
 
@@ -1205,7 +1240,8 @@ TextChatStage::initialize(RuntimeContext& ctx)
   // it, so a stage asking for 16 bits after one that asked for int8 would
   // otherwise read in int8. Tagged with the launch: within one, the model
   // runs int8 if ANY stage sharing it asked, whatever the init order.
-  _lm->request_i8_prefill(_i8_prefill, mgr->launch_epoch());
+  _lm->request_i8_prefill(_i8_prefill, mgr->launch_epoch(),
+                          _i8_prefill_tier);
   // Cache whichever media-encoder towers this checkpoint carries; the
   // media-line turn path (attachment markers in the user line) uses
   // them to splice image/audio embeddings into the prefill. All null
@@ -1261,10 +1297,23 @@ TextChatStage::initialize(RuntimeContext& ctx)
   if (_reasoning_effort.empty() && _chat_tpl
       && !_chat_tpl->reasoning_effort().empty()) {
     session()->info(fmt(
-        "TextChatStage('{}'): reasoning effort {}, the default for a "
-        "checkpoint whose chat template takes one (the reference's own is "
-        "xhigh; reasoning_effort sets another)",
+        "TextChatStage('{}'): reasoning effort {}, the default here for "
+        "this checkpoint's chat template (Qwen3.8's reference defaults to "
+        "xhigh, Qwen4's to high; reasoning_effort sets another)",
         this->id(), _chat_tpl->reasoning_effort()));
+  }
+  // An effort the template rendered as another (Qwen4: "medium" reads as
+  // high; an effort beside disable_thinking reads as off) is said.
+  if (!_reasoning_effort.empty() && _chat_tpl
+      && !_chat_tpl->reasoning_effort().empty()
+      && _chat_tpl->reasoning_effort() != _reasoning_effort
+      && _reasoning_effort != "medium") {
+    session()->warn(fmt(
+        "TextChatStage('{}'): reasoning_effort '{}' renders as '{}' with "
+        "this checkpoint's chat template{}",
+        this->id(), _reasoning_effort, _chat_tpl->reasoning_effort(),
+        !_chat_tpl->assistant_prompt_opens_thinking()
+            ? " (thinking is off)" : ""));
   }
   if (!_chat_tpl) {
     session()->warn(fmt(
