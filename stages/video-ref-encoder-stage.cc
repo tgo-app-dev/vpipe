@@ -94,7 +94,7 @@ constexpr const char* kRefPortDoc =
 constexpr SpecExtra kUnloadChoices[] = {
   {spec_key::kChoices, "auto,destroy,keep"},
 };
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the models' kernel tuners MEASURE (int8 split-K, GEMM "
           "routes and tiles, a VAE's conv route and mid-attention, a "
@@ -338,6 +338,9 @@ const PortSpec kOports[] = {
    .type = &typeid(TensorBeatPayload), .tags = "latent", .clock_group = 0},
 };
 
+// With MiniMax-H3's part keys (stages/minimax-h3-parts.h).
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "video-ref-encoder",
   .doc       = "MiniMax-H3 ref2va reference encoder: a list of reference "
@@ -359,7 +362,7 @@ const StageSpec kSpec = {
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
-  .attrs     = kAttrs,
+  .attrs     = kAllAttrs,
 };
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
@@ -440,6 +443,9 @@ VideoRefEncoderStage::VideoRefEncoderStage(const SessionContextIntf* s,
   _enc_weights      = attr_str("encoder_dir");
   _posterior_seed   = attr_int("seed");
   _vae_weights      = attr_str("vae_dir");
+  _h3_parts = {attr_str(minimax_h3_parts::kTextEncoderDir),
+               attr_str(minimax_h3_parts::kVideoVaeDir),
+               attr_str(minimax_h3_parts::kAudioVaeDir)};
   _autotune         = attr_bool("autotune");
   // One path or a list of them. The composer's file browser appends
   // into a JSON array, and a single pick left as a bare string is what
@@ -750,8 +756,10 @@ VideoRefEncoderStage::declare_resources() const
   // the number is merely large. Same defect the image path had, and the
   // same fix; `diffusion-conditioner` has always claimed it this way.
   std::vector<ResourceClaim> out;
-  out.push_back(model_memory::weight_claim_streamable(
-      enc, genai::MiniMaxH3TextEncoder::streaming_floor_bytes(enc)));
+  if (!enc.empty()) {
+    out.push_back(model_memory::weight_claim_streamable(
+        enc, genai::MiniMaxH3TextEncoder::streaming_floor_bytes(enc)));
+  }
   // The video VAE is UNPHASED here: pass one describes. This stage holds
   // it during the CONDITION phase (references are encoded through it)
   // and vae-decode during the DECODE; decide_resources() says which of
@@ -806,8 +814,8 @@ VideoRefEncoderStage::declare_resources() const
   // reference port can carry a soundtrack the plan cannot see.
   {
     const std::string root0 = resolve_model_dir(session(), _hf_dir);
-    const std::string adir =
-        genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root0);
+    const std::string adir = genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(
+        minimax_h3_parts::audio_vae_root(session(), _h3_parts, root0));
     genai::MetalMiniMaxH3AudioVae::Config ac;
     if (genai::MetalMiniMaxH3AudioVae::config_from_json(
             adir.empty() ? root0 : adir, ac, nullptr)) {
@@ -916,18 +924,48 @@ VideoRefEncoderStage::claimed_dirs_() const
 {
   namespace fs = std::filesystem;
   ClaimedDirs d;
+  namespace parts = minimax_h3_parts;
   const std::string root = resolve_model_dir(session(), _hf_dir);
-  d.enc = genai::MiniMaxH3TextEncoder::resolve_encoder_dir(root);
-  if (d.enc.empty()) { d.enc = (fs::path(root) / "text_encoder").string(); }
-  d.vvae = genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(root);
-  if (d.vvae.empty()) { d.vvae = (fs::path(root) / "video_vae").string(); }
+  // Each part where it IS: the root's, or the folder its key names
+  // (minimax-h3-parts.h) -- then the root's copy is not claimed at all,
+  // and a key that holds no such part claims nothing (the load refuses
+  // it by name).
+  if (parts::text_encoder_named(_h3_parts, root)) {
+    d.enc = parts::text_encoder_at(
+        parts::text_encoder_root(session(), _h3_parts, root));
+  } else {
+    d.enc = genai::MiniMaxH3TextEncoder::resolve_encoder_dir(root);
+    if (d.enc.empty()) {
+      d.enc = (fs::path(root) / "text_encoder").string();
+    }
+  }
+  if (parts::video_vae_named(_h3_parts, root)) {
+    const std::string at = parts::video_vae_at(
+        parts::video_vae_root(session(), _h3_parts, root));
+    d.vvae = at.empty()
+                 ? std::string()
+                 : genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(at);
+  } else {
+    d.vvae = genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(root);
+    if (d.vvae.empty()) {
+      d.vvae = (fs::path(root) / "video_vae").string();
+    }
+  }
   // MiniMax-H3-Image's encoder is MiniMax-H3's, outside its root
-  // (`encoder_dir` names where it is, not weights apart).
+  // (`encoder_dir` names where it is, not weights apart; so does
+  // `text_encoder_dir`, which wins).
   const bool h3i = genai::h3i::is_root(root);
   if (h3i) {
-    const std::string e =
-        minimax_h3_image_encoder_dir(session(), root, _enc_weights);
-    if (!e.empty()) { d.enc = e; }
+    if (_h3_parts.text_encoder.empty()) {
+      const std::string e =
+          minimax_h3_image_encoder_dir(session(), root, _enc_weights);
+      if (!e.empty()) { d.enc = e; }
+    } else if (!d.enc.empty()) {
+      // Named by the key and holding one: claimed as the load finds it,
+      // through the same resolver.
+      d.enc = minimax_h3_image_encoder_dir(session(), root,
+                                           _h3_parts.text_encoder);
+    }
   } else if (const std::string w = weights_path_(_enc_weights);
              !w.empty()) {
     d.enc = w;
@@ -938,8 +976,8 @@ VideoRefEncoderStage::claimed_dirs_() const
     // The audio VAE's own dir, by the test the load and audio-vae-encode
     // use: resolved, and its config readable. Not the root fallback the
     // load also tries -- claiming the root would book the whole model.
-    const std::string a =
-        genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
+    const std::string a = genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(
+        parts::audio_vae_root(session(), _h3_parts, root));
     genai::MetalMiniMaxH3AudioVae::Config probe;
     if (!a.empty() &&
         genai::MetalMiniMaxH3AudioVae::config_from_json(a, probe, nullptr)) {
@@ -970,7 +1008,7 @@ VideoRefEncoderStage::launch_reference_bytes_(const std::string& root,
   if (!genai::h3i::is_root(root)) { ec.weights = weights_path_(_enc_weights); }
   genai::MetalMiniMaxH3VideoVae::Config vc;
   const std::string vdir = genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(
-      root);
+      minimax_h3_parts::video_vae_root(session(), _h3_parts, root));
   const bool have_vae = genai::MetalMiniMaxH3VideoVae::config_from_json(
       vdir.empty() ? (vvae.empty() ? root : vvae) : vdir, vc, nullptr);
   auto* mc = session()->services()->metal_compute();
@@ -1171,19 +1209,45 @@ VideoRefEncoderStage::weights_path_(const std::string& ref) const
 bool
 VideoRefEncoderStage::load_models_(metal_compute::MetalCompute* mc)
 {
+  namespace parts = minimax_h3_parts;
+  // Each part from its own folder when its key names one (minimax-h3-
+  // parts.h): a key that holds no such part is refused here, never
+  // answered from the root's copy.
+  if (const std::string bad = parts::problem(
+          session(), _h3_parts, _root,
+          parts::kTextEncoder | parts::kVideoVae | parts::kAudioVae);
+      !bad.empty()) {
+    session()->error(fmt("VideoRefEncoderStage('{}'): {}", this->id(), bad));
+    return false;
+  }
+  if (const std::string n = parts::passed_over(_h3_parts, _root);
+      !n.empty()) {
+    session()->log_debug(fmt("VideoRefEncoderStage('{}'): {}", this->id(),
+                             n));
+  }
+  const std::string vroot =
+      parts::video_vae_root(session(), _h3_parts, _root);
+  const std::string aroot =
+      parts::audio_vae_root(session(), _h3_parts, _root);
+
   // ---- the conditioner + its vision tower ---------------------------
-  _enc_dir = genai::MiniMaxH3TextEncoder::resolve_encoder_dir(_root);
+  _enc_dir = genai::MiniMaxH3TextEncoder::resolve_encoder_dir(
+      parts::text_encoder_root(session(), _h3_parts, _root));
   if (_enc_dir.empty()) { _enc_dir = _root; }
-  // MiniMax-H3-Image's is MiniMax-H3's (minimax-h3-image-host.h).
+  // MiniMax-H3-Image's is MiniMax-H3's (minimax-h3-image-host.h), named
+  // by `text_encoder_dir` ahead of `encoder_dir`.
   if (_h3i) {
-    _enc_dir = minimax_h3_image_encoder_dir(session(), _root, _enc_weights);
+    _enc_dir = minimax_h3_image_encoder_dir(
+        session(), _root,
+        _h3_parts.text_encoder.empty() ? _enc_weights
+                                       : _h3_parts.text_encoder);
     if (_enc_dir.empty()) {
       session()->error(fmt(
           "VideoRefEncoderStage('{}'): MiniMax-H3-Image conditions on "
           "MiniMax-H3's text encoder, which '{}' does not carry and no "
           "local copy answers for: fetch MiniMaxAI/MiniMax-H3-text-encoder "
           "(or MiniMax-H3 itself), or name its text_encoder/ in "
-          "encoder_dir", this->id(), _root));
+          "text_encoder_dir or encoder_dir", this->id(), _root));
       return false;
     }
   }
@@ -1201,6 +1265,10 @@ VideoRefEncoderStage::load_models_(metal_compute::MetalCompute* mc)
   // text-only conditioner should not pay for it.
   if (_max_prompt_tokens > 0) { ecfg.lm.max_seq = _max_prompt_tokens; }
   ecfg.lm.autotune = _autotune;
+  // The model root's tokenizer ahead of the encoder's own, when the
+  // encoder sits apart (`text_encoder_dir`).
+  ecfg.tokenizer = parts::root_tokenizer(
+      _h3_parts, _root, resolve_model(session(), _hf_dir).model_type);
   // MiniMax-H3-Image: "Picture i: " labels, 4096 tokens a piece.
   if (_h3i) {
     ecfg.bare_picture_labels = true;
@@ -1276,11 +1344,11 @@ VideoRefEncoderStage::load_models_(metal_compute::MetalCompute* mc)
 
   // ---- the two VAEs, encoder halves ---------------------------------
   const std::string vdir =
-      genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(_root);
+      genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(vroot);
   genai::MetalMiniMaxH3VideoVae::Config vcfg;
   std::string vcerr;
   if (!genai::MetalMiniMaxH3VideoVae::config_from_json(
-          vdir.empty() ? _root : vdir, vcfg, &vcerr)) {
+          vdir.empty() ? vroot : vdir, vcfg, &vcerr)) {
     session()->error(fmt("VideoRefEncoderStage('{}'): {}", this->id(),
                          vcerr));
     return false;
@@ -1289,7 +1357,7 @@ VideoRefEncoderStage::load_models_(metal_compute::MetalCompute* mc)
   vcfg.autotune = _autotune;
   _video_vae =
       vae_w.empty()
-          ? genai::MetalMiniMaxH3VideoVae::load(vdir.empty() ? _root : vdir,
+          ? genai::MetalMiniMaxH3VideoVae::load(vdir.empty() ? vroot : vdir,
                                                 mc, vcfg)
           : genai::MetalMiniMaxH3VideoVae::load(
                 genai::open_weight_set(vae_w, session()), mc, vcfg);
@@ -1301,17 +1369,17 @@ VideoRefEncoderStage::load_models_(metal_compute::MetalCompute* mc)
   }
 
   const std::string adir =
-      genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(_root);
+      genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(aroot);
   genai::MetalMiniMaxH3AudioVae::Config acfg;
   std::string acerr;
   if (genai::MetalMiniMaxH3AudioVae::config_from_json(
-          adir.empty() ? _root : adir, acfg, &acerr)) {
+          adir.empty() ? aroot : adir, acfg, &acerr)) {
     // Through the MANAGER, as audio-vae-decode loads the same VAE: the
     // dir overload built a private set beside its copy -- the decoder
     // twice, and neither half of this one in any plan.
     _audio_vae = genai::MetalMiniMaxH3AudioVae::load(
         genai::open_weight_set(
-            vae_w.empty() ? (adir.empty() ? _root : adir) : vae_w,
+            vae_w.empty() ? (adir.empty() ? aroot : adir) : vae_w,
             session()),
         mc, acfg);
   }

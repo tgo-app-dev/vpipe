@@ -297,6 +297,10 @@ private:
   // A vision tower the checkpoint does not carry (config "vision_model",
   // load_spec::kVisionDir); "" none named.
   std::string _vision_model;
+  // Each picture's tokens at most (config "max_picture_tokens"), a
+  // larger picture resized under it -- the tower's encode and the plan's
+  // booking of it one figure; 0 the checkpoint's own bound.
+  int         _max_picture_tokens{};
   // That tower's folder for the checkpoint `dir` (its resolved path):
   // the one named, else the one beside it (DeepseekV41Config::
   // vision_dir), else "" -- ONE answer for the plan (declare_resources)

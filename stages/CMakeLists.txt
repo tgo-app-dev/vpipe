@@ -63,6 +63,7 @@ set(LOCAL_SOURCES
   model-memory.cc
   output-path.cc
   model-detect.cc
+  minimax-h3-parts.cc
   model-fetch-stage.cc
   model-register-stage.cc
   model-remove-stage.cc

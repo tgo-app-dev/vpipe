@@ -281,19 +281,18 @@ amplifies rounding, so equally accurate kernels land anywhere under the bar;
 the per-step figures are the tight comparison.
 
 **Two runs of the same graph in separate processes can differ slightly**
-(45–49 dB on the final picture). FLUX.2's VAE times its kernels while the
-graph loads and picks the fastest. It does that twice: between two routes
-for its 3×3 convolutions, and among four tiles for its middle attention.
-The candidates agree to rounding, not to the bit, and a vote can flip with
-whatever else the machine is doing. Within one run the picks are fixed. For
-an A/B, set both pins:
+(45–49 dB on the final picture). FLUX.2's VAE times its two routes for
+its 3×3 convolutions while the graph loads and keeps the faster. The
+routes agree to rounding, not to the bit, and the vote can flip with
+whatever else the machine is doing. Within one run the pick is fixed. Its
+middle attention is not timed: it takes a fixed kernel per kind of GPU.
+For an A/B, pin the convolutions:
 
 ```
-VPIPE_VAE_CONV_NO_AUTOTUNE=1 VPIPE_VAE_ATTN_NO_AUTOTUNE=1
+VPIPE_VAE_CONV_NO_AUTOTUNE=1
 ```
 
-With the convolution pin alone, three runs on an idle machine gave the same
-pixels; a fourth, run beside another graph, did not.
+or set the stage's `autotune` to false, which pins every tuner.
 
 ## Speed
 

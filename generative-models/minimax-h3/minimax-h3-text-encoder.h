@@ -90,6 +90,12 @@ class MiniMaxH3TextEncoder {
     // config and the tokenizer always come from there.
     std::string weights;
 
+    // A tokenizer.json read AHEAD of the search beside the encoder: the
+    // model root's, when the encoder sits in a folder of its own (a
+    // Comfy-Org file beside no tokenizer). Empty, or not readable: the
+    // search beside the encoder alone, as ever.
+    std::string tokenizer;
+
     // P-H3-Image's conditioning (generative-models/minimax-h3/
     // p-h3-image.h): SEVERAL taps mapped to `text_dim` by a CONNECTOR.
     // `taps` are HF `output_hidden_states` indices in the order their

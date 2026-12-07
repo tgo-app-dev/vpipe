@@ -613,7 +613,7 @@ class MetalWanVae {
       _fn_conv_small_cout_acc;
   bool _use_hwconv = false;
 
-  // Mid-block attention, picked by MEASUREMENT at load (vae-mid-attn-tune.h)
+  // Mid-block attention, picked by the recipe at load (vae-mid-attn-tune.h)
   // exactly as in the Qwen-Image VAE -- the attention here is the same
   // single-head spatial one, run per frame.
   metal_compute::ComputeLibrary _lib_sdpa_mma;
@@ -629,7 +629,7 @@ class MetalWanVae {
                         const metal_compute::SharedBuffer& v,
                         const metal_compute::SharedBuffer& att,
                         std::size_t hw, int C, float scale);
-  void autotune_mid_attn_(metal_compute::MetalCompute* mc, int C);
+  void choose_mid_attn_(metal_compute::MetalCompute* mc, int C);
   static unsigned attn_threads_(int bq)
   {
     return (bq == 16 ? 4u : bq == 32 ? 8u : 16u) * 32u;

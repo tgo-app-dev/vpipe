@@ -695,7 +695,7 @@ LoadedLanguageModel::LoadedLanguageModel(
             }
           }
           mcfg.expert_cache_bytes = MetalQwenModel::lm_expert_cache_bytes(
-              session, model_dir, mcfg, run, limit, asked);
+              session, model_dir, mcfg, run, limit, asked, mc_be);
           if (mcfg.expert_cache_bytes > 0 && session != nullptr) {
             session->info(fmt("LoadedLanguageModel('{}'): {}", model_dir,
                               cache_line_(limit, asked,

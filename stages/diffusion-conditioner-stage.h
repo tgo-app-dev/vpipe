@@ -24,6 +24,7 @@
 #include "generative-models/vosr/metal-dinov2-encoder.h"
 #include "generative-models/weight-set.h"
 #include "stages/generation-input.h"
+#include "stages/minimax-h3-parts.h"
 #include "stages/model-memory.h"
 #endif
 
@@ -171,6 +172,10 @@ private:
   // `encoder_dir`: VOSR's DINOv2 checkpoint (not under _hf_dir), or any
   // other family's encoder weights. Empty until initialize() resolves it.
   std::string _venc_dir;
+  // MiniMax-H3's text encoder from a folder of its own
+  // (`text_encoder_dir`, stages/minimax-h3-parts.h); the VAE keys are
+  // accepted and unread here.
+  minimax_h3_parts::Parts _h3_parts;
   bool        _autotune = true;   // kernel tuners measure (kAutotune)
   // How a reference image pairs with the prompts: the `reference_mode`
   // config key, as the mode of each reference input. "auto" is the rule

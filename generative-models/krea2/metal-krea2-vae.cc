@@ -524,7 +524,7 @@ MetalKrea2Vae::load_conv3x3_(WeightSet& ws, const std::string& nm,
 // why BQ > 8 needs the register accumulator.
 void MetalKrea2Vae::load_wide_attn_(int mid_d)
 {
-  // All three tiles load; autotune_mid_attn_ picks between them.
+  // All three tiles load; choose_mid_attn_ picks between them by the recipe.
   const std::string base = "sdpa_full_mma2_d" + std::to_string(mid_d) + "_q";
   _fn_sdpa_full_wide16 = _lib_sdpa_mma.function(base + "16_f16");
   _fn_sdpa_full_wide32 = _lib_sdpa_mma.function(base + "32_f16");
@@ -548,6 +548,7 @@ MetalKrea2Vae::mid_attn_available_(MidAttn k, int C) const
              _fn_attn_colsum.valid() && _fn_attn_colsum_reduce.valid() &&
              _fn_attn_center.valid() && (C % 4) == 0 &&
              std::getenv("VPIPE_VAE_NO_MAT_ATTN") == nullptr;
+    case MidAttn::kSplit:  return false;   // D = 512 on FLUX.2's alone
   }
   return false;
 }
@@ -663,10 +664,10 @@ MetalKrea2Vae::encode_mid_attn_(ComputeEncoder& enc, MidAttn kind,
 }
 
 void
-MetalKrea2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
+MetalKrea2Vae::choose_mid_attn_(MetalCompute* mc, int C)
 {
-  // Capability guess, kept when the tune is skipped or an override names a
-  // member outright.
+  // Capability guess, kept under VPIPE_VAE_ATTN_NO_AUTOTUNE or when an
+  // override names a member outright.
   _attn_pick = MidAttn::kScalar;
   const bool smm_ok = mid_attn_available_(MidAttn::kSmm, C) &&
                       (C % 64 == 0) && (C <= 512);
@@ -704,9 +705,9 @@ MetalKrea2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
   }
   std::vector<MidAttn> cands;
   // The scalar member joins only where nothing else but kMat would: it
-  // is the one a 1152-wide mid had, so the tune has to be able to say
-  // the materialized member beats it there (it is also the gate's
-  // reference, which the tuner encodes itself).
+  // is the one a 1152-wide mid had, and what is left if the gate refuses
+  // the materialized member there (it is also the gate's reference, which
+  // the chooser encodes itself).
   for (MidAttn k : {MidAttn::kSmm, MidAttn::kMma8, MidAttn::kWide16,
                     MidAttn::kWide32, MidAttn::kWide64, MidAttn::kMat}) {
     if (k == MidAttn::kSmm && !smm_ok) { continue; }
@@ -718,7 +719,7 @@ MetalKrea2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
   }
   std::string detail;
   const auto t0 = std::chrono::steady_clock::now();
-  _attn_pick = vae_mid_attn::autotune<MetalCompute, ComputeEncoder>(
+  _attn_pick = vae_mid_attn::choose<MetalCompute, ComputeEncoder>(
       mc, C, cands, _attn_pick,
       [this](ComputeEncoder& enc, MidAttn kind, const SharedBuffer& qq,
              const SharedBuffer& kk, const SharedBuffer& vv,
@@ -726,15 +727,14 @@ MetalKrea2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
              const vae_mid_attn::Alloc& al, const vae_mid_attn::Release& re) {
         encode_mid_attn_(enc, kind, qq, kk, vv, oo, hw, c, sc, al, re);
       },
-      &detail, /*verify=*/true, /*measure=*/_cfg.autotune);
+      &detail, /*may_time=*/_cfg.autotune, "MetalKrea2Vae");
   const double tune_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   if (mc->session() != nullptr && !detail.empty()) {
-    // VPIPE_VAE_ATTN_TUNE_LOG promotes this to a normal log line. Which member
-    // won is the whole point of the tune and differs per machine, so it has to
-    // be observable without a debug build when porting to a new GPU.
+    // VPIPE_VAE_ATTN_TUNE_LOG promotes this to a normal log line: which
+    // member a GPU runs, and what the gate refused, without a debug build.
     const auto line = fmt(
-        "MetalKrea2Vae: mid-attn autotune (D={}) -> {} [{}] in {} ms",
+        "MetalKrea2Vae: mid-attn (D={}) -> {} [{}] in {} ms",
         C, vae_mid_attn::name(_attn_pick), detail, (long long)tune_ms);
     if (std::getenv("VPIPE_VAE_ATTN_TUNE_LOG") != nullptr) {
       mc->session()->log_normal(line);
@@ -848,7 +848,7 @@ MetalKrea2Vae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
   m->_fn_sdpa_full_smm = m->_lib_sdpa.function("sdpa_full_mma_f16");
   // The materialized attention's pieces (kMat): the row softmax from the
   // sdpa library, the V transpose and Q's scaled copy from the
-  // elementwise one. Loaded before autotune_mid_attn_, which times it.
+  // elementwise one. Loaded before choose_mid_attn_, which gates it.
   m->_fn_softmax_rows = m->_lib_sdpa.function("causal_softmax_rows_f16");
   m->_fn_transpose = m->_lib_elt.function("transpose_abd_f16");
   m->_fn_attn_colsum_reduce =
@@ -966,7 +966,7 @@ MetalKrea2Vae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
       }
       return nullptr;
     }
-    m->autotune_mid_attn_(mc, mid_d);
+    m->choose_mid_attn_(mc, mid_d);
     // Prefer matmul2d flash only where the matrix units make it worthwhile
     // (M5); on M4/older the simdgroup_matrix flash (_fn_sdpa_full_smm) wins.
     m->_use_attn_mma2 = mc->supports_matrix_cores();
@@ -2179,7 +2179,7 @@ MetalKrea2Vae::decode(const SharedBuffer& z, int h8, int w8, std::string* err)
       release(n);                          // consumed by q, k, v
       SharedBuffer& att = alloc(hw * C);
       const float scale = 1.0f / std::sqrt((float)C);
-      // The member is chosen ONCE, by measurement, in autotune_mid_attn_.
+      // The member is chosen ONCE, by the recipe, in choose_mid_attn_.
       _flops.attention(1, (long long)hw * (long long)hw, C);
       encode_mid_attn_(enc, _attn_pick, q, k, v, att, hw, C, scale, alloc,
                        release);
@@ -2659,7 +2659,7 @@ MetalKrea2Vae::encode(const SharedBuffer& img, int H, int W)
       release(n);                          // consumed by q, k, v
       SharedBuffer& att = alloc(hwv * C);
       const float scale = 1.0f / std::sqrt((float)C);
-      // The member is chosen ONCE, by measurement, in autotune_mid_attn_.
+      // The member is chosen ONCE, by the recipe, in choose_mid_attn_.
       // hwv, NOT hw: the encoder's enclosing scope has its own `hw` (the
       // full-resolution pixel count) and passing that here compiles cleanly
       // while running the attention over a sequence ~64x too long.

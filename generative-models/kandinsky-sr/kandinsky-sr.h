@@ -135,11 +135,15 @@ class KandinskySr {
                       MetalKandinskySrDit::Config* dit,
                       std::string* err = nullptr);
 
+  // `vae_i8_tier` (0 accurate .. 3 token_plain, -1 off): the VAE DECODER's
+  // 3x3 convs on the hardware int8 convolution at that tier
+  // (MetalFlux2Vae::set_accel; a GPU without matrix cores keeps f16). The
+  // encode stays f16 (VPIPE_KANDINSKY_SR_VAE_I8=2 takes it too, the A/B).
   static std::unique_ptr<KandinskySr>
   load(std::shared_ptr<WeightSet> ws_dit, std::shared_ptr<WeightSet> ws_vae,
        metal_compute::MetalCompute* mc,
        const MetalKandinskySrDit::Config& dit, bool autotune,
-       std::string* err);
+       std::string* err, int vae_i8_tier = -1);
   ~KandinskySr();
 
   // ONE TILE (KandinskySr's TileFn): `in` / `out` planar f32 [3, T, T] in
@@ -147,6 +151,18 @@ class KandinskySr {
   // MetalKandinskySrDit::forward takes it.
   bool tile(const float* in, float* out, int t_index, std::string* err,
             const std::function<bool(int, int)>& after_block = {});
+
+  // Where the last tile's time went, wall milliseconds: the pixels into
+  // the VAE's dtype, the encode, the latent widened, the transformer's
+  // step, the decode, the pixels back.
+  struct TileTimes {
+    double in = 0, encode = 0, latent = 0, dit = 0, decode = 0, out = 0;
+    double total() const noexcept
+    {
+      return in + encode + latent + dit + decode + out;
+    }
+  };
+  const TileTimes& last_times() const noexcept { return _times; }
 
   // What a tile holds beside the weights on the GPU: the transformer's
   // forward, its latents and the VAE's pixel and latent buffers -- not the
@@ -164,6 +180,7 @@ class KandinskySr {
   std::unique_ptr<MetalKandinskySrDit> _dit;
   std::unique_ptr<MetalFlux2Vae> _vae;
   metal_compute::SharedBuffer _img, _lq, _x0, _x0h;
+  TileTimes _times;
 };
 
 }  // namespace genai

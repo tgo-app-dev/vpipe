@@ -6021,6 +6021,9 @@ namespace {
 struct LmHold {
   bool ok = false;
   std::size_t budget = 0, rest = 0, experts = 0, unheld = 0;
+  // what a cache ASKED FOR may be sized in: the GPU's working set beside
+  // the plan and the run, past Auto's headroom (`budget` without a GPU)
+  std::size_t asked_budget = 0;
   // the n-gram table held in memory: `unheld` (among the view's tensors),
   // or a GGUF's table file, which the view leaves out
   std::size_t table = 0;
@@ -6029,7 +6032,8 @@ struct LmHold {
 LmHold
 lm_hold_(const SessionContextIntf* session, const std::string& dir,
          const MetalQwenModel::Config& c, std::size_t scratch,
-         std::size_t limit)
+         std::size_t limit,
+         const metal_compute::MetalCompute* mc = nullptr)
 {
   LmHold h;
   if (!c.is_moe()) { return h; }
@@ -6071,9 +6075,29 @@ lm_hold_(const SessionContextIntf* session, const std::string& dir,
   h.budget =
       ram > others + scratch + kHeadroom ? ram - others - scratch - kHeadroom
                                          : 0;
+  // A cache asked for is the asker's trade, so Auto's headroom -- room
+  // kept for what may come -- is not held back from it: the larger of
+  // Auto's budget and what the GPU keeps resident (recommendedMaxWorking
+  // SetSize, scaled to a simulated box) beside the plan and the run --
+  // past Auto's only on a small box (from 64 GB Auto's is the larger).
+  // A Qwen MoE pages nowhere there (Flash-Next: 46 GB of a 53 GB working
+  // set); DeepSeek keeps its 85%, its measured cliff. On a 24 GB M6,
+  // Qwen4-35B-A3B's Q4_K_M: 4.3 GB at Auto, 5.8 GB asked for (its
+  // picture's 5.3 GB of scratch kept) -- decode 17.3 -> ~20 tok/s.
+  h.asked_budget = h.budget;
+  if (mc != nullptr) {
+    if (const std::size_t rec =
+            stream_gpu_working_set(mc->memory_budget().recommended);
+        rec > 0) {
+      const std::size_t used = others + scratch;
+      h.asked_budget = std::max(h.budget, rec > used ? rec - used : 0);
+    }
+  }
   // The most the host lets it hold, its scratch in it.
   if (limit > 0) {
-    h.budget = std::min(h.budget, limit > scratch ? limit - scratch : 0);
+    const std::size_t held = limit > scratch ? limit - scratch : 0;
+    h.budget = std::min(h.budget, held);
+    h.asked_budget = std::min(h.asked_budget, held);
   }
   h.unheld = MetalQwenModel::unheld_bytes(*w, c);
   h.table = h.unheld + (w->is_gguf() && c.hc()
@@ -6096,15 +6120,17 @@ std::size_t
 MetalQwenModel::lm_expert_cache_bytes(const SessionContextIntf* session,
                                       const std::string& dir,
                                       const Config& c, std::size_t scratch,
-                                      std::size_t limit, std::size_t cache)
+                                      std::size_t limit, std::size_t cache,
+                                      const metal_compute::MetalCompute* mc)
 {
-  LmHold h = lm_hold_(session, dir, c, scratch, limit);
+  LmHold h = lm_hold_(session, dir, c, scratch, limit, mc);
   if (!h.ok) { return 0; }
   // A table held in memory is held beside the experts (lm_ngram_resident
   // takes it only where every one of them is resident too).
   if (c.ple_resident) { h.rest += h.table; }
-  // The cache the host asks for: the rest and that, at most.
-  if (cache > 0) { h.budget = std::min(h.budget, h.rest + cache); }
+  // The cache the host asks for: the rest and that, at most -- within
+  // what a cache asked for may be sized in.
+  if (cache > 0) { h.budget = std::min(h.asked_budget, h.rest + cache); }
   return expert_cache_plan(h.budget, h.rest, h.experts,
                            h.experts / (std::size_t)std::max(1, c.n_layers));
 }

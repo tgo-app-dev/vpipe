@@ -1075,9 +1075,13 @@ a tune would have picked. The toolkit's tuners take it directly:
 
 - `I8GemmContext::set_autotune(false)`, before the first forward: every
   shape runs the untuned split, and nothing is recorded or read.
-- `vae_mid_attn::autotune(..., /*verify=*/true, /*measure=*/false)`: the
-  correctness gate still runs -- it is a comparison, not a race -- and
-  the first member of `believed_order()` that passes it is the answer.
+- `vae_mid_attn::choose(..., /*may_time=*/false)`: the VAE mid-block
+  attention is never raced by default -- the first member of `recipe()`
+  (a fixed order per kind of GPU) that passes the correctness gate is the
+  answer, and the gate is a comparison, not a race. `false` also refuses
+  the timed study a developer can ask for (`VPIPE_VAE_ATTN_TIMED=1`).
+  The older spellings `autotune(...)` and `believed_order()` still compile
+  and mean the same.
 - `vae_conv3x3::believed(matrix_cores)` in place of a conv-route tune.
 
 Key a model you keep warm across launches by it, so a tuned one is not
@@ -2229,7 +2233,29 @@ rank reads its low-rank pairs whole and cuts them as an adapter's factors
 are -- q|k|v's and fc1's ups by the share's rows, the out projection's and
 fc2's downs by its columns -- on Flash's own two times or pi-H3's stock
 curve; an older rank refuses a Flash share by name, so ask a peer
-for it first).
+for it first) and `"sigmas-as-run/1"` (scheduler-select's `sigmas` and
+minimax-h3-model-config's `audio_sigmas`, each a schedule falling from at
+most 1 to exactly 0, one without the 0 refused; an older libvpipe ignores
+both, so a host splitting a MiniMax H3 clip states either -- the model
+config's `audio_sigmas`, a scheduler port's `sigmas` -- only where every
+peer lists this: an older rank runs another grid, out of step or at other
+timesteps without failing) and `"minimax-h3-parts/1"` (MiniMax-H3's text
+encoder, video VAE and audio VAE each from a folder of its own:
+`text_encoder_dir`, `video_vae_dir` and `audio_vae_dir` on
+diffusion-conditioner, video-ref-encoder, vae-encode, vae-decode,
+audio-vae-encode, audio-vae-decode, generate-video and train-lora; unset,
+the model root's, as ever; a key that holds no such part refused at load
+by name. An older libvpipe ignores the keys and reads every part from the
+root, so an application keeping the parts apart names them only where
+this is listed; docs/MINIMAX-H3.md "Parts kept apart") and
+`"minimax-h3-keyframes-with-references/1"` (generate-video's
+`keyframes_with_references`: a request with references takes its first /
+last keyframes and its guide too, packed after the reference blocks on the
+clip's grid and clock. An older libvpipe ignores the key and drops them,
+saying so, so an application asks for both only where this is listed --
+on a split MiniMax H3 clip only where every peer lists it, and on every
+rank alike: a rank without the key packs a shorter sequence;
+docs/MINIMAX-H3.md "Keyframes and a guide beside references").
 
 ## Where your stages show up
 

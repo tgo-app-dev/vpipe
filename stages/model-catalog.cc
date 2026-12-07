@@ -255,6 +255,27 @@ builtin_catalog_()
       kMiniMaxH3PieceOf(kMiniMaxH3Ref2VAFiles, false);
   static const std::vector<std::string> kMiniMaxH3VAEFiles =
       kMiniMaxH3PieceOf(kMiniMaxH3FL2VAFiles, true);
+  // The tokenizer ALONE: FL2VA's `tokenizer/` and `processor/` -- the
+  // files a "-DiT" piece carries, without its DiT. They land in
+  // `<repo>/FL2VA/`, and that folder IS a partition folder: an
+  // application that writes the partition's two small configs there
+  // itself (model_index.json with `_minimax_h3.partition`,
+  // transformer/config.json -- both public, a few KB) and names the DiT
+  // (`dit_dir`), the text encoder and the VAEs (`text_encoder_dir`,
+  // `video_vae_dir`, `audio_vae_dir`) as Comfy-Org single files has a
+  // runnable FL2VA root without fetching any of MiniMaxAI's weights. A
+  // Comfy-Org encoder file carries no tokenizer; the stages read this
+  // one, the root's (minimax_h3_parts::root_tokenizer).
+  static const std::vector<std::string> kMiniMaxH3TokenizerFiles = [] {
+    std::vector<std::string> v;
+    for (const std::string& f : kMiniMaxH3FL2VAFiles) {
+      if (f.starts_with("FL2VA/tokenizer/") ||
+          f.starts_with("FL2VA/processor/")) {
+        v.push_back(f);
+      }
+    }
+    return v;
+  }();
 
   // All four Boogu-Image-0.1 repos are byte-identical in layout, so one pinned
   // list serves them. It SKIPS the assets/ showcase images and the two
@@ -3072,6 +3093,20 @@ builtin_catalog_()
      .files = kMiniMaxH3VAEFiles,
      .needs_tokenizer_json = false,
      .name = "MiniMaxAI/MiniMax-H3-VAE"},
+    // The tokenizer and processor alone (kMiniMaxH3TokenizerFiles), a few
+    // MB. Its every field keeps clear of an older handle's words: "vae",
+    // "both", "encoder", "text", "alone", "32B" each name one record
+    // today by substring, and a second record holding one would make it
+    // ambiguous. "tokenizer" and "processor" already name two (the DiT
+    // pieces), so nothing a caller sends changes meaning. No parent, as
+    // the pieces: a whole partition carries these itself.
+    {.family = "MiniMax", .version = "H3-tokenizer", .param_class = "tokenizer",
+     .variant = "tokenizer and processor (MiniMaxAI)",
+     .hf_path = "MiniMaxAI/MiniMax-H3",
+     .model_type = "minimax-h3-tokenizer",
+     .files = kMiniMaxH3TokenizerFiles,
+     .needs_tokenizer_json = false,
+     .name = "MiniMaxAI/MiniMax-H3-tokenizer"},
     // The same partition from Comfy-Org's repack, the second opinion on
     // the entry above for the same reason the FL2VA pair are two
     // entries: the two publishers disagree about the DiT's fused qkv

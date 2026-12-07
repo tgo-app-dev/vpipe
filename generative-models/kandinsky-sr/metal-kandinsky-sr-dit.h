@@ -4,6 +4,7 @@
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
+#include "generative-models/shared/dit-flops.h"
 #include "generative-models/shared/fp8-layout.h"
 
 #include <cstdint>
@@ -125,9 +126,11 @@ class MetalKandinskySrDit {
   // ONE TILE. `lq` f32 [in_ch, tile, tile] (channel-first). Writes x0 = lq
   // - t v as f32 into `x0` and as f16 into `x0h` (what the VAE decodes),
   // each allocated when empty or too small. `t_index` names the baked
-  // timestep. `after_block(done, total)`, when set, is called after each
-  // block's GPU work has finished; false abandons the tile (false returned
-  // with no error).
+  // timestep. `after_block(done, total)`, when set, is called with done =
+  // 1 .. total in turn, each once that many blocks' GPU work has finished
+  // (a block late: the next one is queued first; the last with the head);
+  // false abandons the tile (false returned with no error), every buffer
+  // waited for.
   bool forward(const metal_compute::SharedBuffer& lq, int t_index,
                metal_compute::SharedBuffer* x0,
                metal_compute::SharedBuffer* x0h, std::string* err,
@@ -167,6 +170,15 @@ class MetalKandinskySrDit {
   // What the last forward ran: GEMMs on the int8 route and densely.
   long i8_gemms() const noexcept { return _i8_gemms; }
   long dense_gemms() const noexcept { return _dense_gemms; }
+
+  // The GPU arithmetic forward() credits to the achieved-FLOP/s meter
+  // (common/perf-flops.h): every GEMM the GPU runs -- the rows the ANE
+  // took are its own to credit -- and the self-attention, counted as
+  // encoded, credited as each command buffer retires. The elementwise
+  // ops and the int8 tiers' quantizers are not counted.
+  const GpuFlopsTally& gpu_flops() const noexcept { return _flops; }
+  // What one forward credits with every row on the GPU, off the config.
+  static std::uint64_t forward_flops(const Config& cfg);
 
   // TEST SEAM: the residual stream after block 0 of the last forward, f32.
   void keep_debug(bool on) noexcept { _keep_debug = on; }
@@ -221,6 +233,7 @@ class MetalKandinskySrDit {
   int _mod_t = -1;   // the timestep the f32 modulation holds
 
   long _i8_gemms = 0, _dense_gemms = 0;
+  GpuFlopsTally _flops;
   bool _keep_debug = false;
   std::vector<float> _dbg_blk0;
 };

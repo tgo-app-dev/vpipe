@@ -66,6 +66,9 @@ VaeEncodeStage::VaeEncodeStage(const SessionContextIntf* s,
   // so the "no model at all" case is reported at initialize()/process() time.
   _hf_dir    = attr_str("hf_dir");
   _vae_weights = attr_str("vae_dir");
+  _h3_parts = {attr_str(minimax_h3_parts::kTextEncoderDir),
+               attr_str(minimax_h3_parts::kVideoVaeDir),
+               attr_str(minimax_h3_parts::kAudioVaeDir)};
   _autotune  = attr_bool("autotune");
   // THE ACCELERATION BAG, built once and handed to a registered family
   // whole. Written whether the tier is on or off, and with the SETTLED
@@ -249,7 +252,7 @@ constexpr SpecExtra kI8TierChoices[] = {
 constexpr SpecExtra kPosteriorChoices[] = {
   {spec_key::kChoices, "mean,sample"},
 };
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the models' kernel tuners MEASURE (int8 split-K, GEMM "
           "routes and tiles, a VAE's conv route and mid-attention, a "
@@ -387,6 +390,9 @@ const PortSpec kOports[] = {
    .type = &typeid(TensorListPayload),
    .tags = "latent-list", .clock_group = 0},
 };
+// With MiniMax-H3's part keys (stages/minimax-h3-parts.h).
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "vae-encode",
   .doc       = "Encodes an RGB image into a Krea-2-Turbo (Qwen-Image VAE) "
@@ -396,7 +402,7 @@ const StageSpec kSpec = {
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
-  .attrs     = kAttrs,
+  .attrs     = kAllAttrs,
 };
 
 }  // namespace
@@ -451,6 +457,30 @@ VaeEncodeStage::vae_weights_() const
 }
 
 std::string
+VaeEncodeStage::h3_vae_root_(const std::string& root) const
+{
+  if (!minimax_h3_parts::video_vae_named(_h3_parts, root)) { return root; }
+#ifdef VPIPE_BUILD_APPLE_SILICON
+  // A registered family's root keeps its own VAE whatever the key says.
+  if (genai::VaeModelRegistry::get().claim_for(
+          session(), root, resolve_vae_dir(root),
+          resolve_model(session(), _hf_dir).model_type) != nullptr) {
+    return root;
+  }
+#endif
+  return minimax_h3_parts::video_vae_root(session(), _h3_parts, root);
+}
+
+std::string
+VaeEncodeStage::vae_resolved_(const std::string& root) const
+{
+  const std::string from = h3_vae_root_(root);
+  if (from == root) { return resolve_vae_dir(root); }
+  const std::string at = minimax_h3_parts::video_vae_at(from);
+  return at.empty() ? from : at;
+}
+
+std::string
 VaeEncodeStage::vae_dir_for_release_() const
 {
   if (_hf_dir.empty()) { return {}; }
@@ -459,7 +489,14 @@ VaeEncodeStage::vae_dir_for_release_() const
   if (const std::string w = vae_weights_(); !w.empty()) { return w; }
   namespace fs = std::filesystem;
   const std::string root = resolve_model_dir(session(), _hf_dir);
-  const std::string vae_dir = resolve_vae_dir(root);
+  // The one `video_vae_dir` names, where it speaks for this root -- and
+  // nothing where it holds none (the load refuses it by name): never the
+  // key's bare path, never the root's copy in its place.
+  if (const std::string from = h3_vae_root_(root); from != root) {
+    const std::string at = minimax_h3_parts::video_vae_at(from);
+    return at.empty() ? std::string() : vae_claim_dir(at);
+  }
+  const std::string vae_dir = vae_resolved_(root);
   // resolve_vae_dir() returns `root` UNCHANGED for a pack with no
   // vae/config.json, and naming THAT would attribute the whole
   // repository to a VAE -- the trap vae-decode fell into, where a 5 GB
@@ -589,7 +626,7 @@ VaeEncodeStage::h3_held_bytes_(const std::string& vae_dir) const
 #ifdef VPIPE_BUILD_APPLE_SILICON
   if (_hf_dir.empty() || vae_dir.empty()) { return 0; }
   const std::string root = resolve_model_dir(session(), _hf_dir);
-  if (builtin_vae_family(resolve_vae_dir(root)) != "minimax-h3") {
+  if (builtin_vae_family(vae_resolved_(root)) != "minimax-h3") {
     return 0;
   }
   return genai::MetalMiniMaxH3VideoVae::held_bytes(
@@ -678,8 +715,10 @@ VaeEncodeStage::declare_weights_() const
   // VAE directory holding a model.safetensors, which the release
   // resolver cannot tell from a repository), or nothing under it loads
   // and the stage goes inert. The plain resolver names the root for
-  // both, as it always has.
+  // both, as it always has -- unless `video_vae_dir` names the VAE and
+  // holds none, where nothing is claimed (the load refuses it by name).
   const std::string root = resolve_model_dir(session(), _hf_dir);
+  if (h3_vae_root_(root) != root) { return {}; }
   return model_memory::weight_claims(
       {resolve_vae_weights_path(resolve_vae_dir(root))});
 }
@@ -821,7 +860,7 @@ VaeEncodeStage::ensure_loaded_()
     _unload_resolved = true;
     const std::vector<std::string> peers = {
         (std::filesystem::path(root) / "transformer").string(),
-        (std::filesystem::path(root) / "text_encoder").string(),
+        minimax_h3_parts::text_encoder_peer(session(), _h3_parts, root),
         (std::filesystem::path(root) / "mllm").string()};
     const std::size_t fp = model_memory::weight_footprint(session(), peers);
     switch (_unload_cfg) {
@@ -843,7 +882,7 @@ VaeEncodeStage::ensure_loaded_()
   // `vae/` for every diffusers checkpoint, `video_vae/source/` for
   // MiniMax-H3. Shared with vae-encode so the two halves of one model
   // can never resolve to different directories.
-  const std::string vae_dir = resolve_vae_dir(root);
+  std::string vae_dir = resolve_vae_dir(root);
 
   // An OUT-OF-TREE family first, exactly as vae-decode does it: a
   // plugin's latent geometry is its own, and asking the built-in
@@ -879,6 +918,23 @@ VaeEncodeStage::ensure_loaded_()
     return;
   }
 
+  // MiniMax-H3's video VAE from the folder `video_vae_dir` names, where
+  // it speaks for this root -- a key that holds none refused by name,
+  // never answered from the root's copy (minimax-h3-parts.h).
+  if (h3_vae_root_(root) != root) {
+    if (const std::string bad = minimax_h3_parts::problem(
+            session(), _h3_parts, root, minimax_h3_parts::kVideoVae);
+        !bad.empty()) {
+      session()->error(fmt("VaeEncodeStage('{}'): {}; inert", this->id(),
+                           bad));
+      return;
+    }
+    vae_dir = vae_resolved_(root);
+  } else if (const std::string n =
+                 minimax_h3_parts::passed_over(_h3_parts, root);
+             !n.empty()) {
+    session()->log_debug(fmt("VaeEncodeStage('{}'): {}", this->id(), n));
+  }
   std::string unknown_class;
   _family = builtin_vae_family(vae_dir, &unknown_class);
   if (_family.empty()) {

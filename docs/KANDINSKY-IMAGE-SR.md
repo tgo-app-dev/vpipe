@@ -56,6 +56,7 @@ run it. The stage writes the picture at four times its size; set
 | `overlap` | 0.25 | How much neighbouring tiles overlap, 0 .. 0.9. More is more tiles to run and softer seams. |
 | `output_dtype` | auto | `auto`: u8 out for u8 in, f32 for f16 / f32 in. `u8` as the release saves its pictures; `f32` in [0, 1]. |
 | `i8_gemm`, `i8_gemm_tier` | off | int8 projections, matrix cores only (an M5). See below. |
+| `vae_i8_gemm` | off | the VAE decoder on int8 at `i8_gemm_tier`'s tier, matrix cores only. See below. |
 | `sage_attn`, `sage_pv8` | off | int8 attention, matrix cores only. See below. |
 | `ane_ffn`, `ane_qkv`, `ane_rows`, `ane_int8`, `ane_int8_tier` | off | the Neural Engine beside the GPU, for an M4-class Mac. See below. |
 | `autotune` | true | false: the kernel tuners measure nothing, so a run repeats bit for bit. |
@@ -83,12 +84,15 @@ MEASURED, bf16:
 
 | Mac | transformer step | a whole tile | 1024 x 1024 at x1 / x2 / x4 (est.) |
 |---|---|---|---|
-| M4 Pro (steel kernels) | 6.15 s | 9-11 s | 10 s / 1.5 min / 4 min |
-| M5 Ultra (matrix cores) | 0.41 s | 1.0 s | 1 s / 9 s / 25 s |
+| M4 Pro (steel kernels) | 6.1 s | 9-11 s | 10 s / 1.5 min / 4 min |
+| M5 Ultra (matrix cores) | 0.40 s | 0.79 s | 0.8 s / 7 s / 20 s |
 
 On the M4 Pro a 384 x 384 photo went to 1536 x 1536 (x4, 4 tiles) in
-37 s through the shipped graph. The M5 Ultra's figures were taken with
-another app running on it; read them as approximate.
+37 s through the shipped graph. On the M5 Ultra a 448 x 448 picture at x4
+(4 tiles) takes 3.2 s: a tile's encode 0.13 s, transformer 0.40 s, decode
+0.26 s -- about 71 TFLOP/s over the picture, the transformer alone about
+103. The M5 Ultra's figures were taken with another app running on it;
+read them as approximate.
 
 ## Faster on an M5: int8
 
@@ -101,23 +105,41 @@ options take the int8 pipes there (and do nothing on an M4):
   transformer's memory); `token_plain` the same without the rotation.
 - `sage_attn` (with `sage_pv8`): SageAttention's int8 QK (and P*V) in the
   self-attention.
+- `vae_i8_gemm`, asked apart: the VAE decoder's 3x3 convolutions on the
+  hardware int8 convolution, at `i8_gemm_tier`'s tier (the encode stays
+  f16 -- see below).
 
 MEASURED on an M5 Ultra, the transformer's step at x4's timestep (0.244),
 its distance from fp32 as a multiple of the reference's own bf16 run's:
 
 | Arm | step | weights held | x the reference's bf16 |
 |---|---|---|---|
-| bf16 (default) | 410 ms | 7.6 GB | 0.99x |
-| `i8_gemm` accurate | 380 ms | 7.6 GB | 1.21x |
-| `i8_gemm` fast | 340 ms | 3.8 GB | 1.29x |
-| `i8_gemm` token | 280 ms | 3.8 GB | 1.29x |
-| `i8_gemm` token_plain | 281 ms | 3.8 GB | 1.94x |
-| `sage_attn` | 399 ms | 7.6 GB | 1.02x |
-| `sage_attn` + `sage_pv8` | 399 ms | 7.6 GB | 1.56x |
+| bf16 (default) | 396 ms | 7.6 GB | 0.99x |
+| `i8_gemm` accurate | 366 ms | 7.6 GB | 1.21x |
+| `i8_gemm` fast | 327 ms | 3.8 GB | 1.29x |
+| `i8_gemm` token | 266 ms | 3.8 GB | 1.29x |
+| `i8_gemm` token_plain | 266 ms | 3.8 GB | 1.94x |
+| `sage_attn` | 385 ms | 7.6 GB | 1.02x |
+| `sage_attn` + `sage_pv8` | 386 ms | 7.6 GB | 1.56x |
 
-A whole tile also runs the VAE twice (about 0.6 s on that Mac), so `token`
-saves about 13% of a tile there: worth it mostly for the memory it frees.
 SageAttention buys nothing measurable at this model's 4096 tokens a tile.
+
+A whole picture, 448 x 448 at x4 (4 tiles), and the release's three test
+pictures from fp32 (dB, higher is closer; the reference's own bf16 run
+reads 50.3 / 40.3 / 34.6 at x1 / x2 / x4):
+
+| Arm | picture | x1 / x2 / x4 |
+|---|---|---|
+| bf16 (default) | 3.2 s | 54.6 / 46.6 / 40.5 |
+| `i8_gemm` token | 2.7 s | 53.9 / 45.0 / 39.2 |
+| `i8_gemm` token + `vae_i8_gemm` | 2.3 s | 46.3 / 42.7 / 38.4 |
+
+The int8 transformer keeps every picture closer to fp32 than the
+reference's own bf16 run. The int8 decoder is the larger loss, most of all
+on a restoration (x1), where the transformer moves the picture least --
+which is why it is a setting of its own and off by default. The VAE's
+ENCODE is not offered: on its int8 route the pictures fell to 41.3 / 36.7
+/ 32.1 dB for 0.02 s a tile.
 
 ## Faster on an M4: the Neural Engine
 

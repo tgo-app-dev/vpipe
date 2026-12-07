@@ -633,7 +633,7 @@ MetalWanVae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
       m->_fn_sdpa_full_mma = m->_lib_sdpa_mma.function(fn);
       m->load_wide_attn_(mid_d);
     }
-    m->autotune_mid_attn_(mc, mid_d);
+    m->choose_mid_attn_(mc, mid_d);
   }
   // The gather-free hardware conv for every 3x3 and 3x3x3 conv (see
   // conv3x3_hw_). Decided BEFORE the weights load, because the loaders
@@ -833,6 +833,7 @@ MetalWanVae::mid_attn_available_(MidAttn k) const
     case MidAttn::kWide32: return _fn_sdpa_full_wide32.valid();
     case MidAttn::kWide64: return _fn_sdpa_full_wide64.valid();
     case MidAttn::kMat:    return false;   // no materialized path here
+    case MidAttn::kSplit:  return false;   // D = 512 on FLUX.2's alone
   }
   return false;
 }
@@ -879,7 +880,7 @@ MetalWanVae::encode_mid_attn_(ComputeEncoder& enc, MidAttn kind,
 }
 
 void
-MetalWanVae::autotune_mid_attn_(MetalCompute* mc, int C)
+MetalWanVae::choose_mid_attn_(MetalCompute* mc, int C)
 {
   _attn_pick = MidAttn::kScalar;
   const bool smm_ok = mid_attn_available_(MidAttn::kSmm) &&
@@ -905,7 +906,7 @@ MetalWanVae::autotune_mid_attn_(MetalCompute* mc, int C)
   }
   std::string detail;
   const auto t0 = std::chrono::steady_clock::now();
-  _attn_pick = vae_mid_attn::autotune<MetalCompute, ComputeEncoder>(
+  _attn_pick = vae_mid_attn::choose<MetalCompute, ComputeEncoder>(
       mc, C, cands, _attn_pick,
       [this](ComputeEncoder& enc, MidAttn kind, const SharedBuffer& qq,
              const SharedBuffer& kk, const SharedBuffer& vv,
@@ -913,12 +914,12 @@ MetalWanVae::autotune_mid_attn_(MetalCompute* mc, int C)
              const vae_mid_attn::Alloc&, const vae_mid_attn::Release&) {
         encode_mid_attn_(enc, kind, qq, kk, vv, oo, hw, c, sc);
       },
-      &detail, /*verify=*/true, /*measure=*/_cfg.autotune);
+      &detail, /*may_time=*/_cfg.autotune, "MetalWanVae");
   const double tune_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   if (mc->session() != nullptr && !detail.empty()) {
     const auto line = fmt(
-        "MetalWanVae: mid-attn autotune (D={}) -> {} [{}] in {} ms",
+        "MetalWanVae: mid-attn (D={}) -> {} [{}] in {} ms",
         C, vae_mid_attn::name(_attn_pick), detail, (long long)tune_ms);
     if (std::getenv("VPIPE_VAE_ATTN_TUNE_LOG") != nullptr) {
       mc->session()->log_normal(line);

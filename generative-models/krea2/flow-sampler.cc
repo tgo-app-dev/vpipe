@@ -1,10 +1,12 @@
 #include "generative-models/krea2/flow-sampler.h"
+#include "generative-models/sigmas-as-run.h"
 #include "generative-models/spec-keys.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <cmath>
+#include <cstdlib>
 
 namespace vpipe {
 namespace genai {
@@ -154,6 +156,12 @@ FlowSchedulerSpec::to_flex() const
     o.insert_or_assign(k::kMaxSeq, FlexData::make_int(max_seq));
     o.insert_or_assign(k::kSeqLen, FlexData::make_int(seq_len));
   }
+  if (!run_sigmas.empty()) {
+    FlexData sg = FlexData::make_array();
+    auto a = sg.as_array();
+    for (double v : run_sigmas) { a.push_back(FlexData::make_real(v)); }
+    o.insert_or_assign(k::kSigmas, std::move(sg));
+  }
   if (dynamic_shift) {
     o.insert_or_assign(k::kDynamicShift, FlexData::make_bool(true));
     o.insert_or_assign(k::kBaseShift, FlexData::make_real(base_shift));
@@ -215,6 +223,23 @@ FlowSchedulerSpec::from_flex(const FlexData& fd, std::string* err)
   if (o.contains(k::kSeqLen)) {
     s.seq_len = (int)o.at(k::kSeqLen).as_int(s.seq_len);
   }
+  if (o.contains(k::kSigmas) && s.type == k::kBooguV1) {
+    // boogu_v1's sigmas ascend: a list as run is not its schedule.
+    if (err != nullptr) {
+      *err = "sigmas: not for boogu_v1, whose schedule ascends; its own "
+             "runs";
+    }
+  } else if (o.contains(k::kSigmas)) {
+    std::string why;
+    if (parse_run_sigmas(o.at(k::kSigmas), &s.run_sigmas, &why)) {
+      s.steps = (int)s.run_sigmas.size() - 1;
+    } else {
+      s.run_sigmas.clear();
+      if (err != nullptr) {
+        *err = "sigmas: " + why + "; the schedule the rest makes runs";
+      }
+    }
+  }
   if (s.steps < 1) { s.steps = 1; }
   if (s.type == k::kBooguV1) { return s; }
   if (s.type != k::kSimple && s.type != k::kKarras &&
@@ -239,9 +264,42 @@ FlowSchedulerSpec::sigmas() const
   return sigmas(img_seq_len);
 }
 
+bool
+FlowSchedulerSpec::parse_run_sigmas(const FlexData& v,
+                                    std::vector<double>* out,
+                                    std::string* why)
+{
+  out->clear();
+  if (v.is_string()) { return parse_sigmas_as_run(v.as_string(""), out, why); }
+  if (!v.is_array()) {
+    if (why != nullptr) { *why = "not a list of numbers"; }
+    return false;
+  }
+  const auto a = v.as_array();
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const FlexData e = a[i];
+    if (!e.is_real() && !e.is_int() && !e.is_uint()) {
+      if (why != nullptr) {
+        *why = "entry " + std::to_string(i) + " is not a number";
+      }
+      out->clear();
+      return false;
+    }
+    out->push_back(e.as_real(0.0));
+  }
+  if (!sigmas_as_run_ok(*out, why)) {
+    out->clear();
+    return false;
+  }
+  return true;
+}
+
 std::vector<double>
 FlowSchedulerSpec::sigmas(int img_seq_len_override) const
 {
+  // ---- the schedule as run: as given (never boogu_v1's, which ascends)
+  if (!run_sigmas.empty() && type != "boogu_v1") { return run_sigmas; }
+
   const int S = steps < 1 ? 1 : steps;
   const bool expo = shift_type != "linear";
 

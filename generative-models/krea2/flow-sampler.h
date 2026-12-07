@@ -114,6 +114,12 @@ struct FlowSchedulerSpec {
   // equal it. Empty = the default grid. What a few-step adapter or a
   // distilled checkpoint ships its schedule as.
   std::vector<double> base_sigmas;
+  // The schedule AS RUN -- ComfyUI's SIGMAS -- strictly falling from at
+  // most 1 to exactly 0: sigmas() returns it as it is,
+  // whatever `type`, `shift`, `dynamic_shift` or `base_sigmas` say, and
+  // its length less one is the step count (`steps` follows it). Not for
+  // boogu_v1, whose sigmas ascend. Empty = the schedule the rest makes.
+  std::vector<double> run_sigmas;
   // Per-image RUNTIME binding (packed grid_h*grid_w) -- NOT a config
   // choice: excluded from operator== and (de)serialization. The caller
   // sets it before constructing the FlowSampler when dynamic_shift is on.
@@ -122,6 +128,15 @@ struct FlowSchedulerSpec {
   FlexData to_flex() const;   // {scheduler, type, steps, shift, shift_type, rho, +dyn}
   static FlowSchedulerSpec from_flex(const FlexData& fd,
                                      std::string* err = nullptr);
+
+  // A schedule as run, as a graph writes it -- "1, 0.9, ..., 0.1, 0",
+  // commas or whitespace between, an optional [ ] around it (ComfyUI's
+  // SIGMAS pasted) -- or an array of numbers: sigmas-as-run.h's reading.
+  // False with the reason when it is not numbers, or not strictly
+  // falling from at most 1 to exactly 0 (no terminal 0 is added: a list
+  // without one is a partial denoise).
+  static bool parse_run_sigmas(const FlexData& v, std::vector<double>* out,
+                               std::string* why = nullptr);
 
   // The [steps+1] schedule: base sigmas over (1/steps .. 1] (or the
   // diffusers linspace(1, 1/num_train, steps) when dynamic_shift) then
@@ -139,7 +154,7 @@ struct FlowSchedulerSpec {
            dynamic_shift == o.dynamic_shift && base_shift == o.base_shift &&
            max_shift == o.max_shift && shift_terminal == o.shift_terminal &&
            base_seq == o.base_seq && max_seq == o.max_seq &&
-           base_sigmas == o.base_sigmas &&
+           base_sigmas == o.base_sigmas && run_sigmas == o.run_sigmas &&
            num_train == o.num_train && seq_len == o.seq_len;
   }
 };

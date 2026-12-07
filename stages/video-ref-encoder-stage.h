@@ -17,6 +17,7 @@
 #include "generative-models/minimax-h3/p-h3-image.h"
 #include "generative-models/qwen3/metal-qwen-vision.h"
 #include "generative-models/weight-set.h"
+#include "stages/minimax-h3-parts.h"
 #include "stages/generation-input.h"
 #include "stages/model-memory.h"
 #include "stages/model-registry.h"
@@ -407,6 +408,9 @@ private:
   // `seed`: MiniMax-H3-Image's posterior generator (the request's).
   std::int64_t  _posterior_seed = 0;
   std::string   _vae_weights;
+  // MiniMax-H3's text encoder and VAEs from folders of their own
+  // (stages/minimax-h3-parts.h); unset, the model root's.
+  minimax_h3_parts::Parts _h3_parts;
   bool          _autotune = true;   // kernel tuners measure (kAutotune)
   // Either one resolved (a registry key or a path); empty when unset.
   std::string   weights_path_(const std::string& ref) const;

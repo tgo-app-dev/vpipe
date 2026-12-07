@@ -38,6 +38,7 @@ vpipe 自己的 Metal kernel，前向计算中不使用 Python，也不使用第
     - [不是文件的参考素材](#references-that-are-not-files)
     - [准备 Ref2VA 模型文件](#preparing-the-ref2va-checkpoint)
     - [类 Ref2VA——在 FL2VA 权重上使用参考图](#ref2va-like--references-on-the-fl2va-weights)
+    - [参考旁的关键帧和引导](#keyframes-and-a-guide-beside-references)
   - [更长的片段——一个故事分四段](#longer-clips--one-story-in-four-parts)
     - [按顺序运行整条链](#running-the-chain)
     - [每一段如何取得它的引导片段](#how-a-part-takes-its-guide)
@@ -609,8 +610,10 @@ MiniMax-H3 还发布了**第二个模型文件** `ref2va`，它不以关键帧�
 > 马脚的地方是：一次运行里服装和面容都迁移过来了，首帧却没有。锚定开头一帧
 > ——比如从上一段视频的最后一帧继续——是
 > [FL2VA 的职责](#more-than-text-in)，接在 `generate-video` 的 5 号端口上，
-> 而两者互斥：用了锚定帧就要放弃参考列表。在 Ref2VA 图上接入关键帧时，
-> `generate-video` 会**警告**，而不是悄悄丢掉它。
+> 默认情况下两者互斥：用了锚定帧就要放弃参考列表。在 Ref2VA 图上接入关键帧时，
+> `generate-video` 会**警告**，而不是悄悄丢掉它。`keyframes_with_references`
+> 则把锚点放在参考之后——能保住什么，见
+> [参考旁的关键帧和引导](#keyframes-and-a-guide-beside-references)。
 >
 > 续接一段**视频**是另一种请求，而这个请求 Ref2VA 是接受的。一段被描述为
 > `[video continuation]` 来源的参考视频，会从它的结尾继续下去：它的运动、
@@ -1057,9 +1060,40 @@ MiniMax-H3 那个独立的 `transformer_ref`。两个模式随附的 transformer
   它是每个参考四分之一的 token 数，而这些行处在 DiT **每一步**都要重读一遍的
   序列里——所以这个差别不是一个随便放在哪儿都安全的保真度旋钮。一旦设置了这个
   键，两个模式下都以设置为准。
-- **仍然不能用关键帧。** 参考图和关键帧锚点依然互斥，而这一点从来就与模式无关：
-  无论由哪份权重来读，参考布局里都没有放锚点的槽位。`generate-video` 会明确
-  指出这一点，而不是悄悄把锚点丢掉。
+- **默认不能用关键帧。** 无论由哪份权重来读，参考布局里都没有放锚点的槽位；
+  `generate-video` 会明确指出这一点，而不是悄悄把锚点丢掉。
+  `keyframes_with_references` 给了它一个槽位，见下。
+
+<a id="keyframes-and-a-guide-beside-references"></a>
+#### 参考旁的关键帧和引导
+
+`generate-video` 的 `keyframes_with_references`（默认关闭；特性
+`minimax-h3-keyframes-with-references/1`）让带参考的请求——video-ref-encoder
+在 7 / 8 号端口上的行——同时接收首帧和尾帧（5 / 6 号端口）以及一段引导
+（12 / 13 号端口）。它们打包在参考块之后，每一行都放在关键帧布局相对于片段
+自身原点所放的位置：
+
+`[text | reference blocks | anchors | guide video | guide audio | target audio | target video]`
+
+锚点和引导的视频位于片段的网格上、它们所代表的帧的时间处；引导的声音从同一原点
+位于共享时钟上。它们的行是条件行，与单独使用时一样处于关键帧和参考声轨的水平。
+参考列表为空时，序列与关键帧布局逐行相同——仅提示词的 Ref2VA 请求（明确为空的
+列表）就这样接收它们。MiniMax-H3-Image 无论是否设置这个键都不接收，并会说明。
+拆分的片段每个 rank 都要同样设置这个键：没有它的 rank 打包出的序列更短。
+
+两个模式都没有在这种布局上训练过。在 M5 Max 上测得（FL2VA 640x352、4 步
+Turbo 适配器；Ref2VA 832x480、HyperFlow；注明处为三个种子）：
+
+- **尾帧能保住。** FL2VA 带两张参考图和一张尾帧：两个主体都在片段里，尾帧与
+  图片相差 28.0 dB（按画布中心裁切）。
+- **引导能保住。** Ref2VA 带一张参考图、通过 22 帧引导（7 个潜帧、37 个音频
+  潜帧）续接一段视频：接缝 25-26 dB，跨接缝的光流 0.2-0.3 像素，画面比例相对
+  原片段 1.000。同样的续接若把原片段的尾部当作参考视频来读，画面高了 1-1.7%，
+  接缝 23-24 dB、0.7-0.9 像素（镜头自身的帧间步进：29.6 dB、0.13 像素），
+  耗时多 15%。
+- **单独的首帧保住主体，保不住场景。** FL2VA 在参考旁以一张图片开场：首帧与
+  图片相差 12 dB，没有参考时是 30 dB。先只用这张图片做开场镜头，再带着参考
+  通过它的结尾续接。
 
 <a id="longer-clips--one-story-in-four-parts"></a>
 ### 更长的片段——一个故事分成四部分

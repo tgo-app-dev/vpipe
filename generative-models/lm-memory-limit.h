@@ -23,10 +23,12 @@
 // its picture models must pick the limit by subtracting. A host asking
 // for the cache itself -- the trade between a conversation's room, the
 // room left beside the model, and decode speed, a person's to make --
-// names its size: the cache is at most that, within the limit and the
-// box as before (never more than the model's own sizing would take: a
-// cache past the GPU's working set is ruinous), and every expert resident
-// only where all of them fit within it.
+// names its size: the cache is at most that, within the limit. A Qwen
+// MoE's is sized in the larger of its own budget and the GPU's working
+// set beside the plan and the run (MetalQwenModel::lm_expert_cache_bytes)
+// -- the headroom kept back is not held from a size chosen; DeepSeek's
+// within its own sizing, 85% of the working set (past it, its cache
+// paged). Every expert is resident only where all of them fit within it.
 //
 // AND ITS N-GRAM TABLE (load_spec::kNgramResident): whether the host asks
 // for a table read by row from disk to be held in memory, which the model

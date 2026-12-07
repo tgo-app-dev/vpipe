@@ -1881,6 +1881,47 @@ const STRINGS = {
       + '捨，後面還跟著幾十個 block 和一次解碼。之所以可設，是為了讓這個取捨能'
       + '被測量。只有已註冊的模型族會讀取它；內建的編解碼器會忽略。環境變數 '
       + 'VPIPE_I8_GEMM 可覆寫'],
+  'cfg.audio-vae-decode.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.audio-vae-decode.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.audio-vae-decode.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'port.audio-vae-decode.latent': ['',
       'f32 [立体声, 潜通道数, 帧数] 的潜在音频（已白化）',
       'f32 [立體聲, 潛通道數, 影格數] 的潛在音訊（已白化）'],
@@ -1935,6 +1976,47 @@ const STRINGS = {
       + '捨，後面還跟著幾十個 block 和一次解碼。之所以可設，是為了讓這個取捨能'
       + '被測量。只有已註冊的模型族會讀取它；內建的編解碼器會忽略。環境變數 '
       + 'VPIPE_I8_GEMM 可覆寫'],
+  'cfg.audio-vae-encode.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.audio-vae-encode.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.audio-vae-encode.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'port.audio-vae-encode.audio': ['',
       'f32 PCM，秩为 1 的 [N] 单声道或秩为 2 的 [声道数, N] 平面排列，取值'
       + '在 [-1, 1]；采样率由 sideband.sample_rate 给出。所有节拍都会被累积'
@@ -2042,6 +2124,47 @@ const STRINGS = {
       + '示詞都要重新載入）、"park"（把它們交給核心標為可丟棄——只有機器真的'
       + '缺記憶體時才回收，否則無需重新載入即可重用），或 "keep"（釘住不放'
       + '）。舊寫法："always" = destroy，"never" = keep'],
+  'cfg.diffusion-conditioner.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.diffusion-conditioner.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.diffusion-conditioner.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'port.diffusion-conditioner.prompt': ['',
       '提示词文本（FlexData 字符串或 {text: ...}）',
       '提示詞文字（FlexData 字串或 {text: ...}）'],
@@ -2604,6 +2727,47 @@ const STRINGS = {
       '訓練時編碼後資料集存放的位置：ram、disk（每一步從 training-dataset '
       + '的 cache_dir 讀取），或 auto——放得下本機記憶體的八分之一就用 ram，'
       + '否則用 disk'],
+  'cfg.train-lora.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.train-lora.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.train-lora.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'cmd.train-lora.save': ['Save now', '立即保存', '立即儲存'],
   'cmd.train-lora.save.doc': ['',
       '现在保存一个检查点（含续训状态），并在 checkpoints 端口发出；在优化步'
@@ -3968,6 +4132,62 @@ const STRINGS = {
       '每產生完一個片段就釋放常駐模型的權重，下一個片段再重新載入。"auto"（'
       + '預設）根據實體記憶體與管線權重位元組數自行判斷；"always" / "never"'
       + ' 可強制'],
+  'cfg.generate-video.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.generate-video.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.generate-video.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
+  'cfg.generate-video.keyframes_with_references': ['',
+      'MiniMax-H3：带参考的请求（video-ref-encoder 在 7 / 8 号端口上的行，'
+      + '或仅提示词 Ref2VA 的空列表）同时接收首帧和尾帧（5 / 6 号端口）以及'
+      + '引导（12 / 13 号端口），打包在参考块之后、片段自身的网格和时钟上——'
+      + '即关键帧请求打包它们的布局，放在参考之旁。两个模式都没有在这种布局上'
+      + '训练过：尾帧和多帧的引导与单独使用时一样能保住，单独的首帧保住主体，'
+      + '但不一定保住场景。关闭（默认）：带参考的请求丢弃它们，并会说明。'
+      + 'MiniMax-H3-Image 无论如何都不接收。拆分的片段每个 rank 设置相同',
+      'MiniMax-H3：帶參考的請求（video-ref-encoder 在 7 / 8 號埠上的列，'
+      + '或僅提示詞 Ref2VA 的空清單）同時接收首幀和尾幀（5 / 6 號埠）以及'
+      + '引導（12 / 13 號埠），打包在參考區塊之後、片段自身的網格和時鐘上——'
+      + '即關鍵幀請求打包它們的版面，放在參考之旁。兩個模式都沒有在這種版面上'
+      + '訓練過：尾幀和多幀的引導與單獨使用時一樣能保住，單獨的首幀保住主體，'
+      + '但不一定保住場景。關閉（預設）：帶參考的請求丟棄它們，並會說明。'
+      + 'MiniMax-H3-Image 無論如何都不接收。拆分的片段每個 rank 設定相同'],
   'port.generate-video.conditioning': ['',
       '来自 diffusion-conditioner 的文本隐状态：bf16 [text_seq, dim]，宽度'
       + '即常驻模型族自身编码器的宽度。条件生成阶段解析的是同一个检查点，因'
@@ -4659,6 +4879,47 @@ const STRINGS = {
       '限制有多少個解碼器 block 使用 ANE 前饋；0（預設）表示全部。這不是記憶'
       + '體設定——這些 block 共用一個模組——所以只有在你有意只涵蓋一部分 block '
       + '時才設它'],
+  'cfg.vae-decode.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.vae-decode.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.vae-decode.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'port.vae-decode.latent': ['',
       'f32 潜变量，已解包并白化：图像为 [z, H/r, W/r]，片段为 [z, T, H/r, W'
       + '/r]。z 与空间步幅 r 即常驻模型族的 VAE 几何参数',
@@ -4813,6 +5074,47 @@ const STRINGS = {
       + '捨，後面還跟著幾十個 block 和一次解碼。之所以可設，是為了讓這個取捨能'
       + '被測量。只有已註冊的模型族會讀取它；內建的編解碼器會忽略。環境變數 '
       + 'VPIPE_I8_GEMM 可覆寫'],
+  'cfg.vae-encode.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.vae-encode.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.vae-encode.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'port.vae-encode.image': ['',
       'U8、f16 或 f32 RGB，通道优先（U8 为 0..255；f16 为 0..1；f32 按 `input_range` 解读，默'
       + '认 [0,1]）。由秩决定含义：[3,H,W] 是一张图片，[frames,3,H,W] 是一'
@@ -5090,6 +5392,47 @@ const STRINGS = {
       + 'training-dataset 的 Ref2VA 樣本，一條標註一個請求）。像接上的參考'
       + '連接埠一樣，在計畫中為一段剪輯的呈現預留記憶體；無論是否設定，節拍'
       + '的 `references` 和 `frames` 都只對該節拍生效'],
+  'cfg.video-ref-encoder.text_encoder_dir': ['',
+      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
+      + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
+      + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
+      + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
+      + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
+      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
+      + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
+      + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
+      + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
+      + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
+      + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+  'cfg.video-ref-encoder.video_vae_dir': ['',
+      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
+      + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
+      + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
+      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
+      + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
+      + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
+      + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+  'cfg.video-ref-encoder.audio_vae_dir': ['',
+      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
+      + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
+      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
+      + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
+      + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
   'port.video-ref-encoder.model': ['',
       '可选的共享模型引用，来自 model-select 源；覆盖 hf_dir 配置',
       '可選的共享模型參照，來自 model-select 來源；覆寫 hf_dir 設定'],
@@ -7993,6 +8336,9 @@ const STRINGS = {
   'cfg.text-chat.max_new_tokens': ['',
       '每个回合的生成预算（>= 1）',
       '每個回合的生成預算（>= 1）'],
+  'cfg.text-chat.max_picture_tokens': ['',
+      '每张图片的视觉 token 上限（0 为检查点自身的上限，或 >= 256）',
+      '每張圖片的視覺 token 上限（0 為檢查點自身的上限，或 >= 256）'],
   'cfg.text-chat.disable_thinking': ['',
       '覆盖聊天模板的思考（thinking）默认设置',
       '覆寫聊天範本的思考（thinking）預設設定'],
@@ -9982,14 +10328,29 @@ const STRINGS = {
       + 'int8 GEMM 檔位，嵌入層與輸出頭保持 bf16。僅限矩陣核心（M5 及以後）：'
       + '其他機器上不起作用。環境變數 VPIPE_I8_GEMM 可覆蓋'],
   'cfg.kandinsky-image-sr.i8_gemm_tier': ['',
-      'i8_gemm 使用哪一档 int8，沿用 generate-image 的说法：\'accurate\'（默认）'
-      + '每次调用时按 64 一组量化 bf16 权重；\'fast\' 与 \'token\' 把投影以 int8 '
+      'i8_gemm 与 vae_i8_gemm 使用哪一档 int8，沿用 generate-image 的说法：'
+      + '\'accurate\'（默认）每次调用时按 64 一组量化 bf16 权重；\'fast\' 与 \'token\' 把投影以 int8 '
       + '常驻（约为 transformer 7.9 GB 的一半），分别按旋转分组或按通道；'
       + '\'token_plain\' 同样但不旋转',
-      'i8_gemm 使用哪一檔 int8，沿用 generate-image 的說法：\'accurate\'（預設）'
-      + '每次呼叫時按 64 一組量化 bf16 權重；\'fast\' 與 \'token\' 把投影以 int8 '
+      'i8_gemm 與 vae_i8_gemm 使用哪一檔 int8，沿用 generate-image 的說法：'
+      + '\'accurate\'（預設）每次呼叫時按 64 一組量化 bf16 權重；\'fast\' 與 \'token\' 把投影以 int8 '
       + '常駐（約為 transformer 7.9 GB 的一半），分別按旋轉分組或按通道；'
       + '\'token_plain\' 同樣但不旋轉'],
+  'cfg.kandinsky-image-sr.vae_i8_gemm': ['',
+      '加速模式（有损），与 i8_gemm 分开设置：VAE 解码器的 3x3 卷积按 '
+      + 'i8_gemm_tier 的档位走 int8 硬件卷积（\'accurate\' 只取残差块里的'
+      + '卷积，其他档位全部取）；编码保持 f16。解码约 1.3x，约占每块 7%。默认'
+      + '关闭，与各处编解码器的 int8 一样：它是像素之前的最后一步。在发布版'
+      + '的参考图上（transformer 也走 int8）实测：x2 / x4 仍好于参考实现自身'
+      + '的 bf16；修复（x1）比只有 transformer 走 int8 低约 7 dB，比参考 '
+      + 'bf16 低约 3 dB。仅限矩阵核心（M5 及以后）：其他机器上不起作用',
+      '加速模式（有損），與 i8_gemm 分開設定：VAE 解碼器的 3x3 卷積按 '
+      + 'i8_gemm_tier 的檔位走 int8 硬體卷積（\'accurate\' 只取殘差塊裡的'
+      + '卷積，其他檔位全部取）；編碼保持 f16。解碼約 1.3x，約佔每塊 7%。預設'
+      + '關閉，與各處編解碼器的 int8 一樣：它是像素之前的最後一步。在發佈版'
+      + '的參考圖上（transformer 也走 int8）實測：x2 / x4 仍好於參考實作自身'
+      + '的 bf16；修復（x1）比只有 transformer 走 int8 低約 7 dB，比參考 '
+      + 'bf16 低約 3 dB。僅限矩陣核心（M5 及以後）：其他機器上不起作用'],
   'cfg.kandinsky-image-sr.sage_attn': ['',
       '加速模式（有损）：每个块的自注意力在矩阵核心上用 SageAttention 的 int8 '
       + 'QK（Q 与 K 按 token 量化，K 先减去均值）。仅限矩阵核心（M5 及以后）：'

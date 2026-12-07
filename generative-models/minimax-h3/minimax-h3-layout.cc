@@ -227,6 +227,38 @@ unpack_audio_latent_rows(const float* rows, int channels, int latents,
   }
 }
 
+// A guide lies INSIDE the clip: its frames end by the last, its audio
+// by the soundtrack's end, and it holds something. One that does not is
+// a request for rows at times no generated row has, which the model was
+// never shown. Both builders take guides through this one check; the
+// counts are latent frames and audio latents.
+static bool
+guides_fit_(const std::vector<Guide>& guides, int num_latent_frames,
+            int num_audio_latents, int* video_frames, int* audio_latents)
+{
+  const int clip_frames = guide_pixel_frames(num_latent_frames);
+  *video_frames = 0;
+  *audio_latents = 0;
+  for (const Guide& g : guides) {
+    if (g.frame < 0 || g.num_latent_frames < 0 ||
+        g.num_audio_latents < 0 ||
+        (g.num_latent_frames == 0 && g.num_audio_latents == 0)) {
+      return false;
+    }
+    if (g.frame + guide_pixel_frames(g.num_latent_frames) > clip_frames) {
+      return false;
+    }
+    const double a0 = kRopeFrameRescale * (double)g.frame;
+    if (a0 + (double)g.num_audio_latents >
+        (double)num_audio_latents + 1e-9) {
+      return false;
+    }
+    *video_frames += g.num_latent_frames;
+    *audio_latents += g.num_audio_latents;
+  }
+  return true;
+}
+
 bool
 build_packed_sequence(const std::vector<int>& text_token_tags,
                       int num_latent_frames, int latent_height,
@@ -244,28 +276,11 @@ build_packed_sequence(const std::vector<int>& text_token_tags,
   if (latent_height % patch_h != 0 || latent_width % patch_w != 0) {
     return false;
   }
-  // A guide lies INSIDE the clip: its frames end by the last, its audio
-  // by the soundtrack's end. One that does not is a request for rows at
-  // times no generated row has, which the model was never shown.
-  const int clip_frames = guide_pixel_frames(num_latent_frames);
   int num_guide_video = 0;
   int num_guide_audio = 0;
-  for (const Guide& g : guides) {
-    if (g.frame < 0 || g.num_latent_frames < 0 ||
-        g.num_audio_latents < 0 ||
-        (g.num_latent_frames == 0 && g.num_audio_latents == 0)) {
-      return false;
-    }
-    if (g.frame + guide_pixel_frames(g.num_latent_frames) > clip_frames) {
-      return false;
-    }
-    const double a0 = kRopeFrameRescale * (double)g.frame;
-    if (a0 + (double)g.num_audio_latents >
-        (double)num_audio_latents + 1e-9) {
-      return false;
-    }
-    num_guide_video += g.num_latent_frames;
-    num_guide_audio += g.num_audio_latents;
+  if (!guides_fit_(guides, num_latent_frames, num_audio_latents,
+                   &num_guide_video, &num_guide_audio)) {
+    return false;
   }
 
   const int ph = latent_height / patch_h;
@@ -456,7 +471,9 @@ build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
                              int num_latent_frames, int latent_height,
                              int latent_width, int num_audio_latents,
                              int patch_h, int patch_w, int audio_channels,
-                             PackedLayout* out)
+                             PackedLayout* out,
+                             const std::vector<Anchor>& keyframe_anchors,
+                             const std::vector<Guide>& guides)
 {
   // An empty list is NOT refused. It is the prompt-only form, and it
   // falls out of the general case with no branch: the reference loop
@@ -513,8 +530,18 @@ build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
     if (r.kind != Reference::Kind::kAudio) { num_ref_video += ref_video_rows(r); }
     if (r.has_audio()) { num_ref_audio += r.num_audio_latents * audio_channels; }
   }
-  const int seq = num_text + num_ref_video + num_ref_audio + num_target_audio +
-                  num_target_video;
+  int num_guide_video = 0, num_guide_audio = 0;
+  if (!guides_fit_(guides, num_latent_frames, num_audio_latents,
+                   &num_guide_video, &num_guide_audio)) {
+    return false;
+  }
+  num_guide_video *= target_rows_per_frame;
+  num_guide_audio *= audio_channels;
+  const int num_anchor_video =
+      (int)keyframe_anchors.size() * target_rows_per_frame + num_guide_video;
+  num_ref_audio += num_guide_audio;
+  const int seq = num_text + num_ref_video + num_anchor_video +
+                  num_ref_audio + num_target_audio + num_target_video;
   if (seq <= 0) { return false; }
 
   PackedLayout L;
@@ -629,6 +656,54 @@ build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
     }
   }
 
+  // 2b. The keyframe anchors, after the references: one latent frame
+  // each on the target's grid, at the target's first frame time -- the
+  // origin the references left behind -- or one frame span short of the
+  // end of the span its frames cover, as the keyframe layout places them.
+  if (!keyframe_anchors.empty()) {
+    double span = 0.0;
+    for (int i = 0; i < num_latent_frames; ++i) {
+      span += kRopeFrameRescale * (double)kRopeFramesPerLatent[i % 5];
+    }
+    const double last_anchor = clock + span - kRopeFrameRescale;
+    for (Anchor a : keyframe_anchors) {
+      const double t = a == Anchor::kFirst ? clock : last_anchor;
+      for (int i = 0; i < target_rows_per_frame; ++i) {
+        pos(cursor + i, 0) = t;
+        pos(cursor + i, 1) = target_h[(std::size_t)(i / tpw)];
+        pos(cursor + i, 2) = target_w[(std::size_t)(i % tpw)];
+      }
+      L.video_runs.push_back({cursor, target_rows_per_frame});
+      cursor += target_rows_per_frame;
+    }
+  }
+  // 2c. The guides, after the anchors: each one's latent frames on the
+  // target's grid at the times of the frames they stand for, then its
+  // soundtrack on the shared clock from the same origin.
+  for (const Guide& g : guides) {
+    const double origin = clock + kRopeFrameRescale * (double)g.frame;
+    if (g.num_latent_frames > 0) {
+      const std::vector<double> gt =
+          temporal_position_grid(g.num_latent_frames, origin);
+      const int rows = g.num_latent_frames * target_rows_per_frame;
+      for (int f = 0; f < g.num_latent_frames; ++f) {
+        for (int i = 0; i < target_rows_per_frame; ++i) {
+          const int row = cursor + f * target_rows_per_frame + i;
+          pos(row, 0) = gt[(std::size_t)f];
+          pos(row, 1) = target_h[(std::size_t)(i / tpw)];
+          pos(row, 2) = target_w[(std::size_t)(i % tpw)];
+        }
+      }
+      L.video_runs.push_back({cursor, rows});
+      cursor += rows;
+    }
+    if (g.num_audio_latents > 0) {
+      fill_audio(cursor, g.num_audio_latents, origin, target_w);
+      L.audio_runs.push_back({cursor, g.num_audio_latents * audio_channels});
+      cursor += g.num_audio_latents * audio_channels;
+    }
+  }
+
   // 3. The generated rows share the origin the references left behind.
   const int audio_start = cursor;
   const int video_start = audio_start + num_target_audio;
@@ -640,7 +715,7 @@ build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
   // not exist here; the reference blocks are what a `ref2va` request
   // conditions on and they are addressed through the runs.
   L.condition_start    = num_text;
-  L.num_condition_rows = num_ref_video;
+  L.num_condition_rows = num_ref_video + num_anchor_video;
 
   if (num_target_audio > 0) {
     fill_audio(audio_start, num_audio_latents, clock, target_w);
@@ -662,7 +737,8 @@ build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
   // video, and the video pass must win: a vision block's text rows are
   // tagged VIDEO by the caller and are inside the text range, so the
   // three passes are not disjoint the way they are in `fl2va`.
-  L.video_indices.reserve((std::size_t)(num_ref_video + num_target_video));
+  L.video_indices.reserve(
+      (std::size_t)(num_ref_video + num_anchor_video + num_target_video));
   for (const RowRun& r : L.video_runs) {
     for (int i = 0; i < r.count; ++i) { L.video_indices.push_back(r.start + i); }
   }
@@ -676,7 +752,7 @@ build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
   for (int r : L.audio_indices) { L.token_tags[(std::size_t)r] = kAudioTag; }
   for (int r : L.video_indices) { L.token_tags[(std::size_t)r] = kVideoTag; }
 
-  L.num_condition_video_rows = num_ref_video;
+  L.num_condition_video_rows = num_ref_video + num_anchor_video;
   L.num_condition_audio_rows = num_ref_audio;
   L.ref2va                   = true;
 

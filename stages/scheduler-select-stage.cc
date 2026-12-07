@@ -4,6 +4,7 @@
 #include "common/beat-payload-intf.h"
 #include "common/flex-data.h"
 #include "common/vpipe-format.h"
+#include "generative-models/sigmas-as-run.h"
 #include "interfaces/session-context-intf.h"
 
 #include <cstdint>
@@ -60,7 +61,17 @@ const ConfigKey kAttrs[] = {
    .doc = "boogu_v1 only: mu at base_seq tokens (default 0.5)"},
   {.key = "max_shift", .type = ConfigType::Real, .required = false,
    .doc = "boogu_v1 only: mu at max_seq tokens (default 1.15)"},
+  {.key = "sigmas", .type = ConfigType::String, .required = false,
+   .doc = "the schedule AS RUN, comma-separated, strictly falling from at "
+          "most 1 to exactly 0: \"1, 0.9, 0.75, 0.5, 0.2, 0\" (a ComfyUI "
+          "SIGMAS list pastes as it is, brackets allowed; one that does "
+          "not end at 0 -- a partial denoise -- is refused). Replaces "
+          "the grid `type`, `steps` and `shift` make -- its count less "
+          "one IS the step count. From noise it must start at 1. Not for "
+          "boogu_v1 (refused). FLUX.3, MOSS-Image and Fibo 2.0 take only "
+          "its count, said. Empty (default): the schedule the rest makes"},
 };
+
 const PortSpec kOports[] = {
   {.name = "scheduler",
    .doc = "scheduler spec {scheduler,type,steps,shift,shift_type,rho} "
@@ -102,6 +113,13 @@ SchedulerSelectStage::SchedulerSelectStage(const SessionContextIntf* s,
   _seq_len    = attr_int("seq_len");
   _base_shift = attr_real("base_shift");
   _max_shift  = attr_real("max_shift");
+  if (const std::string t = attr_str("sigmas"); !t.empty()) {
+    std::string why;
+    if (!genai::parse_sigmas_as_run(t, &_sigmas, &why)) {
+      fail_config(fmt("SchedulerSelectStage('{}'): sigmas: {} (got \"{}\")",
+                      this->id(), why, t));
+    }
+  }
   namespace k = genai::scheduler_spec;
   if (!_type.empty() && _type != k::kSimple && _type != k::kKarras &&
       _type != k::kExponential && _type != k::kBooguV1 &&
@@ -110,6 +128,10 @@ SchedulerSelectStage::SchedulerSelectStage(const SessionContextIntf* s,
     fail_config(fmt("SchedulerSelectStage('{}'): type must be simple | karras "
                     "| exponential | boogu_v1 | normal | sgm_uniform | beta | "
                     "linear_quadratic (got \"{}\")", this->id(), _type));
+  }
+  if (_type == k::kBooguV1 && !_sigmas.empty()) {
+    fail_config(fmt("SchedulerSelectStage('{}'): sigmas are not for "
+                    "boogu_v1, whose schedule ascends", this->id()));
   }
   const bool cfg = this->config().is_object();
   if (cfg && this->config().as_object().contains("beta_alpha") &&
@@ -154,6 +176,8 @@ SchedulerSelectStage::resolved_spec() const
   if (_shift > 0.0) { shift = _shift; }
   if (!_shift_type.empty()) { shift_type = _shift_type; }
   if (_rho > 0.0) { rho = _rho; }
+  // A schedule given as run is its own step count.
+  if (!_sigmas.empty()) { steps = (std::int64_t)_sigmas.size() - 1; }
 
   namespace k = genai::scheduler_spec;
   FlexData fd = FlexData::make_object();
@@ -164,6 +188,12 @@ SchedulerSelectStage::resolved_spec() const
   o.insert_or_assign(k::kShift, FlexData::make_real(shift));
   o.insert_or_assign(k::kShiftType, FlexData::make_string(shift_type));
   o.insert_or_assign(k::kRho, FlexData::make_real(rho));
+  if (!_sigmas.empty()) {
+    FlexData sg = FlexData::make_array();
+    auto a = sg.as_array();
+    for (double v : _sigmas) { a.push_back(FlexData::make_real(v)); }
+    o.insert_or_assign(k::kSigmas, std::move(sg));
+  }
   if (type == k::kBeta) {
     o.insert_or_assign(k::kBetaAlpha,
                        FlexData::make_real(_beta_alpha > 0.0 ? _beta_alpha

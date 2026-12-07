@@ -647,11 +647,15 @@ public:
   // a MoE that fits. `limit` (bytes, 0 none): the most the model may hold
   // in all, `scratch` in it (load_spec::kMemoryLimitMb). `cache` (bytes, 0
   // none): the cache the host asks for (load_spec::kExpertCacheMb) -- at
-  // most that, never past what the box and the limit leave.
+  // most that. Asked for, it may pass the irreversible headroom Auto keeps
+  // (a size chosen is the chooser's trade): it is sized in the larger of
+  // Auto's budget and what `mc`'s GPU keeps resident beside the plan and
+  // the run (with no `mc`, Auto's budget), then the limit.
   static std::size_t lm_expert_cache_bytes(
       const SessionContextIntf* session, const std::string& dir,
       const Config& c, std::size_t scratch, std::size_t limit = 0,
-      std::size_t cache = 0);
+      std::size_t cache = 0,
+      const metal_compute::MetalCompute* mc = nullptr);
   // Whether a host asking for the n-gram table in memory (load_spec::
   // kNgramResident) gets it: where the model with EVERY expert resident
   // and the table fits what lm_expert_cache_bytes sizes the model in --

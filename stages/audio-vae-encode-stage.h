@@ -6,6 +6,7 @@
 #include "pipeline/typed-stage.h"
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
+#include "stages/minimax-h3-parts.h"
 #include "stages/model-memory.h"
 #include "generative-models/vae-model-registry.h"
 #endif
@@ -108,6 +109,9 @@ public:
 
 private:
   std::string _hf_dir;
+  // MiniMax-H3's audio VAE from a folder of its own (`audio_vae_dir`,
+  // stages/minimax-h3-parts.h). Unset: the model root's.
+  minimax_h3_parts::Parts _h3_parts;
   std::string _family;
   std::uint64_t _latents = 0;
   int    _cfg_rate    = 0;

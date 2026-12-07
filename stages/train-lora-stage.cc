@@ -9,6 +9,7 @@
 #include "interfaces/session-services-intf.h"
 #include "common/flex-bag.h"
 #include "stages/model-memory-host.h"
+#include "stages/minimax-h3-parts.h"
 #include "stages/model-memory.h"
 #include "stages/model-registry.h"
 
@@ -96,7 +97,7 @@ constexpr SpecExtra kSeedSequenceExtra[] = {
   {spec_key::kChoices, kSeedSequenceChoices},
 };
 
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "hf_dir",
    .type = ConfigType::String,
    .doc = "the model to train on: a registry key or a checkpoint root "
@@ -385,6 +386,13 @@ const CommandSpec kCommands[] = {
    .args = kPreviewArgs, .results = kPreviewResults},
 };
 
+// MiniMax-H3's part keys (minimax-h3-parts.h), ACCEPTED so one graph's
+// keys can be set on every H3 stage alike -- and UNREAD: this stage
+// trains on what the conditioner and the VAE encoders upstream already
+// encoded, and its own claims name the DiT and its adapters alone.
+// Those encoders take the keys; nothing here would read a part.
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "train-lora",
   .doc = "Train a LoRA adapter on a diffusion model from a training-"
@@ -398,7 +406,7 @@ const StageSpec kSpec = {
   .category = StageCategory::Generative,
   .iports = kIports,
   .oports = kOports,
-  .attrs = kAttrs,
+  .attrs = kAllAttrs,
   .commands = kCommands,
 };
 

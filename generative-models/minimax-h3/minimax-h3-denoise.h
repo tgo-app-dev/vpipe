@@ -227,6 +227,12 @@ struct DenoiseRequest {
   // `refine_sigmas` take its place: they are the same thing for a
   // refine, the video's sigmas as run.
   std::vector<double> video_sigmas;
+  // The AUDIO's sigmas AS RUN, terminal 0 included, in place of the
+  // mapping above or the grid `audio_shift` makes -- installed verbatim
+  // (MiniMaxH3Scheduler::set_sigmas_as_run). As many points as the
+  // video's schedule, or the request is refused: step i of one pairs with
+  // step i of the other. Not read on a refine, whose audio is held.
+  std::vector<double> audio_sigmas;
   // How a step is taken (StepUpdate). Named, it overrides a sampling
   // contract's update. A flow-map adapter's step IS its jump to the next
   // sigma, so under a live one anything but Euler is refused.
@@ -336,6 +342,7 @@ struct DenoiseRequest {
     condition_timestep = (float)p.condition_timestep;
     condition_audio_timestep = (float)p.condition_audio_timestep;
     video_sigmas = p.sigmas;
+    audio_sigmas = p.audio_sigmas;
   }
 };
 

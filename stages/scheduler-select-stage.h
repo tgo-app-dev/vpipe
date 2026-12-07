@@ -70,6 +70,8 @@ private:
   std::int64_t _seq_len = 0;
   double       _base_shift = 0.0;
   double       _max_shift = 0.0;
+  // The schedule as run (`sigmas`), terminal 0 included; empty: none.
+  std::vector<double> _sigmas;
   std::uint64_t _emitted = 0;
 };
 

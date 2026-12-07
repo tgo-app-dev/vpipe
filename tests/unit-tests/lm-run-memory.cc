@@ -12,6 +12,7 @@
 #include "generative-models/model-loader.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/shared/stream-sizing.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "pipeline/resource-claim-delivery.h"
 #include "pipeline/resource-plan.h"
@@ -299,7 +300,12 @@ TEST(lm_run_memory, the_cache_is_at_most_what_the_host_asks)
   auto w = MetalLlamaWeights::open_model(dir);
   ASSERT_TRUE(w.has_value());
   if (!w.has_value()) { return; }
-  const std::size_t ex = MetalQwenModel::routed_expert_bytes(*w, c);
+  // The experts as the loader and the claim hold them: a GGUF's in their
+  // own blocks (gguf_native_expert_bytes), else the view's.
+  const std::size_t viewed = MetalQwenModel::routed_expert_bytes(*w, c);
+  const std::size_t native =
+      w->is_gguf() ? MetalQwenModel::gguf_native_expert_bytes(dir, c) : 0;
+  const std::size_t ex = native > 0 ? native : viewed;
   const std::size_t layer = ex / (std::size_t)std::max(1, c.n_layers);
   LmRunShape shape;
   shape.page_tokens = 512;
@@ -372,6 +378,80 @@ TEST(lm_run_memory, the_cache_is_at_most_what_the_host_asks)
               floor >> 20, ex >> 20);
   EXPECT_TRUE(mgr->planned_weight_bytes(dir) == rest + ex / 2);
   mgr->clear_declarations();
+}
+
+// A cache ASKED FOR on a box too small for the model is the asker's
+// trade: it passes the irreversible headroom Auto keeps back, up to what
+// the GPU keeps resident beside the run -- more than Auto gives where the
+// GPU holds more -- and, with no GPU named, stays within Auto's budget, as
+// before. A limit bounds it either way.
+// Env: VPIPE_QWEN35_MOE_TEST_MODEL_PATH (config and shard headers only;
+// a Qwen4-35B-A3B GGUF serves).
+TEST(lm_run_memory, a_cache_asked_for_passes_autos_headroom)
+{
+  const std::string dir = env_("VPIPE_QWEN35_MOE_TEST_MODEL_PATH");
+  if (dir.empty()) { return; }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  ModelLoader loader(&sess);
+  const auto mcfg = loader.load_config(dir);
+  ASSERT_TRUE(mcfg.has_value());
+  if (!mcfg.has_value()) { return; }
+  MetalQwenModel::Config c = MetalQwenModel::config_from(*mcfg);
+  ASSERT_TRUE(c.is_moe());
+  auto w = MetalLlamaWeights::open_model(dir);
+  ASSERT_TRUE(w.has_value());
+  if (!w.has_value()) { return; }
+  const std::size_t ex = MetalQwenModel::routed_expert_bytes(*w, c);
+  LmRunShape shape;
+  shape.page_tokens = 512;
+  shape.max_pages = 64;
+  shape.kv_tokens = 512 * 64;
+  c.page_tokens = shape.page_tokens;
+  c.max_pages = (int)shape.max_pages;
+  const std::size_t run = lm_run_bytes(&sess, dir, shape);
+
+  auto cache = [&](const MetalCompute* m, std::size_t limit,
+                   std::size_t asked) {
+    return MetalQwenModel::lm_expert_cache_bytes(nullptr, dir, c, run,
+                                                 limit, asked, m);
+  };
+  // a 24 GB box: Auto keeps 8 GB of it back; its GPU's working set
+  // scaled to it
+  ::setenv("VPIPE_RAM_LIMIT_MB", "24576", 1);
+  const std::size_t rec =
+      stream_gpu_working_set(mc->memory_budget().recommended);
+  const std::size_t aut = cache(mc, 0, 0);
+  const std::size_t twice = cache(mc, 0, 2 * aut);
+  const std::size_t plain = cache(nullptr, 0, 2 * aut);
+  const std::size_t most = cache(mc, 0, (std::size_t)1 << 50);
+  const std::size_t lim = run + (std::size_t)(6) * ((std::size_t)1 << 30);
+  const std::size_t under = cache(mc, lim, 2 * aut);
+  const std::size_t under_plain = cache(nullptr, lim, 2 * aut);
+  ::unsetenv("VPIPE_RAM_LIMIT_MB");
+  std::printf("[lm-run] a 24 GB box, the GPU keeping %zu MB: Auto %zu MB; "
+              "twice asked %zu MB (no GPU named %zu); the most %zu MB; "
+              "under a %zu MB limit %zu (%zu)\n", rec >> 20, aut >> 20,
+              twice >> 20, plain >> 20, most >> 20, lim >> 20,
+              under >> 20, under_plain >> 20);
+  ASSERT_TRUE(aut > 0);
+  if (aut == 0) { return; }
+  // no GPU named: Auto's budget bounds it, as before
+  EXPECT_TRUE(plain == aut);
+  // never under Auto's when asked for more (0: every expert resident)
+  EXPECT_TRUE(twice == 0 || (twice >= aut && twice <= 2 * aut));
+  // at most what the scaled working set keeps beside the run -- or
+  // Auto's, where its budget is the larger (or every expert resident)
+  EXPECT_TRUE(most == 0 || most == aut || most + run <= rec);
+  EXPECT_TRUE(twice != 0 || most == 0);
+  EXPECT_TRUE(most == 0 || most >= twice);
+  if (rec > ((std::size_t)16 << 30) && twice != 0 && 2 * aut < ex) {
+    // the GPU holds more than Auto's budget: more than Auto
+    EXPECT_TRUE(twice > aut);
+  }
+  // a limit bounds it either way
+  EXPECT_TRUE(under == under_plain);
 }
 
 // A stack's route, read off the checkpoint before it loads

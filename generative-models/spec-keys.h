@@ -68,6 +68,9 @@ inline constexpr std::string_view kBaseSeq       = "base_seq";       // int
 inline constexpr std::string_view kMaxSeq        = "max_seq";        // int
 inline constexpr std::string_view kSeqLen        = "seq_len";        // int
 inline constexpr std::string_view kNumTrain      = "num_train";      // int
+// The schedule AS RUN, terminal 0 included (reals, strictly falling from
+// at most 1): every other field's grid replaced, its count the steps.
+inline constexpr std::string_view kSigmas        = "sigmas";
 
 }  // namespace scheduler_spec
 

@@ -407,6 +407,34 @@ denoise(const DenoiseRequest& req, std::string* err)
     // zero included. See DenoiseRequest::num_steps for why the two differ.
     return fail("denoise: bad step count " + std::to_string(req.num_steps));
   }
+  // The audio's own sigmas as run, in place of what the branch above
+  // gave it: as many points as the video's, so the steps pair.
+  if (!refine && !req.audio_sigmas.empty()) {
+    std::string why;
+    if (!MiniMaxH3Scheduler::sigmas_ok(req.audio_sigmas, &why)) {
+      return fail("denoise: the audio's sigmas: " + why);
+    }
+    if (!sa.set_sigmas_as_run(req.audio_sigmas)) {
+      return fail(fmt("denoise: the audio's {} sigmas are not a strictly "
+                      "decreasing grid from at most 1 to exactly 0",
+                      req.audio_sigmas.size())());
+    }
+    if (sa.num_inference_steps() != sv.num_inference_steps()) {
+      // Say what fixed the video's count: a fixed grid does not follow
+      // the audio's, so the list must be made to fit it.
+      const std::string from =
+          given ? std::string("the video's sigmas as given")
+          : sc != nullptr ? "the sampling contract of " + sc->release
+          : grid == &req.sigma_grid ? std::string("the requested grid")
+          : grid != nullptr ? fmt("the flow-map adapter's grid ({})",
+                                  fm != nullptr ? fm->version : "live")()
+          : fmt("the step count, {}", req.num_steps)();
+      return fail(fmt("denoise: the audio's {} sigmas make {} steps, the "
+                      "video's schedule {} ({}): give both as many",
+                      req.audio_sigmas.size(), sa.num_inference_steps(),
+                      sv.num_inference_steps(), from)());
+    }
+  }
   // The shift collapses duplicate sigmas, and it does so at whichever
   // grid points ITS shift happens to collide -- so the two schedules can
   // come back with different lengths from the same request. Step i of
@@ -720,7 +748,8 @@ denoise(const DenoiseRequest& req, std::string* err)
   // the loop's plain default: the line that says a sampler or a grid the
   // graph named actually ran.
   if (sess != nullptr &&
-      (renoise || res_ms || given || req.update != StepUpdate::kAuto)) {
+      (renoise || res_ms || given || req.update != StepUpdate::kAuto ||
+       (!refine && !req.audio_sigmas.empty()))) {
     const char* how =
         renoise ? "RE-NOISED (x0 at each sigma, then fresh noise to the "
                   "next)"
@@ -747,12 +776,20 @@ denoise(const DenoiseRequest& req, std::string* err)
       }
       return r;
     };
+    const bool audio_given = !refine && !req.audio_sigmas.empty();
     if (given) {
-      on = fmt(", on the video's sigmas as given [{}], the audio's mapped "
-               "through shifts {:.4g}/{:.4g} [{}]", list(sv.sigmas()),
-               req.video_shift, req.audio_shift, list(sa.sigmas()))();
+      on = audio_given
+          ? fmt(", on the video's sigmas as given [{}], the audio's as "
+                "given [{}]", list(sv.sigmas()), list(sa.sigmas()))()
+          : fmt(", on the video's sigmas as given [{}], the audio's "
+                "mapped through shifts {:.4g}/{:.4g} [{}]",
+                list(sv.sigmas()), req.video_shift, req.audio_shift,
+                list(sa.sigmas()))();
     } else if (sc != nullptr) {
       on = fmt(", on {}'s grid", sc->release)();
+    }
+    if (audio_given && !given) {
+      on += fmt(", the audio's sigmas as given [{}]", list(sa.sigmas()))();
     }
     sess->info(fmt("h3-denoise: {} steps {}, {}{}", steps, how, whose,
                    on));

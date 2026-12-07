@@ -8,7 +8,9 @@
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -400,7 +402,7 @@ std::unique_ptr<KandinskySr>
 KandinskySr::load(std::shared_ptr<WeightSet> ws_dit,
                   std::shared_ptr<WeightSet> ws_vae, MetalCompute* mc,
                   const MetalKandinskySrDit::Config& dit, bool autotune,
-                  std::string* err)
+                  std::string* err, int vae_i8_tier)
 {
   auto m = std::unique_ptr<KandinskySr>(new KandinskySr());
   m->_mc = mc;
@@ -430,6 +432,26 @@ KandinskySr::load(std::shared_ptr<WeightSet> ws_dit,
     }
     return nullptr;
   }
+  // THE VAE DECODER ON int8, asked apart from the transformer's tier: a
+  // codec is the last step before the pixels, and on a restoration (x1,
+  // where the transformer moves the picture least) its int8 costs more
+  // than the transformer's. The ENCODE stays f16: its int8 route cost the
+  // pictures far more than its speed is worth. MEASURED on the M5 Ultra,
+  // a 1024 px tile on 'accurate': encode 131 -> 108 ms, decode 260 ->
+  // 199 ms; the e2e golden's pictures (x1 / x2 / x4, dB from fp32) with
+  // the transformer on int8 54.2 / 45.9 / 39.8, + the decode 46.9 / 43.4
+  // / 38.9, + the encode too 41.3 / 36.7 / 32.1 -- the reference's own
+  // bf16 50.3 / 40.3 / 34.6. VPIPE_KANDINSKY_SR_VAE_I8: 0 keeps the VAE
+  // f16, 2 takes the encode too (the A/Bs).
+  const char* vi8 = std::getenv("VPIPE_KANDINSKY_SR_VAE_I8");
+  const int vmode = vi8 != nullptr ? std::atoi(vi8) : 1;
+  if (vae_i8_tier >= 0 && vmode != 0) {
+    MetalFlux2Vae::Accel a;
+    a.i8_gemm = true;
+    a.i8_tier = vae_i8_tier;
+    a.encode = vmode == 2;
+    m->_vae->set_accel(a);
+  }
   return m;
 }
 
@@ -441,6 +463,12 @@ KandinskySr::tile(const float* in, float* out, int ti, std::string* err,
     if (err != nullptr) { *err = m; }
     return false;
   };
+  using Clk = std::chrono::steady_clock;
+  auto ms = [](Clk::time_point a, Clk::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  _times = {};
+  const Clk::time_point t0 = Clk::now();
   const int T = tile_pixels(), L = _dit->config().tile;
   const int C = _dit->config().in_ch;
   const std::size_t px = (std::size_t)3 * T * T;
@@ -457,7 +485,9 @@ KandinskySr::tile(const float* in, float* out, int ti, std::string* err,
       d[i] = (_Float16)(in[i] * 2.0f - 1.0f);
     }
   }
+  const Clk::time_point t1 = Clk::now();
   const SharedBuffer z = _vae->encode(_img, T, T);
+  const Clk::time_point t2 = Clk::now();
   if (z.empty() || z.byte_size() < lat * 2) {
     return fail("kandinsky-image-sr: the VAE encode failed");
   }
@@ -466,11 +496,14 @@ KandinskySr::tile(const float* in, float* out, int ti, std::string* err,
     auto* d = (float*)_lq.contents();
     for (std::size_t i = 0; i < lat; ++i) { d[i] = (float)s[i]; }
   }
+  const Clk::time_point t3 = Clk::now();
   if (!_dit->forward(_lq, ti, &_x0, &_x0h, err, after_block)) {
     return false;
   }
+  const Clk::time_point t4 = Clk::now();
   std::string verr;
   const SharedBuffer dec = _vae->decode(_x0h, L, L, &verr);
+  const Clk::time_point t5 = Clk::now();
   if (dec.empty() || dec.byte_size() < px * 2) {
     return fail("kandinsky-image-sr: the VAE decode failed" +
                 (verr.empty() ? std::string() : ": " + verr));
@@ -480,6 +513,13 @@ KandinskySr::tile(const float* in, float* out, int ti, std::string* err,
     const float v = std::min(std::max((float)s[i], -1.0f), 1.0f);
     out[i] = (v + 1.0f) * 0.5f;
   }
+  const Clk::time_point t6 = Clk::now();
+  _times.in = ms(t0, t1);
+  _times.encode = ms(t1, t2);
+  _times.latent = ms(t2, t3);
+  _times.dit = ms(t3, t4);
+  _times.decode = ms(t4, t5);
+  _times.out = ms(t5, t6);
   return true;
 }
 

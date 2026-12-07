@@ -1309,7 +1309,8 @@ TEST(model_catalog, minimaxai_publishes_both_partitions_too) {
 TEST(model_catalog, several_models_can_share_one_repo) {
   // MiniMaxAI's repo publishes a third: its text encoder alone, which
   // MiniMax-H3-Image conditions on -- and the partitions in pieces, each
-  // one's DiT and the VAEs they share (three more). Comfy-Org's two
+  // one's DiT and the VAEs they share (three more), and the tokenizer
+  // and processor alone (one more). Comfy-Org's two
   // more: the PRUNED FL2VA DiT (int8 ConvRot and bf16) pi-H3's adapters
   // run on -- DiTs hanging off the FL2VA partition, which is why a
   // partition is selected by its exact handle
@@ -1317,7 +1318,7 @@ TEST(model_catalog, several_models_can_share_one_repo) {
   for (const char* repo : {"Comfy-Org/MiniMax-H3", "MiniMaxAI/MiniMax-H3"}) {
     const auto h3 = catalog_all_by_path(repo);
     EXPECT_TRUE(h3.size() == (std::string(repo) == "MiniMaxAI/MiniMax-H3"
-                                  ? 6u
+                                  ? 7u
                                   : 4u));
     bool fl = false, ref = false;
     std::vector<std::string> keys;
@@ -1794,6 +1795,46 @@ TEST(model_catalog, minimax_h3_old_handles_pick_what_they_did)
                   handle.c_str(), got.c_str(), name.c_str());
     }
     EXPECT_TRUE(got == name);
+  }
+}
+
+// The tokenizer ALONE, for a layout that holds the encoder as one file
+// and no tokenizer: FL2VA's tokenizer/ and processor/ files exactly, by
+// its own name -- and no handle an older caller sends picks it, nor
+// stops picking what it did (minimax_h3_old_handles_pick_what_they_did
+// keeps the full list).
+TEST(model_catalog, minimax_h3_tokenizer_is_a_record_of_its_own)
+{
+  const auto cands = catalog_all_by_path("MiniMaxAI/MiniMax-H3");
+  const std::string name = "MiniMaxAI/MiniMax-H3-tokenizer";
+  const auto* tk = catalog_by_name(name);
+  const auto* fl = catalog_by_name("MiniMaxAI/MiniMax-H3-FL2VA");
+  ASSERT_TRUE(tk != nullptr && fl != nullptr);
+  if (tk == nullptr || fl == nullptr) { return; }
+  EXPECT_TRUE(tk->hf_path == "MiniMaxAI/MiniMax-H3");
+  EXPECT_TRUE(tk->model_type == "minimax-h3-tokenizer");
+  EXPECT_TRUE(tk->version == "H3-tokenizer");
+  EXPECT_TRUE(tk->parent_model_type.empty());
+  EXPECT_FALSE(tk->needs_tokenizer_json);
+  EXPECT_TRUE(catalog_pick_variant(cands, name) == tk);
+  EXPECT_TRUE(catalog_pick_variant(cands, "minimax-h3-tokenizer") == tk);
+  EXPECT_TRUE(catalog_pick_variant(cands, "H3-tokenizer") == tk);
+  std::vector<std::string> want;
+  for (const std::string& f : fl->files) {
+    if (f.starts_with("FL2VA/tokenizer/") ||
+        f.starts_with("FL2VA/processor/")) {
+      want.push_back(f);
+    }
+  }
+  EXPECT_TRUE(!want.empty() && tk->files == want);
+  // The handles of the whole partitions and of the pieces stay theirs.
+  for (const char* h : {"fl2va", "FL2VA", "H3-FL2VA", "ref2va", "H3-Ref2VA",
+                        "minimax-h3-fl2va", "minimax-h3-ref2va"}) {
+    const ModelCatalogEntry* e = catalog_pick_variant(cands, h);
+    EXPECT_TRUE(e != nullptr && e != tk);
+  }
+  for (const char* h : {"h3", "H3", "minimax-h3"}) {
+    EXPECT_TRUE(catalog_pick_variant(cands, h) == nullptr);
   }
 }
 

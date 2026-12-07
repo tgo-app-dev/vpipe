@@ -1628,6 +1628,120 @@ TEST(minimax_h3_layout, a_guide_lies_where_it_is_pinned)
               L.num_condition_audio_rows == 2 * naud);
 }
 
+// Keyframes and a guide BESIDE references (generate-video's
+// `keyframes_with_references`): after the reference blocks, each row
+// where the keyframe layout would put it relative to the target's own
+// origin. With no reference that is the keyframe layout itself, row for
+// row; with one, every anchor and guide row moves with the target along
+// time alone, and they are conditioning as the references' rows are.
+TEST(minimax_h3_layout, keyframes_and_a_guide_lie_beside_references)
+{
+  const std::vector<int> tags(5, h3::kTextTag);
+  const int nt = 5, lt = 12, lh = 4, lw = 6;
+  const int naud = h3::audio_latent_num_frames(39);
+  const int rpf = (lh / 2) * (lw / 2);
+  const std::vector<h3::Anchor> ends = {h3::Anchor::kFirst,
+                                        h3::Anchor::kLast};
+  // From pixel frame 15, not 0, so a guide's origin that dropped its
+  // frame offset moves every one of its rows and is caught.
+  const std::vector<h3::Guide> guides = {{15, 7, 37}};
+  h3::PackedLayout kf, r0;
+  ASSERT_TRUE(h3::build_packed_sequence(tags, lt, lh, lw, naud, 2, 2,
+                                        h3::kAudioChannels, ends, &kf,
+                                        guides));
+  ASSERT_TRUE(h3::build_ref2va_packed_sequence(
+      tags, {}, lt, lh, lw, naud, 2, 2, h3::kAudioChannels, &r0, ends,
+      guides));
+  EXPECT_TRUE(r0.seq_len == kf.seq_len);
+  EXPECT_TRUE(r0.position_ids == kf.position_ids);
+  EXPECT_TRUE(r0.token_tags == kf.token_tags);
+  EXPECT_TRUE(r0.video_indices == kf.video_indices);
+  EXPECT_TRUE(r0.audio_indices == kf.audio_indices);
+  EXPECT_TRUE(r0.num_condition_video_rows == kf.num_condition_video_rows);
+  EXPECT_TRUE(r0.num_condition_audio_rows == kf.num_condition_audio_rows);
+  EXPECT_TRUE(r0.num_condition_video_rows == (2 + 7) * rpf);
+  EXPECT_TRUE(r0.num_condition_audio_rows == 2 * 37);
+  EXPECT_TRUE(r0.video_start == kf.video_start);
+  EXPECT_TRUE(r0.audio_start == kf.audio_start);
+
+  // One picture reference ahead of them.
+  h3::Reference pic;
+  pic.kind = h3::Reference::Kind::kImage;
+  pic.num_latent_frames = 1;
+  pic.latent_height = 8;
+  pic.latent_width = 8;
+  const int pic_rows = (8 / 2) * (8 / 2);
+  h3::PackedLayout r1, plain;
+  ASSERT_TRUE(h3::build_ref2va_packed_sequence(
+      tags, {pic}, lt, lh, lw, naud, 2, 2, h3::kAudioChannels, &r1, ends,
+      guides));
+  ASSERT_TRUE(h3::build_ref2va_packed_sequence(
+      tags, {pic}, lt, lh, lw, naud, 2, 2, h3::kAudioChannels, &plain));
+  const int extra_v = (2 + 7) * rpf, extra_a = 2 * 37;
+  EXPECT_TRUE(r1.seq_len == plain.seq_len + extra_v + extra_a);
+  EXPECT_TRUE(r1.num_condition_video_rows == pic_rows + extra_v);
+  EXPECT_TRUE(r1.num_condition_audio_rows == extra_a);
+  EXPECT_TRUE(r1.num_condition_rows == pic_rows + extra_v);
+  EXPECT_TRUE(r1.num_video_rows == plain.num_video_rows &&
+              r1.num_audio_rows == plain.num_audio_rows);
+  auto P = [](const h3::PackedLayout& L, int row, int a) {
+    return L.position_ids[(std::size_t)row * 3 + (std::size_t)a];
+  };
+  // The target where the plain request has it, and each anchor and
+  // guide row, against the keyframe layout, by the same time shift.
+  const double shift = P(r1, r1.video_start, 0) - P(kf, kf.video_start, 0);
+  double worst = 0.0;
+  for (int i = 0; i < r1.num_video_rows; ++i) {
+    for (int a = 0; a < 3; ++a) {
+      worst = std::max(worst, std::fabs(P(r1, r1.video_start + i, a) -
+                                        P(plain, plain.video_start + i, a)));
+    }
+  }
+  for (int i = 0; i < extra_v; ++i) {
+    const int g = r1.video_indices[(std::size_t)(pic_rows + i)];
+    const int k = kf.video_indices[(std::size_t)i];
+    worst = std::max(worst, std::fabs(P(r1, g, 0) - (P(kf, k, 0) + shift)));
+    for (int a = 1; a < 3; ++a) {
+      worst = std::max(worst, std::fabs(P(r1, g, a) - P(kf, k, a)));
+    }
+    EXPECT_TRUE(r1.token_tags[(std::size_t)g] == h3::kVideoTag);
+  }
+  for (int i = 0; i < extra_a; ++i) {
+    const int g = r1.audio_indices[(std::size_t)i];
+    const int k = kf.audio_indices[(std::size_t)i];
+    worst = std::max(worst, std::fabs(P(r1, g, 0) - (P(kf, k, 0) + shift)));
+    worst = std::max(worst, std::fabs(P(r1, g, 2) - P(kf, k, 2)));
+    EXPECT_TRUE(r1.token_tags[(std::size_t)g] == h3::kAudioTag);
+  }
+  std::printf("[minimax_h3_layout] keyframes beside a reference: shift "
+              "%.3f, worst %.3e\n", shift, worst);
+  EXPECT_TRUE(shift > 0.0);
+  EXPECT_TRUE(worst < 1e-9);
+  // Pinned: the anchors and guide at the condition level, the target not.
+  std::vector<float> uniq;
+  std::vector<int> ri;
+  h3::build_row_timesteps(r1, 0.25f, 0.5f, 0.75f, &uniq, &ri, 0.875f);
+  auto ts = [&](int row) { return uniq[(std::size_t)ri[(std::size_t)row]]; };
+  EXPECT_TRUE(ts(r1.video_indices[(std::size_t)(pic_rows + extra_v - 1)]) ==
+              0.75f);
+  EXPECT_TRUE(ts(r1.audio_indices[0]) == 0.875f);
+  EXPECT_TRUE(ts(r1.video_start) == 0.25f);
+  EXPECT_TRUE(ts(r1.audio_start) == 0.5f);
+  // Refused as the keyframe builder refuses it: an empty guide, one past
+  // the clip's frames, one whose sound runs past the soundtrack.
+  for (const h3::Guide& bad :
+       {h3::Guide{0, 0, 0}, h3::Guide{40, 7, 0}, h3::Guide{0, 1, naud + 1}}) {
+    h3::PackedLayout x;
+    EXPECT_FALSE(h3::build_packed_sequence(tags, lt, lh, lw, naud, 2, 2,
+                                           h3::kAudioChannels, ends, &x,
+                                           {bad}));
+    EXPECT_FALSE(h3::build_ref2va_packed_sequence(
+        tags, {pic}, lt, lh, lw, naud, 2, 2, h3::kAudioChannels, &x, ends,
+        {bad}));
+  }
+  (void)nt;
+}
+
 // THE ROW ORDER generate-video packs a guide (and an anchor) in, and
 // reads its output back through, is the layout's: cell r of a frame is
 // the (patch_h, patch_w) block at height r / gw, width r % gw of every

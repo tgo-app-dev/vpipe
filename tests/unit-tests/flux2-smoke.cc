@@ -1166,36 +1166,50 @@ TEST(flux2_smoke, vae_decode_flash_attn_matches_scalar)
   namespace fs = std::filesystem;
   std::string vdir = std::string(root) + "/vae";
   if (!fs::exists(fs::path(vdir) / "config.json")) { vdir = root; }
-  const int gh = 32, gw = 32;                        // 512x512 -> 1024 mid tokens
-  auto decode_rgb = [&](bool scalar) {
-    if (scalar) { ::setenv("VPIPE_FLUX2_NO_MMA_ATTN", "1", 1); }
-    auto m = MetalFlux2Vae::load(vdir, mc, MetalFlux2Vae::Config{});
-    ::unsetenv("VPIPE_FLUX2_NO_MMA_ATTN");
-    std::vector<float> out;
-    if (m == nullptr) { return out; }
-    const int C = m->config().dit_channels();
-    SharedBuffer z = mc->make_shared_buffer((std::size_t)C * gh * gw * 2);
-    std::mt19937 rng(1234);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    auto* d = static_cast<_Float16*>(z.contents());
-    for (std::size_t i = 0; i < (std::size_t)C * gh * gw; ++i) {
-      d[i] = (_Float16)nd(rng);
+  // Two geometries: 32x32 latents put 64x64 = 4096 tokens through the mid
+  // block, whole 32-token tiles; 25x23 put 50x46 = 2300, 28 past the last
+  // whole tile -- the head-dim split's UNALIGNED pipeline, which the
+  // load-time gate (2048 tokens) never runs.
+  for (const auto& g : {std::pair<int, int>{32, 32}, {25, 23}}) {
+    const int gh = g.first, gw = g.second;
+    std::string pick;
+    auto decode_rgb = [&](bool scalar) {
+      if (scalar) { ::setenv("VPIPE_FLUX2_NO_MMA_ATTN", "1", 1); }
+      auto m = MetalFlux2Vae::load(vdir, mc, MetalFlux2Vae::Config{});
+      ::unsetenv("VPIPE_FLUX2_NO_MMA_ATTN");
+      std::vector<float> out;
+      if (m == nullptr) { return out; }
+      if (!scalar) { pick = m->mid_attn_name(); }
+      const int C = m->config().dit_channels();
+      SharedBuffer z = mc->make_shared_buffer((std::size_t)C * gh * gw * 2);
+      std::mt19937 rng(1234);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      auto* d = static_cast<_Float16*>(z.contents());
+      for (std::size_t i = 0; i < (std::size_t)C * gh * gw; ++i) {
+        d[i] = (_Float16)nd(rng);
+      }
+      std::string err;
+      SharedBuffer o = m->decode(z, gh, gw, &err);
+      if (o.empty()) { return out; }
+      const std::size_t n = (std::size_t)3 * (gh * 16) * (gw * 16);
+      out.resize(n);
+      const auto* p = static_cast<const _Float16*>(o.contents());
+      for (std::size_t i = 0; i < n; ++i) { out[i] = (float)p[i]; }
+      return out;
+    };
+    const std::vector<float> flash = decode_rgb(false);
+    const std::vector<float> scal  = decode_rgb(true);
+    ASSERT_TRUE(!flash.empty() && flash.size() == scal.size());
+    const double r = rel_l2_(flash.data(), scal.data(), flash.size());
+    std::printf("[flux2_smoke] %s vs scalar rel-L2 = %.6g (%dx%d latents, "
+                "%d mid tokens)\n", pick.c_str(), r, gh, gw,
+                4 * gh * gw);
+    EXPECT_TRUE(r < 3e-2);
+    // On matrix cores the recipe's first member at D = 512 is the split.
+    if (std::getenv("VPIPE_VAE_NO_SPLIT_ATTN") == nullptr) {
+      EXPECT_TRUE(pick == "nax-split");
     }
-    std::string err;
-    SharedBuffer o = m->decode(z, gh, gw, &err);
-    if (o.empty()) { return out; }
-    const std::size_t n = (std::size_t)3 * (gh * 16) * (gw * 16);
-    out.resize(n);
-    const auto* p = static_cast<const _Float16*>(o.contents());
-    for (std::size_t i = 0; i < n; ++i) { out[i] = (float)p[i]; }
-    return out;
-  };
-  const std::vector<float> flash = decode_rgb(false);
-  const std::vector<float> scal  = decode_rgb(true);
-  ASSERT_TRUE(!flash.empty() && flash.size() == scal.size());
-  const double r = rel_l2_(flash.data(), scal.data(), flash.size());
-  std::printf("[flux2_smoke] flash-attn vs scalar rel-L2 = %.6g (512x512)\n", r);
-  EXPECT_TRUE(r < 3e-2);
+  }
 }
 
 // Decode wall-clock at 512 and 1024 (default hwconv + matmul2d path). Warm 2x,

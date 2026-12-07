@@ -491,6 +491,84 @@ TEST(krea2_sampler, scheduler_select_resolves_defaults_and_overrides)
   }
 }
 
+// A schedule AS RUN (`sigmas` on scheduler-select): emitted with its own
+// step count and run as written whatever the type, shift or dynamic
+// shifting -- so a ComfyUI SIGMAS list pasted runs as ComfyUI would. A
+// list that is not a schedule is refused -- one without its terminal 0
+// too (a partial denoise in ComfyUI), never completed -- and so is a
+// list beside boogu_v1, whose schedule ascends.
+TEST(krea2_sampler, a_schedule_as_run_replaces_every_grid)
+{
+  Session sess;
+  FlexData cfg = FlexData::make_object();
+  auto c = cfg.as_object();
+  c.insert_or_assign("type", FlexData::make_string("karras"));
+  c.insert_or_assign("steps", FlexData::make_int(20));
+  c.insert_or_assign("shift", FlexData::make_real(3.0));
+  c.insert_or_assign("sigmas",
+                     FlexData::make_string("[1, 0.8, 0.5, 0.2, 0]"));
+  SchedulerSelectStage st(&sess, "c", {}, std::move(cfg));
+  EXPECT_TRUE(st.config_error().empty());
+  FlexData fd = st.resolved_spec();
+  EXPECT_TRUE(fd.as_object().at("steps").as_int(0) == 4);
+  std::string err;
+  FlowSchedulerSpec spec = FlowSchedulerSpec::from_flex(fd, &err);
+  EXPECT_TRUE(err.empty());
+  const std::vector<double> want = {1.0, 0.8, 0.5, 0.2, 0.0};
+  EXPECT_TRUE(spec.run_sigmas == want);
+  EXPECT_TRUE(spec.steps == 4);
+  EXPECT_TRUE(spec.sigmas() == want);
+  spec.dynamic_shift = true;
+  spec.img_seq_len = 4096;
+  EXPECT_TRUE(spec.sigmas() == want);
+  FlowSampler fs(FlowSamplerSpec{}, spec);
+  EXPECT_TRUE(fs.steps() == 4);
+  // Round trip.
+  EXPECT_TRUE(FlowSchedulerSpec::from_flex(spec.to_flex()) == spec);
+
+  std::vector<double> out;
+  std::string why;
+  for (const char* bad : {"1, 0.5, 0.6, 0", "1.2, 0.5, 0", "0", "a, 0.5, 0",
+                          "1x, 0.5, 0", "", "1, 0.8, 0.5, 0.2"}) {
+    why.clear();
+    EXPECT_FALSE(FlowSchedulerSpec::parse_run_sigmas(
+        FlexData::make_string(bad), &out, &why));
+    EXPECT_TRUE(out.empty() && !why.empty());
+  }
+  EXPECT_TRUE(FlowSchedulerSpec::parse_run_sigmas(
+      FlexData::make_string("1 0.6 0.25 0"), &out, &why));
+  EXPECT_TRUE(out == std::vector<double>({1.0, 0.6, 0.25, 0.0}));
+  // An array, as a graph's JSON may give it: the same rule.
+  FlexData arr = FlexData::make_array();
+  for (double v : {1.0, 0.5}) {
+    arr.as_array().push_back(FlexData::make_real(v));
+  }
+  EXPECT_FALSE(FlowSchedulerSpec::parse_run_sigmas(arr, &out, &why));
+  arr.as_array().push_back(FlexData::make_int(0));
+  EXPECT_TRUE(FlowSchedulerSpec::parse_run_sigmas(arr, &out, &why));
+
+  // The stage refuses a list without its 0, and one beside boogu_v1.
+  auto stage_error = [&](const char* type, const char* sigmas) {
+    FlexData b = FlexData::make_object();
+    auto bo = b.as_object();
+    bo.insert_or_assign("type", FlexData::make_string(type));
+    bo.insert_or_assign("sigmas", FlexData::make_string(sigmas));
+    SchedulerSelectStage bs(&sess, "b", {}, std::move(b));
+    return bs.config_error();
+  };
+  EXPECT_FALSE(stage_error("simple", "1, 0.5").empty());
+  EXPECT_FALSE(stage_error("boogu_v1", "1, 0.5, 0").empty());
+  EXPECT_TRUE(stage_error("simple", "1, 0.5, 0").empty());
+  // ...and the spec read off a hand-written beat drops boogu_v1's, said.
+  FlexData bb = FlexData::make_object();
+  auto bbo = bb.as_object();
+  bbo.insert_or_assign("type", FlexData::make_string("boogu_v1"));
+  bbo.insert_or_assign("sigmas", FlexData::make_string("1, 0.5, 0"));
+  err.clear();
+  const FlowSchedulerSpec boogu = FlowSchedulerSpec::from_flex(bb, &err);
+  EXPECT_TRUE(boogu.run_sigmas.empty() && !err.empty());
+}
+
 // ---- model-agnostic select stages + end-to-end ports --------------------
 
 // The sampler/scheduler select stages forward the user's choice and DO NOT read

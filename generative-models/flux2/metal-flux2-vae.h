@@ -143,6 +143,12 @@ class MetalFlux2Vae {
   const DecodeReport& last_decode() const noexcept { return _report; }
 
   const Config& config() const { return _cfg; }
+  // The mid-block attention the recipe chose at load (vae_mid_attn::name
+  // of it: "nax-split", "mma-q32", ...).
+  const char* mid_attn_name() const
+  {
+    return vae_mid_attn::name(_attn_pick);
+  }
 
   // ACCELERATED MODE (LOSSY), the stages' `i8_gemm` / `i8_gemm_tier`: the
   // 3x3 convs on the hardware int8 convolution (conv2d_hw_3x3_*_i8), as
@@ -177,6 +183,13 @@ class MetalFlux2Vae {
   struct Accel {
     bool i8_gemm = false;
     int  i8_tier = 0;
+    // Whether encode() takes the route too (decode() always does when it
+    // is on). A caller whose encoder loses more than its decoder turns it
+    // off: MEASURED on FLUX.1's VAE at 640^2 on an M5 Ultra, the int8
+    // decode 51.0 dB from the f16 one and the int8 encode (decoded in f16)
+    // 45.5, the fold's alpha no help (0 / 0.125 / 0.5 / 0.75: 42.2 / 43.9
+    // / 44.5 / 40.2).
+    bool encode = true;
   };
   void set_accel(const Accel& a);
   // What set_accel turned on, for the stage's log line ("" for nothing).
@@ -385,6 +398,15 @@ class MetalFlux2Vae {
   metal_compute::ComputeFunction _fn_sdpa_full_wide16, _fn_sdpa_full_wide32,
       _fn_sdpa_full_wide64;
   void load_wide_attn_(int mid_d);
+  // MLX's head-dim split flash at D = 512 (attn_steel_nax_dsplit_h_bd512):
+  // four simdgroups each hold a 128-wide slice of the head and trade their
+  // partial scores, so a 512-wide head fits the matrix units' registers.
+  // Matrix cores only (the library carries a stub elsewhere). One pipeline
+  // per alignment of the token count to its 32-row tiles: [1] aligned.
+  // VPIPE_VAE_NO_SPLIT_ATTN leaves it unloaded.
+  metal_compute::ComputeLibrary _lib_attn_nax;
+  metal_compute::ComputeFunction _fn_attn_split[2];
+  void load_split_attn_(metal_compute::MetalCompute* mc, int mid_d);
   // Simdgroup count the kernel of query tile `bq` was instantiated with; the
   // dispatch has to match it exactly (matmul2d's execution scope is UB
   // otherwise). Mirrors the SAW_INST table in sdpa_mma.metal.
@@ -394,14 +416,11 @@ class MetalFlux2Vae {
   }
 
   // The interchangeable mid-block attention kernels. All compute the same
-  // D=384/512 single-head full attention and are cross-verified against each
-  // other; they differ only in how they get there, and WHICH IS FASTEST IS A
-  // PROPERTY OF THE GPU, not of the shape. On an M4 Pro the materialized
-  // banded GEMM beat the flash kernel 9.1x; on an M5 the matrix-core flash
-  // beats it 1.08-1.46x at every size measured (mid tokens 16k..66k). Neither
-  // is "the" answer, and a query tile picked by a sweep on one machine is not
-  // the tile another wants, so the choice is MEASURED at load rather than
-  // predicted from supports_matrix_cores().
+  // D=384/512 single-head full attention; they differ only in how they get
+  // there, and which is fastest is a property of the GPU. The choice is
+  // vae_mid_attn's RECIPE -- a fixed order per kind of GPU, measured at the
+  // sizes a mid block runs at -- behind its correctness gate, never a
+  // timing: the same member on every load, so the same rounding.
   using MidAttn = vae_mid_attn::Kind;
   MidAttn _attn_pick = MidAttn::kScalar;
   // True when this member's kernels loaded on this GPU.
@@ -420,10 +439,9 @@ class MetalFlux2Vae {
                             std::size_t)>& alloc,
                         const std::function<void(
                             const metal_compute::SharedBuffer&)>& release);
-  // Time every available member on a synthetic mid block and keep the winner
-  // (vae_mid_attn::autotune). Falls back to the capability guess when the tune
-  // cannot run or an override names a member outright.
-  void autotune_mid_attn_(metal_compute::MetalCompute* mc, int C);
+  // Take the recipe's first member that loaded and passes the gate
+  // (vae_mid_attn::choose). An override names a member outright.
+  void choose_mid_attn_(metal_compute::MetalCompute* mc, int C);
 
   // M5 matrix-core dense GEMM (matmul2d) for the conv/1x1 GEMMs, mirroring
   // the Krea-2 VAE. The VAE runs at large M (M = H*W pixels), so the tiled
@@ -585,6 +603,7 @@ class MetalFlux2Vae {
       _fn_i8_quant, _fn_i8_fold;
   bool _i8_conv = false;         // the route is on
   bool _i8_all_convs = false;    // ...for the residual stream's convs too
+  bool _i8_encode = true;        // ...in encode() as well (Accel::encode)
   float _i8_alpha = 0.25f;       // SmoothQuant's migration
   int _i8_convs = 0;             // see i8_convs()
   // The int8 tile for this width (64, 32, 16), or 0 when it has none.

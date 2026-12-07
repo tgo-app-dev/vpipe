@@ -6,6 +6,7 @@
 #include "pipeline/typed-stage.h"
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
+#include "stages/minimax-h3-parts.h"
 #include "stages/model-memory.h"
 #include "generative-models/vae-model-registry.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-audio-vae.h"
@@ -92,6 +93,15 @@ private:
   // `vae_dir`: the audio VAE's WEIGHTS when they are not the model's own
   // (a Draw Things .ckpt); the config is still the model's. Empty: none.
   std::string _vae_weights;
+  // MiniMax-H3's audio VAE from a folder of its own (`audio_vae_dir`,
+  // stages/minimax-h3-parts.h); its text encoder's key names the peer
+  // the idle rule weighs. Unset: the model root's.
+  minimax_h3_parts::Parts _h3_parts;
+#ifdef VPIPE_BUILD_APPLE_SILICON
+  // The built-in (MiniMax-H3) audio VAE's folder: the root's, or the one
+  // `audio_vae_dir` names.
+  std::string builtin_vae_dir_(const std::string& root) const;
+#endif
   std::string _family;              // "minimax-h3"
   std::uint64_t _clips = 0;
 

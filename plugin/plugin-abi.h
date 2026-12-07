@@ -227,6 +227,33 @@
 // downs by columns), on its own two-time embedding or pi-H3's stock
 // curve. A Flash rank is stated only to a peer listing this.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_FLASH "tensor-parallel-flash/1"
+// A schedule AS RUN where a graph gives one: scheduler-select's `sigmas`
+// (the flow models' grid, any type), minimax-h3-model-config's
+// `audio_sigmas` beside its `sigmas` -- each a list falling from at most
+// 1 to exactly 0, one without the 0 refused (generative-models/
+// sigmas-as-run.h). An older libvpipe ignores both keys, so a host
+// splitting a MiniMax H3 clip states either -- `audio_sigmas`, or a
+// scheduler-select `sigmas` on its scheduler port -- to its ranks only
+// where every peer lists this: a rank without it would run another grid
+// beside the others' (another count puts the exchanges out of step; the
+// same count, other timesteps, failing nowhere).
+#define VPIPE_FEATURE_SIGMAS_AS_RUN "sigmas-as-run/1"
+// MiniMax-H3's parts from folders of their own: `text_encoder_dir`,
+// `video_vae_dir` and `audio_vae_dir` on every stage that reads one of
+// them from the model root (diffusion-conditioner, video-ref-encoder,
+// vae-encode, vae-decode, audio-vae-encode, audio-vae-decode,
+// generate-video). Unset, the root's, as ever. An older libvpipe does
+// not read the keys and takes every part from the root, so an
+// application that keeps the parts apart names them only where this is
+// listed.
+#define VPIPE_FEATURE_MINIMAX_H3_PARTS "minimax-h3-parts/1"
+// MiniMax-H3's keyframes and guide beside references: generate-video's
+// `keyframes_with_references` packs its first / last keyframe anchors and
+// its guide after the reference blocks of a request with references. An
+// older libvpipe does not read the key and drops them, so an application
+// asks for both only where this is listed.
+#define VPIPE_FEATURE_MINIMAX_H3_KEYFRAMES_WITH_REFERENCES \
+  "minimax-h3-keyframes-with-references/1"
 
 #ifdef __cplusplus
 namespace vpipe { class VpipePluginContext; }

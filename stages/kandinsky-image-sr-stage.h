@@ -110,6 +110,7 @@ private:
   float _overlap = 0.25f;
   std::string _out_dtype = "auto";
   int _i8_tier = -1;             // asked: -1 off, 0 accurate .. 3
+  int _vae_i8_tier = -1;         // the VAE decoder's (vae_i8_gemm), alike
   bool _sage_attn = false;
   bool _sage_pv8 = false;
   bool _autotune = true;

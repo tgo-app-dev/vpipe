@@ -76,7 +76,7 @@ constexpr SpecExtra kUnloadChoices[] = {
 constexpr SpecExtra kReferenceModeChoices[] = {
   {spec_key::kChoices, "auto,latch,per_beat"},
 };
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the models' kernel tuners MEASURE (int8 split-K, GEMM "
           "routes and tiles, a VAE's conv route and mid-attention, a "
@@ -221,6 +221,9 @@ const PortSpec kOports[] = {
           "when a negative prompt is wired",
    .type = &typeid(TensorBeatPayload), .tags = "conditioning", .clock_group = 0},
 };
+// With MiniMax-H3's part keys (stages/minimax-h3-parts.h).
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "diffusion-conditioner",
   .doc       = "Prompt (+ optional reference image) -> conditioning embeddings "
@@ -241,7 +244,7 @@ const StageSpec kSpec = {
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
-  .attrs     = kAttrs,
+  .attrs     = kAllAttrs,
 };
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
@@ -1169,6 +1172,9 @@ DiffusionConditionerStage::DiffusionConditionerStage(
   // (when iport connectivity is known), not at construction.
   _hf_dir    = attr_str("hf_dir");
   _venc_dir  = attr_str("encoder_dir");
+  _h3_parts  = {attr_str(minimax_h3_parts::kTextEncoderDir),
+                attr_str(minimax_h3_parts::kVideoVaeDir),
+                attr_str(minimax_h3_parts::kAudioVaeDir)};
   _autotune  = attr_bool("autotune");
   if (const char* e = std::getenv("VPIPE_COND_BATCH")) {
     _batch_max = std::max(1, std::atoi(e));
@@ -1506,6 +1512,11 @@ DiffusionConditionerStage::load_encoder_(metal_compute::MetalCompute* mc)
           h3cfg.lm.stream_layers ? "STREAM layers" : "PRELOAD"));
     }
     h3cfg.lm.autotune = _autotune;
+    // The model root's tokenizer ahead of the encoder's own, when the
+    // encoder sits apart (`text_encoder_dir`).
+    h3cfg.tokenizer = minimax_h3_parts::root_tokenizer(
+        _h3_parts, resolve_model_dir(session(), _hf_dir),
+        resolve_model(session(), _hf_dir).model_type);
     _h3_enc_cfg = h3cfg;
     _h3_enc = genai::MiniMaxH3TextEncoder::load(_enc_cfg_dir, mc,
                                                 const_cast<SessionContextIntf*>(
@@ -1883,7 +1894,26 @@ DiffusionConditionerStage::resolve_component_dirs_(std::string* enc_out,
   // MiniMax-H3-Image's is MiniMax-H3's, outside its root -- claimed where
   // it is, or the plan counts a 62 GB encoder as nothing.
   const bool h3i_root = genai::h3i::is_root(root);
-  if (h3i_root) {
+  // MiniMax-H3's named apart (`text_encoder_dir`) is claimed THERE and
+  // the root's copy not at all; "" when the path holds none, which the
+  // load refuses by name. Probed only when the key is set, and only on
+  // an H3 root: the loader reads it nowhere else.
+  const bool h3_named =
+      minimax_h3_parts::text_encoder_named(_h3_parts, root) &&
+      (h3i_root || [&] {
+        genai::MetalMiniMaxH3Transformer::Config probe;
+        return genai::MetalMiniMaxH3Transformer::config_from_json(
+            root, probe, nullptr);
+      }());
+  if (h3_named) {
+    enc = minimax_h3_parts::text_encoder_at(
+        minimax_h3_parts::text_encoder_root(session(), _h3_parts, root));
+    // MiniMax-H3-Image's, as its load finds it (the same resolver).
+    if (h3i_root && !enc.empty()) {
+      enc = minimax_h3_image_encoder_dir(session(), root,
+                                         _h3_parts.text_encoder);
+    }
+  } else if (h3i_root) {
     const std::string e =
         minimax_h3_image_encoder_dir(session(), root, _venc_dir);
     if (!e.empty()) { enc = e; }
@@ -2422,25 +2452,47 @@ DiffusionConditionerStage::ensure_loaded_()
   // (minimax-h3-image-host.h): `encoder_dir` names WHERE it is, config,
   // tokenizer and weights alike, rather than weights apart.
   const bool h3i_root = genai::h3i::is_root(root);
+  // MiniMax-H3's parts from folders of their own (minimax-h3-parts.h):
+  // a text_encoder_dir that holds no encoder is refused here, never
+  // answered from the root's copy.
+  if (_family == "minimax-h3") {
+    const std::string bad = minimax_h3_parts::problem(
+        session(), _h3_parts, root, minimax_h3_parts::kTextEncoder);
+    if (!bad.empty()) {
+      session()->error(fmt("DiffusionConditionerStage('{}'): {}; inert",
+                           this->id(), bad));
+      return;
+    }
+    if (const std::string n = minimax_h3_parts::passed_over(_h3_parts, root);
+        !n.empty()) {
+      session()->log_debug(fmt("DiffusionConditionerStage('{}'): {}",
+                               this->id(), n));
+    }
+  }
   if (_family == "minimax-h3" && h3i_root) {
-    const std::string enc =
-        minimax_h3_image_encoder_dir(session(), root, _venc_dir);
+    // `text_encoder_dir` names it as `encoder_dir` does here, and wins.
+    const std::string enc = minimax_h3_image_encoder_dir(
+        session(), root,
+        _h3_parts.text_encoder.empty() ? _venc_dir : _h3_parts.text_encoder);
     if (enc.empty()) {
       session()->error(fmt(
           "DiffusionConditionerStage('{}'): MiniMax-H3-Image conditions on "
           "MiniMax-H3's text encoder, which '{}' does not carry and no "
           "local copy answers for: fetch MiniMaxAI/MiniMax-H3-text-encoder "
           "(or MiniMax-H3 itself), or name its text_encoder/ in "
-          "encoder_dir; inert", this->id(), root));
+          "text_encoder_dir or encoder_dir; inert", this->id(), root));
       return;
     }
     _enc_dir = enc;
   } else if (_family == "minimax-h3") {
     // `text_encoders/` on a repack, `text_encoder/` on a diffusers tree,
     // and a directory checkpoint in either once quantized -- one resolver
-    // for all of them.
+    // for all of them. Over the root, or over `text_encoder_dir` when it
+    // names the encoder apart (checked above to hold one).
+    const std::string from =
+        minimax_h3_parts::text_encoder_root(session(), _h3_parts, root);
     const std::string enc =
-        genai::MiniMaxH3TextEncoder::resolve_encoder_dir(root);
+        genai::MiniMaxH3TextEncoder::resolve_encoder_dir(from);
     if (!enc.empty() && enc != root) { _enc_dir = enc; }
   }
   // The config and tokenizer are the release's; the WEIGHTS may be named

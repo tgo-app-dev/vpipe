@@ -41,6 +41,7 @@ arrives in **8–16 steps** instead of 30+.
     - [References that are not files](#references-that-are-not-files)
     - [Preparing the Ref2VA checkpoint](#preparing-the-ref2va-checkpoint)
     - [Ref2VA-like — references on the FL2VA weights](#ref2va-like--references-on-the-fl2va-weights)
+    - [Keyframes and a guide beside references](#keyframes-and-a-guide-beside-references)
   - [Longer clips — one story in four parts](#longer-clips--one-story-in-four-parts)
     - [Running the chain](#running-the-chain)
     - [How a part takes its guide](#how-a-part-takes-its-guide)
@@ -49,6 +50,7 @@ arrives in **8–16 steps** instead of 30+.
     - [Making it your own](#making-it-your-own)
     - [Carrying a part's own latents](#carrying-a-parts-own-latents)
   - [The released weights, either partition](#the-released-weights-either-partition)
+    - [Parts kept apart](#parts-kept-apart--text_encoder_dir-video_vae_dir-audio_vae_dir)
   - [Fewer steps — the Turbo LoRA](#fewer-steps--the-turbo-lora)
     - [Get it](#get-it)
     - [Run it](#run-it)
@@ -466,6 +468,7 @@ And from the **`minimax-h3-model-config`** stage, wired to `generate-video`'s
 | `condition_audio_timestep` | 1.0 | The same, for a Ref2VA reference **soundtrack**. |
 | `audio_seconds` | 0 | Audio length follows from `frames` and `fps`; set this only to override that. |
 | `sigmas` | — | The video's sigmas **as run**, in place of the grid `steps` and the shifts make — and so of the step count. A ComfyUI `SIGMAS` list pastes as it is. See [Your own grid, and how a step is taken](#your-own-grid-and-how-a-step-is-taken). |
+| `audio_sigmas` | — | The **audio's** sigmas as run, in place of their mapping from the video's (or of the grid `audio_shift` makes). As many as the video's schedule has points (two lists of other lengths are refused at once); with `steps` unsaid, they set the count the video's own grid is made at. Not read on a refine or by the picture models, said. |
 | `schedule_shift` | the model's | The shift a wired `scheduler-select`'s grid is computed at: `video_shift` on the video models, 3 on MiniMax-H3-Image, 1 on P-H3-Image. See [Your own grid, and how a step is taken](#your-own-grid-and-how-a-step-is-taken). |
 
 These are H3's own knobs, so they live in an H3 stage rather than in
@@ -529,6 +532,23 @@ workflows use. Three settings change it. The first two both set the grid
   your own: they decide where the audio sits. The list for the example
   above, at shifts 12 / 3, puts the audio at 1, 0.940, 0.866, 0.770,
   0.643, 0.439, 0.236, 0.072, 0.
+
+  To place the audio yourself, give `audio_sigmas` beside them — written
+  as `sigmas` is, as many points as the video's schedule (with no `sigmas`
+  and `steps` unsaid, the video's own grid — the model's, a scheduler
+  port's type, HyperFlow Flash's — is made at that many steps); another
+  count is refused, since step *i* of one pairs with step *i* of the
+  other, and the refusal names what fixed the video's grid (an adapter's
+  sampling contract, a flow map's grid, `steps`). A refine holds its
+  audio and the picture models keep none: there the list is said and not
+  run.
+
+  Every list falls to exactly `0`; one without it is refused, not
+  completed — in ComfyUI such a list is a partial denoise. A clip starts
+  from noise, so a list that starts below 1 is refused too. A
+  `scheduler-select` wired to the `scheduler` port may give its own
+  `sigmas` (any `type`, `simple` too): they run as the video's, below
+  the model config's.
 
 - **A scheduler** — a `scheduler-select` stage wired to `generate-video`'s
   `scheduler` iport (port 4): its `type`, computed the way ComfyUI computes
@@ -898,10 +918,13 @@ the same — and that one for what changes.
 > that instruction to act on, and the give-away is a run where the wardrobe
 > and the face transfer while the first frame does not. Anchoring an opening
 > frame — continuing from the last frame of a previous clip, say — is
-> [FL2VA's job](#more-than-text-in), on `generate-video` port 5, and the two
-> are mutually exclusive: taking the anchor costs you the reference list.
-> `generate-video` **warns** if you wire a keyframe on a Ref2VA graph rather
-> than dropping it quietly.
+> [FL2VA's job](#more-than-text-in), on `generate-video` port 5. By default
+> the two are mutually exclusive: taking the anchor costs you the reference
+> list, and `generate-video` **warns** if you wire a keyframe on a Ref2VA
+> graph rather than dropping it quietly. `keyframes_with_references` packs
+> the anchor beside the references instead -- see
+> [Keyframes and a guide beside references](#keyframes-and-a-guide-beside-references)
+> for what holds.
 >
 > Continuing a **clip** is a different request, and one Ref2VA does take. A
 > reference video described as the source of a `[video continuation]` is
@@ -1493,10 +1516,48 @@ from you:
   rows sit in the sequence the DiT re-reads at **every step** — so the
   difference is not a fidelity knob you can leave anywhere safe. Setting the
   key is always taken as said, on either partition.
-- **Still no keyframe.** References and a keyframe anchor remain mutually
-  exclusive, and that was never about the partition: there is no slot for an
-  anchor in the reference layout whichever weights read it.
-  `generate-video` says so rather than dropping the anchor quietly.
+- **No keyframe by default.** The reference layout has no slot for an
+  anchor whichever weights read it, and `generate-video` says so rather
+  than dropping the anchor quietly. `keyframes_with_references` gives it
+  one, below.
+
+#### Keyframes and a guide beside references
+
+`generate-video`'s `keyframes_with_references` (off by default; feature
+`minimax-h3-keyframes-with-references/1`) lets a request with references
+-- video-ref-encoder's rows on ports 7 / 8 -- take its first and last
+keyframes (ports 5 / 6) and a guide (ports 12 / 13) as well. They are
+packed after the reference blocks, each where the keyframe layout would
+put it relative to the clip's own origin:
+
+`[text | reference blocks | anchors | guide video | guide audio | target audio | target video]`
+
+The anchors and the guide's video sit on the clip's grid at the times of
+the frames they stand for; the guide's sound sits on the shared clock from
+the same origin. Their rows are conditioning, at the keyframe level and the
+reference soundtrack's, as on their own. With an empty reference list the
+sequence is the keyframe layout row for row -- a prompt-only Ref2VA request
+(an explicitly empty list) takes it so. MiniMax-H3-Image takes neither,
+with the key or without, and says so. On a split clip every rank sets the
+key alike: a rank without it packs a shorter sequence.
+
+Neither partition was trained on this layout. What holds and what does not,
+measured on an M5 Max (FL2VA 640x352 at its 4-step Turbo adapter, Ref2VA
+832x480 at HyperFlow, three seeds where it says so):
+
+- **A last frame holds.** FL2VA with two picture references and a last
+  frame: both subjects in the clip, its last frame 28.0 dB from the picture
+  (centre-cropped as the canvas is).
+- **A guide holds.** Ref2VA continuing a clip through a 22-frame guide (7
+  latents, 37 audio latents) beside a picture reference: the seam 25-26 dB,
+  optical flow across it 0.2-0.3 px, the frame's scale 1.000 against the
+  clip's. The same continuation reading the clip's tail as a reference
+  video instead came out 1-1.7% taller, its seam 23-24 dB and 0.7-0.9 px
+  (a shot's own frame steps: 29.6 dB, 0.13 px), and took 15% longer.
+- **A first frame alone keeps its subject, not its scene.** FL2VA opening
+  on a picture beside references: its first frame 12 dB from the picture,
+  against 30 dB with no references. Make the opening shot from the picture
+  alone, then continue it through its end with the references.
 
 ### Longer clips — one story in four parts
 
@@ -1893,7 +1954,9 @@ Two ways to continue from them:
 The layout these pack is `[text | anchors | guide video | guide audio |
 target audio | target video]`; a guide's rows are conditioning, held at
 the keyframe level and the reference soundtrack's, and a request with
-references (whose layout has no slot) ignores one, saying so. ComfyUI's
+references (whose layout has no slot) ignores one, saying so -- unless
+`keyframes_with_references` packs it beside them
+([Keyframes and a guide beside references](#keyframes-and-a-guide-beside-references)). ComfyUI's
 `MiniMaxH3AddGuide` places its guides the same way.
 
 Measured on an M4 Pro: an int8 FL2VA checkpoint with a 6-step Turbo
@@ -1967,6 +2030,63 @@ holds two of them. Which partition a graph runs is the model record's to
 say, as for a checkout of both released partitions: register the root
 with `model-register` and `model_type: minimax-h3-ref2va` (or
 `minimax-h3-fl2va`) and select that record; a bare path is taken as FL2VA.
+
+#### Parts kept apart — `text_encoder_dir`, `video_vae_dir`, `audio_vae_dir`
+
+The same repository is also catalogued in PIECES: each partition's DiT
+alone (`MiniMaxAI/MiniMax-H3-FL2VA-DiT`, `-Ref2VA-DiT`: the transformer,
+model index, tokenizer and processor), the two VAEs once for both
+(`-VAE`), the root's text encoder (`-text-encoder`) and the tokenizer and
+processor alone (`-tokenizer`, a few MB). Pieces need not sit in one
+folder. Three optional keys say where each part is, on every stage that
+reads one from the model root -- `diffusion-conditioner`,
+`video-ref-encoder`, `vae-encode`, `vae-decode`, `audio-vae-encode`,
+`audio-vae-decode`, `generate-video` (which sizes the decode and encodes
+a refine's silence) -- and on `train-lora`, which takes them and reads
+none (its encoders are upstream):
+
+| Key | Names |
+|---|---|
+| `text_encoder_dir` | the text encoder: its folder (`config.json` and weights), a Comfy-Org single file (`text_encoders/qwen3vl_32b_minimax_h3_*.safetensors`), a root holding one, or a models-DB key. Config and weights come from there; `encoder_dir`, when also set, still names the weights alone. The prompt is tokenized with the model root's own tokenizer first -- its `tokenizer/` or `processor/`, a `tokenizer.json` at its top (a repack's), or, on MiniMaxAI's repository root (where a "-DiT" piece's models-DB key resolves), the partition folder's -- then the encoder folder's own `tokenizer.json`. So a Comfy-Org encoder file, which carries no tokenizer, works beside a "-DiT" piece. |
+| `video_vae_dir` | the video VAE: `video_vae/` (with its `source/`), a Comfy-Org file (`vae/minimax_h3_video_vae_*.safetensors`), a root holding `video_vae/`, or a models-DB key. |
+| `audio_vae_dir` | the audio VAE, alike: `audio_vae/`, a Comfy-Org file, a root holding one, or a key. |
+
+```json
+{"type": "vae-decode",
+ "config": {"hf_dir": "/models/MiniMaxAI/MiniMax-H3/FL2VA",
+            "video_vae_dir": "/models/h3-parts/video_vae"}}
+```
+
+**Unset or empty, nothing changes**: every part from the model root, as
+it always was, for every layout -- a partition, the repository root, a
+Comfy-Org repack, a quantized copy, Draw Things weights, pi-H3,
+HyperFlow H3 Flash, a split rank. **Set, the part comes from there and
+never from the root**: a root that also holds a copy neither loads it nor
+counts it, and the memory plan claims the part once, where it is. A key
+that holds no such part is refused at load with the key and its path
+named -- never answered from the root's copy -- and claims nothing.
+
+Only MiniMax-H3's parts. A **P-H3-Image** root conditions through its own
+Qwen3-VL-4B and decodes with its own one-frame VAE, so it reads none of the
+three. A **MiniMax-H3-Image** root conditions on MiniMax-H3's text encoder,
+which `text_encoder_dir` names (ahead of `encoder_dir`), and keeps its own
+image VAE and has no audio, so the two VAE keys pass it by. A root whose
+VAE is another family's ignores `video_vae_dir`. A key passed by is said
+in the debug log, never acted on.
+
+**A root of Comfy-Org files.** The `-tokenizer` record's files land in
+`MiniMax-H3/FL2VA/tokenizer/` and `processor/` -- a partition folder. Write
+the partition's two small configs into it yourself, both public and a few
+KB: `model_index.json` with `"_minimax_h3": {"partition": "fl2va"}`, and
+`transformer/config.json`. Then name the DiT with `dit_dir` and the text
+encoder and both VAEs with the three keys, each a Comfy-Org single file,
+and that folder is a runnable FL2VA root: none of MiniMaxAI's weights are
+fetched, the prompt is tokenized with the folder's tokenizer, and each
+part is counted once where it is.
+
+A libvpipe that lists the feature `minimax-h3-parts/1` reads the keys; an
+older one ignores them and reads every part from the root, so name parts
+apart only where it is listed.
 
 ### Fewer steps — the Turbo LoRA
 

@@ -4,6 +4,7 @@
 #include "common/job.h"
 #include "pipeline/runtime-context.h"
 #include "pipeline/typed-stage.h"
+#include "stages/minimax-h3-parts.h"
 #include "stages/generation-input.h"
 #include "stages/lora-slots.h"
 
@@ -296,6 +297,17 @@ public:
   // `last_image` alone, vllm-omni's keyframe signature (-1,)). A lone
   // last frame is ONE anchor whatever its latent's frame count.
   enum class H3AnchorEnd { kFirst, kLast };
+
+  // Whether a request's keyframe anchors and guide are packed BESIDE
+  // its references (`keyframes_with_references`): asked for, a request
+  // packed by the reference builder -- a prompt-only Ref2VA one too,
+  // whose layout is then the keyframe one row for row -- and not
+  // MiniMax-H3-Image, which makes one picture with no clip to pin
+  // anything in. One rule for process(), which keeps or drops a guide,
+  // and run_h3_, which packs anchors and guide: they never disagree.
+  static bool h3_keyframes_beside_references(bool asked,
+                                             bool have_references,
+                                             bool h3_image);
   static std::vector<H3AnchorEnd> h3_anchor_ends(bool have_references,
                                                  int ref_frames,
                                                  bool last_only,
@@ -391,6 +403,10 @@ private:
   // config that predates the split still means what it did.
   std::string   _family = "wan";
   std::string   _hf_dir;
+  // MiniMax-H3's video and audio VAEs from folders of their own
+  // (stages/minimax-h3-parts.h), where its plan sizes the decode and a
+  // refine encodes its silence. Unset: the model root's.
+  minimax_h3_parts::Parts _h3_parts;
   // MiniMax-H3 only: a DiT checkpoint in place of the one under _hf_dir
   // (the text encoder and the VAEs still come from there). See h3_dit_.
   std::string   _dit_dir;
@@ -575,18 +591,28 @@ private:
   int _h3_dwd_row0 = 0;
   // Said once a run: MiniMax-H3-Image runs a grid not the release's.
   bool _h3i_custom_said = false;
+  // Said once a run: the model config's `audio_sigmas` are not read here
+  // (a refine, a picture model).
+  bool _h3_audio_sigmas_said = false;
   // The step count a MiniMax-H3 clip runs: its model config's `sigmas`
   // set it when they are given (one forward a sigma but the last), else
   // `steps`. Reads `_model_cfg`, so the plan and the run agree. On
   // MiniMax-H3-Image the release's 6, or -- a scheduler wired and
   // `steps` said -- the larger, which bounds what the port can ask.
   int h3_steps_() const;
+  // The model config's `audio_sigmas`, read where they run -- not on a
+  // refine (its audio is held) nor on the picture models (no audio
+  // kept): their step count, else 0. With `steps` unsaid it is the count
+  // the video's own grid is made at (h3_steps_, h3_sched_steps_, Flash).
+  int h3_audio_steps_() const;
+  bool h3_steps_said_() const;
   // HyperFlow H3 Flash with `steps` unsaid: its default 6 grid.
   bool h3_flash_default_() const;
-  // A scheduler port's grid on MiniMax-H3: the spec's type (anything but
-  // `simple`, which is the model's own grid) over h3_sched_steps_() at
-  // h3_schedule_shift_(), ComfyUI's way (genai::FlowSchedulerSpec, the
-  // linear shift). Empty when no such type was given.
+  // A scheduler port's grid on MiniMax-H3: its `sigmas` as run when it
+  // gives them; else the spec's type (anything but `simple`, which is the
+  // model's own grid) over h3_sched_steps_() at h3_schedule_shift_(),
+  // ComfyUI's way (genai::FlowSchedulerSpec, the linear shift). Empty
+  // when neither was given.
   std::vector<double> h3_sched_sigmas_() const;
   int h3_sched_steps_() const;
   double h3_schedule_shift_() const;
@@ -646,6 +672,8 @@ private:
   // tight -- its blocks not streamed for want of room -- and no VDN
   // branch, TaoMate or H3-Image heads riding on it).
   double      _keep_loaded = 0.0;
+  // `keyframes_with_references`: anchors and a guide beside references.
+  bool        _kf_with_refs = false;
   std::string _h3_warm_key;
   bool        _h3_may_keep = false;
   // Kept warm now, if there was room: the DiT then is the manager's.
@@ -907,6 +935,8 @@ private:
                const H3Refine* refine = nullptr,
                const H3Guide* guide = nullptr);
   bool _guide_ignored_said = false;
+  // A keyframe wired on MiniMax-H3-Image (one picture), said once.
+  bool _h3i_kf_said = false;
   // The soundtrack a refine is conditioned on: `frames` frames of
   // silence at `fps` through the checkpoint's audio VAE (its posterior
   // mean), whitened into DiT rows -- what the release's encode_silence

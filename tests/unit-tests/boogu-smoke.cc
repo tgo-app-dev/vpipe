@@ -2567,7 +2567,10 @@ TEST(boogu_smoke, vae_selected_mid_attn_matches_scalar)
   MetalCompute* mc = sess.metal_compute();
   if (mc == nullptr) { return; }
 
-  for (const int px : {128, 256, 512}) {
+  // 200 px puts 25 x 25 = 625 tokens through the mid block: 17 past the
+  // last whole 32-token tile, which on matrix cores is the head-dim
+  // split's unaligned pipeline (the load-time gate runs 2048 tokens only).
+  for (const int px : {128, 200, 256, 512}) {
     const int H = px, W = px, lh = H / 8, lw = W / 8;
     std::vector<float> img((std::size_t)3 * H * W);
     for (std::size_t i = 0; i < img.size(); ++i) {
@@ -2632,7 +2635,7 @@ TEST(boogu_smoke, vae_selected_mid_attn_matches_scalar)
     const double re = rel(z_sel, z_ref), rd = rel(rgb_sel, rgb_ref);
     std::printf("[boogu_smoke] selected mid-attn vs scalar: encode rel-L2 "
                 "%.6g, decode rel-L2 %.6g (%d mid tokens)\n",
-                re, rd, (lh / 2) * (lw / 2) * 4);
+                re, rd, lh * lw);
     EXPECT_TRUE(re < 0.02);
     EXPECT_TRUE(rd < 0.02);
   }

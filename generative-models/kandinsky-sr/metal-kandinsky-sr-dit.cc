@@ -638,6 +638,18 @@ MetalKandinskySrDit::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
   return m;
 }
 
+std::uint64_t
+MetalKandinskySrDit::forward_flops(const Config& cfg)
+{
+  const long long n = cfg.tokens(), D = cfg.dim, F = cfg.ffn;
+  const long long C4 = 4LL * cfg.in_ch;
+  const std::uint64_t block =
+      4u * gemm_flops(n, D, D) + gemm_flops(n, F, D) + gemm_flops(n, D, F) +
+      attention_flops(cfg.heads, n * n, cfg.head_dim);
+  return (std::uint64_t)cfg.blocks * block + gemm_flops(n, D, C4) +
+         gemm_flops(n, C4, D);
+}
+
 bool
 MetalKandinskySrDit::ensure_scratch_(std::string* err)
 {
@@ -732,7 +744,11 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     _stream = _mc->make_command_stream();
     _have_stream = true;
   }
+  _flops.begin();
+  // Every commit below flushes first: what was counted is credited when
+  // the buffer it was encoded into retires.
   auto commit = [&](const char* what) {
+    _flops.flush(_stream);
     std::string ge;
     if (!_stream.commit().wait_ok(&ge)) {
       return fail(fmt("kandinsky-image-sr: {} failed: {}", what, ge)());
@@ -740,6 +756,50 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     return true;
   };
   relayvsr::Profile prof("kandinsky-sr tile");
+  // A BLOCK IS NOT WAITED FOR: its buffer is committed and the wait is for
+  // the one BEFORE it, so the GPU always has the next block queued -- a
+  // wait per block left it idle between blocks (~0.2 ms of every ~8 ms
+  // block, plus the host's encode of the next). Progress and a stop are
+  // seen a block later. A wait per block where the profiler marks (its
+  // marks wait anyway), where block 0's output is kept for a test, or
+  // with VPIPE_KANDINSKY_SR_BLOCK_WAIT=1 (the A/B).
+  const bool pipelined =
+      !prof.on() && !_keep_debug &&
+      std::getenv("VPIPE_KANDINSKY_SR_BLOCK_WAIT") == nullptr;
+  metal_compute::CommandStream::Fence pending;
+  // EVERY WAY OUT waits for the buffer still in flight: a failed or
+  // stopped forward must not hand back a model whose scratch the GPU is
+  // still writing (the next forward's host writes -- the timestep's
+  // modulation -- would race it, and a caller that frees the model frees
+  // it under the GPU).
+  struct Drain {
+    metal_compute::CommandStream::Fence& f;
+    ~Drain() {
+      if (f.valid()) {
+        std::string ge;
+        (void)f.wait_ok(&ge);
+      }
+    }
+  } drain{pending};
+  auto settle = [&](const char* what) {
+    if (!pending.valid()) { return true; }
+    std::string ge;
+    const bool ok = pending.wait_ok(&ge);
+    pending = {};
+    if (!ok) {
+      return fail(fmt("kandinsky-image-sr: {} failed: {}", what, ge)());
+    }
+    return true;
+  };
+  // Commit what is encoded; pipelined, wait for the buffer before it.
+  auto submit = [&](const char* what) {
+    if (!pipelined) { return commit(what); }
+    _flops.flush(_stream);
+    metal_compute::CommandStream::Fence f = _stream.commit();
+    const bool ok = settle(what);
+    pending = std::move(f);         // waited by `drain` if this failed
+    return ok;
+  };
   auto ln_mod = [&](ComputeEncoder& enc, const SharedBuffer& mod,
                     std::size_t base, int shift, int scale) {
     enc.set_function(op.ln_mod);
@@ -777,9 +837,10 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     enc.set_constant(2, C); enc.set_constant(3, T); enc.set_constant(4, T);
     enc.dispatch({(unsigned)C4, (unsigned)n, 1}, {64, 1, 1});
     op.gemm(enc, s.prow, 0, _embed_w, &_embed_b, s.x, 0, n, D, C4);
+    _flops.gemm(n, D, C4);
     prof.mark(enc, "embed");
     enc.end();
-    if (!commit("the embedding")) { return false; }
+    if (!submit("the embedding")) { return false; }
   }
 
   const std::size_t mod_blk = (std::size_t)6 * D * 4;
@@ -808,6 +869,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     const std::size_t o = (std::size_t)r0 * D * 2;
     op.proj_shared(enc, s.y, o, m,
                    {{&b.q, &s.q, o}, {&b.k, &s.k, o}, {&b.v, &s.v, o}});
+    _flops.add(3u * gemm_flops(m, D, D));
   };
   // The q / k / v biases over rows [r0, r1): the ANE's matmul takes none.
   auto bias_rows = [&](ComputeEncoder& enc, const Block& b, int r0, int r1) {
@@ -835,6 +897,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     enc.dispatch({(unsigned)(m * F), 1, 1}, {256, 1, 1});
     op.proj(enc, s.ff, (std::size_t)r0 * F * 2, b.f2, s.o,
             (std::size_t)r0 * D * 2, m);
+    _flops.add(gemm_flops(m, F, D) + gemm_flops(m, D, F));
   };
   auto bail = [&](const std::string& m) {
     ane_join_();
@@ -866,6 +929,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     if (qp != AneFeedForward::Plan::kGpu) {
       const auto t0 = Clk::now();
       enc.end();
+      _flops.flush(_stream);
       std::string ge;
       if (!_stream.commit().wait_ok(&ge)) {
         return bail("kandinsky-image-sr: a block failed: " + ge);
@@ -887,6 +951,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     const auto tq0 = Clk::now();
     gpu_qkv(enc, b, 0, n - q_rows);
     if (qp != AneFeedForward::Plan::kGpu) {
+      _flops.flush(_stream);
       std::string ge;
       if (!metal_compute::CommandStream::sync_and_reopen(enc, &ge)) {
         return bail("kandinsky-image-sr: a block failed: " + ge);
@@ -919,8 +984,10 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     qk(enc, s.k, b.nk);
     prof.mark(enc, "qkv");
     op.cross_attention(enc, s.q, n, s.k, s.v, n, s.a, NH, _cfg.sage_mode());
+    _flops.attention(NH, (long long)n * n, _cfg.head_dim);
     prof.mark(enc, "attention");
     op.proj(enc, s.a, 0, b.o, s.o, 0, n);
+    _flops.gemm(n, D, D);
     gated(enc, mb, 2, s.o);
     // The baked cross-attention.
     enc.set_function(_fn_bias);
@@ -938,6 +1005,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     if (fp != AneFeedForward::Plan::kGpu) {
       const auto t0 = Clk::now();
       enc.end();
+      _flops.flush(_stream);
       std::string ge;
       if (!_stream.commit().wait_ok(&ge)) {
         return bail("kandinsky-image-sr: a block failed: " + ge);
@@ -959,6 +1027,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
       prof.mark(enc, "ff");
     }
     if (fp != AneFeedForward::Plan::kGpu) {
+      _flops.flush(_stream);
       std::string ge;
       if (!metal_compute::CommandStream::sync_and_reopen(enc, &ge)) {
         return bail("kandinsky-image-sr: a block failed: " + ge);
@@ -977,7 +1046,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     gated(enc, mb, 5, s.o);
     prof.mark(enc, "ff-tail");
     enc.end();
-    if (!commit("a block")) {
+    if (!submit("a block")) {
       ane_join_();
       return false;
     }
@@ -988,8 +1057,11 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
         _dbg_blk0[i] = from_bf16(p[i]);
       }
     }
-    if (after && !after(bi + 1, _cfg.blocks)) {
+    // Pipelined, what has finished is the block before this one.
+    const int done = pipelined ? bi : bi + 1;
+    if (after && done > 0 && !after(done, _cfg.blocks)) {
       ane_join_();
+      (void)settle("a block");
       return false;
     }
   }
@@ -1005,6 +1077,7 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     enc.set_constant(4, D); enc.set_constant(5, _cfg.ln_eps);
     enc.dispatch({256, (unsigned)n, 1}, {256, 1, 1});
     op.gemm(enc, s.y, 0, _head_w, &_head_b, s.head, 0, n, C4, D);
+    _flops.gemm(n, C4, D);
     enc.set_function(_fn_x0);
     enc.set_buffer(0, s.head); enc.set_buffer(1, lq);
     enc.set_buffer(2, *x0); enc.set_buffer(3, *x0h);
@@ -1013,7 +1086,16 @@ MetalKandinskySrDit::forward(const SharedBuffer& lq, int ti, SharedBuffer* x0,
     enc.dispatch({(unsigned)T, (unsigned)T, (unsigned)C}, {32, 8, 1});
     prof.mark(enc, "head");
     enc.end();
-    if (!commit("the head")) { return false; }
+    // The last wait: the head's buffer, and every block before it (one
+    // queue runs its buffers in order).
+    if (!commit("the head")) {
+      pending = {};
+      return false;
+    }
+    pending = {};
+    if (pipelined && after && !after(_cfg.blocks, _cfg.blocks)) {
+      return false;
+    }
   }
   _i8_gemms = op.i8_gemms() - i8_0;
   _dense_gemms = op.dense_gemms() - dense_0;

@@ -296,6 +296,24 @@ void unpack_audio_latent_rows(const float* rows, int channels, int latents,
 // the `t2va` layout exactly -- every position, tag, index and run --
 // with `ref2va` set, since this builder made it.
 //
+// `keyframe_anchors` and `guides` (both empty by default) add the
+// keyframe layout's anchor and guide blocks to the reference one, after
+// the last reference block: an anchor one latent frame on the TARGET's
+// spatial grid at the target's own first frame time, or one frame span
+// short of its end; a guide its latent frames there at the times of the
+// frames they stand for, then its soundtrack from the same origin --
+// relative to the target's origin as `build_packed_sequence` places
+// them relative to the text's end. They are conditioning rows like the
+// references' (in `num_condition_video_rows` and
+// `num_condition_audio_rows`, runs after the references' runs), so the
+// order is [text | reference blocks | anchors | guides | target audio |
+// target video]; with no reference it is build_packed_sequence's,
+// row for row. A guide is refused where build_packed_sequence refuses
+// it (empty, or past the clip's frames or soundtrack). Neither
+// partition was trained on this layout: a last frame and a guide of
+// several frames hold, a FIRST frame alone keeps its subject but not
+// always its scene.
+//
 // False on an inconsistent request: a reference whose geometry is not
 // positive or not divisible by the patch.
 bool build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
@@ -303,7 +321,10 @@ bool build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
                                   int num_latent_frames, int latent_height,
                                   int latent_width, int num_audio_latents,
                                   int patch_h, int patch_w, int audio_channels,
-                                  PackedLayout* out);
+                                  PackedLayout* out,
+                                  const std::vector<Anchor>& keyframe_anchors =
+                                      {},
+                                  const std::vector<Guide>& guides = {});
 
 // Assign a timestep to every row and reduce it to the transformer's
 // `(distinct timesteps, per-row index)` pair.

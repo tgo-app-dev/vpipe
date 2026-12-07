@@ -85,6 +85,18 @@ const ConfigKey kAttrs[] = {
           "on, so a few-step adapter on another grid is off its training. "
           "Empty (default): the model's own grid",
    .def_str = ""},
+  {.key = "audio_sigmas", .type = ConfigType::String, .required = false,
+   .doc = "the AUDIO's sigmas AS RUN, written as `sigmas` is, in place "
+          "of their mapping from the video's (or, with no `sigmas`, of "
+          "the grid `audio_shift` makes): installed as written, no "
+          "shift. As many as the video's schedule has points -- alone, "
+          "they set the step count as `sigmas` do, unless the video's "
+          "grid is fixed (an adapter's contract, HyperFlow Flash's "
+          "grids, a scheduler port's `steps`) -- else the clip is "
+          "refused, naming what fixed the video's. Not read on a refine "
+          "(its audio is held) or by the picture models, which keep no "
+          "audio: said once. Empty (default): the audio follows the video",
+   .def_str = ""},
   {.key = "schedule_shift", .type = ConfigType::Real, .required = false,
    .doc = "the shift a SCHEDULER port's grid is computed at "
           "(scheduler-select: normal, sgm_uniform, beta, linear_quadratic, "
@@ -345,6 +357,21 @@ MiniMaxH3ModelConfigStage::MiniMaxH3ModelConfigStage(
           "MiniMaxH3ModelConfigStage('{}'): sigmas: {} (got \"{}\")",
           this->id(), why, t));
     }
+    const std::string a = attr_str("audio_sigmas");
+    if (!a.empty() &&
+        !genai::MiniMaxH3Scheduler::parse_sigmas(a, &_audio_sigmas, &why)) {
+      fail_config(fmt(
+          "MiniMaxH3ModelConfigStage('{}'): audio_sigmas: {} (got \"{}\")",
+          this->id(), why, a));
+    }
+    // Step i of one schedule pairs with step i of the other.
+    if (!_sigmas.empty() && !_audio_sigmas.empty() &&
+        _sigmas.size() != _audio_sigmas.size()) {
+      fail_config(fmt(
+          "MiniMaxH3ModelConfigStage('{}'): audio_sigmas has {} points and "
+          "sigmas {}: give both as many", this->id(), _audio_sigmas.size(),
+          _sigmas.size()));
+    }
   }
   for (int i = 0; i < lora_slots::kSlots; ++i) {
     LoraSlot& sl = _lora[(std::size_t)i];
@@ -472,6 +499,12 @@ MiniMaxH3ModelConfigStage::resolved_config() const
     for (double v : _sigmas) { a.push_back(FlexData::make_real(v)); }
     o.insert_or_assign("sigmas", std::move(sg));
   }
+  if (!_audio_sigmas.empty()) {
+    FlexData sg = FlexData::make_array();
+    auto a = sg.as_array();
+    for (double v : _audio_sigmas) { a.push_back(FlexData::make_real(v)); }
+    o.insert_or_assign("audio_sigmas", std::move(sg));
+  }
   // Emitted only when SET, for the reason the LoRA keys are: an empty
   // string would read as "the graph asked for no branch", which is
   // indistinguishable at the consumer from "the graph said nothing",
@@ -538,6 +571,14 @@ MiniMaxH3ModelConfigStage::report_config(const FlexData& fd) const
     }
     grid = fmt(", the video's {} steps on sigmas [{}]", _sigmas.size() - 1,
                grid)();
+  }
+  if (!_audio_sigmas.empty()) {
+    std::string ag;
+    for (double v : _audio_sigmas) {
+      ag += fmt("{}{:.4g}", ag.empty() ? "" : ", ", v)();
+    }
+    grid += fmt(", the audio's {} steps on sigmas [{}]",
+                _audio_sigmas.size() - 1, ag)();
   }
   session()->info(fmt(
       "MiniMaxH3ModelConfigStage('{}'): shifts {:.1f}/{:.1f}{}, condition "

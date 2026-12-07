@@ -22,6 +22,7 @@
 #include "common/flex-bag.h"
 #include "common/flex-data.h"
 #include "common/job.h"
+#include "common/perf-flops.h"
 #include "common/session.h"
 #include "common/vpipe-format.h"
 #include "generative-models/flux2/metal-flux2-vae.h"
@@ -146,7 +147,8 @@ u8_to_f32_(const std::vector<std::uint8_t>& u)
 // weight sets): the tuners off, so two loads run the same kernels.
 std::unique_ptr<KandinskySr>
 load_model_(MetalCompute* mc, const std::string& root,
-            MetalKandinskySrDit::Config* cfg_out = nullptr)
+            MetalKandinskySrDit::Config* cfg_out = nullptr,
+            int i8_tier = -1, int vae_i8_tier = -1)
 {
   ksr::Files f;
   MetalKandinskySrDit::Config dc;
@@ -156,9 +158,10 @@ load_model_(MetalCompute* mc, const std::string& root,
     return nullptr;
   }
   dc.autotune = false;
+  dc.i8_tier = i8_tier;
   auto m = KandinskySr::load(genai::WeightSet::open(f.transformer, nullptr),
                              genai::WeightSet::open(f.vae, nullptr), mc, dc,
-                             /*autotune=*/false, &err);
+                             /*autotune=*/false, &err, vae_i8_tier);
   if (!m) { std::printf("[kandinsky_image_sr] load: %s\n", err.c_str()); }
   if (m && cfg_out != nullptr) { *cfg_out = m->dit().config(); }
   return m;
@@ -184,6 +187,34 @@ device_peak_of_(MetalCompute* mc, Fn&& fn)
   const std::size_t top =
       std::max(peak.load(), mc->memory_budget().allocated);
   return top > base ? top - base : 0;
+}
+
+// The meter's GPU total once `want` more than `g0` is in, or after ~2 s:
+// credit is at retire, after the wait that ended the forward.
+std::uint64_t
+credited_since_(const perf_flops::Totals& g0, std::uint64_t want)
+{
+  for (int i = 0; i < 400 &&
+                  perf_flops::totals(perf_flops::kGpu).flops - g0.flops <
+                      want;
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return perf_flops::totals(perf_flops::kGpu).flops - g0.flops;
+}
+
+// One forward's arithmetic, from the shapes: the 50 blocks' q, k, v, out
+// and feed-forward GEMMs and their self-attention, the patch embedding and
+// the head.
+std::uint64_t
+derived_flops_(const MetalKandinskySrDit::Config& c)
+{
+  const std::uint64_t n = (std::uint64_t)c.tokens(), D = c.dim, F = c.ffn;
+  const std::uint64_t C4 = 4u * (std::uint64_t)c.in_ch;
+  const std::uint64_t per_block = 4u * 2u * n * D * D + 2u * 2u * n * F * D +
+                                  4u * (std::uint64_t)c.heads * n * n *
+                                      (std::uint64_t)c.head_dim;
+  return (std::uint64_t)c.blocks * per_block + 2u * 2u * n * D * C4;
 }
 
 }  // namespace
@@ -465,6 +496,13 @@ TEST(kandinsky_image_sr, the_stage_checks_its_config)
   EXPECT_TRUE(!make({{"i8_gemm", FlexData::make_bool(true)},
                      {"i8_gemm_tier", FlexData::make_string("x")}})
                    .empty());
+  // vae_i8_gemm reads the same tier, so a bad one is refused there too.
+  EXPECT_TRUE(!make({{"vae_i8_gemm", FlexData::make_bool(true)},
+                     {"i8_gemm_tier", FlexData::make_string("x")}})
+                   .empty());
+  EXPECT_TRUE(make({{"vae_i8_gemm", FlexData::make_bool(true)},
+                    {"i8_gemm_tier", FlexData::make_string("token")}})
+                  .empty());
   EXPECT_TRUE(make({{"upscale_factor", FlexData::make_int(1)},
                     {"creativity", FlexData::make_int(0)},
                     {"timestep", FlexData::make_real(0.244)},
@@ -596,12 +634,29 @@ TEST(kandinsky_image_sr, dit_matches_reference)
                 golden_(d, fmt("x0_bf16_{}", i)(), &b16));
     SharedBuffer x0, x0h;
     std::string err;
+    const perf_flops::Totals g0 = perf_flops::totals(perf_flops::kGpu);
+    const std::uint64_t f0 = dit.gpu_flops().flushed();
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = dit.forward(lqb, ti, &x0, &x0h, &err);
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
     ASSERT_TRUE(ok);
+    // THE METER: counted as encoded == derived from the shapes == credited
+    // as the buffers retired.
+    {
+      const std::uint64_t counted = dit.gpu_flops().flushed() - f0;
+      const std::uint64_t want = derived_flops_(dit.config());
+      const std::uint64_t credited = credited_since_(g0, counted);
+      std::printf("[kandinsky_image_sr] dit t %.3f: counted %.4f TFLOP, "
+                  "derived %.4f, credited %.4f (%.1f TFLOP/s)\n", t,
+                  counted / 1e12, want / 1e12, credited / 1e12,
+                  counted / ms / 1e9);
+      EXPECT_TRUE(counted == want);
+      EXPECT_TRUE(credited == counted);
+      EXPECT_TRUE(MetalKandinskySrDit::forward_flops(dit.config()) == want);
+      EXPECT_TRUE(dit.gpu_flops().pending() == 0);
+    }
     if (!ok || f32.empty()) {
       std::printf("[kandinsky_image_sr] %s\n", err.c_str());
       return;
@@ -618,6 +673,45 @@ TEST(kandinsky_image_sr, dit_matches_reference)
     ++i;
   }
   EXPECT_TRUE(i == 3);
+  // PROGRESS AND A STOP (the blocks are not waited for one by one): a
+  // forward reports 1 .. blocks in turn; one abandoned at block 7 returns
+  // false with no error, and the next is the uninterrupted one bit for bit.
+  {
+    const int ti = dit.timestep_index(0.244f);
+    const int blocks = dit.config().blocks;
+    SharedBuffer x0, x0h, y0, y0h;
+    std::string err;
+    std::vector<int> seen;
+    auto record = [&](int done, int total) {
+      seen.push_back(done);
+      return total == blocks;
+    };
+    ASSERT_TRUE(dit.forward(lqb, ti, &x0, &x0h, &err, record));
+    bool in_turn = (int)seen.size() == blocks;
+    for (std::size_t k = 0; in_turn && k < seen.size(); ++k) {
+      in_turn = seen[k] == (int)k + 1;
+    }
+    EXPECT_TRUE(in_turn);
+    std::vector<float> want((const float*)x0.contents(),
+                            (const float*)x0.contents() +
+                                x0.byte_size() / 4);
+    int last = 0;
+    err.clear();
+    const bool stopped = !dit.forward(lqb, ti, &y0, &y0h, &err,
+                                      [&](int done, int) {
+                                        last = done;
+                                        return done < 7;
+                                      });
+    EXPECT_TRUE(stopped && err.empty() && last == 7);
+    ASSERT_TRUE(dit.forward(lqb, ti, &y0, &y0h, &err));
+    const bool same = y0.byte_size() >= want.size() * 4 &&
+                      std::memcmp(y0.contents(), want.data(),
+                                  want.size() * 4) == 0;
+    std::printf("[kandinsky_image_sr] progress %zu calls in turn %d; "
+                "stopped at block %d; the next forward %s\n", seen.size(),
+                (int)in_turn, last, same ? "IDENTICAL" : "DIFFERENT");
+    EXPECT_TRUE(same);
+  }
 }
 
 // THE ACCELERATED ARMS, matrix cores only (an M5): each int8 tier of the
@@ -912,12 +1006,37 @@ TEST(kandinsky_image_sr, ane_tiers_stay_close)
     // measures both engines), the last is the one timed and compared.
     double ms = 0.0;
     const int runs = a.ffn && a.rows <= 0.0f ? 6 : 2;
+    perf_flops::Totals g0{}, a0{};
+    std::uint64_t f0 = 0;
     for (int r = 0; r < runs; ++r) {
+      // The last forward's credit: GPU and ANE.
+      (void)credited_since_(perf_flops::totals(perf_flops::kGpu), 0);
+      g0 = perf_flops::totals(perf_flops::kGpu);
+      a0 = perf_flops::totals(perf_flops::kAne);
+      f0 = dit->gpu_flops().flushed();
       const auto t0 = std::chrono::steady_clock::now();
       ASSERT_TRUE(dit->forward(lqb, ti, &x0, &x0h, &err));
       ms = std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - t0)
                .count();
+    }
+    // THE SPLIT MOVES NO FLOPS: what the GPU credits and what the ANE
+    // credits for its rows add up to the whole forward.
+    {
+      const std::uint64_t counted = dit->gpu_flops().flushed() - f0;
+      const std::uint64_t gpu_cr = credited_since_(g0, counted);
+      const std::uint64_t ane_cr =
+          perf_flops::totals(perf_flops::kAne).flops - a0.flops;
+      const std::uint64_t want = derived_flops_(dit->config());
+      std::printf("[kandinsky_image_sr] %-22s GPU %.4f + ANE %.4f TFLOP "
+                  "(the forward %.4f)\n", a.name, gpu_cr / 1e12,
+                  ane_cr / 1e12, want / 1e12);
+      EXPECT_TRUE(gpu_cr == counted);
+      if (a.ffn && a.rows > 0.0f) {
+        EXPECT_TRUE(ane_cr > 0);
+        EXPECT_TRUE(gpu_cr + ane_cr == want);
+      }
+      if (!a.ffn) { EXPECT_TRUE(gpu_cr == want && ane_cr == 0); }
     }
     if (a.ffn && !dit->ane_armed()) {
       std::printf("[kandinsky_image_sr] no ANE module here; SKIPPED\n");
@@ -993,6 +1112,59 @@ TEST(kandinsky_image_sr, the_stage_books_the_ane)
 // padded to one, x2 over two at creativity 6 -- the picture held against
 // the fp32 run with the reference's bf16 run's distance as the bar (its
 // VAE in bf16 is most of it; ours runs f16).
+namespace {
+
+// One case of the e2e golden through upscale(): the picture's distance
+// from the reference's fp32 (`ours`) and the reference's own bf16 (`bar`).
+// False (and a line) where it did not run.
+bool
+run_e2e_case_(KandinskySr* m, const fs::path& d, const FlexData& c,
+              const char* arm, double* ours, double* bar)
+{
+  const auto co = c.as_object();
+  const std::string name(co.at("name").as_string(""));
+  const int h = (int)co.at("h").as_int(), w = (int)co.at("w").as_int();
+  const int f = (int)co.at("factor").as_int();
+  const float t = (float)co.at("t").as_real();
+  std::vector<std::uint8_t> u8;
+  std::vector<float> f32, b16;
+  if (!golden_(d, name + "_in", &u8) || !golden_(d, name + "_fp32", &f32) ||
+      !golden_(d, name + "_bf16", &b16)) {
+    std::printf("[kandinsky_image_sr] %s: no golden\n", name.c_str());
+    return false;
+  }
+  const int ti = m->dit().timestep_index(t);
+  if (ti < 0) { return false; }
+  const std::vector<float> in = u8_to_f32_(u8);
+  const ksr::Plan p = ksr::plan(h, w, f, m->tile_pixels(), 0.25f);
+  ksr::Canvas cv;
+  std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = ksr::upscale(
+      in.data(), p,
+      [&](int, int, const float* a, float* b) {
+        return m->tile(a, b, ti, &err);
+      },
+      &cv);
+  const double s = std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+  if (!ok || cv.rgb.size() != f32.size()) {
+    std::printf("[kandinsky_image_sr] %s: %s\n", name.c_str(), err.c_str());
+    return false;
+  }
+  *ours = rel_l2_(cv.rgb.data(), f32.data(), f32.size());
+  *bar = rel_l2_(b16.data(), f32.data(), f32.size());
+  std::printf("[kandinsky_image_sr] e2e%s %s (x%d, t %.4g, %d tile(s)): "
+              "%.5f from fp32, %.2f dB (the reference's bf16 %.5f, %.2f "
+              "dB), %.1f s\n", arm, name.c_str(), f, t, p.tiles(), *ours,
+              psnr_(cv.rgb.data(), f32.data(), f32.size()), *bar,
+              psnr_(b16.data(), f32.data(), f32.size()), s);
+  return true;
+}
+
+}  // namespace
+
 TEST(kandinsky_image_sr, upscales_as_the_reference)
 {
   const char* g = env_("VPIPE_KANDINSKY_SR_GOLDEN");
@@ -1009,49 +1181,75 @@ TEST(kandinsky_image_sr, upscales_as_the_reference)
   const FlexData cases = meta.as_object().at("cases");
   int ran = 0;
   for (const auto& c : cases.as_array()) {
-    const auto co = c.as_object();
-    const std::string name(co.at("name").as_string(""));
-    const int h = (int)co.at("h").as_int(), w = (int)co.at("w").as_int();
-    const int f = (int)co.at("factor").as_int();
-    const float t = (float)co.at("t").as_real();
-    std::vector<std::uint8_t> u8;
-    std::vector<float> f32, b16;
-    ASSERT_TRUE(golden_(d, name + "_in", &u8) &&
-                golden_(d, name + "_fp32", &f32) &&
-                golden_(d, name + "_bf16", &b16));
-    const int ti = m->dit().timestep_index(t);
-    ASSERT_TRUE(ti >= 0);
-    const std::vector<float> in = u8_to_f32_(u8);
-    const ksr::Plan p = ksr::plan(h, w, f, m->tile_pixels(), 0.25f);
-    ksr::Canvas cv;
-    std::string err;
-    const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = ksr::upscale(
-        in.data(), p,
-        [&](int, int, const float* a, float* b) {
-          return m->tile(a, b, ti, &err);
-        },
-        &cv);
-    const double s = std::chrono::duration<double>(
-                         std::chrono::steady_clock::now() - t0)
-                         .count();
-    ASSERT_TRUE(ok && cv.rgb.size() == f32.size());
-    if (!ok || cv.rgb.size() != f32.size()) {
-      std::printf("[kandinsky_image_sr] %s: %s\n", name.c_str(),
-                  err.c_str());
-      continue;
-    }
-    const double ours = rel_l2_(cv.rgb.data(), f32.data(), f32.size());
-    const double bar = rel_l2_(b16.data(), f32.data(), f32.size());
-    std::printf("[kandinsky_image_sr] e2e %s (x%d, t %.4g, %d tile(s)): "
-                "%.5f from fp32, %.2f dB (the reference's bf16 %.5f, %.2f "
-                "dB), %.1f s\n", name.c_str(), f, t, p.tiles(), ours,
-                psnr_(cv.rgb.data(), f32.data(), f32.size()), bar,
-                psnr_(b16.data(), f32.data(), f32.size()), s);
+    double ours = 0.0, bar = 0.0;
+    const bool ok = run_e2e_case_(m.get(), d, c, "", &ours, &bar);
+    ASSERT_TRUE(ok);
+    if (!ok) { continue; }
     EXPECT_TRUE(ours < bar);
     ++ran;
   }
   EXPECT_TRUE(ran == 3);
+}
+
+// THE ACCELERATED PICTURE, matrix cores only (an M5): each int8 tier of
+// i8_gemm on the transformer's projections, the VAE f16 -- the whole
+// picture within 1.5x the reference's own bf16 distance; and vae_i8_gemm
+// on top (KandinskySr::load's vae_i8_tier: the VAE DECODER's 3x3 convs
+// int8, the encode f16) on 'accurate' and 'token', within 2x: on a
+// restoration (x1, the transformer moving the picture least) the codec's
+// int8 is the larger loss, which is why the stage asks it apart.
+// VPIPE_KANDINSKY_SR_VAE_I8=2 takes the encode too, and fails that bar.
+// Engaged -- int8 GEMMs and int8 convs counted, none in the f16 VAE. LOSSY
+// by design: the figures are the measurement.
+TEST(kandinsky_image_sr, int8_pictures_stay_close)
+{
+  const char* g = env_("VPIPE_KANDINSKY_SR_GOLDEN");
+  const char* root = env_("VPIPE_KANDINSKY_SR_TEST_MODEL_PATH");
+  if (g == nullptr || root == nullptr) { return; }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[kandinsky_image_sr] no matrix cores: the int8 picture is "
+                "not offered here; SKIPPED\n");
+    return;
+  }
+  const fs::path d = fs::path(g) / "e2e";
+  const FlexData meta = read_json_(d / "meta.json");
+  ASSERT_TRUE(meta.is_object());
+  if (!meta.is_object()) { return; }
+  const FlexData cases = meta.as_object().at("cases");
+  const char* names[] = {"accurate", "fast", "token", "token_plain"};
+  struct Arm {
+    int tier, vae;
+  };
+  const Arm arms[] = {{0, -1}, {1, -1}, {2, -1}, {3, -1}, {0, 0}, {2, 2}};
+  for (const Arm& a : arms) {
+    auto m = load_model_(mc, root, nullptr, a.tier, a.vae);
+    ASSERT_TRUE(m != nullptr);
+    if (!m) { return; }
+    const std::string arm =
+        fmt(" int8 {}{}", names[a.tier],
+            a.vae >= 0 ? " + VAE decode" : "")();
+    int ran = 0;
+    for (const auto& c : cases.as_array()) {
+      double ours = 0.0, bar = 0.0;
+      const bool ok = run_e2e_case_(m.get(), d, c, arm.c_str(), &ours, &bar);
+      ASSERT_TRUE(ok);
+      if (!ok) { continue; }
+      EXPECT_TRUE(ours < (a.vae >= 0 ? 2.0 : 1.5) * bar);
+      ++ran;
+    }
+    std::printf("[kandinsky_image_sr]%s: %ld int8 GEMMs and %d int8 VAE "
+                "convs over the pictures [%s]\n", arm.c_str(),
+                m->dit().i8_gemms(), m->vae().i8_convs(),
+                m->vae().accel_note().c_str());
+    EXPECT_TRUE(ran == 3);
+    EXPECT_TRUE(m->dit().config().i8_tier == a.tier);
+    EXPECT_TRUE(m->dit().i8_gemms() > 0);
+    EXPECT_TRUE(a.vae >= 0 ? m->vae().i8_convs() > 0
+                           : m->vae().i8_convs() == 0);
+  }
 }
 
 // THE PLAN BOOKS WHAT A RUN HOLDS: the device's peak allocation over a load
@@ -1063,7 +1261,9 @@ TEST(kandinsky_image_sr, upscales_as_the_reference)
 // modules, whose chunk buffers are Metal's and booked in the CoreML claim
 // (what CoreML wires beside them is printed, not asserted: other
 // processes move the system's figure); on the matrix cores every int8
-// tier and SageAttention. And the transformer's load alone is held to its
+// tier, SageAttention and vae_i8_gemm (the decoder's int8 convolution,
+// its quantized copies inside the decode's figure). And the
+// transformer's load alone is held to its
 // figure. The VAE's is printed against its file, which is what the stage
 // (as every MetalFlux2Vae holder) claims it at: MetalFlux2Vae holds more
 // -- 3.3 MB on an M4 (its GroupNorm partials, layouts), TWICE on matrix
@@ -1112,6 +1312,7 @@ TEST(kandinsky_image_sr, allocates_what_it_books)
     const char* name;
     int tier;
     bool tuned, sage, pv8, ane, qkv, int8;
+    int vae = -1;               // vae_i8_gemm's tier (the decoder), -1 off
   };
   std::vector<Arm> arms = {
     {"untuned", -1, false, false, false, false, false, false},
@@ -1127,6 +1328,10 @@ TEST(kandinsky_image_sr, allocates_what_it_books)
                     false});
     arms.push_back({"token + sage qk + pv", 2, true, true, true, false,
                     false, false});
+    arms.push_back({"accurate + vae, tuned", 0, true, false, false, false,
+                    false, false, 0});
+    arms.push_back({"token + vae", 2, true, false, false, false, false,
+                    false, 2});
   } else {
     arms.push_back({"ane ffn + qkv", -1, true, false, false, true, true,
                     false});
@@ -1155,7 +1360,7 @@ TEST(kandinsky_image_sr, allocates_what_it_books)
       wired0 = mc->memory_budget().wired;
       m = KandinskySr::load(genai::WeightSet::open(f.transformer, nullptr),
                             genai::WeightSet::open(f.vae, nullptr), mc, cfg,
-                            a.tuned, &err);
+                            a.tuned, &err, a.vae);
       if (!m) { return; }
       const std::size_t a1 = mc->memory_budget().allocated;
       loaded = a1 > a0 ? a1 - a0 : 0;
@@ -1199,6 +1404,8 @@ TEST(kandinsky_image_sr, allocates_what_it_books)
     EXPECT_TRUE(peak <= wb + rb + ane);
     EXPECT_TRUE(ran.i8_tier == cfg.i8_tier);
     EXPECT_TRUE(!a.ane || (m->dit().ane_armed() && ane_held <= ane));
+    EXPECT_TRUE(a.vae < 0 ? m->vae().i8_convs() == 0
+                          : m->vae().i8_convs() > 0);
     m.reset();
   }
 }
@@ -1408,4 +1615,147 @@ TEST(kandinsky_image_sr, the_stage_upscales_a_picture)
   }
   EXPECT_TRUE(mgr->declared_scratch("kandinsky-image-sr:ksr") == 0);
   EXPECT_TRUE(st->loads() == 1 && std::fabs(st->timestep() - 0.244f) < 1e-7f);
+}
+
+// WHERE A PICTURE'S TIME GOES (a bench: VPIPE_KANDINSKY_SR_BENCH=1 with the
+// model). A 448 px picture at x4 -- four 1024 px tiles, 1792 px out --
+// through upscale() as the stage runs it, each tile's phases from
+// KandinskySr::last_times, the host's own (bicubic, blend) the rest. The
+// transformer's FLOPs are counted from its shapes; the VAE's are what it
+// credits to the meter. _BENCH_TIER none | accurate | fast | token |
+// token_plain, _BENCH_VAE_TIER the same names (vae_i8_gemm: the decode;
+// VPIPE_KANDINSKY_SR_VAE_I8=2 the encode too), _BENCH_SAGE 0 | 1 | 2,
+// _BENCH_TUNE 0 | 1 (default 1, as the stage), _BENCH_ROUNDS (default 3),
+// _BENCH_PX (default 448).
+TEST(kandinsky_image_sr, tile_bench)
+{
+  if (env_("VPIPE_KANDINSKY_SR_BENCH") == nullptr) { return; }
+  const char* root = env_("VPIPE_KANDINSKY_SR_TEST_MODEL_PATH");
+  if (root == nullptr) { return; }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto env_int = [](const char* k, int d) {
+    const char* v = env_(k);
+    return v != nullptr ? std::atoi(v) : d;
+  };
+  auto tier_of = [](const char* k) {
+    const char* t = env_(k);
+    if (t == nullptr) { return -1; }
+    const std::string s(t);
+    return s == "accurate" ? 0 : s == "fast" ? 1 : s == "token" ? 2
+         : s == "token_plain" ? 3 : -1;
+  };
+  const int tier = tier_of("VPIPE_KANDINSKY_SR_BENCH_TIER");
+  const int vae_tier = tier_of("VPIPE_KANDINSKY_SR_BENCH_VAE_TIER");
+  const int sage = env_int("VPIPE_KANDINSKY_SR_BENCH_SAGE", 0);
+  const bool tune = env_int("VPIPE_KANDINSKY_SR_BENCH_TUNE", 1) != 0;
+  const int rounds = env_int("VPIPE_KANDINSKY_SR_BENCH_ROUNDS", 3);
+  const int px = env_int("VPIPE_KANDINSKY_SR_BENCH_PX", 448);
+  ksr::Files f;
+  MetalKandinskySrDit::Config dc;
+  std::string err;
+  ASSERT_TRUE(ksr::resolve(root, &f, &err) &&
+              KandinskySr::configs(f, &dc, &err));
+  dc.autotune = tune;
+  dc.i8_tier = mc->supports_matrix_cores() ? tier : -1;
+  dc.sage_attn = mc->supports_matrix_cores() && sage > 0;
+  dc.sage_pv8 = dc.sage_attn && sage > 1;
+  auto m = KandinskySr::load(genai::WeightSet::open(f.transformer, nullptr),
+                             genai::WeightSet::open(f.vae, nullptr), mc, dc,
+                             tune, &err, vae_tier);
+  ASSERT_TRUE(m != nullptr);
+  if (!m) {
+    std::printf("[kandinsky_image_sr] %s\n", err.c_str());
+    return;
+  }
+  if (!m->vae().accel_note().empty()) {
+    std::printf("[kandinsky_image_sr] vae: %s\n",
+                m->vae().accel_note().c_str());
+  }
+  // A picture with structure at every scale: gradients and a ripple.
+  std::vector<float> in((std::size_t)3 * px * px);
+  for (int c = 0; c < 3; ++c) {
+    for (int y = 0; y < px; ++y) {
+      for (int x = 0; x < px; ++x) {
+        const float v = 0.5f + 0.25f * std::sin(0.11f * x + 0.7f * c) *
+                                   std::cos(0.07f * y) +
+                        0.2f * ((float)(x + y) / (2.0f * px) - 0.5f);
+        in[((std::size_t)c * px + y) * px + x] = v;
+      }
+    }
+  }
+  const int ti = m->dit().timestep_index(0.244f);
+  const MetalKandinskySrDit::Config& c = m->dit().config();
+  const long long n = c.tokens(), D = c.dim, F = c.ffn;
+  const double dit_flops =
+      (double)c.blocks *
+          (4.0 * genai::gemm_flops(n, D, D) + genai::gemm_flops(n, F, D) +
+           genai::gemm_flops(n, D, F) +
+           (double)genai::attention_flops(c.heads, n * n, c.head_dim)) +
+      (double)genai::gemm_flops(n, D, 4 * c.in_ch) +
+      (double)genai::gemm_flops(n, 4 * c.in_ch, D);
+  const ksr::Plan p = ksr::plan(px, px, 4, m->tile_pixels(), 0.25f);
+  for (int r = 0; r <= rounds; ++r) {
+    KandinskySr::TileTimes sum;
+    const std::uint64_t vae0 = m->vae().gpu_flops().flushed();
+    const std::uint64_t dit0 = m->dit().gpu_flops().flushed();
+    const perf_flops::Totals g0 = perf_flops::totals(perf_flops::kGpu);
+    ksr::Canvas cv;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = ksr::upscale(
+        in.data(), p,
+        [&](int, int, const float* a, float* b) {
+          const bool k = m->tile(a, b, ti, &err);
+          const KandinskySr::TileTimes& t = m->last_times();
+          sum.in += t.in; sum.encode += t.encode; sum.latent += t.latent;
+          sum.dit += t.dit; sum.decode += t.decode; sum.out += t.out;
+          return k;
+        },
+        &cv);
+    const double wall = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    ASSERT_TRUE(ok);
+    if (!ok) {
+      std::printf("[kandinsky_image_sr] %s\n", err.c_str());
+      return;
+    }
+    const double vae_flops =
+        (double)(m->vae().gpu_flops().flushed() - vae0);
+    const double dit_counted =
+        (double)(m->dit().gpu_flops().flushed() - dit0);
+    {
+      // What a decode's memory read waits for: the footprint above the
+      // device's allocation, and the settled read's time.
+      const MetalCompute::MemoryBudget b = mc->memory_budget();
+      const auto s0 = std::chrono::steady_clock::now();
+      (void)mc->memory_budget_settled();
+      std::printf("[kandinsky_image_sr] footprint %.0f MB, allocated %.0f "
+                  "MB: a settled read %.0f ms\n",
+                  b.self_graphics / 1048576.0, b.allocated / 1048576.0,
+                  std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - s0).count());
+    }
+    const int nt = p.tiles();
+    const double all = dit_flops * nt + vae_flops;
+    const double metered =
+        (double)credited_since_(g0, (std::uint64_t)(dit_counted + vae_flops));
+    std::printf("[kandinsky_image_sr] the meter: %.2f TFLOP credited over "
+                "the picture (dit %.2f + vae %.2f counted; dit derived "
+                "%.2f): %.1f TFLOP/s\n", metered / 1e12, dit_counted / 1e12,
+                vae_flops / 1e12, dit_flops * nt / 1e12, metered / wall / 1e9);
+    EXPECT_TRUE(dit_counted == dit_flops * nt);
+    std::printf("[kandinsky_image_sr] bench%s %dx%d x4 (%d tiles): %.0f ms "
+                "= a tile in %.1f encode %.1f latent %.1f dit %.1f "
+                "decode %.1f out %.1f, host rest %.1f (ms per tile); "
+                "dit %.1f TFLOP/s (%.2f TFLOP a tile), vae %.1f TFLOP/s "
+                "(%.2f TFLOP a tile), whole %.1f TFLOP/s\n",
+                r == 0 ? " (warm-up)" : "", px, px, nt, wall, sum.in / nt,
+                sum.encode / nt, sum.latent / nt, sum.dit / nt,
+                sum.decode / nt, sum.out / nt, (wall - sum.total()) / nt,
+                dit_flops / (sum.dit / nt) / 1e9, dit_flops / 1e12,
+                vae_flops / (sum.encode + sum.decode) / 1e9,
+                vae_flops / nt / 1e12, all / wall / 1e9);
+  }
 }

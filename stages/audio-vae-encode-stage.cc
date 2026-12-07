@@ -37,7 +37,7 @@ namespace {
 constexpr SpecExtra kUnloadChoices[] = {
   {spec_key::kChoices, "auto,destroy,keep"},
 };
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "hf_dir", .type = ConfigType::String, .required = false,
    .doc = "model dir carrying an audio VAE. OPTIONAL: a model-select source "
           "on the model iport overrides it",
@@ -99,6 +99,9 @@ const PortSpec kOports[] = {
    .type = &typeid(TensorBeatPayload),
    .tags = "latent", .clock_group = 0},
 };
+// With MiniMax-H3's part keys (stages/minimax-h3-parts.h).
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "audio-vae-encode",
   .doc       = "Encodes PCM into a latent soundtrack -- the reference an "
@@ -111,7 +114,7 @@ const StageSpec kSpec = {
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
-  .attrs     = kAttrs,
+  .attrs     = kAllAttrs,
 };
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
@@ -245,6 +248,9 @@ AudioVaeEncodeStage::AudioVaeEncodeStage(const SessionContextIntf* s,
                                     std::move(config))
 {
   _hf_dir   = attr_str("hf_dir");
+  _h3_parts = {attr_str(minimax_h3_parts::kTextEncoderDir),
+               attr_str(minimax_h3_parts::kVideoVaeDir),
+               attr_str(minimax_h3_parts::kAudioVaeDir)};
   // THE ACCELERATION BAG, built once and handed to a registered family
   // whole. Written whether the tier is on or off, and with the SETTLED
   // value, so no family repeats this stage's reading or reaches a
@@ -407,7 +413,8 @@ AudioVaeEncodeStage::declare_memory() const
   } else {
     // MiniMax-H3's, built in: where ensure_loaded_ loads it, `hf_dir`
     // naming audio_vae/ itself included.
-    vae = h3_audio_vae_(root);
+    vae = h3_audio_vae_(
+        minimax_h3_parts::audio_vae_root(session(), _h3_parts, root));
     if (vae.empty()) { return m; }
   }
   // No streaming form; a VAE holds what it weighs.
@@ -445,7 +452,8 @@ AudioVaeEncodeStage::declare_resources() const
   // MiniMax-H3's, built in -- where ensure_loaded_ would load it -- and
   // its encode's working set: no beat has said how long until one comes,
   // so a placeholder, revised to the longest soundtrack before it runs.
-  const std::string h3 = h3_audio_vae_(root);
+  const std::string h3 = h3_audio_vae_(
+      minimax_h3_parts::audio_vae_root(session(), _h3_parts, root));
   if (!h3.empty()) {
     std::vector<ResourceClaim> v = model_memory::weight_claims({h3});
     for (auto& c : model_memory::scratch_claims(
@@ -489,8 +497,22 @@ AudioVaeEncodeStage::ensure_loaded_()
   }
   if (_vae_family == nullptr) {
     // MiniMax-H3's, built in (H3AudioEncoder): its audio VAE where the
-    // checkpoint keeps one.
-    const std::string h3 = h3_audio_vae_(root);
+    // checkpoint keeps one -- or where `audio_vae_dir` names it, a key
+    // that holds none refused by name (minimax-h3-parts.h).
+    if (const std::string bad = minimax_h3_parts::problem(
+            session(), _h3_parts, root, minimax_h3_parts::kAudioVae);
+        !bad.empty()) {
+      session()->error(fmt("AudioVaeEncodeStage('{}'): {}; inert",
+                           this->id(), bad));
+      return;
+    }
+    if (const std::string n = minimax_h3_parts::passed_over(_h3_parts, root);
+        !n.empty()) {
+      session()->log_debug(fmt("AudioVaeEncodeStage('{}'): {}", this->id(),
+                               n));
+    }
+    const std::string h3 = h3_audio_vae_(
+        minimax_h3_parts::audio_vae_root(session(), _h3_parts, root));
     if (!h3.empty()) {
       std::string err;
       auto e = H3AudioEncoder::load(h3, mc, session(), &err);

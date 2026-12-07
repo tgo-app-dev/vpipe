@@ -8,6 +8,7 @@
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/compute-library.h"
+#include "apple-silicon/metal-compute/kernel-contract.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
 #include "common/session.h"
@@ -2391,4 +2392,318 @@ TEST(sdpa_kbl, decode_matches_oracle) {
     EXPECT_TRUE(rl2 < 2e-2);
   }
   std::printf("[sdpa_kbl] worst relL2 = %.3e (tol 2e-2)\n", worst);
+}
+
+// THE VAE MID ATTENTION'S MEMBERS against what else the tree runs at head
+// dim 512 (VPIPE_VAE_ATTN_BENCH=1; matrix cores only). One head, n_q = n_kv
+// = the latent grid, D = 512 (the FLUX VAE's mid block). Arms, interleaved a
+// round at a time and scored on the minimum:
+//   mma-q16/q32/q64  the shipped members (sdpa_full_mma2_d512_q*)
+//   nax-dsplit       MLX's NAX head-dim split (attn_steel_nax_dsplit_h_bd512,
+//                    Gemma-4's global prefill), non-causal
+//   mat              materialized on matmul2d: K centred and scaled first
+//                    (host), Q.K^T band -> row softmax -> P.V (the Krea-2
+//                    VAE's member, on the dense matmul2d tile)
+// Accuracy against f64 on sampled rows, two probes: `rand` (small values)
+// and `vae` (a positive-mean Q / K whose scores reach ~2e5, past f16's
+// range -- the property the load-time gate tests). VPIPE_VAE_ATTN_BENCH_NS
+// lists the sizes (default 4096,16384).
+TEST(sdpa_mma, vae_mid_attn_members_bench) {
+  if (std::getenv("VPIPE_VAE_ATTN_BENCH") == nullptr) { return; }
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (mc == nullptr) { return; }
+  const bool mx = mc->supports_matrix_cores();
+  namespace mcc = metal_compute::contract;
+  ComputeLibrary lib = mc->load_library("sdpa_mma");
+  ComputeLibrary lnax = mc->load_library("attn_steel_nax");
+  ComputeLibrary lmma = mc->load_library("dense_gemm_mma");
+  ComputeLibrary lgemm = mc->load_library("dense_gemm");
+  ComputeLibrary lsdpa = mc->load_library("sdpa");
+  int D = 512;
+  if (const char* e = std::getenv("VPIPE_VAE_ATTN_BENCH_D")) {
+    D = std::atoi(e);
+  }
+  ASSERT_TRUE(D == 384 || D == 512);
+  std::vector<int> ns = {4096, 16384};
+  if (const char* e = std::getenv("VPIPE_VAE_ATTN_BENCH_NS")) {
+    ns.clear();
+    std::string s(e);
+    for (std::size_t p = 0; p < s.size();) {
+      const std::size_t c = s.find(',', p);
+      ns.push_back(std::atoi(s.substr(p, c - p).c_str()));
+      if (c == std::string::npos) { break; }
+      p = c + 1;
+    }
+  }
+  // The materialized arm's GEMM: matmul2d with matrix cores, else the
+  // steel tile FLUX.2's materialized member takes.
+  ComputeFunction fn_gemm = lmma.function("dense_gemm_mma_t_n128_f16");
+  ComputeFunction fn_gemm_w = lmma.function("dense_gemm_mma_t_n128x256_f16");
+  ComputeFunction fn_steel = lgemm.function("dense_gemm_t_bm64bn64_f16");
+  ComputeFunction fn_sm = lsdpa.function("causal_softmax_rows_f16");
+  ComputeFunction fn_smm = lsdpa.function("sdpa_full_mma_f16");
+  ASSERT_TRUE(fn_sm.valid() && fn_steel.valid());
+  ASSERT_TRUE(!mx || (fn_gemm.valid() && fn_gemm_w.valid()));
+  CommandStream st = mc->make_command_stream();
+  for (const int n : ns) {
+    const std::size_t nel = (std::size_t)n * D;
+    const float scale = 1.0f / std::sqrt((float)D);
+    SharedBuffer qb = mc->make_shared_buffer(nel * 2);
+    SharedBuffer kb = mc->make_shared_buffer(nel * 2);
+    SharedBuffer vb = mc->make_shared_buffer(nel * 2);
+    SharedBuffer kc = mc->make_shared_buffer(nel * 2);   // centred, scaled
+    SharedBuffer vt = mc->make_shared_buffer(nel * 2);   // [D, n]
+    const int band = std::min(n, 4096);
+    SharedBuffer sc = mc->make_shared_buffer((std::size_t)band * n * 2);
+    ASSERT_TRUE(!qb.empty() && !kb.empty() && !vb.empty() && !kc.empty() &&
+                !vt.empty() && !sc.empty());
+    struct Arm {
+      std::string name; int kind; int bq; unsigned nt;
+      ComputeFunction fn; SharedBuffer out; double best;
+      int bk = 32;
+    };
+    std::vector<Arm> arms;
+    const struct { const char* sfx; int bq; unsigned nt; } flash[] = {
+        {"", 8, 128}, {"_q16", 16, 128}, {"_q32", 32, 256},
+        {"_q64", 64, 512}};
+    for (const auto& c : flash) {
+      ComputeFunction fn = lib.function(
+          "sdpa_full_mma2_d" + std::to_string(D) + c.sfx + "_f16");
+      if (!fn.valid()) { continue; }
+      arms.push_back({std::string("mma") + (c.bq == 8 ? "q8" : c.sfx + 1), 0,
+                      c.bq, c.nt, std::move(fn),
+                      mc->make_shared_buffer(nel * 2), 1e30});
+    }
+    if (fn_smm.valid()) {
+      arms.push_back({"smm", 0, 32, 4u * (unsigned)(D / 64) * 32u,
+                      lsdpa.function("sdpa_full_mma_f16"),
+                      mc->make_shared_buffer(nel * 2), 1e30});
+    }
+    if (mx && D == 512) {
+      metal_compute::FunctionConstants fc;
+      fc.set_bool(mcc::kAttnAlignQ, n % 32 == 0)
+          .set_bool(mcc::kAttnAlignK, n % 32 == 0)
+          .set_bool(mcc::kAttnHasMask, false)
+          .set_bool(mcc::kAttnCausal, false)
+          .set_bool(mcc::kAttnSinks, false);
+      const struct { const char* fn; const char* nm; int bq, bk, wm; } nx[] =
+          {{"attn_steel_nax_dsplit_h_bd512", "nax-dsplit", 32, 32, 2}};
+      for (const auto& x : nx) {
+        metal_compute::FunctionConstants f2;
+        f2.set_bool(mcc::kAttnAlignQ, n % x.bq == 0)
+            .set_bool(mcc::kAttnAlignK, n % x.bk == 0)
+            .set_bool(mcc::kAttnHasMask, false)
+            .set_bool(mcc::kAttnCausal, false)
+            .set_bool(mcc::kAttnSinks, false);
+        ComputeFunction fn = lnax.function(x.fn, f2);
+        if (!fn.valid()) { continue; }
+        Arm a{x.nm, 1, x.bq, (unsigned)x.wm, std::move(fn),
+              mc->make_shared_buffer(nel * 2), 1e30};
+        a.bk = x.bk;
+        arms.push_back(std::move(a));
+      }
+    }
+    // The same FLOPs as four heads of 128 (not the same attention): what
+    // the matrix units give a plain flash kernel at this length.
+    if (mx && D == 512) {
+      metal_compute::FunctionConstants f2;
+      f2.set_bool(mcc::kAttnAlignQ, n % 64 == 0)
+          .set_bool(mcc::kAttnAlignK, n % 32 == 0)
+          .set_bool(mcc::kAttnHasMask, false)
+          .set_bool(mcc::kAttnCausal, false)
+          .set_bool(mcc::kAttnSinks, false);
+      ComputeFunction fn = lnax.function("attn_steel_nax_h_bd128", f2);
+      if (fn.valid()) {
+        Arm a{"ref-4x128", 3, 64, 4, std::move(fn),
+              mc->make_shared_buffer(nel * 2), 1e30};
+        a.bk = 32;
+        arms.push_back(std::move(a));
+      }
+    }
+    arms.push_back({"mat", 2, 0, 0, ComputeFunction{},
+                    mc->make_shared_buffer(nel * 2), 1e30});
+    auto gemm = [&](ComputeEncoder& e, const SharedBuffer& x, std::size_t xo,
+                    const SharedBuffer& w, const SharedBuffer& y,
+                    std::size_t yo, int M, int N, int K) {
+      if (!mx) {
+        e.set_function(fn_steel);
+        e.set_buffer(0, x, xo * 2); e.set_buffer(1, w); e.set_buffer(2, w);
+        e.set_buffer(3, y, yo * 2);
+        e.set_constant(4, K); e.set_constant(5, N);
+        e.set_constant(6, M); e.set_constant(7, 0);
+        e.dispatch({(unsigned)(((N + 63) / 64) * 32),
+                    (unsigned)(((M + 63) / 64) * 2), 2}, {32, 2, 2});
+        return;
+      }
+      const bool wide = K > 4096;
+      const int RN = wide ? 256 : 128;
+      e.set_function(wide ? fn_gemm_w : fn_gemm);
+      e.set_buffer(0, x, xo * 2); e.set_buffer(1, w); e.set_buffer(2, w);
+      e.set_buffer(3, y, yo * 2);
+      e.set_constant(4, K); e.set_constant(5, N); e.set_constant(6, M);
+      e.set_constant(7, 0);
+      e.dispatch({(unsigned)(((N + RN - 1) / RN) * 256),
+                  (unsigned)((M + 127) / 128), 1}, {256, 1, 1});
+    };
+    auto encode = [&](ComputeEncoder& e, Arm& a) {
+      if (a.kind == 0) {
+        e.set_function(a.fn);
+        e.set_buffer(0, qb); e.set_buffer(1, kb); e.set_buffer(2, vb);
+        e.set_buffer(3, a.out);
+        e.set_constant(4, scale); e.set_constant(5, n);
+        e.set_constant(6, D); e.set_constant(7, 1);
+        e.set_constant(8, 1); e.set_constant(9, n);
+        e.set_constant(10, n);
+        e.dispatch({a.nt, 1, (unsigned)((n + a.bq - 1) / a.bq)},
+                   {a.nt, 1, 1});
+      } else if (a.kind == 1 || a.kind == 3) {
+        // kind 3: the buffers read as [4 heads, n, 128] (strided rows).
+        const int H = a.kind == 3 ? 4 : 1, hd = D / H;
+        mcc::SteelAttnParams p{};
+        p.B = 1; p.H = H; p.D = hd; p.qL = n; p.kL = n; p.gqa_factor = 1;
+        p.scale = scale;
+        p.NQ = (n + a.bq - 1) / a.bq; p.NK = (n + a.bk - 1) / a.bk;
+        p.NQ_aligned = n / a.bq; p.NK_aligned = n / a.bk;
+        p.qL_rem = n - p.NQ_aligned * a.bq;
+        p.kL_rem = n - p.NK_aligned * a.bk;
+        p.qL_off = 0;
+        p.Q_strides[0] = (std::int64_t)n * D;
+        p.Q_strides[1] = hd;
+        p.Q_strides[2] = D;
+        for (int i = 0; i < 3; ++i) {
+          p.K_strides[i] = p.V_strides[i] = p.O_strides[i] = p.Q_strides[i];
+        }
+        e.set_function(a.fn);
+        e.set_buffer(0, qb); e.set_buffer(1, kb); e.set_buffer(2, vb);
+        e.set_buffer(3, a.out);
+        e.set_constant(4, p);
+        if (a.kind == 3) {
+          e.dispatch({32u * (unsigned)p.NQ, 4u * (unsigned)H, 1u},
+                     {32u, 4u, 1u});
+        } else {
+          e.dispatch({32u * (unsigned)p.NQ, a.nt, 4u}, {32u, a.nt, 4u});
+        }
+      } else {
+        for (int q0 = 0; q0 < n; q0 += band) {
+          const int rows = std::min(band, n - q0);
+          gemm(e, qb, (std::size_t)q0 * D, kc, sc, 0, rows, n, D);
+          e.set_function(fn_sm);
+          e.set_buffer(0, sc);
+          e.set_constant(1, rows); e.set_constant(2, n);
+          e.set_constant(3, n); e.set_constant(4, 1.0f);
+          e.set_constant(5, 0); e.set_constant(6, 0);
+          e.dispatch({256u, (unsigned)rows, 1u}, {256u, 1, 1});
+          gemm(e, sc, 0, vt, a.out, (std::size_t)q0 * D, rows, D, n);
+        }
+      }
+    };
+    auto run = [&](Arm& a) {
+      { ComputeEncoder e = st.begin_compute(); encode(e, a); }
+      return st.commit().wait_ok();
+    };
+    // The probes. kc / vt are the materialized arm's operands, built on the
+    // host from the same K / V (its centring and transpose are O(n D)).
+    std::vector<float> qf(nel), kf(nel), vf(nel);
+    auto fill = [&](bool vae) {
+      std::mt19937 rng(31);
+      std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+      for (std::size_t i = 0; i < nel; ++i) {
+        if (vae) {
+          const float t = 0.3f * u(rng);
+          qf[i] = h_to_f32(f32_to_h(20.0f + t));
+          kf[i] = h_to_f32(f32_to_h(20.0f - t + 0.2f * u(rng)));
+          vf[i] = h_to_f32(f32_to_h(0.5f * u(rng)));
+        } else {
+          qf[i] = h_to_f32(f32_to_h(0.3f * u(rng)));
+          kf[i] = h_to_f32(f32_to_h(0.3f * u(rng)));
+          vf[i] = h_to_f32(f32_to_h(0.5f * u(rng)));
+        }
+      }
+      auto* q = static_cast<std::uint16_t*>(qb.contents());
+      auto* k = static_cast<std::uint16_t*>(kb.contents());
+      auto* v = static_cast<std::uint16_t*>(vb.contents());
+      auto* c = static_cast<std::uint16_t*>(kc.contents());
+      auto* t = static_cast<std::uint16_t*>(vt.contents());
+      std::vector<double> mean(D, 0.0);
+      for (std::size_t i = 0; i < nel; ++i) {
+        q[i] = f32_to_h(qf[i]); k[i] = f32_to_h(kf[i]);
+        v[i] = f32_to_h(vf[i]); mean[i % D] += kf[i];
+      }
+      for (int d = 0; d < D; ++d) { mean[d] /= n; }
+      for (int r = 0; r < n; ++r) {
+        for (int d = 0; d < D; ++d) {
+          const std::size_t i = (std::size_t)r * D + d;
+          c[i] = f32_to_h((float)((kf[i] - mean[d]) * scale));
+          t[(std::size_t)d * n + r] = v[i];
+        }
+      }
+    };
+    // f64 reference rows.
+    const int nrows = 32;
+    auto check = [&](const char* probe) {
+      std::vector<double> num(arms.size(), 0.0);
+      double den = 0.0;
+      std::vector<double> s(n), o(D);
+      for (int ri = 0; ri < nrows; ++ri) {
+        const int r = (int)(((long long)ri * 7919) % n);
+        double mx = -1e300;
+        for (int j = 0; j < n; ++j) {
+          double d = 0.0;
+          for (int c = 0; c < D; ++c) {
+            d += (double)qf[(std::size_t)r * D + c] *
+                 kf[(std::size_t)j * D + c];
+          }
+          s[j] = d * scale;
+          mx = std::max(mx, s[j]);
+        }
+        double z = 0.0;
+        std::fill(o.begin(), o.end(), 0.0);
+        for (int j = 0; j < n; ++j) {
+          const double p = std::exp(s[j] - mx);
+          z += p;
+          for (int c = 0; c < D; ++c) {
+            o[c] += p * vf[(std::size_t)j * D + c];
+          }
+        }
+        for (int c = 0; c < D; ++c) {
+          const double want = o[c] / z;
+          den += want * want;
+          for (std::size_t a = 0; a < arms.size(); ++a) {
+            const auto* g =
+                static_cast<const std::uint16_t*>(arms[a].out.contents());
+            const double d = h_to_f32(g[(std::size_t)r * D + c]) - want;
+            num[a] += d * d;
+          }
+        }
+      }
+      for (std::size_t a = 0; a < arms.size(); ++a) {
+        if (arms[a].kind == 3) { continue; }
+        std::printf("[vae_attn] n=%d probe %-4s %-10s rel-L2 from f64 %.3e\n",
+                    n, probe, arms[a].name.c_str(), std::sqrt(num[a] / den));
+      }
+    };
+    for (const bool vae : {true, false}) {
+      fill(vae);
+      for (Arm& a : arms) {
+        std::memset(a.out.contents(), 0, nel * 2);
+        ASSERT_TRUE(run(a));
+      }
+      if (n <= 16384) { check(vae ? "vae" : "rand"); }
+    }
+    const int reps = n >= 32768 ? 3 : 6;
+    for (int r = 0; r < reps; ++r) {
+      for (Arm& a : arms) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(run(a));
+        a.best = std::min(a.best,
+                          secs_(t0, std::chrono::steady_clock::now()) * 1e3);
+      }
+    }
+    const double flops = 4.0 * (double)n * n * D;
+    for (const Arm& a : arms) {
+      std::printf("[vae_attn] n=%6d D=%d %-10s %8.2f ms  %6.1f TFLOP/s\n", n,
+                  D, a.name.c_str(), a.best, flops / (a.best * 1e-3) / 1e12);
+    }
+  }
 }

@@ -362,6 +362,7 @@ TEST(minimax_h3_sampler, the_loop_runs_the_named_step_on_the_given_sigmas)
     std::uint64_t seed = 7;
     std::vector<double> sigmas;
     std::vector<double> refine;
+    std::vector<double> audio;
   };
   auto run = [&](const Ask& ask) {
     Run r;
@@ -384,6 +385,7 @@ TEST(minimax_h3_sampler, the_loop_runs_the_named_step_on_the_given_sigmas)
     q.update = ask.update;
     q.video_sigmas = ask.sigmas;
     q.refine_sigmas = ask.refine;
+    q.audio_sigmas = ask.audio;
     q.report = &r.rep;
     r.ok = denoise(q, &r.err);
     if (!r.ok) { std::printf("  denoise: %s\n", r.err.c_str()); }
@@ -487,6 +489,79 @@ TEST(minimax_h3_sampler, the_loop_runs_the_named_step_on_the_given_sigmas)
   EXPECT_TRUE(same(ref_e, ref) && ref.rep.steps == 2);
   EXPECT_TRUE(ref_rn.rep.renoise && rel_l2_(ref_rn.v, ref.v) > 1e-3);
   EXPECT_TRUE(same(ref_g, ref));
+
+  // The audio's own sigmas: run as given beside the video's -- or beside
+  // the model's own grid of as many steps -- and refused at another
+  // count. The video's schedule is untouched by them.
+  const std::vector<double> as = {1.0, 0.95, 0.8, 0.6, 0.4, 0.25, 0.12,
+                                  0.04, 0.0};
+  const Run both = run({.sigmas = kComfySigmas, .audio = as});
+  const Run alone = run({.steps = 8, .audio = as});
+  const Run off = run({.sigmas = kComfySigmas, .audio = {1.0, 0.5, 0.0}});
+  ASSERT_TRUE(both.ok && alone.ok);
+  std::vector<float> asf(as.begin(), as.end());
+  std::printf("  audio sigmas: with the video's %s / %s, beside the own "
+              "grid %s / %s, at another count %s\n",
+              both.rep.audio_sigmas == asf ? "as given" : "OFF",
+              both.rep.video_sigmas == given.rep.video_sigmas ? "video kept"
+                                                              : "VIDEO MOVED",
+              alone.rep.audio_sigmas == asf ? "as given" : "OFF",
+              alone.rep.video_sigmas == own8.rep.video_sigmas
+                  ? "video its own" : "VIDEO MOVED",
+              off.ok ? "TAKEN" : "refused");
+  EXPECT_TRUE(both.rep.audio_sigmas == asf);
+  EXPECT_TRUE(both.rep.video_sigmas == given.rep.video_sigmas);
+  EXPECT_TRUE(alone.rep.audio_sigmas == asf);
+  EXPECT_TRUE(alone.rep.video_sigmas == own8.rep.video_sigmas);
+  EXPECT_TRUE(rel_l2_(both.a, given.a) > 1e-4);
+  EXPECT_FALSE(off.ok);
+}
+
+// The model config's audio_sigmas reach GenerationParams beside the
+// video's -- a string as a graph writes it, or an array -- and a list
+// that is not a schedule is dropped, said.
+TEST(minimax_h3_sampler, the_audio_sigmas_are_read_beside_the_videos)
+{
+  using P = MetalMiniMaxH3Transformer::GenerationParams;
+  FlexData fd = FlexData::make_object();
+  auto o = fd.as_object();
+  o.insert_or_assign("sigmas", FlexData::make_string("1, 0.7, 0.3, 0"));
+  o.insert_or_assign("audio_sigmas",
+                     FlexData::make_string("[1, 0.5, 0.2, 0]"));
+  std::string err;
+  P p = P::from_flex(fd, &err);
+  EXPECT_TRUE(err.empty());
+  EXPECT_TRUE(p.sigmas == std::vector<double>({1.0, 0.7, 0.3, 0.0}));
+  EXPECT_TRUE(p.audio_sigmas == std::vector<double>({1.0, 0.5, 0.2, 0.0}));
+  DenoiseRequest q;
+  q.set_params(p);
+  EXPECT_TRUE(q.audio_sigmas == p.audio_sigmas);
+
+  FlexData bad = FlexData::make_object();
+  bad.as_object().insert_or_assign("audio_sigmas",
+                                   FlexData::make_string("1, 0.5, 0.6, 0"));
+  err.clear();
+  p = P::from_flex(bad, &err);
+  EXPECT_TRUE(p.audio_sigmas.empty());
+  EXPECT_TRUE(err.find("audio_sigmas") != std::string::npos);
+
+  // The config stage: two lists of other lengths refused there, before
+  // any clip; one without its terminal 0 refused as `sigmas` is.
+  Session sess;
+  auto stage_error = [&](const char* v, const char* a) {
+    FlexData c = FlexData::make_object();
+    auto co = c.as_object();
+    if (v != nullptr) {
+      co.insert_or_assign("sigmas", FlexData::make_string(v));
+    }
+    co.insert_or_assign("audio_sigmas", FlexData::make_string(a));
+    MiniMaxH3ModelConfigStage st(&sess, "h3", {}, std::move(c));
+    return st.config_error();
+  };
+  EXPECT_FALSE(stage_error("1, 0.7, 0.3, 0", "1, 0.5, 0").empty());
+  EXPECT_TRUE(stage_error("1, 0.7, 0.3, 0", "1, 0.5, 0.2, 0").empty());
+  EXPECT_TRUE(stage_error(nullptr, "1, 0.5, 0").empty());
+  EXPECT_FALSE(stage_error(nullptr, "1, 0.5").empty());
 }
 
 // Over an adapter's SAMPLING CONTRACT (Pika H3 Flex: six re-noised
@@ -576,6 +651,29 @@ TEST(minimax_h3_sampler, a_named_step_or_grid_replaces_a_contract)
   EXPECT_TRUE(giv_rn.rep.steps == 8 && giv_rn.rep.renoise);
   EXPECT_TRUE(giv.rep.video_sigmas.size() == kComfySigmas.size() &&
               giv.rep.video_sigmas[6] == (float)kComfySigmas[6]);
+
+  // The audio's sigmas at another count beside the contract: refused,
+  // naming the contract that fixed the video's grid.
+  {
+    std::vector<float> v(nv), a(na);
+    DenoiseRequest q;
+    q.dit = m.get();
+    q.layout = &br.L;
+    q.text = &br.tb;
+    q.video = v.data();
+    q.audio = a.data();
+    q.video_grid_h = 12 / c.patch_h;
+    q.video_grid_w = 20 / c.patch_w;
+    q.num_steps = 3;
+    q.audio_sigmas = {1.0, 0.6, 0.3, 0.0};
+    std::string err;
+    const bool ok = denoise(q, &err);
+    const std::string want =
+        "sampling contract of " + m->sampling_contract()->release;
+    std::printf("  audio sigmas beside the contract: %s\n", err.c_str());
+    EXPECT_FALSE(ok);
+    EXPECT_TRUE(err.find(want) != std::string::npos);
+  }
 }
 
 // What the loop holds on the host, MEASURED: the heap's peak growth over

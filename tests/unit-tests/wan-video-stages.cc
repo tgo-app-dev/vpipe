@@ -2481,6 +2481,32 @@ TEST(generate_video, ref2va_takes_no_keyframe_anchor_and_reports_it)
               "reported, no keyframe 0 and silent\n");
 }
 
+// `keyframes_with_references`: ONE rule for process() (a guide kept or
+// dropped, said) and run_h3_ (anchors and guide packed beside the
+// references). They had two: a prompt-only Ref2VA request or a
+// MiniMax-H3-Image edit with the key on had its guide parsed and then
+// dropped with no word.
+TEST(generate_video, keyframes_beside_references_is_one_rule)
+{
+  auto beside = &GenerateVideoStage::h3_keyframes_beside_references;
+  // Asked, references (a list or prompt-only Ref2VA's empty one): yes.
+  EXPECT_TRUE(beside(true, true, false));
+  // Not asked: the reference layout as trained, no slot.
+  EXPECT_FALSE(beside(false, true, false));
+  // No reference layout at all: the keyframe layout takes them anyway,
+  // not "beside" anything.
+  EXPECT_FALSE(beside(true, false, false));
+  // MiniMax-H3-Image: one picture, never.
+  EXPECT_FALSE(beside(true, true, true));
+  EXPECT_FALSE(beside(true, false, true));
+  // Packed beside, the anchor rule sees no references: anchors taken,
+  // nothing reported.
+  bool ignored = true;
+  EXPECT_TRUE(GenerateVideoStage::h3_anchor_count(
+                  !beside(true, true, false), true, 2, &ignored) == 2);
+  EXPECT_FALSE(ignored);
+}
+
 // WHICH END each anchor pins. A last frame with no first is `l2va`, the
 // clip generated up to a frame -- one anchor at the LAST frame's time
 // whatever its latent's frame count, never a first-frame one. It had

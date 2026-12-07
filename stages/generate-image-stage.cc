@@ -2001,6 +2001,7 @@ GenerateImageStage::reset_run_state()
   _model_latched     = false;
   _sampler_latched   = false;
   _scheduler_latched = false;
+  _run_sigmas_noted  = false;
   _model_cfg         = FlexData{};
   // Every per-generation input starts over: a run's beats pair among
   // themselves, never with the last run's, and the seed sequence starts
@@ -5585,6 +5586,46 @@ struct X0Tap {
 
 }  // namespace
 
+void
+GenerateImageStage::note_run_sigmas_count_only_(const char* family,
+                                                bool taken) const
+{
+  if (!_scheduler_latched || _scheduler_spec.run_sigmas.empty() ||
+      _run_sigmas_noted) {
+    return;
+  }
+  _run_sigmas_noted = true;
+  const std::size_t n = _scheduler_spec.run_sigmas.size() - 1;
+  if (taken) {
+    session()->warn(fmt(
+        "GenerateImageStage('{}'): the wired scheduler's sigmas are NOT "
+        "run as given -- {} runs the checkpoint's own curve; their count, "
+        "{} steps, is taken", this->id(), family, n));
+  } else {
+    session()->warn(fmt(
+        "GenerateImageStage('{}'): the wired scheduler's sigmas ({} steps) "
+        "are NOT used -- {} steps up from noise, so a falling list is not "
+        "its schedule; the scheduler's type runs, or its own",
+        this->id(), n, family));
+  }
+}
+
+bool
+GenerateImageStage::run_sigmas_start_ok_(const genai::FlowSchedulerSpec& s,
+                                         bool from_latent) const
+{
+  if (s.run_sigmas.empty() || from_latent || s.run_sigmas.front() >= 1.0) {
+    return true;
+  }
+  // As a refused beat is everywhere: this picture is dropped, said.
+  session()->warn(fmt(
+      "GenerateImageStage('{}'): the scheduler's sigmas start at {}: below "
+      "1 a schedule is a partial denoise, which needs a latent to start "
+      "from, and this picture starts from noise -- start the list at 1; "
+      "skipping", this->id(), s.run_sigmas.front()));
+  return false;
+}
+
 std::vector<std::vector<float>>
 GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_real,
                             const metal_compute::SharedBuffer& cond_neg,
@@ -5695,6 +5736,10 @@ GenerateImageStage::generate_(const metal_compute::SharedBuffer& cond, int n_rea
   //    active specs (config defaults or latched select-stage beats). The
   //    distilled turbo default (euler + simple / steps / shift 1.15 exp) is the
   //    token-exact schedule.
+  if (!run_sigmas_start_ok_(_scheduler_spec,
+                            init_latent != nullptr && _strength > 0.0)) {
+    return {};
+  }
   genai::FlowSampler sampler(_sampler_spec, _scheduler_spec);
   const int S = sampler.steps();
   const std::vector<double>& sig = sampler.sigmas();
@@ -6033,6 +6078,7 @@ GenerateImageStage::generate_flux2_(const metal_compute::SharedBuffer& context,
         "GenerateImageStage('{}'): FLUX.2 flow-shift mu = {} (img_seq {}, {} "
         "steps)", this->id(), (float)sched.shift, img_seq, sched.steps));
   }
+  if (!run_sigmas_start_ok_(sched, false)) { return {}; }
   genai::FlowSampler sampler(_sampler_spec, sched);
   const int S = sampler.steps();
 
@@ -6417,7 +6463,7 @@ GenerateImageStage::generate_qwen_image21_(
     sched.base_sigmas = ck.sample_sigmas;
     sched.steps = (int)ck.sample_sigmas.size();
     if (asked && want != sched.steps && _qi21_sigmas.empty() &&
-        !_qi21_sched_noted) {
+        _scheduler_spec.run_sigmas.empty() && !_qi21_sched_noted) {
       session()->warn(fmt(
           "GenerateImageStage('{}'): {} steps is IGNORED -- this "
           "checkpoint is distilled to its own {}-node schedule, which "
@@ -6435,7 +6481,24 @@ GenerateImageStage::generate_qwen_image21_(
   if (_qi21_shift_terminal >= 0.0) {
     sched.shift_terminal = _qi21_shift_terminal;
   }
+  // A wired schedule AS RUN wins over all of it: the person's sigmas,
+  // run as written.
+  //
+  // The model config's `sigmas` are an adapter's RAW nodes, shifted as
+  // the checkpoint shifts; these are the schedule itself, so they win
+  // where both are given -- said once.
+  if (_scheduler_latched && !_scheduler_spec.run_sigmas.empty()) {
+    if (!_qi21_sigmas.empty() && !_qi21_sched_noted) {
+      session()->warn(fmt(
+          "GenerateImageStage('{}'): qwen-image-21-model-config's {} "
+          "sigmas are NOT used -- the wired scheduler's sigmas as run "
+          "replace them", this->id(), _qi21_sigmas.size()));
+    }
+    sched.run_sigmas = _scheduler_spec.run_sigmas;
+    sched.steps = (int)sched.run_sigmas.size() - 1;
+  }
   if (_scheduler_latched && !_qi21_sched_noted &&
+      _scheduler_spec.run_sigmas.empty() &&
       (_scheduler_spec.type != "simple" ||
        _scheduler_spec.dynamic_shift)) {
     session()->warn(fmt(
@@ -6445,6 +6508,7 @@ GenerateImageStage::generate_qwen_image21_(
         _scheduler_spec.type));
   }
   _qi21_sched_noted = true;
+  if (!run_sigmas_start_ok_(sched, false)) { return {}; }
   sched.img_seq_len = img_seq;
   genai::FlowSampler sampler(_sampler_spec, sched);
   const int S = sampler.steps();
@@ -6734,6 +6798,7 @@ GenerateImageStage::generate_z_image_(
     sched.shift = _zi_shift > 0.0 ? _zi_shift : 3.0;
     sched.steps = _steps > 0 ? _steps : 8;
   }
+  if (!run_sigmas_start_ok_(sched, false)) { return {}; }
   sched.img_seq_len = img_seq;
   genai::FlowSamplerSpec samp = _sampler_spec;
   if (!_sampler_latched) { samp.method = "euler"; }
@@ -7063,6 +7128,7 @@ GenerateImageStage::generate_fibo2_(
   }
 
   // ---- the schedule ------------------------------------------------------
+  note_run_sigmas_count_only_("Fibo 2.0", true);
   const int S = _scheduler_latched && _scheduler_spec.steps > 0
                     ? _scheduler_spec.steps
                 : _steps_set ? _steps
@@ -7365,6 +7431,7 @@ GenerateImageStage::generate_flux3_(
   //
   // A scheduler-select beat or `steps` sets the COUNT; the curve is the
   // checkpoint's own, which no scheduler here spells.
+  note_run_sigmas_count_only_("FLUX.3", true);
   const int S = _scheduler_latched && _scheduler_spec.steps > 0
                     ? _scheduler_spec.steps
                     : (_steps_set ? _steps : _flux3_steps);
@@ -7571,6 +7638,7 @@ GenerateImageStage::generate_moss_image_(
   // ---- the schedule ----------------------------------------------------
   // A scheduler-select beat or `steps` sets the COUNT; the curve is the
   // checkpoint's own, which no scheduler here spells.
+  note_run_sigmas_count_only_("MOSS-Image", true);
   const int S_req = _scheduler_latched && _scheduler_spec.steps > 0
                         ? _scheduler_spec.steps
                         : (_steps_set ? _steps : 50);
@@ -7828,6 +7896,9 @@ GenerateImageStage::generate_boogu_(const metal_compute::SharedBuffer& txt_pos,
   genai::FlowSamplerSpec samp = _sampler_spec;
   genai::FlowSchedulerSpec sched = _scheduler_spec;
   if (!_sampler_latched) { samp.method = "dmd"; samp.conditioning_sigma = 0.0; }
+  // Its schedule ascends: a list as run is not one (said once).
+  note_run_sigmas_count_only_("Boogu-Image", false);
+  sched.run_sigmas.clear();
   if (!_scheduler_latched) {
     sched.type = "boogu_v1";
     sched.steps = _steps > 0 ? _steps : 4;
@@ -8183,6 +8254,7 @@ GenerateImageStage::generate_qie_(const metal_compute::SharedBuffer& txt_pos,
   } else {
     sched.img_seq_len    = img_seq;
   }
+  if (!run_sigmas_start_ok_(sched, false)) { return {}; }
   genai::FlowSampler sampler(_sampler_spec, sched);
   const int S = sampler.steps();
 

@@ -327,10 +327,10 @@ TEST(kernel_tuning, an_untuned_load_measures_nothing_and_reads_no_answer)
   // The GPU's own answers, no timing anywhere.
   EXPECT_TRUE(conv::believed(true) == conv::Kind::kIm2col);
   EXPECT_TRUE(conv::believed(false) == conv::Kind::kOnChip);
-  EXPECT_TRUE(mid::believed_order(true).front() == mid::Kind::kWide32);
-  EXPECT_TRUE(mid::believed_order(false).front() == mid::Kind::kMat);
-  EXPECT_TRUE(mid::believed_order(true).back() == mid::Kind::kScalar);
-  EXPECT_TRUE(mid::believed_order(false).back() == mid::Kind::kScalar);
+  EXPECT_TRUE(mid::recipe(true).front() == mid::Kind::kSplit);
+  EXPECT_TRUE(mid::recipe(false).front() == mid::Kind::kWide32);
+  EXPECT_TRUE(mid::recipe(true).back() == mid::Kind::kScalar);
+  EXPECT_TRUE(mid::recipe(false).back() == mid::Kind::kScalar);
 
   Session sess;
   MetalCompute* mc = sess.metal_compute();

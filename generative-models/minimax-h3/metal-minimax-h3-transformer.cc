@@ -519,16 +519,19 @@ MetalMiniMaxH3Transformer::GenerationParams::from_flex(const FlexData& fd,
   if (o.contains("refine_shift")) {
     p.refine_shift = o.at("refine_shift").as_real(p.refine_shift);
   }
-  // The video's sigmas as run: an array of numbers, or the string a
-  // graph writes. A list that is not a schedule is said and dropped --
-  // the model's own grid runs -- never half-taken.
-  if (o.contains("sigmas")) {
-    const FlexData& sg = o.at("sigmas");
+  // The video's sigmas as run -- and the audio's, when given apart: an
+  // array of numbers, or the string a graph writes. A list that is not a
+  // schedule is said and dropped -- the model's own grid runs (or, the
+  // audio's, its mapping of the video's) -- never half-taken.
+  for (const char* key : {"sigmas", "audio_sigmas"}) {
+    if (!o.contains(key)) { continue; }
+    std::vector<double>& out =
+        std::string_view(key) == "sigmas" ? p.sigmas : p.audio_sigmas;
+    const FlexData& sg = o.at(key);
     std::string why;
     bool ok = true;
     if (sg.is_string()) {
-      ok = MiniMaxH3Scheduler::parse_sigmas(sg.as_string(""), &p.sigmas,
-                                            &why);
+      ok = MiniMaxH3Scheduler::parse_sigmas(sg.as_string(""), &out, &why);
     } else if (sg.is_array()) {
       const auto a = sg.as_array();
       for (std::size_t i = 0; ok && i < a.size(); ++i) {
@@ -537,18 +540,18 @@ MetalMiniMaxH3Transformer::GenerationParams::from_flex(const FlexData& fd,
           ok = false;
           why = fmt("entry {} is not a number", i)();
         } else {
-          p.sigmas.push_back(e.as_real(0.0));
+          out.push_back(e.as_real(0.0));
         }
       }
-      ok = ok && MiniMaxH3Scheduler::sigmas_ok(p.sigmas, &why);
+      ok = ok && MiniMaxH3Scheduler::sigmas_ok(out, &why);
     } else if (!sg.is_null()) {
       ok = false;
       why = "not a list of numbers";
     }
     if (!ok) {
-      p.sigmas.clear();
+      out.clear();
       if (err != nullptr) {
-        *err = fmt("sigmas: {}; the model's own grid runs", why)();
+        *err = fmt("{}: {}; the model's own grid runs", key, why)();
       }
     }
   }
@@ -11766,13 +11769,13 @@ MetalMiniMaxH3Transformer::ensure_vdn_(const Step& in,
       if (L.ref2va && _cfg.partition == "ref2va") {
         _mc->session()->warn(fmt(
             "MetalMiniMaxH3Transformer: VDN's branch is trained on the "
-            "FL2VA partition's blocks and this is Ref2VA; its {} reference "
+            "FL2VA partition's blocks and this is Ref2VA; its {} condition "
             "rows are attended densely, outside the window, and the linear "
             "branch does not see them -- no published configuration pairs "
             "the two", L.num_condition_rows));
       } else if (L.ref2va) {
         _mc->session()->info(fmt(
-            "MetalMiniMaxH3Transformer: VDN with {} reference rows "
+            "MetalMiniMaxH3Transformer: VDN with {} condition rows "
             "(Ref2VA-like on the FL2VA partition), attended densely "
             "outside the window and skipped by the linear branch, as "
             "upstream conditions on them", L.num_condition_rows));

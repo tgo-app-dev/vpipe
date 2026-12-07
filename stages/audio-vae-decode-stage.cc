@@ -38,7 +38,7 @@ namespace {
 constexpr SpecExtra kUnloadChoices[] = {
   {spec_key::kChoices, "auto,destroy,keep"},
 };
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "hf_dir", .type = ConfigType::String, .required = false,
    .doc = "model dir carrying an audio VAE (read from <hf_dir>/audio_vae). "
           "OPTIONAL: a model-select source on the model iport overrides it",
@@ -88,6 +88,9 @@ const PortSpec kOports[] = {
    .type = &typeid(TensorBeatPayload),
    .tags = "audio-pcm", .clock_group = 0},
 };
+// With MiniMax-H3's part keys (stages/minimax-h3-parts.h).
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "audio-vae-decode",
   .doc       = "Decodes a latent soundtrack into PCM on the metal-compute "
@@ -97,7 +100,7 @@ const StageSpec kSpec = {
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
-  .attrs     = kAttrs,
+  .attrs     = kAllAttrs,
 };
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
@@ -158,6 +161,9 @@ AudioVaeDecodeStage::AudioVaeDecodeStage(const SessionContextIntf* s,
   // at initialize()/process(), when iport connectivity is known.
   _hf_dir = attr_str("hf_dir");
   _vae_weights = attr_str("vae_dir");
+  _h3_parts = {attr_str(minimax_h3_parts::kTextEncoderDir),
+               attr_str(minimax_h3_parts::kVideoVaeDir),
+               attr_str(minimax_h3_parts::kAudioVaeDir)};
   // THE ACCELERATION BAG, built once and handed to a registered family
   // whole. Written whether the tier is on or off, and with the SETTLED
   // value, so no family repeats this stage's reading or reaches a
@@ -326,8 +332,23 @@ AudioVaeDecodeStage::vae_dir_for_release_() const
     const std::string a =
         f->vae_path(root, genai::VaeModelFamily::kRoleAudio);
     if (!a.empty()) { return a; }
+    return h3;
   }
-  return h3;
+  // MiniMax-H3's, built in: from the folder `audio_vae_dir` names when it
+  // does (and then the root's copy is not this stage's at all).
+  return builtin_vae_dir_(root);
+}
+
+std::string
+AudioVaeDecodeStage::builtin_vae_dir_(const std::string& root) const
+{
+  // Where `audio_vae_dir` names it, the part there or nothing -- never
+  // the key's bare path, which a claim would book as a part.
+  if (minimax_h3_parts::audio_vae_named(_h3_parts, root)) {
+    return minimax_h3_parts::audio_vae_at(
+        minimax_h3_parts::audio_vae_root(session(), _h3_parts, root));
+  }
+  return genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
 }
 
 void
@@ -389,7 +410,7 @@ AudioVaeDecodeStage::ensure_loaded_()
     return;
   }
   const std::string root = resolve_model_dir(session(), _hf_dir);
-  const std::string vae_dir =
+  std::string vae_dir =
       genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
   // An out-of-tree family FIRST, and before audio_vae_family_ below:
   // that resolver looks for `audio_vae/config.json`, which a Comfy-style
@@ -438,6 +459,21 @@ AudioVaeDecodeStage::ensure_loaded_()
     return;                        // NOT the built-in chain below
   }
 
+  // MiniMax-H3's audio VAE, built in: where `audio_vae_dir` names it,
+  // else the root's. A key that holds none is refused by name, never
+  // answered from the root's copy (minimax-h3-parts.h).
+  if (const std::string bad = minimax_h3_parts::problem(
+          session(), _h3_parts, root, minimax_h3_parts::kAudioVae);
+      !bad.empty()) {
+    session()->error(fmt("AudioVaeDecodeStage('{}'): {}; inert", this->id(),
+                         bad));
+    return;
+  }
+  if (const std::string n = minimax_h3_parts::passed_over(_h3_parts, root);
+      !n.empty()) {
+    session()->log_debug(fmt("AudioVaeDecodeStage('{}'): {}", this->id(), n));
+  }
+  vae_dir = builtin_vae_dir_(root);
   std::string unknown_class;
   _family = audio_vae_family_(vae_dir, &unknown_class);
   if (_family.empty() && !unknown_class.empty()) {
@@ -466,7 +502,7 @@ AudioVaeDecodeStage::ensure_loaded_()
     namespace fs = std::filesystem;
     const std::vector<std::string> peers = {
         (fs::path(root) / "transformer").string(),
-        (fs::path(root) / "text_encoder").string()};
+        minimax_h3_parts::text_encoder_peer(session(), _h3_parts, root)};
     switch (_unload_cfg) {
       case model_memory::UnloadPolicy::kAlways: _unload_idle = true;  break;
       case model_memory::UnloadPolicy::kNever:  _unload_idle = false; break;

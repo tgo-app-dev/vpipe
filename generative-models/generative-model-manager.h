@@ -113,7 +113,9 @@ inline constexpr std::string_view kWireWeights = "wire_weights";
 inline constexpr std::string_view kMemoryLimitMb = "memory_limit_mb";
 // int: the routed experts' cache of a Mixture of Experts whose experts can
 // live in one (DeepSeek-V4.1-Flash, a Qwen3.x MoE), MB -- at most this,
-// within kMemoryLimitMb and the box as the model sizes it: smaller leaves
+// within kMemoryLimitMb: a Qwen MoE's within the larger of its own sizing
+// and the GPU's working set beside the rest, DeepSeek's within its own
+// sizing (85% of the working set). Smaller leaves
 // room for a longer context and for models beside it, larger decodes
 // faster (fewer experts read from disk). Every expert stays resident only
 // where all of them fit within it, and a draft head that loads only with

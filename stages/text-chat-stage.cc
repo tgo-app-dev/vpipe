@@ -343,21 +343,29 @@ encode_image_item_(genai::MetalQwenVisionEncoder*    mvis,
                    genai::LmVisionTower*             tower,
                    const uint8_t*                    rgb,
                    int                               H,
-                   int                               W)
+                   int                               W,
+                   int                               max_tokens)
 {
   MediaItem m;
   m.kind = genai::MediaChunk::Kind::Image;
+  // `max_tokens` (> 0) as pixels for the towers that take a pixel bound:
+  // a token covers a cell of `cell` pixels a side.
+  auto bound = [max_tokens](std::int64_t cell) -> std::int64_t {
+    return max_tokens > 0 ? (std::int64_t)max_tokens * cell * cell : 0;
+  };
   if (tower) {
     // A tower behind the generic interface: one f16 row a placeholder.
-    auto r       = tower->encode(rgb, H, W);
+    auto r = tower->encode(rgb, H, W, bound(tower->cell_pixels()));
     m.embeddings = std::move(r.embeddings);
     m.n_tokens   = r.n_tokens;
     m.mh         = r.grid_h;
     m.mw         = r.grid_w;
   } else if (mlfm) {
     // LFM3-VL: one row an <|image|> placeholder (f16), 1-D positions;
-    // the processor's own pixel bounds.
-    auto r       = mlfm->encode(rgb, H, W);
+    // the processor's own pixel bounds, under max_tokens' area.
+    auto r = mlfm->encode(
+        rgb, H, W,
+        bound((std::int64_t)mlfm->config().patch * mlfm->config().merge));
     m.embeddings = std::move(r.embeddings);
     m.n_tokens   = r.n_tokens;
     m.mh         = r.grid_h;
@@ -373,13 +381,17 @@ encode_image_item_(genai::MetalQwenVisionEncoder*    mvis,
   } else if (mpix) {
     // Rows include the image's [IMG_BREAK] / [IMG_END] rows; the grid
     // is informational (1-D RoPE family).
-    auto r       = mpix->encode(rgb, H, W);
+    auto r = mpix->encode(rgb, H, W, max_tokens > 0 ? max_tokens : -1);
     m.embeddings = std::move(r.embeddings);
     m.n_tokens   = r.n_tokens;
     m.mh         = r.grid_h;
     m.mw         = r.grid_w;
   } else if (mgvis) {
-    auto r       = mgvis->encode(rgb, H, W);
+    // Its budget is what a picture is scaled TO, up as well as down: held
+    // to the still budget, so the bound never grows a picture.
+    const int still = mgvis->config().out_length;
+    auto r = mgvis->encode(
+        rgb, H, W, max_tokens > 0 ? std::min(max_tokens, still) : -1);
     m.embeddings = std::move(r.embeddings);
     m.n_tokens   = r.n_tokens;
     m.mh         = r.grid_h;
@@ -396,7 +408,8 @@ encode_image_item_(genai::MetalQwenVisionEncoder*    mvis,
   } else if (mvis) {
     // The Qwen metal tower reports the PRE-merger patch grid.
     const int S  = std::max(1, mvis->config().spatial_merge);
-    auto      r  = mvis->encode(rgb, H, W);
+    auto      r  = mvis->encode(
+        rgb, H, W, bound((std::int64_t)mvis->config().patch_size * S));
     m.embeddings = std::move(r.embeddings);
     m.n_tokens   = r.n_tokens;
     m.mh         = r.grid_h / S;
@@ -491,6 +504,15 @@ TextChatStage::TextChatStage(const SessionContextIntf* s,
                     _expert_cache_mb));
   }
   _ngram_resident = attr_bool("ngram_resident");
+  _max_picture_tokens = static_cast<int>(attr_int("max_picture_tokens"));
+  // Below 256 a tower's own floors (a whole cell on a thin side, Qwen's
+  // min_pixels) can pass the bound and the booking; refused there.
+  if (_max_picture_tokens < 0 ||
+      (_max_picture_tokens > 0 && _max_picture_tokens < 256)) {
+    fail_config(fmt("TextChatStage('{}'): max_picture_tokens must be 0 "
+                    "(the checkpoint's own bound) or 256 or more (got {})",
+                    this->id(), _max_picture_tokens));
+  }
   if (this->config().is_object() &&
       this->config().as_object().contains("far_memory")) {
     _far_memory = this->config().as_object().at("far_memory");
@@ -728,9 +750,11 @@ constexpr ConfigKey kAttrs[] = {
   {.key = "expert_cache_mb", .type = ConfigType::Int,
    .doc = "the routed experts' cache of a Mixture of Experts whose experts "
           "can live in one (DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next), MB: "
-          "at most this, within memory_limit_mb and the box as the model "
-          "sizes it. Smaller leaves room for a longer context and for the "
-          "models beside it; larger decodes faster, fewer experts read "
+          "at most this, within memory_limit_mb -- a Qwen MoE's within the "
+          "larger of its own sizing and the GPU's working set beside the "
+          "rest, DeepSeek's within its own sizing. Smaller leaves room "
+          "for a longer context and for the models beside it; larger "
+          "decodes faster, fewer experts read "
           "from disk. Every expert stays resident only where all of them "
           "fit within it (DeepSeek's DSpark head with them). A dense model "
           "ignores it; a model kept warm is handed over at the size it "
@@ -779,6 +803,18 @@ constexpr ConfigKey kAttrs[] = {
           "(deepseek-ai/DeepSeek-V4.1-Flash-1017-vision). Empty: one "
           "beside the checkpoint, if any",
    .def_str = "", .suggest_db = kModelRegistryDb},
+  {.key = "max_picture_tokens", .type = ConfigType::Int,
+   .doc = "each picture's vision tokens at most: a larger picture is "
+          "resized under it, its shape kept, before its tower reads it -- "
+          "and the plan books the tower's encode at that size, not at the "
+          "checkpoint's largest picture (a Qwen tower's 16.7 MP, ~5.3 GB "
+          "of scratch: 4096 tokens, ~4 MP, books ~1.3 GB), leaving the "
+          "rest to the model's expert cache and its peers. Qwen, LFM3-VL, "
+          "Inkling, Pixtral and Gemma-4 towers (Gemma-4's at most its own "
+          "still budget); DeepSeek-V4.1's and Gemma-4 12B unified's read a "
+          "picture at its own size. Exact from 256: 0 the checkpoint's own "
+          "bound, 1-255 refused",
+   .def_int = 0},
   {.key = "draft_model", .type = ConfigType::String,
    .doc = "a DFlash / DFlash 2 block drafter to decode with (a models-DB "
           "key or its directory): a small model that drafts a block of "
@@ -1111,9 +1147,10 @@ TextChatStage::declare_resources() const
   // The LM (streamable when it is a Mixture of Experts; under
   // memory_limit_mb, or with expert_cache_mb, booked at what its cache
   // leaves it holding), what it runs in and its vision tower at the
-  // largest picture a turn may bring; the drafter whole.
+  // largest picture a turn may bring -- max_picture_tokens' where set, the
+  // bound its encode holds every picture to; the drafter whole.
   std::vector<ResourceClaim> out = model_memory::lm_claims(
-      session(), dirs[0], id(), run_shape_(dirs[0]), 0, 0,
+      session(), dirs[0], id(), run_shape_(dirs[0]), 0, _max_picture_tokens,
       (std::size_t)std::max<std::int64_t>(0, _memory_limit_mb) << 20,
       (std::size_t)std::max<std::int64_t>(0, _expert_cache_mb) << 20,
       _ngram_resident, vision_dir_(dirs[0]));
@@ -1775,7 +1812,7 @@ TextChatStage::process(RuntimeContext& ctx)
           item = encode_image_item_(_mvis, _mgvis, _mguni, _mpix, _mds,
                                     _mlfm, _mtower,
                                     img->rgb.data(), img->height,
-                                    img->width);
+                                    img->width, _max_picture_tokens);
           if (!item) { derr = "vision encode failed"; }
         }
       } else {

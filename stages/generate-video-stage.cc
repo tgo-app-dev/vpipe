@@ -128,7 +128,7 @@ constexpr SpecExtra kAneInt8TierChoices[] = {
 constexpr SpecExtra kSeedSequenceExtra[] = {
   {spec_key::kChoices, kSeedSequenceChoices},
 };
-const ConfigKey kAttrs[] = {
+constexpr ConfigKey kAttrs[] = {
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the models' kernel tuners MEASURE (int8 split-K, GEMM "
           "routes and tiles, a VAE's conv route and mid-attention, a "
@@ -601,6 +601,20 @@ const ConfigKey kAttrs[] = {
           "reuses every element; only the estimate is subsampled. 1 reads "
           "everything",
    .def_int = 8},
+  {.key = "keyframes_with_references", .type = ConfigType::Bool,
+   .required = false,
+   .doc = "MiniMax-H3: a request with references (video-ref-encoder's rows "
+          "on ports 7 / 8, or prompt-only Ref2VA's empty list) takes its "
+          "first and last keyframes (ports 5 / 6) and its guide (ports "
+          "12 / 13) too, packed after the references' blocks on the clip's "
+          "own grid and clock -- the layout the keyframe request packs "
+          "them in, laid beside the references'. Neither partition was "
+          "trained on it: a last frame and a guide of several frames hold "
+          "as they do alone, a first frame alone keeps its subject but not "
+          "always its scene. Off (the default), a request with references "
+          "drops them, said. MiniMax-H3-Image takes none either way. On a "
+          "split clip every rank sets it alike",
+   .def_bool = false},
   {.key = "keep_loaded", .type = ConfigType::Real, .required = false,
    .doc = "seconds to keep MiniMax-H3's DiT BUILT after this stage lets it "
           "go (a clip's end under unload_when_idle, or the graph's), on a "
@@ -738,9 +752,10 @@ const PortSpec kIports[] = {
           "continuation is the last 7 latent frames (22 pixel frames) of "
           "a clip at frame 0, the new clip generated THROUGH them -- its "
           "first 22 frames redo the tail, the rest go on. Conditioning "
-          "rows at the keyframe level, never stepped. Ignored beside "
-          "references (the reference layout has no slot), a refine and "
-          "TaoMate-H3",
+          "rows at the keyframe level, never stepped. Beside references "
+          "only with `keyframes_with_references` (the reference layout "
+          "has no slot otherwise); ignored on a refine, TaoMate-H3 and "
+          "MiniMax-H3-Image",
    .type = &typeid(TensorBeatPayload),
    .tags = "latent", .clock_group = 0},
   {.name = "guide_audio_latent",
@@ -812,6 +827,9 @@ const PortSpec kOports[] = {
 // Deep enough that the preview stage's tick can pick one up, shallow
 // enough that a clip-sized beat nobody reads is not hoarded.
 constexpr unsigned kPreviewDepth = 2;
+// With MiniMax-H3's part keys (stages/minimax-h3-parts.h).
+constexpr auto kAllAttrs = minimax_h3_parts::with_part_keys(kAttrs);
+
 const StageSpec kSpec = {
   .type_name = "generate-video",
   .doc       = "Video DiT denoiser: conditioning (+ optional keyframe or "
@@ -827,7 +845,7 @@ const StageSpec kSpec = {
   .category  = StageCategory::Generative,
   .iports    = kIports,
   .oports    = kOports,
-  .attrs     = kAttrs,
+  .attrs     = kAllAttrs,
 };
 
 }  // namespace
@@ -840,6 +858,9 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
                                    std::move(config))
 {
   _hf_dir = attr_str("hf_dir");
+  _h3_parts = {attr_str(minimax_h3_parts::kTextEncoderDir),
+               attr_str(minimax_h3_parts::kVideoVaeDir),
+               attr_str(minimax_h3_parts::kAudioVaeDir)};
   _dit_dir = attr_str("dit_dir");
   _curve_dit = attr_str("curve_dit");
   _h3_lora_model_slot.fill(-1);
@@ -855,6 +876,7 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
   _frames = (int)attr_int("frames");
   _fps    = attr_real("fps");
   _keep_loaded = std::max(0.0, attr_real("keep_loaded"));
+  _kf_with_refs = attr_bool("keyframes_with_references");
   _steps  = (int)attr_int("steps");
   _i8_gemm = attr_bool("i8_gemm");
   _tp_cfg = {};
@@ -1322,14 +1344,16 @@ GenerateVideoStage::h3_anchor_count(bool have_references, bool have_keyframe,
 {
   if (ignored != nullptr) { *ignored = false; }
   if (!have_keyframe || ref_frames <= 0) { return 0; }
-  // A request WITH REFERENCES takes no anchors, and the reason is
-  // structural: build_ref2va_packed_sequence() has no keyframe
-  // parameter, because its layout is [text | reference blocks | target
-  // audio | target video] where the keyframe one is [text | keyframe
-  // conditions | ...]. There is nowhere to put one. Reported rather than
-  // dropped quietly -- the symptom otherwise is a clip whose subject and
-  // wardrobe transferred while its opening frame did not, which reads as
-  // disobedience rather than as a mode that does not exist.
+  // A request WITH REFERENCES takes no anchors in the reference layout
+  // as trained: [text | reference blocks | target audio | target video]
+  // where the keyframe one is [text | keyframe conditions | ...]. There
+  // is nowhere to put one unless `keyframes_with_references` packs them
+  // after the references -- and then the caller passes
+  // `have_references` false (h3_keyframes_beside_references).
+  // Reported rather than dropped quietly -- the symptom otherwise is a
+  // clip whose subject and wardrobe transferred while its opening frame
+  // did not, which reads as disobedience rather than as a mode that
+  // does not exist.
   //
   // The test is the REQUEST, not the partition, and that is load-bearing
   // since Ref2VA-like put references on FL2VA weights: the two layouts
@@ -1342,6 +1366,16 @@ GenerateVideoStage::h3_anchor_count(bool have_references, bool have_keyframe,
   // the FL2VA partition is named for. A LAST frame with no first is one
   // anchor too, and h3_anchor_ends says which end it pins.
   return ref_frames >= 2 ? 2 : 1;
+}
+
+// See the declaration. Outside the Apple-Silicon guard for the same
+// reason as h3_anchor_count.
+bool
+GenerateVideoStage::h3_keyframes_beside_references(bool asked,
+                                                   bool have_references,
+                                                   bool h3_image)
+{
+  return asked && have_references && !h3_image;
 }
 
 // See the declaration. Outside the Apple-Silicon guard for the same
@@ -1950,8 +1984,9 @@ GenerateVideoStage::h3_dwd_plan_bytes_(const std::string& root,
           resolve_model(session(), _hf_dir).model_type);
   if (!genai::MetalMiniMaxH3FastVae::config_from_dwd(head, &hc) ||
       !genai::MetalMiniMaxH3VideoVae::config_from_json(
-          genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(root), vc,
-          nullptr) ||
+          genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(
+              minimax_h3_parts::video_vae_root(session(), _h3_parts, root)),
+          vc, nullptr) ||
       !genai::MetalMiniMaxH3Transformer::config_from_json(h3_dit_(root, part),
                                                           tc, nullptr) ||
       vc.patch <= 0 || tc.patch_h <= 0 || tc.patch_w <= 0) {
@@ -2076,6 +2111,9 @@ GenerateVideoStage::h3_steps_() const
       genai::MetalMiniMaxH3Transformer::GenerationParams::from_flex(
           _model_cfg);
   if (p.sigmas.size() >= 2) { return (int)p.sigmas.size() - 1; }
+  if (const int a = h3_audio_steps_(); a > 0 && !h3_steps_said_()) {
+    return a;
+  }
   // HyperFlow H3 Flash's grids are 4, 6 and 8 steps, the release's
   // default 6: a graph that does not say `steps` gets that, not the
   // stage's 40 (which set_flash_steps would refuse). Decided here, at use,
@@ -2095,6 +2133,23 @@ GenerateVideoStage::h3_steps_() const
 }
 
 bool
+GenerateVideoStage::h3_steps_said_() const
+{
+  return this->config().is_object() &&
+         this->config().as_object().contains("steps");
+}
+
+int
+GenerateVideoStage::h3_audio_steps_() const
+{
+  if (_h3i || _ph3 || refines_()) { return 0; }
+  const auto p =
+      genai::MetalMiniMaxH3Transformer::GenerationParams::from_flex(
+          _model_cfg);
+  return p.audio_sigmas.size() >= 2 ? (int)p.audio_sigmas.size() - 1 : 0;
+}
+
+bool
 GenerateVideoStage::h3_flash_default_() const
 {
   return _h3_cfg.flash && _h3_cfg.curve_from.empty() &&
@@ -2110,6 +2165,7 @@ GenerateVideoStage::h3_sched_steps_() const
   const bool said = this->config().is_object() &&
                     this->config().as_object().contains("steps");
   if (said) { return _steps; }
+  if (const int a = h3_audio_steps_(); a > 0) { return a; }
   if (_h3i) { return _h3i_manifest.steps(); }
   if (_ph3) { return (int)_ph3_manifest.sample_sigmas.size() - 1; }
   return _steps;
@@ -2136,7 +2192,14 @@ std::vector<double>
 GenerateVideoStage::h3_sched_sigmas_() const
 {
   namespace k = genai::scheduler_spec;
-  if (!_h3_sched_given || _h3_sched.type == k::kSimple) { return {}; }
+  if (!_h3_sched_given) { return {}; }
+  // Its sigmas as run, whatever its type -- `simple`, the default, too.
+  if (!_h3_sched.run_sigmas.empty()) {
+    return genai::MiniMaxH3Scheduler::sigmas_ok(_h3_sched.run_sigmas)
+               ? _h3_sched.run_sigmas
+               : std::vector<double>{};
+  }
+  if (_h3_sched.type == k::kSimple) { return {}; }
   genai::FlowSchedulerSpec s = _h3_sched;
   s.steps          = std::max(1, h3_sched_steps_());
   s.shift          = h3_schedule_shift_();
@@ -2347,8 +2410,10 @@ GenerateVideoStage::declare_resources() const
           nullptr) {
     genai::MetalMiniMaxH3VideoVae::Config vc;
     if (genai::MetalMiniMaxH3VideoVae::config_from_json(
-            genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(root), vc,
-            nullptr)) {
+            genai::MetalMiniMaxH3VideoVae::resolve_vae_dir(
+                minimax_h3_parts::video_vae_root(session(), _h3_parts,
+                                                 root)),
+            vc, nullptr)) {
       arena_bytes += genai::MetalMiniMaxH3VideoVae::decode_working_bytes(
           vc, genai::MetalMiniMaxH3VideoVae::video_latent_frames_for(vc, af),
           ah / vc.patch, aw / vc.patch);
@@ -2586,9 +2651,14 @@ GenerateVideoStage::declare_resources() const
   // VAE, loaded at the denoise's start and let go before the first
   // forward (h3_silence_rows_).
   if (refines_()) {
-    // Never the root in its place: that would book the repository.
+    // Never the root in its place: that would book the repository. Where
+    // `audio_vae_dir` names it, there and not the root's copy; nothing
+    // where that path holds none (the encode refuses it by name).
     const std::string adir =
-        genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
+        minimax_h3_parts::audio_vae_named(_h3_parts, root)
+            ? minimax_h3_parts::audio_vae_at(minimax_h3_parts::audio_vae_root(
+                  session(), _h3_parts, root))
+            : genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
     for (auto& c : model_memory::weight_claims_in_phase(
              {adir}, model_memory::kPhaseDenoise)) {
       out.push_back(std::move(c));
@@ -2880,6 +2950,9 @@ GenerateVideoStage::reset_run_state()
   _guide_audio_beat.reset();
   _guide_ignored_said = false;
 #ifdef VPIPE_BUILD_APPLE_SILICON
+  // A keyframe ignored is said once a RUN: a relaunch says it again.
+  _h3i_kf_said = false;
+  _kf_on_ref2va_said = false;
   // What the sampler port said is THIS run's; a relaunch whose graph
   // no longer wires one runs the model's default.
   _h3_sampler = genai::SamplerChoice{};
@@ -2889,6 +2962,7 @@ GenerateVideoStage::reset_run_state()
   _h3_sched_given = false;
   _h3_sched_said = false;
   _h3i_custom_said = false;
+  _h3_audio_sigmas_said = false;
 #endif
   // A relaunch may name another checkpoint, whose audio VAE encodes
   // silence to other latents.
@@ -4392,10 +4466,16 @@ GenerateVideoStage::ensure_expert_(int which)
     }
     if (_h3_dit && !_h3_dit->flash_step_counts().empty()) {
       std::string ferr;
-      const int fsteps = h3_flash_default_() ? 6 : _steps;
+      // The audio's sigmas, with `steps` unsaid, ask for their count.
+      const int asteps = h3_steps_said_() ? 0 : h3_audio_steps_();
+      const int fsteps = asteps > 0         ? asteps
+                         : h3_flash_default_() ? 6
+                                               : _steps;
       if (!_h3_dit->set_flash_steps(fsteps, &ferr)) {
-        session()->error(fmt("GenerateVideoStage('{}'): {} (`steps`)",
-                             this->id(), ferr));
+        session()->error(fmt("GenerateVideoStage('{}'): {} ({})",
+                             this->id(), ferr,
+                             asteps > 0 ? "the model config's audio_sigmas"
+                                        : "`steps`"));
         return false;
       }
       const auto& fm = *_h3_dit->flow_map();
@@ -5305,22 +5385,33 @@ GenerateVideoStage::h3_silence_rows_(int frames, double fps,
   }
   auto* mc = session()->services()->metal_compute();
   if (mc == nullptr || fps <= 0.0 || frames <= 0) { return false; }
+  // From `audio_vae_dir` where it names the audio VAE, refused by name
+  // where it holds none (minimax-h3-parts.h); else the root's.
+  if (const std::string bad = minimax_h3_parts::problem(
+          session(), _h3_parts, _root, minimax_h3_parts::kAudioVae);
+      !bad.empty()) {
+    session()->warn(fmt("GenerateVideoStage('{}'): a refine is conditioned "
+                        "on an encoded silence, and {}", this->id(), bad));
+    return false;
+  }
+  const std::string aroot =
+      minimax_h3_parts::audio_vae_root(session(), _h3_parts, _root);
   const std::string adir =
-      genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(_root);
+      genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(aroot);
   genai::MetalMiniMaxH3AudioVae::Config acfg;
   std::string aerr;
   if (!genai::MetalMiniMaxH3AudioVae::config_from_json(
-          adir.empty() ? _root : adir, acfg, &aerr)) {
+          adir.empty() ? aroot : adir, acfg, &aerr)) {
     session()->warn(fmt(
         "GenerateVideoStage('{}'): a refine is conditioned on an encoded "
         "silence and no audio VAE was found under '{}' ({})", this->id(),
-        _root, aerr));
+        aroot, aerr));
     return false;
   }
   // Transient: loaded for one encode of zeros and let go, before the
   // denoise needs the room -- through the manager, which the plan's
   // claim on it (declare_resources) and its release are about.
-  const std::string vdir = adir.empty() ? _root : adir;
+  const std::string vdir = adir.empty() ? aroot : adir;
   auto* mgr = session()->services()->generative_model_manager();
   auto release = [&] {
     if (mgr != nullptr) {
@@ -5691,13 +5782,12 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // FL2VA partition is named for; a last frame alone => one anchor at
   // the last frame's time (l2va), the clip generated up to it.
   //
-  // A request carrying REFERENCES takes none of them, and that is
-  // structural rather than a policy: build_ref2va_packed_sequence() has
-  // no keyframe parameter at all, because its layout is
-  // [text | reference blocks | target audio | target video] where the
-  // keyframe one is [text | keyframe conditions | ...]. There is no slot
-  // to put an anchor in -- on either partition, since Ref2VA-like builds
-  // the reference layout from FL2VA weights.
+  // A request carrying REFERENCES takes none of them in the reference
+  // layout as trained -- [text | reference blocks | target audio |
+  // target video], where the keyframe one is [text | keyframe
+  // conditions | ...] -- on either partition, since Ref2VA-like builds
+  // the reference layout from FL2VA weights. `keyframes_with_references`
+  // packs them after the reference blocks instead (below).
   //
   // SAID, not dropped quietly. The graph is wired, the beat is read, and
   // the latent then goes nowhere -- and the symptom is a clip whose
@@ -5706,8 +5796,16 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // not exist.
   bool kf_ignored = false;
   std::vector<h3::Anchor> anchors;
-  if (refine == nullptr && ref != nullptr) {
-    for (H3AnchorEnd e : h3_anchor_ends(r2v != nullptr, ref_frames,
+  // `keyframes_with_references`: the keyframe anchors -- and a guide,
+  // below -- packed BESIDE the references, after their blocks, on the
+  // target's grid and clock (build_ref2va_packed_sequence's
+  // `keyframe_anchors` / `guides`). A layout neither partition was
+  // trained on, so asked for, never assumed.
+  const bool with_refs = h3_keyframes_beside_references(
+      _kf_with_refs, r2v != nullptr, _h3i);
+  if (refine == nullptr && ref != nullptr && !_h3i) {
+    for (H3AnchorEnd e : h3_anchor_ends(r2v != nullptr && !with_refs,
+                                        ref_frames,
                                         ref_last_only, &kf_ignored)) {
       anchors.push_back(e == H3AnchorEnd::kFirst ? h3::Anchor::kFirst
                                                  : h3::Anchor::kLast);
@@ -5724,12 +5822,14 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
         "slot -- the anchor is ignored. A reference image conditions the "
         "whole clip (subject, wardrobe, style) and cannot pin one frame; "
         "asking for it in the prompt does nothing either. Anchoring an "
-        "opening frame is the keyframe layout's job, and the two are "
-        "mutually exclusive whichever partition is resident.",
+        "opening frame is the keyframe layout's job{}",
         this->id(), kRefPort,
         r2v->refs.empty()
             ? "is prompt-only Ref2VA (an explicitly empty reference list)"
-            : "carries REFERENCES"));
+            : "carries REFERENCES",
+        _h3i ? "; MiniMax-H3-Image makes one picture and takes none."
+             : "; `keyframes_with_references` packs the anchors beside "
+               "the references."));
   }
   // h3::kAudioChannels is the STEREO count (2) -- how many soundtrack
   // channels the audio rows are packed channel-major over. It is NOT
@@ -5738,10 +5838,12 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // the model was trained with; every one of them is a real row that the
   // 33B forward pays for, and the result still decodes, just as a
   // soundtrack whose two "channels" are slices of one 32-way split.
-  // A guide rides the keyframe layout only; process() leaves it null
-  // for any other.
+  // A guide rides the keyframe layout, or the reference one with
+  // `keyframes_with_references`; process() leaves it null for any other
+  // (h3_keyframes_beside_references decides both).
   std::vector<h3::Guide> guides;
-  if (guide != nullptr && r2v == nullptr && refine == nullptr) {
+  if (guide != nullptr && (r2v == nullptr || with_refs) &&
+      refine == nullptr) {
     guides.push_back({guide->frame, guide->frames, guide->audio_latents});
   }
   // MiniMax-H3-Image packs [text | pictures | the picture] whether or
@@ -5751,7 +5853,9 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
       r2v != nullptr || _h3i
           ? h3::build_ref2va_packed_sequence(
                 tags, r2v != nullptr ? r2v->refs : no_refs, lt, lh, lw,
-                alat, c.patch_h, c.patch_w, h3::kAudioChannels, &L)
+                alat, c.patch_h, c.patch_w, h3::kAudioChannels, &L,
+                with_refs ? anchors : std::vector<h3::Anchor>{},
+                with_refs ? guides : std::vector<h3::Guide>{})
           : h3::build_packed_sequence(tags, lt, lh, lw, alat, c.patch_h,
                                       c.patch_w, h3::kAudioChannels, anchors,
                                       &L, guides);
@@ -5978,15 +6082,30 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // were encoded at is the encoder's, so a graph whose two `frames`
   // disagree lands here with a real mismatch. Left alone it would
   // surface as a shape error 50 layers down.
+  // Beside references, the anchors' and guides' rows packed after
+  // theirs: the layout's condition counts hold both.
+  int beside_video_rows =
+      with_refs ? (int)anchors.size() * (lh / c.patch_h) * (lw / c.patch_w)
+                : 0;
+  int guide_audio_rows = 0;
+  if (with_refs) {
+    for (const h3::Guide& g : guides) {
+      beside_video_rows +=
+          g.num_latent_frames * (lh / c.patch_h) * (lw / c.patch_w);
+      guide_audio_rows += g.num_audio_latents * h3::kAudioChannels;
+    }
+  }
   if (r2v != nullptr) {
-    if (r2v->n_video_rows != L.num_condition_video_rows ||
-        r2v->n_audio_rows != L.num_condition_audio_rows) {
+    if (r2v->n_video_rows + beside_video_rows != L.num_condition_video_rows ||
+        r2v->n_audio_rows + guide_audio_rows != L.num_condition_audio_rows) {
       session()->warn(fmt(
           "GenerateVideoStage('{}'): the layout reserves {} reference video "
           "and {} reference audio rows but the encoder packed {} and {}. The "
           "video-ref-encoder's `frames` and this stage's do not agree; "
-          "skipping", this->id(), L.num_condition_video_rows,
-          L.num_condition_audio_rows, r2v->n_video_rows, r2v->n_audio_rows));
+          "skipping", this->id(),
+          L.num_condition_video_rows - beside_video_rows,
+          L.num_condition_audio_rows - guide_audio_rows, r2v->n_video_rows,
+          r2v->n_audio_rows));
       return false;
     }
     if (r2v->video_rows != nullptr && r2v->n_video_rows > 0) {
@@ -6048,17 +6167,20 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   if (!anchors.empty()) {
     const int rows_per_frame = (lh / c.patch_h) * (lw / c.patch_w);
     const std::size_t per_anchor = (std::size_t)rows_per_frame * PE;
+    // Beside references, after their rows.
+    float* const at =
+        vid.data() + (with_refs ? (std::size_t)r2v->n_video_rows * PE : 0);
     for (std::size_t k = 0; k < anchors.size(); ++k) {
       h3::patchify_latent_frames(ref, c.video_channels, ref_frames, (int)k,
                                  1, lh, lw, c.patch_h, c.patch_w,
-                                 vid.data() + k * per_anchor);
+                                 at + k * per_anchor);
     }
     // An adapter's `bf16_conditioning_v1` (Pika H3 Flex's FL2VA): the
     // keyframe latents are rounded to bf16 before they are noised.
     const auto* sc = refine == nullptr ? _h3_dit->sampling_contract()
                                        : nullptr;
     if (sc != nullptr && sc->bf16_conditioning) {
-      round_to_bf16_(vid.data(), anchors.size() * per_anchor);
+      round_to_bf16_(at, anchors.size() * per_anchor);
     }
     // The CONDITION NOISE AUGMENTATION every visual conditioning row
     // takes (minimax_h3::augment_condition_values): `ct*z + (1-ct)*noise`
@@ -6068,7 +6190,7 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     // never noised to it. 1.0 leaves them clean, as before.
     for (std::size_t k = 0; k < anchors.size(); ++k) {
       genai::minimax_h3::augment_condition_values(
-          vid.data() + k * per_anchor, per_anchor,
+          at + k * per_anchor, per_anchor,
           _h3_params.condition_timestep, 0);
     }
     std::string ends;
@@ -6094,7 +6216,8 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   if (!guides.empty()) {
     const int rows_per_frame = (lh / c.patch_h) * (lw / c.patch_w);
     const std::size_t base =
-        anchors.size() * (std::size_t)rows_per_frame * PE;
+        (anchors.size() * (std::size_t)rows_per_frame +
+         (with_refs ? (std::size_t)r2v->n_video_rows : 0)) * PE;
     const int gf = guide->frames;
     const std::size_t gvals = (std::size_t)gf * rows_per_frame * PE;
     if (gf > 0) {
@@ -6110,8 +6233,10 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
         vid.data() + base, gvals, _h3_params.condition_timestep, 0);
     const int m = guide->audio_latents;
     if (m > 0) {
-      h3::pack_audio_latent_rows(guide->audio, AC, guide->audio_stride, m,
-                                 aud.data());
+      h3::pack_audio_latent_rows(
+          guide->audio, AC, guide->audio_stride, m,
+          aud.data() +
+              (with_refs ? (std::size_t)r2v->n_audio_rows * AC : 0));
     }
     session()->info(fmt(
         "GenerateVideoStage('{}'): a guide from frame {} -- {} latent "
@@ -6167,6 +6292,11 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // loop reads them off set_params() below.
   const bool given = refine == nullptr && !_h3_params.sigmas.empty();
   if (given) { req.num_steps = (int)_h3_params.sigmas.size() - 1; }
+  // The audio's own, with `steps` unsaid, set the count the video's grid
+  // is made at (h3_audio_steps_: not on a refine or a picture model).
+  if (refine == nullptr && !given && !h3_steps_said_()) {
+    if (const int a = h3_audio_steps_(); a > 0) { req.num_steps = a; }
+  }
   // A scheduler port's grid (its type at the schedule shift: see
   // h3_sched_sigmas_), below the config's sigmas and in place of every
   // other grid -- the release's, a flow map's, a contract's -- as those
@@ -6176,7 +6306,8 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
                                   : std::vector<double>{};
   const bool scheduled = !sched.empty();
   if (!scheduled && refine == nullptr && !given && _h3_sched_given &&
-      _h3_sched.type != genai::scheduler_spec::kSimple && !_h3_sched_said) {
+      _h3_sched.type != genai::scheduler_spec::kSimple &&
+      _h3_sched.run_sigmas.empty() && !_h3_sched_said) {
     _h3_sched_said = true;
     session()->warn(fmt(
         "GenerateVideoStage('{}'): the scheduler port's '{}' at shift {:.4g} "
@@ -6195,13 +6326,42 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
       const bool adapter = (_h3_dit->two_time_active() &&
                             _h3_dit->flow_map() != nullptr) ||
                            _h3_dit->sampling_contract() != nullptr;
+      const std::string whose =
+          !_h3_sched.run_sigmas.empty()
+              ? fmt("the scheduler port's sigmas as given, {} steps",
+                    req.num_steps)()
+              : fmt("the scheduler port's '{}', {} steps at shift {:.4g}",
+                    _h3_sched.type, req.num_steps, h3_schedule_shift_())();
       session()->info(fmt(
-          "GenerateVideoStage('{}'): the scheduler port's '{}', {} steps "
-          "at shift {:.4g}: {}{}", this->id(), _h3_sched.type,
-          req.num_steps, h3_schedule_shift_(), g,
+          "GenerateVideoStage('{}'): {}: {}{}", this->id(), whose, g,
           adapter ? " -- in place of the adapter's own grid, which it "
                     "was distilled on"
                   : ""));
+    }
+  }
+  // A schedule WRITTEN as run that starts below 1 is a partial denoise:
+  // it needs a latent to start from, and a clip's generated rows start
+  // from noise (a refine, which starts from its draft, names its own).
+  // Only a list someone wrote: a grid the port's TYPE makes starts at its
+  // shifted 1, which rounding may leave a hair under it.
+  if (refine == nullptr) {
+    const std::vector<double>* v =
+        given ? &_h3_params.sigmas
+        : scheduled && !_h3_sched.run_sigmas.empty() ? &sched
+                                                     : nullptr;
+    const bool audio = h3_audio_steps_() > 0;
+    const double v0 = v != nullptr ? v->front() : 1.0;
+    const double a0 = audio ? _h3_params.audio_sigmas.front() : 1.0;
+    if (v0 < 1.0 || a0 < 1.0) {
+      // As the denoise's own refusals: this clip is dropped, said.
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): the {} sigmas start at {}: below 1 a "
+          "schedule is a partial denoise, which needs a latent to start "
+          "from, and this clip starts from noise -- start the list at 1; "
+          "skipping", this->id(),
+          v0 < 1.0 ? (given ? "video's" : "scheduler port's") : "audio's",
+          v0 < 1.0 ? v0 : a0));
+      return false;
     }
   }
   // An adapter's sampling contract runs its own grid; the loop takes it
@@ -6250,6 +6410,20 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // GenerationParams reaches the loop without this call site changing.
   req.set_params(_h3_params);
   if (scheduled) { req.video_sigmas = sched; }
+  // The audio's sigmas where they do not run: a refine holds its audio,
+  // and the picture models keep none. Said once, not run.
+  if (!req.audio_sigmas.empty() && (refine != nullptr || _h3i || _ph3)) {
+    if (!_h3_audio_sigmas_said) {
+      _h3_audio_sigmas_said = true;
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): the model config's audio_sigmas are "
+          "NOT used -- {}", this->id(),
+          refine != nullptr ? "a refine holds its audio as it is"
+          : _h3i ? "MiniMax-H3-Image has no audio rows"
+                 : "P-H3-Image keeps no audio (its rows are discarded)"));
+    }
+    req.audio_sigmas.clear();
+  }
   // MiniMax-H3-Image: by default the release's grid as it steps it, one
   // forward and one output head a step, Euler in the velocity form its
   // heads were distilled with. The model config's `sigmas` or a
@@ -6410,6 +6584,11 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     // "; skipping", as every stage that drops the beat it was given says
     // it: the denoise's reason is what a host shows for the clip it never
     // got (a rank whose link to its peer failed, say).
+    // The denoise knows the video's sigmas as given; the port's are
+    // given there too, so say so where the audio's count did not fit.
+    if (scheduled && derr.find("the audio's") != std::string::npos) {
+      derr += ", from the scheduler port";
+    }
     session()->warn(fmt("GenerateVideoStage('{}'): {}; skipping", this->id(),
                         derr));
     return false;
@@ -6771,7 +6950,14 @@ GenerateVideoStage::process(RuntimeContext& ctx)
                         this->config().as_object().contains("steps");
       if (said && _scheduler_spec.steps > 0 &&
           _scheduler_spec.steps != _steps) {
-        if (_family == "minimax-h3") {
+        if (_family == "minimax-h3" && !_scheduler_spec.run_sigmas.empty()) {
+          // The port's sigmas run, its count with them (below the model
+          // config's `sigmas`, when those are given).
+          session()->warn(fmt(
+              "GenerateVideoStage('{}'): steps {} is NOT used -- the wired "
+              "scheduler's {} sigmas run {} steps", this->id(), _steps,
+              _scheduler_spec.run_sigmas.size(), _scheduler_spec.steps));
+        } else if (_family == "minimax-h3") {
           session()->warn(fmt(
               "GenerateVideoStage('{}'): the wired scheduler's {} steps are "
               "NOT used -- minimax-h3 takes this stage's, {} (the "
@@ -7425,6 +7611,24 @@ GenerateVideoStage::process(RuntimeContext& ctx)
           fmap != nullptr ? ", each step its flow-map jump" : "", salat));
       rp = &refine;
     }
+    // MiniMax-H3-Image makes one picture: there is no clip to pin a
+    // keyframe in, and its reference builder reserves no anchor rows. A
+    // keyframe taken would be written over the picture's own starting
+    // noise, a second one past the end of the buffer. Dropped, said once
+    // (h3_keyframes_beside_references keeps them off its layout too).
+    if (_h3i && refp != nullptr) {
+      if (!_h3i_kf_said) {
+        _h3i_kf_said = true;
+        session()->warn(fmt(
+            "GenerateVideoStage('{}'): a keyframe is wired on iport {} / {} "
+            "but MiniMax-H3-Image makes one picture, with no clip to pin "
+            "one in -- the keyframe is IGNORED", this->id(), kRefPort,
+            kRefPort1));
+      }
+      refp = nullptr;
+      ref_frames = 0;
+      last_only = false;
+    }
     const int tm_slot = rp != nullptr ? -1 : taomate_slot_();
     if (tm_slot >= 0 && (refp != nullptr || have_r2v)) {
       session()->warn(fmt(
@@ -7433,8 +7637,10 @@ GenerateVideoStage::process(RuntimeContext& ctx)
           this->id()));
     }
     // ---- a GUIDE: latent frames and their soundtrack, pinned where
-    // they lie -- the keyframe layout's, so a request whose layout is
-    // another's says it ran without one rather than dropping it quietly.
+    // they lie -- the keyframe layout's, or the reference one's with
+    // `keyframes_with_references` (h3_keyframes_beside_references, as
+    // run_h3_ packs it) -- so a request whose layout has no slot says it
+    // ran without one rather than dropping it quietly.
     // Decided BEFORE the beats are read against this clip: a refine's
     // grid is its init latent's, not this stage's width and height, so
     // checking an ignored guide against them would warn about the wrong
@@ -7453,9 +7659,13 @@ GenerateVideoStage::process(RuntimeContext& ctx)
       const char* why =
           rp != nullptr ? "a refine re-noises its init latent alone"
           : tm_slot >= 0 ? "TaoMate-H3 streams from the prompt alone"
-          : have_r2v
+          : _h3i ? "MiniMax-H3-Image makes one picture, with no clip to "
+                   "pin one in"
+          : have_r2v && !h3_keyframes_beside_references(_kf_with_refs,
+                                                        have_r2v, _h3i)
               ? "a request with references packs the reference layout, "
-                "which has no slot for one"
+                "which has no slot for one (keyframes_with_references "
+                "gives it one)"
               : nullptr;
       if (gv == nullptr && ga == nullptr) {
         // no guide

@@ -218,6 +218,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         minimax-h3-blocks.cc
         minimax-h3-lora.cc
         minimax-h3-comfy.cc
+        minimax-h3-parts.cc
         minimax-h3-diffusers-root.cc
         minimax-h3-diffusers-vae.cc
         p-h3-image.cc

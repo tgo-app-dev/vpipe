@@ -5,6 +5,7 @@
 #include "common/vpipe-format.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/weight-set.h"
+#include "apple-silicon/metal-compute/kernel-contract.h"
 #include "generative-models/shared/kernel-autotune.h"
 #include "interfaces/session-context-intf.h"
 
@@ -454,7 +455,8 @@ MetalFlux2Vae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
       m->_fn_sdpa_full_mma = m->_lib_sdpa_mma.function(fn);
       m->load_wide_attn_(mid_d);
     }
-    m->autotune_mid_attn_(mc, mid_d);
+    m->load_split_attn_(mc, mid_d);
+    m->choose_mid_attn_(mc, mid_d);
     // Prefer matmul2d flash only where the matrix units make it worthwhile
     // (M5); on M4/older the simdgroup_matrix flash (_fn_sdpa_full_smm) wins.
     m->_use_attn_mma2 = mc->supports_matrix_cores();
@@ -673,13 +675,38 @@ MetalFlux2Vae::load_encoder_(WeightSet& wts)
 // why BQ > 8 needs the register accumulator.
 void MetalFlux2Vae::load_wide_attn_(int mid_d)
 {
-  // All three tiles load; autotune_mid_attn_ picks between them. The tile that
-  // wins is a property of the GPU (register file vs bandwidth), so a constant
-  // chosen by a sweep on one machine is the wrong default on the next.
+  // All three tiles load; choose_mid_attn_ picks between them by the recipe
+  // (vae-mid-attn-tune.h), which orders them per kind of GPU.
   const std::string base = "sdpa_full_mma2_d" + std::to_string(mid_d) + "_q";
   _fn_sdpa_full_wide16 = _lib_sdpa_mma.function(base + "16_f16");
   _fn_sdpa_full_wide32 = _lib_sdpa_mma.function(base + "32_f16");
   _fn_sdpa_full_wide64 = _lib_sdpa_mma.function(base + "64_f16");
+}
+
+// The split pipeline per alignment of the token count to the kernel's
+// 32-row query and key tiles (BQ = BK = 32 in the bd512 instantiation, so
+// one flag says both). Matrix cores only: on any other GPU the library's
+// entry is a stub that writes one element.
+void
+MetalFlux2Vae::load_split_attn_(MetalCompute* mc, int mid_d)
+{
+  if (mid_d != 512 || !mc->supports_matrix_cores() ||
+      std::getenv("VPIPE_VAE_NO_SPLIT_ATTN") != nullptr) {
+    return;
+  }
+  namespace mcc = metal_compute::contract;
+  _lib_attn_nax = mc->load_library("attn_steel_nax");
+  if (!_lib_attn_nax.valid()) { return; }
+  for (int a = 0; a < 2; ++a) {
+    metal_compute::FunctionConstants fc;
+    fc.set_bool(mcc::kAttnAlignQ, a != 0)
+        .set_bool(mcc::kAttnAlignK, a != 0)
+        .set_bool(mcc::kAttnHasMask, false)
+        .set_bool(mcc::kAttnCausal, false)
+        .set_bool(mcc::kAttnSinks, false);
+    _fn_attn_split[a] =
+        _lib_attn_nax.function("attn_steel_nax_dsplit_h_bd512", fc);
+  }
 }
 
 bool
@@ -695,6 +722,8 @@ MetalFlux2Vae::mid_attn_available_(MidAttn k) const
     case MidAttn::kMat:
       return _fn_gemm_t_bm64bn64.valid() && _fn_softmax_rows.valid() &&
              _fn_transpose.valid();
+    case MidAttn::kSplit:
+      return _fn_attn_split[0].valid() && _fn_attn_split[1].valid();
   }
   return false;
 }
@@ -750,6 +779,36 @@ MetalFlux2Vae::encode_mid_attn_(
     release(sc); release(vT);
     return;
   }
+  if (kind == MidAttn::kSplit) {
+    // One batch, one head: Q, K, V and O are [hw, C] row-major. The
+    // threadgroup is (32, WM = 2, WN = 4) -- two row groups of the 32-row
+    // query tile by four 128-wide slices of the head.
+    constexpr int kT = 32;                   // BQ = BK of the instantiation
+    metal_compute::contract::SteelAttnParams p{};
+    p.B = 1; p.H = 1; p.D = C;
+    p.qL = (int)hw; p.kL = (int)hw; p.gqa_factor = 1;
+    p.scale = scale;
+    p.NQ = ((int)hw + kT - 1) / kT;
+    p.NK = p.NQ;
+    p.NQ_aligned = (int)hw / kT;
+    p.NK_aligned = p.NQ_aligned;
+    p.qL_rem = (int)hw - p.NQ_aligned * kT;
+    p.kL_rem = p.qL_rem;
+    p.qL_off = 0;
+    for (int i = 0; i < 2; ++i) {
+      p.Q_strides[i] = (std::int64_t)hw * C;
+    }
+    p.Q_strides[2] = C;
+    for (int i = 0; i < 3; ++i) {
+      p.K_strides[i] = p.V_strides[i] = p.O_strides[i] = p.Q_strides[i];
+    }
+    enc.set_function(_fn_attn_split[p.qL_rem == 0 ? 1 : 0]);
+    enc.set_buffer(0, q); enc.set_buffer(1, k); enc.set_buffer(2, v);
+    enc.set_buffer(3, att);
+    enc.set_constant(4, p);
+    enc.dispatch({32u * (unsigned)p.NQ, 2u, 4u}, {32u, 2u, 4u});
+    return;
+  }
   // Every flash member speaks one buffer contract; only the grid differs.
   enc.set_buffer(0, q); enc.set_buffer(1, k); enc.set_buffer(2, v);
   enc.set_buffer(3, att);
@@ -786,14 +845,13 @@ MetalFlux2Vae::encode_mid_attn_(
   }
 }
 
-// Time every available member on a synthetic mid block and keep the winner.
-// autotune_vote interleaves the candidates each round and scores the per-round
-// winner, so the SoC-power-gated clock cancels instead of handing whichever arm
-// ran first an advantage.
+// The recipe's first member that loaded and passes the correctness gate
+// (vae_mid_attn::choose): nothing is timed, so every load on one kind of
+// GPU decodes with the same kernel.
 void
-MetalFlux2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
+MetalFlux2Vae::choose_mid_attn_(MetalCompute* mc, int C)
 {
-  // Capability guess, used as-is when the tune is skipped or cannot run.
+  // Capability guess, used as-is under VPIPE_VAE_ATTN_NO_AUTOTUNE.
   _attn_pick = MidAttn::kScalar;
   const bool smm_ok = mid_attn_available_(MidAttn::kSmm) &&
                       (C % 64 == 0) && (C <= 512);
@@ -801,8 +859,9 @@ MetalFlux2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
   if (mc->supports_matrix_cores()) {
     if (mid_attn_available_(MidAttn::kMma8))   { _attn_pick = MidAttn::kMma8; }
     if (mid_attn_available_(MidAttn::kWide32)) { _attn_pick = MidAttn::kWide32; }
+    if (mid_attn_available_(MidAttn::kSplit))  { _attn_pick = MidAttn::kSplit; }
   }
-  // Honour the existing manual overrides ahead of any measurement.
+  // Honour the existing manual overrides ahead of the recipe.
   if (std::getenv("VPIPE_FLUX2_VAE_ATTN_SMM") != nullptr && smm_ok) {
     _attn_pick = MidAttn::kSmm; return;
   }
@@ -819,17 +878,18 @@ MetalFlux2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
     return;
   }
   // Candidates: everything that loaded, minus the scalar fallback (orders
-  // slower, and only there for a GPU with nothing else). The shared tuner
-  // times them through the SAME encode_mid_attn_ the decode uses.
+  // slower, and only there for a GPU with nothing else). The gate runs them
+  // through the SAME encode_mid_attn_ the decode uses.
   std::vector<MidAttn> cands;
-  for (MidAttn k : {MidAttn::kSmm, MidAttn::kMma8, MidAttn::kWide16,
-                    MidAttn::kWide32, MidAttn::kWide64, MidAttn::kMat}) {
+  for (MidAttn k : {MidAttn::kSplit, MidAttn::kSmm, MidAttn::kMma8,
+                    MidAttn::kWide16, MidAttn::kWide32, MidAttn::kWide64,
+                    MidAttn::kMat}) {
     if (k == MidAttn::kSmm && !smm_ok) { continue; }
     if (mid_attn_available_(k)) { cands.push_back(k); }
   }
   std::string detail;
   const auto t0 = std::chrono::steady_clock::now();
-  _attn_pick = vae_mid_attn::autotune<MetalCompute, ComputeEncoder>(
+  _attn_pick = vae_mid_attn::choose<MetalCompute, ComputeEncoder>(
       mc, C, cands, _attn_pick,
       [this](ComputeEncoder& enc, MidAttn kind, const SharedBuffer& qq,
              const SharedBuffer& kk, const SharedBuffer& vv,
@@ -837,16 +897,15 @@ MetalFlux2Vae::autotune_mid_attn_(MetalCompute* mc, int C)
              const vae_mid_attn::Alloc& al, const vae_mid_attn::Release& re) {
         encode_mid_attn_(enc, kind, qq, kk, vv, oo, hw, c, sc, al, re);
       },
-      &detail, /*verify=*/true, /*measure=*/_cfg.autotune);
-  const double tune_ms = std::chrono::duration<double, std::milli>(
+      &detail, /*may_time=*/_cfg.autotune, "MetalFlux2Vae");
+  const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   if (mc->session() != nullptr && !detail.empty()) {
-    // VPIPE_VAE_ATTN_TUNE_LOG promotes this to a normal log line. Which member
-    // won is the whole point of the tune and differs per machine, so it has to
-    // be observable without a debug build when porting to a new GPU.
+    // VPIPE_VAE_ATTN_TUNE_LOG promotes this to a normal log line: which
+    // member a GPU runs, and what the gate refused, without a debug build.
     const auto line = fmt(
-        "MetalFlux2Vae: mid-attn autotune (D={}) -> {} [{}] in {} ms",
-        C, vae_mid_attn::name(_attn_pick), detail, (long long)tune_ms);
+        "MetalFlux2Vae: mid-attn (D={}) -> {} [{}] in {} ms",
+        C, vae_mid_attn::name(_attn_pick), detail, (long long)ms);
     if (std::getenv("VPIPE_VAE_ATTN_TUNE_LOG") != nullptr) {
       mc->session()->log_normal(line);
     } else {
@@ -1183,14 +1242,18 @@ MetalFlux2Vae::set_accel(const Accel& a)
   if (const char* e = std::getenv("VPIPE_VAE_I8_ALPHA")) {
     _i8_alpha = std::clamp((float)std::atof(e), 0.0f, 1.0f);
   }
+  _i8_encode = a.encode;
 }
 
 std::string
 MetalFlux2Vae::accel_note() const
 {
   if (!_i8_conv) { return {}; }
-  return _i8_all_convs ? "int8: every 3x3 conv a channel at a time"
-                       : "int8: the resnet convs a channel at a time";
+  std::string s = _i8_all_convs
+                      ? "int8: every 3x3 conv a channel at a time"
+                      : "int8: the resnet convs a channel at a time";
+  if (!_i8_encode) { s += ", the decode's only"; }
+  return s;
 }
 
 int
@@ -1879,7 +1942,7 @@ struct MetalFlux2Vae::Ops {
     SharedBuffer& att = alloc(hw * C);
     if (!dry()) {
       const float scale = 1.0f / std::sqrt((float)C);
-      // The member is chosen ONCE, by measurement, in autotune_mid_attn_.
+      // The member is chosen ONCE, by the recipe, in choose_mid_attn_.
       v._flops.attention(1, (long long)hw * (long long)hw, C);
       v.encode_mid_attn_(
           *enc, v._attn_pick, q, k, vv, att, hw, C, scale,
@@ -2694,13 +2757,23 @@ MetalFlux2Vae::decode(const SharedBuffer& z, int h16, int w16, std::string* err)
   std::size_t decode_headroom = 0;   // free working set, for the im2col band cap
   std::size_t exact_budget = 0;      // non-zero: decode exactly, in tiles
   {
-    // SETTLED: a DiT freed to make room for this decode is still on its
-    // way back to the system for up to a second, and a budget read before
-    // it lands plans the decode into what the DiT left -- MEASURED on a
-    // 16 GB M5 after a 4096^2 FLUX.3 denoise, 284 MB instead of ~8 GB.
-    const MetalCompute::MemoryBudget mb = mc->memory_budget_settled();
-    decode_headroom = (mb.recommended != 0) ? mb.headroom : 0;
+    // SETTLED where it matters: a DiT freed to make room for this decode
+    // is still on its way back to the system for up to a second, and a
+    // budget read before it lands plans the decode into what the DiT left
+    // -- MEASURED on a 16 GB M5 after a 4096^2 FLUX.3 denoise, 284 MB
+    // instead of ~8 GB. But memory in flight only ever comes BACK, so a
+    // plain read that already holds the decode is the settled answer, and
+    // the settled read costs 100 ms or more wherever the footprint sits
+    // above the device's allocation for good (non-Metal graphics memory):
+    // MEASURED, Kandinsky ImageSR on the M5 Ultra, 583 MB over and
+    // 170-180 ms of every 1024 px tile's decode spent waiting for nothing.
     const std::size_t need = decode_peak_bytes(h16, w16);
+    MetalCompute::MemoryBudget mb = mc->memory_budget();
+    if ((mb.recommended != 0 && !mb.fits(need)) ||
+        !mb.fits_physical(need)) {
+      mb = mc->memory_budget_settled();
+    }
+    decode_headroom = (mb.recommended != 0) ? mb.headroom : 0;
     bool gpu_short = (mb.recommended != 0) && !mb.fits(need);
     bool ram_short = !mb.fits_physical(need);
     // Test/capacity hook: pretend the decode budget is this many MB. The
@@ -3145,7 +3218,7 @@ MetalFlux2Vae::encode(const SharedBuffer& img, int H0, int W0)
                        bool silu_in = false) -> SharedBuffer& {
       SharedBuffer& out = alloc((std::size_t)H * W * c.cout);
       _flops.gemm((long long)H * W, c.cout, 9LL * c.cin);
-      if ((silu_in || _i8_all_convs) &&
+      if (_i8_encode && (silu_in || _i8_all_convs) &&
           conv3x3_i8_(enc, in, c, out, H, W, /*stride=*/1, silu_in, alloc,
                       release)) {
         return out;
@@ -3166,7 +3239,7 @@ MetalFlux2Vae::encode(const SharedBuffer& img, int H0, int W0)
       SharedBuffer& out = alloc((std::size_t)(H / 2) * (W / 2) * c.cout);
       _flops.gemm((long long)(H / 2) * (W / 2), c.cout, 9LL * c.cin);
       // A downsample reads the residual stream: the non-accurate tiers'.
-      if (_i8_all_convs &&
+      if (_i8_encode && _i8_all_convs &&
           conv3x3_i8_(enc, in, c, out, H, W, /*stride=*/2, false, alloc,
                       release)) {
         return out;
@@ -3229,7 +3302,7 @@ MetalFlux2Vae::encode(const SharedBuffer& img, int H0, int W0)
       release(n);                          // consumed by q, k, v
       SharedBuffer& att = alloc(hw * C);
       const float scale = 1.0f / std::sqrt((float)C);
-      // The member is chosen ONCE, by measurement, in autotune_mid_attn_.
+      // The member is chosen ONCE, by the recipe, in choose_mid_attn_.
       _flops.attention(1, (long long)hw * (long long)hw, C);
       encode_mid_attn_(enc, _attn_pick, q, k, v, att, hw, C, scale,
                        [&](std::size_t n) -> SharedBuffer& { return alloc(n); },

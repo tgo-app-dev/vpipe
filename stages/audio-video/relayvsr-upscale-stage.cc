@@ -11,6 +11,7 @@
 #include "generative-models/relayvsr/metal-relayvsr-wan.h"
 #include "generative-models/relayvsr/relayvsr-ops.h"
 #include "generative-models/relayvsr/relayvsr-stream.h"
+#include "generative-models/shared/stream-sizing.h"
 #include "generative-models/weight-set.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
@@ -19,7 +20,6 @@
 #include "stages/model-memory.h"
 #include "stages/model-registry.h"
 
-#include <sys/sysctl.h>
 
 #include <algorithm>
 #include <cctype>
@@ -493,19 +493,9 @@ RelayVsrUpscaleStage::gpu_working_set() const
                  ? session()->services()->metal_compute()
                  : nullptr;
   if (mc == nullptr) { return 0; }
-  const auto mb = mc->memory_budget();
-  std::size_t ws = mb.recommended;
-  // Scaled to the believed RAM (total_physical honours VPIPE_RAM_LIMIT_MB),
-  // so a smaller box is simulated wherever it is asked.
-  std::uint64_t real = 0;
-  std::size_t n = sizeof(real);
-  if (mb.total_physical > 0 &&
-      ::sysctlbyname("hw.memsize", &real, &n, nullptr, 0) == 0 &&
-      mb.total_physical < real) {
-    ws = (std::size_t)((double)ws * (double)mb.total_physical /
-                       (double)real);
-  }
-  return ws;
+  // Scaled to the believed RAM (VPIPE_RAM_LIMIT_MB), so a smaller box is
+  // simulated wherever it is asked.
+  return genai::stream_gpu_working_set(mc->memory_budget().recommended);
 }
 
 // WHETHER A RUN FITS, before it allocates: `weights` the models still to

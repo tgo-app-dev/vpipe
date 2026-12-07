@@ -85,12 +85,25 @@ constexpr ConfigKey kAttrs[] = {
           "later): elsewhere it does nothing. Env VPIPE_I8_GEMM overrides",
    .def_bool = false},
   {.key = "i8_gemm_tier", .type = ConfigType::String, .required = false,
-   .doc = "which int8 i8_gemm runs, in generate-image's words: 'accurate' "
+   .doc = "which int8 i8_gemm and vae_i8_gemm run, in generate-image's "
+          "words: 'accurate' "
           "(default) quantizes each bf16 weight per call at groups of 64; "
           "'fast' and 'token' HOLD the projections int8 (about half the "
           "transformer's 7.9 GB) at a rotated group or per channel; "
           "'token_plain' the same unrotated",
    .def_str = "accurate", .extra = kI8TierChoices},
+  {.key = "vae_i8_gemm", .type = ConfigType::Bool, .required = false,
+   .doc = "accelerated mode (LOSSY), apart from i8_gemm: the VAE decoder's "
+          "3x3 convs on the hardware int8 convolution at i8_gemm_tier's "
+          "tier (the resnets' on 'accurate', every one on the others); the "
+          "encode stays f16. ~1.3x the decode, ~7% of a tile. Off by "
+          "default as the codec's int8 is everywhere: it is the last step "
+          "before the pixels. Measured on the release's golden pictures "
+          "with the transformer on int8 too: x2 / x4 still above the "
+          "reference's own bf16, a restoration (x1) ~7 dB under the "
+          "transformer's int8 alone and ~3 dB under the reference's bf16. "
+          "Matrix cores only (M5 and later): elsewhere it does nothing",
+   .def_bool = false},
   {.key = "sage_attn", .type = ConfigType::Bool, .required = false,
    .doc = "accelerated mode (LOSSY): SageAttention's int8 QK on the matrix "
           "cores for every block's self-attention (Q and K per token, K "
@@ -230,19 +243,21 @@ KandinskyImageSrStage::KandinskyImageSrStage(const SessionContextIntf* s,
                     "one of auto|u8|f32", this->id(), _out_dtype));
     return;
   }
-  if (attr_bool("i8_gemm")) {
+  if (attr_bool("i8_gemm") || attr_bool("vae_i8_gemm")) {
     const std::string t = attr_str("i8_gemm_tier");
-    _i8_tier = t == "accurate" || t.empty() ? 0
-               : t == "fast"               ? 1
-               : t == "token"              ? 2
-               : t == "token_plain"        ? 3
-                                           : -2;
-    if (_i8_tier == -2) {
+    const int tier = t == "accurate" || t.empty() ? 0
+                     : t == "fast"               ? 1
+                     : t == "token"              ? 2
+                     : t == "token_plain"        ? 3
+                                                 : -2;
+    if (tier == -2) {
       fail_config(fmt("KandinskyImageSrStage('{}'): i8_gemm_tier must be "
                       "'accurate', 'fast', 'token' or 'token_plain' (got "
                       "'{}')", this->id(), t));
       return;
     }
+    _i8_tier = attr_bool("i8_gemm") ? tier : -1;
+    _vae_i8_tier = attr_bool("vae_i8_gemm") ? tier : -1;
   }
   _sage_attn = attr_bool("sage_attn");
   _sage_pv8 = _sage_attn && attr_bool("sage_pv8");
@@ -485,7 +500,7 @@ KandinskyImageSrStage::load_()
   m->ws_vae = genai::open_weight_set(m->cf.files.vae, session());
   if (m->ws_dit && m->ws_vae) {
     m->sr = genai::KandinskySr::load(m->ws_dit, m->ws_vae, mc, m->cf.dit,
-                                     _autotune, &err);
+                                     _autotune, &err, _vae_i8_tier);
   }
   if (!m->sr) {
     session()->error(fmt("KandinskyImageSrStage('{}'): '{}': {}", this->id(),
@@ -519,6 +534,9 @@ KandinskyImageSrStage::load_()
       std::string(m->cf.dit.sage_pv8    ? ", attention int8 (QK and P*V)"
                   : m->cf.dit.sage_attn ? ", attention int8 (QK)"
                                         : "") +
+          (m->sr->vae().accel_note().empty()
+               ? std::string()
+               : ", the VAE's " + m->sr->vae().accel_note()) +
           (m->cf.dit.ane_qkv   ? ", q/k/v and feed-forward split with the "
                                  "Neural Engine"
            : m->cf.dit.ane_ffn ? ", the feed-forward split with the "
@@ -532,6 +550,11 @@ KandinskyImageSrStage::load_()
     session()->info(fmt("KandinskyImageSrStage('{}'): i8_gemm asks for the "
                         "matrix cores' int8 pipe, which this GPU does not "
                         "have; the GEMMs stay bf16", this->id()));
+  }
+  if (_vae_i8_tier >= 0 && m->sr->vae().accel_note().empty()) {
+    session()->info(fmt("KandinskyImageSrStage('{}'): vae_i8_gemm asks for "
+                        "the matrix cores' int8 convolution, which this GPU "
+                        "does not have; the VAE stays f16", this->id()));
   }
   if (_sage_attn && !m->cf.dit.sage_attn) {
     session()->info(fmt("KandinskyImageSrStage('{}'): sage_attn asks for "

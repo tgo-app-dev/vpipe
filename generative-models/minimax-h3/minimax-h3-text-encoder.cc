@@ -680,10 +680,14 @@ MiniMaxH3TextEncoder::load(const std::string& enc_dir, MetalCompute* mc,
   const fs::path d(dir);
   const fs::path base = fs::is_directory(d) ? d : d.parent_path();
   const fs::path root = base.parent_path();
+  if (!cfg.tokenizer.empty() && fs::exists(cfg.tokenizer)) {
+    m->_tok = Tokenizer::from_huggingface_json(cfg.tokenizer, session);
+  }
   for (const fs::path& p : {base / "tokenizer.json",
                             base / "tokenizer" / "tokenizer.json",
                             root / "tokenizer.json",
                             root / "tokenizer" / "tokenizer.json"}) {
+    if (m->_tok) { break; }
     if (fs::exists(p)) {
       m->_tok = Tokenizer::from_huggingface_json(p.string(), session);
       if (m->_tok) { break; }

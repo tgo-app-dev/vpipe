@@ -7659,3 +7659,627 @@ TEST(ane_module, matmul_ceiling_k_vs_n)
                 "result of %.0f\n", K, N, first_bad);
   }
 }
+
+// ATTENTION ON THE ANE (a study). softmax(q k^T / sqrt(D)) v over a
+// block's TAIL query rows, every key and value a model input -- what a
+// query-row split of a DiT's attention would hand the ANE while the GPU
+// attends the head rows. q, k, v and the output are head-major rank-2
+// arrays ([H * rows, D]); the forms:
+//
+//   bat       the heads as the batch axis of one rank-4 matmul pair
+//   b3        the same at rank 3
+//   qc<C>     bat over in-graph query chunks of C rows
+//   h         one matmul pair a head, sliced out of the rank-2 inputs,
+//   h..q<C>   in query chunks of C rows,
+//   h..k<B>   over key blocks of B with an online softmax (ex only),
+//   ht        transposed: s^T = k q^T [S, rows], the softmax down the
+//             keys, o^T = v^T p -- the output [H * D, rows]
+//
+// each with the softmax op (`sm`) or spelled out (`ex`: max, exp, sum,
+// and the division after P.V, on [rows, D] rather than [rows, S]). The
+// inputs are IOSurface pixel buffers where one can be made (host arrays
+// otherwise). Scored against a double restatement on sampled (head, row)
+// pairs; q leans toward chosen keys on some rows, so the softmax is
+// peaked as a trained model's is.
+//
+//   VPIPE_ANE_ATTN_PROBE=1    run it
+//   VPIPE_ANE_ATTN_S          keys (4160: Qwen-Image-2.1 at 1024^2)
+//   VPIPE_ANE_ATTN_H / _D     heads, head width (32 / 128)
+//   VPIPE_ANE_ATTN_ROWS       query rows, a list ("512,1024,2048")
+//   VPIPE_ANE_ATTN_FORMS      forms, a list (see the default below)
+//   VPIPE_ANE_ATTN_HOST=1     host arrays, not pixel buffers
+//   VPIPE_ANE_ATTN_ITERS / _ONLY / _DIR
+TEST(ane_module, attention_probe)
+{
+  if (env_or_null_("VPIPE_ANE_ATTN_PROBE") == nullptr) { return; }
+  vpipe::Session sess;
+  auto* svc = sess.services();
+  auto* mgr = svc != nullptr ? svc->coreml_model_manager() : nullptr;
+  if (mgr == nullptr) { return; }
+  namespace fs = std::filesystem;
+  using Clk = std::chrono::steady_clock;
+  auto ms_since = [](Clk::time_point t) {
+    return std::chrono::duration<double, std::milli>(Clk::now() - t).count();
+  };
+  auto envi = [](const char* k, int d) {
+    const char* v = std::getenv(k);
+    return (v != nullptr && *v != '\0') ? std::atoi(v) : d;
+  };
+  auto list = [](const char* k, const char* d) {
+    const char* v = std::getenv(k);
+    std::string s = (v != nullptr && *v != '\0') ? v : d;
+    std::vector<std::string> out;
+    std::size_t p = 0;
+    while (p <= s.size()) {
+      const std::size_t c = s.find(',', p);
+      const std::size_t e = c == std::string::npos ? s.size() : c;
+      if (e > p) { out.push_back(s.substr(p, e - p)); }
+      p = e + 1;
+    }
+    return out;
+  };
+  const char* od = env_or_null_("VPIPE_ANE_ATTN_DIR");
+  const std::string root =
+      od != nullptr ? std::string(od)
+                    : (fs::temp_directory_path() / "vpipe-ane-attn").string();
+  std::error_code ec;
+  fs::create_directories(root, ec);
+  const int iters = std::max(3, envi("VPIPE_ANE_ATTN_ITERS", 8));
+  const char* only = env_or_null_("VPIPE_ANE_ATTN_ONLY");
+  const bool host_in = env_or_null_("VPIPE_ANE_ATTN_HOST") != nullptr;
+  const int S = envi("VPIPE_ANE_ATTN_S", 4160);
+  const int H = envi("VPIPE_ANE_ATTN_H", 32);
+  const int D = envi("VPIPE_ANE_ATTN_D", 128);
+  const std::vector<std::string> rows_l =
+      list("VPIPE_ANE_ATTN_ROWS", "512,1024,2048");
+  const std::vector<std::string> forms =
+      list("VPIPE_ANE_ATTN_FORMS",
+           "bat,qc256,h,hq128,hq256,hk1024,hk512,hq256k1024,ht");
+
+  auto bits16 = [](double v) {
+    const _Float16 h = (_Float16)v;
+    std::uint16_t w = 0;
+    std::memcpy(&w, &h, 2);
+    return w;
+  };
+  auto f16 = [](std::uint16_t w) {
+    _Float16 h;
+    std::memcpy(&h, &w, 2);
+    return (double)h;
+  };
+  auto make_pb = [](int rows, int cols, const void* src) {
+    CFDictionaryRef empty = CFDictionaryCreate(
+        kCFAllocatorDefault, nullptr, nullptr, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const void* keys[] = {kCVPixelBufferIOSurfacePropertiesKey};
+    const void* vals[] = {empty};
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    CVPixelBufferRef pb = nullptr;
+    const CVReturn rc = CVPixelBufferCreate(
+        kCFAllocatorDefault, (size_t)cols, (size_t)rows,
+        kCVPixelFormatType_OneComponent16Half, attrs, &pb);
+    CFRelease(attrs);
+    CFRelease(empty);
+    if (rc != kCVReturnSuccess || pb == nullptr) { return pb; }
+    CVPixelBufferLockBaseAddress(pb, 0);
+    auto* dst = static_cast<std::uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+    const std::size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    for (int r = 0; r < rows; ++r) {
+      std::memcpy(dst + (std::size_t)r * bpr,
+                  static_cast<const std::uint8_t*>(src) +
+                      (std::size_t)r * cols * 2,
+                  (std::size_t)cols * 2);
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+  };
+
+  // Keys and values, shared by every arm: k ~ N(0, g^2), v ~ N(0, 1).
+  std::mt19937 rng(0x5eedu);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  const double g = 1.7;
+  std::vector<std::uint16_t> k16((std::size_t)H * S * D);
+  std::vector<std::uint16_t> v16(k16.size());
+  for (std::size_t i = 0; i < k16.size(); ++i) {
+    k16[i] = bits16(g * nd(rng));
+    v16[i] = bits16(nd(rng));
+  }
+
+  for (const std::string& rs : rows_l) {
+    const int M = std::atoi(rs.c_str());
+    if (M <= 0) { continue; }
+    // Queries: every fourth row leans on a chosen key (a peaked row).
+    std::vector<std::uint16_t> q16((std::size_t)H * M * D);
+    std::uniform_int_distribution<int> pick(0, S - 1);
+    for (int h = 0; h < H; ++h) {
+      for (int r = 0; r < M; ++r) {
+        const bool lean = (r % 4) == 0;
+        const int j = pick(rng);
+        for (int d = 0; d < D; ++d) {
+          double x = g * nd(rng);
+          if (lean) {
+            x = 0.95 * x +
+                0.3 * f16(k16[((std::size_t)h * S + j) * D + d]);
+          }
+          q16[((std::size_t)h * M + r) * D + d] = bits16(x);
+        }
+      }
+    }
+    // The exact answer on sampled (head, row) pairs.
+    std::vector<std::pair<int, int>> smp;
+    for (int h : {0, H / 2, H - 1}) {
+      for (int r : {0, 1, 2, M / 2, M - 1}) { smp.push_back({h, r}); }
+    }
+    const double scale = 1.0 / std::sqrt((double)D);
+    std::vector<std::vector<double>> ref;
+    double peak = 0.0;
+    for (const auto& hr : smp) {
+      const int h = hr.first, r = hr.second;
+      std::vector<double> sc((std::size_t)S);
+      double mx = -1e300;
+      for (int j = 0; j < S; ++j) {
+        double a = 0.0;
+        for (int d = 0; d < D; ++d) {
+          a += f16(q16[((std::size_t)h * M + r) * D + d]) *
+               f16(k16[((std::size_t)h * S + j) * D + d]);
+        }
+        sc[(std::size_t)j] = a * scale;
+        mx = std::max(mx, sc[(std::size_t)j]);
+      }
+      double z = 0.0, pm = 0.0;
+      for (double& e : sc) {
+        e = std::exp(e - mx);
+        z += e;
+        pm = std::max(pm, e);
+      }
+      peak = std::max(peak, pm / z);
+      std::vector<double> o((std::size_t)D, 0.0);
+      for (int j = 0; j < S; ++j) {
+        const double p = sc[(std::size_t)j] / z;
+        for (int d = 0; d < D; ++d) {
+          o[(std::size_t)d] += p * f16(v16[((std::size_t)h * S + j) * D + d]);
+        }
+      }
+      ref.push_back(std::move(o));
+    }
+
+    for (const std::string& form : forms) {
+      for (const char* smx : {"sm", "ex"}) {
+        const bool ex = std::string(smx) == "ex";
+        const std::string name = form + "-" + smx + "-H" +
+                                 std::to_string(H) + "-M" +
+                                 std::to_string(M) + "-S" +
+                                 std::to_string(S);
+        if (only != nullptr && name.find(only) == std::string::npos) {
+          continue;
+        }
+        int C = M;
+        if (form.rfind("qc", 0) == 0) {
+          C = std::max(1, std::atoi(form.c_str() + 2));
+          if (C >= M || M % C != 0) { continue; }
+        }
+        // h[q<C>][k<B>][t]: one head at a time, query chunks of C, key
+        // blocks of B, transposed.
+        const bool head = form[0] == 'h';
+        int hq = M, hk = S;
+        bool htr = false;
+        if (head) {
+          for (std::size_t i = 1; i < form.size(); ++i) {
+            if (form[i] == 't') { htr = true; continue; }
+            const char c = form[i];
+            if (c != 'q' && c != 'k') { continue; }
+            const int n = std::atoi(form.c_str() + i + 1);
+            if (n > 0) { (c == 'q' ? hq : hk) = n; }
+          }
+          if (hq > M || M % hq != 0) { continue; }
+          if (htr && hk != S) { continue; }
+        }
+        if (head && hk < S && !ex) { continue; }   // always online
+        const bool r3 = form == "b3";
+
+        std::ostringstream o;
+        o << vpipe::AneEmitter::mil_preamble()
+          << "    func main<ios18>(tensor<fp16, [" << H * M << ", " << D
+          << "]> q, tensor<fp16, [" << H * S << ", " << D
+          << "]> k, tensor<fp16, [" << H * S << ", " << D << "]> v) {\n";
+        int nid = 0;
+        auto id = [&](const char* p) { return p + std::to_string(nid++); };
+        auto line = [&](const std::string& s) {
+          o << "            " << s << ";\n";
+        };
+        auto nm = [](const std::string& n) {
+          return "[name = string(\"" + n + "\")]";
+        };
+        auto cst = [&](const std::string& ty, const std::string& n,
+                       const std::string& val) {
+          line(ty + " " + n + " = const()[name = string(\"" + n +
+               "\"), val = " + val + "]");
+        };
+        auto shp = [](std::initializer_list<long long> d) {
+          std::string s = "[";
+          bool first = true;
+          for (long long x : d) {
+            s += (first ? "" : ", ") + std::to_string(x);
+            first = false;
+          }
+          return s + "]";
+        };
+        auto ten = [](const std::string& d) {
+          return "tensor<fp16, " + d + ">";
+        };
+        auto ivec = [](const std::string& d, int n) {
+          return "tensor<int32, [" + std::to_string(n) + "]>(" + d + ")";
+        };
+        char sbuf[48];
+        std::snprintf(sbuf, sizeof(sbuf), "fp16(%.9g)", scale);
+        cst("bool", "ftx", "bool(false)");
+        cst("bool", "tty", "bool(true)");
+        cst("bool", "kd", "bool(true)");
+        cst("fp16", "scl", sbuf);
+        // softmax(s) v over one attention unit of rank `rk` whose last
+        // axis is the keys; q already scaled.
+        auto attend = [&](const std::string& qs, const std::string& kk,
+                          const std::string& vv,
+                          const std::string& sdim,
+                          const std::string& odim,
+                          const std::string& zdim, int rk) {
+          const std::string s = id("s_");
+          line(ten(sdim) + " " + s + " = matmul(transpose_x = ftx, "
+               "transpose_y = tty, x = " + qs + ", y = " + kk + ")" + nm(s));
+          const std::string ax = id("ax_");
+          cst("int32", ax, "int32(" + std::to_string(rk - 1) + ")");
+          if (!ex) {
+            const std::string p = id("p_"), out = id("o_");
+            line(ten(sdim) + " " + p + " = softmax(axis = " + ax +
+                 ", x = " + s + ")" + nm(p));
+            line(ten(odim) + " " + out + " = matmul(transpose_x = ftx, "
+                 "transpose_y = ftx, x = " + p + ", y = " + vv + ")" +
+                 nm(out));
+            return out;
+          }
+          const std::string axs = id("axs_");
+          cst("tensor<int32, [1]>", axs,
+              "tensor<int32, [1]>([" + std::to_string(rk - 1) + "])");
+          const std::string m = id("m_"), dd = id("d_"), e = id("e_");
+          const std::string z = id("z_"), u = id("u_"), out = id("o_");
+          line(ten(zdim) + " " + m + " = reduce_max(axes = " + axs +
+               ", keep_dims = kd, x = " + s + ")" + nm(m));
+          line(ten(sdim) + " " + dd + " = sub(x = " + s + ", y = " + m +
+               ")" + nm(dd));
+          line(ten(sdim) + " " + e + " = exp(x = " + dd + ")" + nm(e));
+          line(ten(zdim) + " " + z + " = reduce_sum(axes = " + axs +
+               ", keep_dims = kd, x = " + e + ")" + nm(z));
+          line(ten(odim) + " " + u + " = matmul(transpose_x = ftx, "
+               "transpose_y = ftx, x = " + e + ", y = " + vv + ")" + nm(u));
+          line(ten(odim) + " " + out + " = real_div(x = " + u + ", y = " +
+               z + ")" + nm(out));
+          return out;
+        };
+        std::string result;
+        if (head) {
+          // One head at a time, in query chunks of hq rows and key blocks
+          // of hk (an online softmax across the blocks), or transposed
+          // (keys as rows: s^T [S, rows], the output [D, rows]).
+          std::vector<std::string> outs;
+          for (int h = 0; h < H; ++h) {
+            auto sl = [&](const std::string& src, long long r0,
+                          long long n) {
+              const std::string b = id("sb_"), e = id("se_"),
+                                y = id("sl_");
+              cst("tensor<int32, [2]>", b, ivec(shp({r0, 0}), 2));
+              cst("tensor<int32, [2]>", e, ivec(shp({r0 + n, D}), 2));
+              line(ten(shp({n, D})) + " " + y + " = slice_by_index(begin "
+                   "= " + b + ", end = " + e + ", x = " + src + ")" + nm(y));
+              return y;
+            };
+            std::vector<std::string> kb, vb;
+            for (int k0 = 0; k0 < S; k0 += hk) {
+              const int n = std::min(hk, S - k0);
+              kb.push_back(sl("k", (long long)h * S + k0, n));
+              vb.push_back(sl("v", (long long)h * S + k0, n));
+            }
+            for (int c0 = 0; c0 < M; c0 += hq) {
+              const std::string qh = sl("q", (long long)h * M + c0, hq);
+              const std::string qs = id("qs_");
+              line(ten(shp({hq, D})) + " " + qs + " = mul(x = " + qh +
+                   ", y = scl)" + nm(qs));
+              if (htr) {
+                // s^T = k q^T [S, hq]; softmax down the keys; o^T = v^T p.
+                const std::string st = id("st_"), m = id("m_"),
+                                  dd = id("d_"), e = id("e_"),
+                                  z = id("z_"), u = id("u_"), ot = id("o_");
+                line(ten(shp({S, hq})) + " " + st + " = matmul(transpose_x "
+                     "= ftx, transpose_y = tty, x = " + kb[0] + ", y = " +
+                     qs + ")" + nm(st));
+                cst("tensor<int32, [1]>", id("a0_"),
+                    "tensor<int32, [1]>([0])");
+                const std::string a0 = "a0_" + std::to_string(nid - 1);
+                if (!ex) {
+                  cst("int32", id("ai_"), "int32(0)");
+                  const std::string ai = "ai_" + std::to_string(nid - 1);
+                  const std::string p = id("p_");
+                  line(ten(shp({S, hq})) + " " + p + " = softmax(axis = " +
+                       ai + ", x = " + st + ")" + nm(p));
+                  line(ten(shp({D, hq})) + " " + ot + " = matmul("
+                       "transpose_x = tty, transpose_y = ftx, x = " + vb[0] +
+                       ", y = " + p + ")" + nm(ot));
+                } else {
+                  line(ten(shp({1, hq})) + " " + m + " = reduce_max(axes = " +
+                       a0 + ", keep_dims = kd, x = " + st + ")" + nm(m));
+                  line(ten(shp({S, hq})) + " " + dd + " = sub(x = " + st +
+                       ", y = " + m + ")" + nm(dd));
+                  line(ten(shp({S, hq})) + " " + e + " = exp(x = " + dd +
+                       ")" + nm(e));
+                  line(ten(shp({1, hq})) + " " + z + " = reduce_sum(axes = " +
+                       a0 + ", keep_dims = kd, x = " + e + ")" + nm(z));
+                  line(ten(shp({D, hq})) + " " + u + " = matmul(transpose_x "
+                       "= tty, transpose_y = ftx, x = " + vb[0] + ", y = " +
+                       e + ")" + nm(u));
+                  line(ten(shp({D, hq})) + " " + ot + " = real_div(x = " +
+                       u + ", y = " + z + ")" + nm(ot));
+                }
+                outs.push_back(ot);
+                continue;
+              }
+              if (kb.size() == 1u) {
+                outs.push_back(attend(qs, kb[0], vb[0], shp({hq, S}),
+                                      shp({hq, D}), shp({hq, 1}), 2));
+                continue;
+              }
+              // Online softmax over the key blocks.
+              cst("tensor<int32, [1]>", id("a1_"),
+                  "tensor<int32, [1]>([1])");
+              const std::string a1 = "a1_" + std::to_string(nid - 1);
+              std::vector<std::string> mb, zb, ub;
+              for (std::size_t b = 0; b < kb.size(); ++b) {
+                const int n = std::min(hk, S - (int)b * hk);
+                const std::string sv = id("s_"), m = id("m_"), dd = id("d_");
+                const std::string e = id("e_"), z = id("z_"), u = id("u_");
+                line(ten(shp({hq, n})) + " " + sv + " = matmul(transpose_x "
+                     "= ftx, transpose_y = tty, x = " + qs + ", y = " +
+                     kb[b] + ")" + nm(sv));
+                line(ten(shp({hq, 1})) + " " + m + " = reduce_max(axes = " +
+                     a1 + ", keep_dims = kd, x = " + sv + ")" + nm(m));
+                line(ten(shp({hq, n})) + " " + dd + " = sub(x = " + sv +
+                     ", y = " + m + ")" + nm(dd));
+                line(ten(shp({hq, n})) + " " + e + " = exp(x = " + dd + ")" +
+                     nm(e));
+                line(ten(shp({hq, 1})) + " " + z + " = reduce_sum(axes = " +
+                     a1 + ", keep_dims = kd, x = " + e + ")" + nm(z));
+                line(ten(shp({hq, D})) + " " + u + " = matmul(transpose_x "
+                     "= ftx, transpose_y = ftx, x = " + e + ", y = " +
+                     vb[b] + ")" + nm(u));
+                mb.push_back(m);
+                zb.push_back(z);
+                ub.push_back(u);
+              }
+              std::string mx = mb[0];
+              for (std::size_t b = 1; b < mb.size(); ++b) {
+                const std::string y = id("mx_");
+                line(ten(shp({hq, 1})) + " " + y + " = maximum(x = " + mx +
+                     ", y = " + mb[b] + ")" + nm(y));
+                mx = y;
+              }
+              std::string ua, za;
+              for (std::size_t b = 0; b < mb.size(); ++b) {
+                const std::string dl = id("dl_"), a = id("al_");
+                const std::string us = id("us_"), zs = id("zs_");
+                line(ten(shp({hq, 1})) + " " + dl + " = sub(x = " + mb[b] +
+                     ", y = " + mx + ")" + nm(dl));
+                line(ten(shp({hq, 1})) + " " + a + " = exp(x = " + dl + ")" +
+                     nm(a));
+                line(ten(shp({hq, D})) + " " + us + " = mul(x = " + ub[b] +
+                     ", y = " + a + ")" + nm(us));
+                line(ten(shp({hq, 1})) + " " + zs + " = mul(x = " + zb[b] +
+                     ", y = " + a + ")" + nm(zs));
+                if (ua.empty()) {
+                  ua = us;
+                  za = zs;
+                } else {
+                  const std::string u2 = id("ua_"), z2 = id("za_");
+                  line(ten(shp({hq, D})) + " " + u2 + " = add(x = " + ua +
+                       ", y = " + us + ")" + nm(u2));
+                  line(ten(shp({hq, 1})) + " " + z2 + " = add(x = " + za +
+                       ", y = " + zs + ")" + nm(z2));
+                  ua = u2;
+                  za = z2;
+                }
+              }
+              const std::string ov = id("o_");
+              line(ten(shp({hq, D})) + " " + ov + " = real_div(x = " + ua +
+                   ", y = " + za + ")" + nm(ov));
+              outs.push_back(ov);
+            }
+          }
+          cst("int32", "cax0", "int32(" + std::string(htr ? "1" : "0") +
+              ")");
+          cst("bool", "cil", "bool(false)");
+          std::string vals;
+          for (std::size_t i = 0; i < outs.size(); ++i) {
+            vals += (i ? ", " : "") + outs[i];
+          }
+          result = "out";
+          if (!htr) {
+            line(ten(shp({(long long)H * M, D})) + " out = concat(axis = "
+                 "cax0, interleave = cil, values = (" + vals + "))" +
+                 nm("out"));
+          } else {
+            // [D, rows] a head: concatenated along the rows a head, then
+            // the heads along the channels.
+            cst("int32", "caxh", "int32(0)");
+            std::vector<std::string> heads;
+            const std::size_t per = (std::size_t)(M / hq);
+            for (int h = 0; h < H; ++h) {
+              std::string hv;
+              for (std::size_t c = 0; c < per; ++c) {
+                hv += (c ? ", " : "") + outs[(std::size_t)h * per + c];
+              }
+              if (per == 1u) {
+                heads.push_back(outs[(std::size_t)h * per]);
+                continue;
+              }
+              const std::string y = id("hc_");
+              line(ten(shp({D, M})) + " " + y + " = concat(axis = cax0, "
+                   "interleave = cil, values = (" + hv + "))" + nm(y));
+              heads.push_back(y);
+            }
+            std::string hv;
+            for (std::size_t i = 0; i < heads.size(); ++i) {
+              hv += (i ? ", " : "") + heads[i];
+            }
+            line(ten(shp({(long long)H * D, M})) + " out = concat(axis = "
+                 "caxh, interleave = cil, values = (" + hv + "))" +
+                 nm("out"));
+          }
+        } else {
+          // Heads as a batch axis: [1, H, rows, D] (or [H, rows, D]).
+          auto dims = [&](long long rws, long long last) {
+            return r3 ? shp({H, rws, last}) : shp({1, H, rws, last});
+          };
+          const int rk = r3 ? 3 : 4;
+          auto rshp = [&](const std::string& src, long long rws) {
+            const std::string sv = id("sh_"), y = id("r_");
+            const std::string d = dims(rws, D);
+            cst("tensor<int32, [" + std::to_string(rk) + "]>", sv,
+                ivec(d, rk));
+            line(ten(d) + " " + y + " = reshape(shape = " + sv + ", x = " +
+                 src + ")" + nm(y));
+            return y;
+          };
+          const std::string q4 = rshp("q", M), k4 = rshp("k", S);
+          const std::string v4 = rshp("v", S);
+          const std::string qs = id("qs_");
+          line(ten(dims(M, D)) + " " + qs + " = mul(x = " + q4 +
+               ", y = scl)" + nm(qs));
+          std::vector<std::string> outs;
+          for (int c0 = 0; c0 < M; c0 += C) {
+            std::string qc = qs;
+            if (C < M) {
+              const std::string b = id("cb_"), e = id("ce_"), y = id("qc_");
+              const std::string bb =
+                  r3 ? shp({0, c0, 0}) : shp({0, 0, c0, 0});
+              const std::string ee =
+                  r3 ? shp({H, c0 + C, D}) : shp({1, H, c0 + C, D});
+              cst("tensor<int32, [" + std::to_string(rk) + "]>", b,
+                  ivec(bb, rk));
+              cst("tensor<int32, [" + std::to_string(rk) + "]>", e,
+                  ivec(ee, rk));
+              line(ten(dims(C, D)) + " " + y + " = slice_by_index(begin "
+                   "= " + b + ", end = " + e + ", x = " + qs + ")" + nm(y));
+              qc = y;
+            }
+            outs.push_back(attend(qc, k4, v4, dims(C, S), dims(C, D),
+                                  dims(C, 1), rk));
+          }
+          std::string o4 = outs[0];
+          if (outs.size() > 1u) {
+            cst("int32", "caxq", "int32(" + std::to_string(rk - 2) + ")");
+            cst("bool", "cil", "bool(false)");
+            std::string vals;
+            for (std::size_t i = 0; i < outs.size(); ++i) {
+              vals += (i ? ", " : "") + outs[i];
+            }
+            o4 = "oc";
+            line(ten(dims(M, D)) + " oc = concat(axis = caxq, interleave "
+                 "= cil, values = (" + vals + "))" + nm("oc"));
+          }
+          cst("tensor<int32, [2]>", "osh",
+              ivec(shp({(long long)H * M, D}), 2));
+          result = "out";
+          line(ten(shp({(long long)H * M, D})) + " out = reshape(shape = "
+               "osh, x = " + o4 + ")" + nm("out"));
+        }
+        o << "        } -> (" << result << ");\n}\n";
+
+        const std::string dir = root + "/" + name + ".mlmodelc";
+        const std::vector<vpipe::AneEmitter::Feature> ins = {
+            {"q", {(std::int64_t)H * M, D}},
+            {"k", {(std::int64_t)H * S, D}},
+            {"v", {(std::int64_t)H * S, D}}};
+        const vpipe::AneEmitter::Feature fout{
+            result, htr ? std::vector<std::int64_t>{(std::int64_t)H * D, M}
+                        : std::vector<std::int64_t>{(std::int64_t)H * M, D}};
+        std::string err;
+        if (!vpipe::AneEmitter::write_bundle(dir, o.str(), ins, {&fout, 1},
+                                             {}, &err)) {
+          std::printf("[ane_attn] %s: not written (%s)\n", name.c_str(),
+                      err.c_str());
+          continue;
+        }
+        const auto t0 = Clk::now();
+        auto m = mgr->load(dir, 3);
+        const double compile_ms = ms_since(t0);
+        if (m == nullptr || !m->valid()) {
+          std::printf("[ane_attn] %-28s DID NOT LOAD\n", name.c_str());
+          continue;
+        }
+        std::vector<CVPixelBufferRef> pbs;
+        std::vector<vpipe::CoreMLPredictInput> pin;
+        bool all_pb = !host_in;
+        const std::uint16_t* src[3] = {q16.data(), k16.data(), v16.data()};
+        for (int i = 0; i < 3; ++i) {
+          vpipe::CoreMLPredictInput in;
+          in.name  = ins[(std::size_t)i].name;
+          in.dtype = vpipe::CoreMLDType::F16;
+          in.shape = ins[(std::size_t)i].shape;
+          CVPixelBufferRef pb =
+              host_in ? nullptr
+                      : make_pb((int)in.shape[0], D, src[i]);
+          if (pb != nullptr) {
+            pbs.push_back(pb);
+            in.pixel_buffer = pb;
+          } else {
+            all_pb = false;
+            in.data = src[i];
+          }
+          pin.push_back(std::move(in));
+        }
+        std::vector<std::uint16_t> yb((std::size_t)H * M * D);
+        vpipe::CoreMLPredictOutput out;
+        out.name          = result;
+        out.want          = vpipe::CoreMLDType::F16;
+        out.backing       = yb.data();
+        out.backing_elems = yb.size();
+        bool ok = m->predict(pin, {&out, 1});
+        std::vector<double> t;
+        for (int i = 0; i < iters && ok; ++i) {
+          const auto ti = Clk::now();
+          ok = m->predict(pin, {&out, 1});
+          t.push_back(ms_since(ti));
+        }
+        for (CVPixelBufferRef pb : pbs) { CVPixelBufferRelease(pb); }
+        if (!ok || t.empty()) {
+          std::printf("[ane_attn] %-28s PREDICT FAILED\n", name.c_str());
+          continue;
+        }
+        std::sort(t.begin(), t.end());
+        const double med = t[t.size() / 2];
+        double num = 0.0, den = 0.0;
+        int bad = 0;
+        for (std::size_t i = 0; i < smp.size(); ++i) {
+          const int h = smp[i].first, r = smp[i].second;
+          for (int d = 0; d < D; ++d) {
+            const double y =
+                htr ? f16(yb[((std::size_t)h * D + d) * M + r])
+                    : f16(yb[((std::size_t)h * M + r) * D + d]);
+            if (!std::isfinite(y)) { ++bad; continue; }
+            const double e = y - ref[i][(std::size_t)d];
+            num += e * e;
+            den += ref[i][(std::size_t)d] * ref[i][(std::size_t)d];
+          }
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-30));
+        const double flop = 4.0 * H * (double)M * S * D;
+        std::printf("[ane_attn] %-28s %s compile %6.0f ms, median %8.2f "
+                    "ms (min %8.2f) = %5.2f TFLOP/s, rel %.2e%s "
+                    "(peak p %.2f)\n",
+                    name.c_str(), all_pb ? "pb  " : "host", compile_ms, med,
+                    t[0], flop / med / 1e9, rel,
+                    bad > 0 ? " NON-FINITE" : "", peak);
+        std::fflush(stdout);
+      }
+    }
+  }
+}

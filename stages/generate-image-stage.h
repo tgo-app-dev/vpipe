@@ -746,6 +746,17 @@ private:
   Qi21Schedule _qi21_ck;
   // Whether the schedule notes have been said this run.
   mutable bool _qi21_sched_noted = false;
+  // Said once a run: a family that takes a scheduler's COUNT only was
+  // wired its sigmas as run.
+  mutable bool _run_sigmas_noted = false;
+  // The wired scheduler's sigmas as run, where a family takes only their
+  // count (FLUX.3, MOSS-Image, Fibo 2.0) or none (Boogu): said once.
+  void note_run_sigmas_count_only_(const char* family, bool taken) const;
+  // A schedule as run that starts below 1 is a partial denoise: it
+  // needs a latent to start from. From noise, the picture is dropped
+  // (false, warned "; skipping", as a refused beat is).
+  bool run_sigmas_start_ok_(const genai::FlowSchedulerSpec& s,
+                            bool from_latent) const;
   // The joint-sequence bookkeeping the CONDITIONER publishes on its
   // beat's sideband. Nothing here can reconstruct it: which conditioning
   // rows are image slots depends on where the tower's rows were spliced

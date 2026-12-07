@@ -157,6 +157,7 @@ it, so you point **one** stage at a model rather than three.
 | `sage_pv8` | `generate-image` | `false` | With `sage_attn`: the attention's P·V product in int8 too, held in int32 across key blocks, on every step and row. At 2048 × 2048 on an M5 Ultra the warm denoise went from 27.40 s to 25.61 s. |
 | `guidance_scale` | `generate-image` | (default 1) | **Leave it.** Turbo is CFG-distilled; above 1 it runs a second DiT pass per step and pushes toward a negative prompt it was never trained against. |
 | `shift` | `scheduler-select` | **0.3** | The tuned one. See below. |
+| `sigmas` | `scheduler-select` | — | The schedule **as run**, strictly falling from at most 1 to exactly `0` (a ComfyUI `SIGMAS` list pastes as it is; one without its final `0` — a partial denoise — is refused, never completed). Replaces the grid `type`, `steps` and `shift` make; its length less one is the step count. A picture from noise needs it to start at 1. The same on FLUX.2 klein, Qwen-Image 2.1 (over a model config's `sigmas`, said) and Z-Image; FLUX.3, MOSS-Image and Fibo 2.0 take only its count, said; not for `boogu_v1`. |
 | `lora` / `lora_scale` | `krea2-model-config` | `mgwr/M87` / 1.0 | The adapter, by registry key. |
 
 ### The scheduler shift, and why 0.3

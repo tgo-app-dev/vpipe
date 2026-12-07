@@ -1,6 +1,7 @@
 #include "generative-models/minimax-h3/minimax-h3-scheduler.h"
 
 #include "common/vpipe-format.h"
+#include "generative-models/sigmas-as-run.h"
 
 #include <algorithm>
 #include <cmath>
@@ -196,66 +197,18 @@ MiniMaxH3Scheduler::set_sigmas_mapped(const std::vector<double>& sigmas,
   return true;
 }
 
+// One reading of a schedule as run for every stage: sigmas-as-run.h.
 bool
 MiniMaxH3Scheduler::sigmas_ok(const std::vector<double>& s, std::string* why)
 {
-  auto no = [&](std::string m) {
-    if (why != nullptr) { *why = std::move(m); }
-    return false;
-  };
-  if (s.size() < 2) {
-    return no(fmt("{} sigma(s): a schedule needs a start and the "
-                  "terminal 0", s.size())());
-  }
-  for (std::size_t i = 0; i < s.size(); ++i) {
-    if (!std::isfinite(s[i]) || s[i] < 0.0) {
-      return no(fmt("sigma {} is {}", i, s[i])());
-    }
-    if (i > 0 && !(s[i] < s[i - 1])) {
-      return no(fmt("sigma {} ({}) is not below sigma {} ({}); the "
-                    "list must fall strictly", i, s[i], i - 1, s[i - 1])());
-    }
-  }
-  if (s.front() > 1.0) {
-    return no(fmt("the first sigma is {}; at most 1", s.front())());
-  }
-  if (s.back() != 0.0) {
-    return no(fmt("the last sigma is {}; a schedule ends at exactly 0",
-                  s.back())());
-  }
-  return true;
+  return sigmas_as_run_ok(s, why);
 }
 
 bool
 MiniMaxH3Scheduler::parse_sigmas(std::string_view text,
                                  std::vector<double>* out, std::string* why)
 {
-  out->clear();
-  std::string t(text);
-  for (char& ch : t) {
-    if (ch == '[' || ch == ']' || ch == ',' || ch == ';') { ch = ' '; }
-  }
-  const char* p = t.c_str();
-  for (;;) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') { ++p; }
-    if (*p == '\0') { break; }
-    char* end = nullptr;
-    const double v = std::strtod(p, &end);
-    if (end == p) {
-      if (why != nullptr) {
-        *why = fmt("'{}' is not a number", std::string(p).substr(0, 16))();
-      }
-      out->clear();
-      return false;
-    }
-    out->push_back(v);
-    p = end;
-  }
-  if (!sigmas_ok(*out, why)) {
-    out->clear();
-    return false;
-  }
-  return true;
+  return parse_sigmas_as_run(text, out, why);
 }
 
 bool

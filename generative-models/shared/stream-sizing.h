@@ -99,6 +99,26 @@ inline std::size_t stream_physical_ram()
   return (std::size_t)mem;
 }
 
+// The GPU's working set (`recommended`: Metal's recommendedMaxWorking
+// SetSize, the real device's) as the box stream_physical_ram() believes in
+// would have it: scaled by the believed RAM over the real one where
+// VPIPE_RAM_LIMIT_MB makes it smaller, so a smaller box is simulated
+// wherever the working set bounds something. 0 stays 0.
+inline std::size_t stream_gpu_working_set(std::size_t recommended)
+{
+  if (recommended == 0) { return 0; }
+  const std::size_t believed = stream_physical_ram();
+  std::uint64_t real = 0;
+  std::size_t len = sizeof(real);
+  if (believed > 0 &&
+      sysctlbyname("hw.memsize", &real, &len, nullptr, 0) == 0 &&
+      believed < real) {
+    return (std::size_t)((double)recommended * (double)believed /
+                         (double)real);
+  }
+  return recommended;
+}
+
 // The LEAST a layer-streaming model holds: everything that is not a
 // layer, plus the two in-flight slots it refills into.
 //

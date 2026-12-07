@@ -410,6 +410,12 @@ class MetalMiniMaxH3Transformer {
     // them through the two shifts (DenoiseRequest::video_sigmas). Empty:
     // the model's own grid.
     std::vector<double> sigmas;
+    // The AUDIO's sigmas as run (`audio_sigmas`), in place of their
+    // mapping from the video's -- or, with no video sigmas, of the audio
+    // grid the shifts make. As many as the video's schedule has points
+    // (alone, they set the step count as `sigmas` do). Empty: the audio
+    // follows the video as before.
+    std::vector<double> audio_sigmas;
     // MiniMax-H3-Image only: the smallest area a picture is GENERATED
     // at (`min_generation_area`), 0 the model's own (minimax-h3-image.h).
     std::int64_t min_generation_area = 0;

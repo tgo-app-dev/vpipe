@@ -98,6 +98,8 @@ private:
   double _schedule_shift = 0.0;
   // The video's sigmas as run (`sigmas`); empty for the model's own grid.
   std::vector<double> _sigmas;
+  // The audio's sigmas as run (`audio_sigmas`); empty: the video's mapped.
+  std::vector<double> _audio_sigmas;
   // The VDN-H3 release root, or empty for the stock attention.
   std::string _linear_branch;
   // The runtime-LoRA slots, `lora` .. `lora8` (stages/lora-slots.h).

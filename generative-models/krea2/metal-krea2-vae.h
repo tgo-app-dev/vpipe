@@ -552,11 +552,9 @@ class MetalKrea2Vae {
                   const metal_compute::SharedBuffer& y, std::size_t ye,
                   int M, int N, int K, bool probs, const PoolAlloc& alloc,
                   const PoolRelease& release);
-  // The interchangeable mid-block attention kernels, picked by MEASUREMENT at
-  // load rather than from supports_matrix_cores(). See vae-mid-attn-tune.h:
-  // which member wins is a property of the GPU, and a query tile chosen by a
-  // sweep on one machine is not the tile the next one wants. kMat is the
-  // materialized member above.
+  // The interchangeable mid-block attention kernels, picked at load by
+  // vae-mid-attn-tune.h's recipe -- a fixed order per kind of GPU, behind a
+  // correctness gate, nothing timed. kMat is the materialized member above.
   using MidAttn = vae_mid_attn::Kind;
   MidAttn _attn_pick = MidAttn::kScalar;
   // `C` is the head width the candidate would run at: the scalar
@@ -569,7 +567,7 @@ class MetalKrea2Vae {
                         const metal_compute::SharedBuffer& att,
                         std::size_t hw, int C, float scale,
                         const PoolAlloc& alloc, const PoolRelease& release);
-  void autotune_mid_attn_(metal_compute::MetalCompute* mc, int C);
+  void choose_mid_attn_(metal_compute::MetalCompute* mc, int C);
   // Simdgroup count the kernel of query tile `bq` was instantiated with; the
   // dispatch has to match it exactly (matmul2d's execution scope is UB
   // otherwise). Mirrors the SAW_INST table in sdpa_mma.metal.

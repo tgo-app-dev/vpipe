@@ -27,6 +27,7 @@
 #ifdef VPIPE_BUILD_APPLE_SILICON
 #include "generative-models/model-loader.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/qwen3/metal-qwen-vision.h"
 #endif
 
 #include "common/media-line.h"
@@ -498,6 +499,63 @@ TEST(text_chat_stage, a_drafter_s_verify_scratch_is_planned) {
   EXPECT_TRUE(want > 0 && booked(true) == want);
 #endif
   EXPECT_TRUE(booked(false) == 0);
+}
+
+// max_picture_tokens: refused below 0; the plan books the tower's encode
+// at that bound, not at the checkpoint's largest picture -- 4096 tokens a
+// Qwen tower's ~4 MP, the scratch its encode allocates there.
+// Env: VPIPE_QWEN35_MOE_TEST_MODEL_PATH (a Qwen MoE with its tower; config
+// and headers only).
+TEST(text_chat_stage, a_picture_bound_is_booked) {
+  // Below 0, and 1-255 (a tower's floors pass the bound there): refused.
+  for (const int t : {-1, 1, 255, 256, 0}) {
+    Session sess;
+    CerrSilencer hush;
+    FlexData cfg = basic_cfg_();
+    cfg.as_object().insert("max_picture_tokens", FlexData::make_int(t));
+    TextChatStage s(&sess, "chat", vector<InEdge>{}, std::move(cfg));
+    EXPECT_TRUE(s.config_error().empty() == (t == 0 || t >= 256));
+  }
+  const char* path = std::getenv("VPIPE_QWEN35_MOE_TEST_MODEL_PATH");
+  if (path == nullptr || *path == 0) { return; }
+  Session sess;
+  CerrSilencer hush;
+  auto vision = [&](int tokens) -> std::size_t {
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(path));
+    if (tokens > 0) {
+      cfg.as_object().insert("max_picture_tokens",
+                             FlexData::make_int(tokens));
+    }
+    TextChatStage s(&sess, "chat", vector<InEdge>{}, std::move(cfg));
+    std::size_t bytes = 0;
+    for (const ResourceClaim& c : s.declare_resources()) {
+      if (c.kind == model_memory::kScratchKind &&
+          c.key.rfind("vision:", 0) == 0) {
+        bytes += (std::size_t)std::stoull(
+            c.key.substr(c.key.rfind('|') + 1));
+      }
+    }
+    return bytes;
+  };
+  const std::size_t own = vision(0);
+  const std::size_t held = vision(4096);
+#ifdef VPIPE_BUILD_APPLE_SILICON
+  genai::ModelLoader loader(&sess);
+  const auto mc = loader.load_config(path);
+  ASSERT_TRUE(mc.has_value());
+  if (!mc.has_value() || !mc->vision.present) { return; }
+  const auto vc = genai::MetalQwenVisionEncoder::config_from(*mc);
+  const std::int64_t cell =
+      (std::int64_t)vc.patch_size * std::max(1, vc.spatial_merge);
+  const std::size_t want = genai::MetalQwenVisionEncoder::
+      encode_scratch_bytes(vc, 4096 * cell * cell);
+  std::printf("[text_chat] the tower booked %zu MB at its own bound, "
+              "%zu MB at 4096 tokens (want %zu)\n", own >> 20, held >> 20,
+              want >> 20);
+  EXPECT_TRUE(held == want);
+#endif
+  EXPECT_TRUE(held > 0 && held < own);
 }
 
 TEST(text_chat_stage, metal_chat_smoke) {
@@ -1588,7 +1646,8 @@ namespace {
 // pipeline against `model_path` and return the collected turn texts.
 std::vector<std::string>
 run_chat_turn_(const std::string& model_path, const std::string& prompt,
-               const FlexData& extra = FlexData())
+               const FlexData& extra = FlexData(),
+               std::int64_t* ctx_pos = nullptr)
 {
   ::setenv("VPIPE_LLM_BACKEND", "metal", 1);
   Session  sess;
@@ -1640,6 +1699,9 @@ run_chat_turn_(const std::string& model_path, const std::string& prompt,
     if (root.contains("text")) {
       texts.emplace_back(root.at("text").as_string(""));
     }
+    if (ctx_pos != nullptr && root.contains("ctx_pos")) {
+      *ctx_pos = root.at("ctx_pos").as_int(0);
+    }
   }
   return texts;
 }
@@ -1668,7 +1730,64 @@ write_red_ppm_()
   return path.string();
 }
 
+// A 2048 x 1536 picture, left half red and right half blue (PPM).
+std::string
+write_big_ppm_()
+{
+  const auto path = std::filesystem::temp_directory_path()
+      / "vpipe-ut-chat-big.ppm";
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  constexpr int W = 2048, H = 1536;
+  f << "P6\n" << W << " " << H << "\n255\n";
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const bool red = x < W / 2;
+      f.put(static_cast<char>(red ? 0xff : 0x00));
+      f.put(static_cast<char>(0x00));
+      f.put(static_cast<char>(red ? 0x00 : 0xff));
+    }
+  }
+  return path.string();
+}
+
 }  // namespace
+
+// max_picture_tokens holds every picture to it: a 3 MP picture read in
+// fewer tokens with a bound of 256 than at the checkpoint's own (the
+// turn's context ends nearer its start), and still seen.
+// Env: VPIPE_QWEN35_TEST_MODEL_PATH (a Qwen VLM: its tower).
+TEST(text_chat_stage, a_picture_is_held_to_max_picture_tokens) {
+  const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (!path || !*path) {
+    return;
+  }
+  const std::string img = write_big_ppm_();
+  const std::string prompt =
+      "Look at this image: "
+      + vpipe::media_line::make_fs_marker(
+            vpipe::media_line::Modality::Image, img)
+      + " Which two colors does it show? Answer in two words.";
+  FlexData quick = FlexData::make_object();
+  quick.as_object().insert("max_new_tokens", FlexData::make_int(16));
+  quick.as_object().insert("disable_thinking", FlexData::make_bool(true));
+  std::int64_t own = 0, held = 0;
+  (void)run_chat_turn_(path, prompt, quick, &own);
+  FlexData bound = FlexData::make_object();
+  bound.as_object().insert("max_new_tokens", FlexData::make_int(16));
+  bound.as_object().insert("disable_thinking", FlexData::make_bool(true));
+  bound.as_object().insert("max_picture_tokens", FlexData::make_int(256));
+  auto texts = run_chat_turn_(path, prompt, bound, &held);
+  std::string all;
+  for (const auto& t : texts) { all += lower_(t) + " "; }
+  std::printf("[text_chat_stage.picture_bound] ctx_pos own %lld, at 256 "
+              "tokens %lld: '%s'\n", (long long)own, (long long)held,
+              all.c_str());
+  ASSERT_TRUE(own > 0 && held > 0);
+  // the picture's own share: ~3,000 tokens at its own bound, 256 at most
+  EXPECT_TRUE(held + 1000 < own);
+  EXPECT_TRUE(all.find("red") != std::string::npos ||
+              all.find("blue") != std::string::npos);
+}
 
 // An image attached via a media-line fs marker reaches the model: the
 // marker is parsed before the tokenizer, the file decodes through

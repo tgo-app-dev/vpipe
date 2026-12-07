@@ -4030,7 +4030,7 @@ MetalQwenImage21Transformer::gemm_mma_(ComputeEncoder& enc,
 int
 MetalQwenImage21Transformer::ane_chunk_rows() noexcept
 {
-  return AneFeedForward::kChunkDefault;
+  return AneFeedForward::chunk_rows("VPIPE_QWEN_IMAGE21_ANE_CHUNK");
 }
 
 std::size_t

@@ -10,6 +10,7 @@
 // MLX-free metal-compute module on the VPIPE_BUILD_APPLE_SILICON axis. On
 // non-Apple builds the stage is an inert stub.
 #ifdef VPIPE_BUILD_APPLE_SILICON
+#include "stages/minimax-h3-parts.h"
 #include "stages/model-memory.h"
 #include "generative-models/krea2/metal-krea2-vae.h"
 #include "generative-models/flux2/metal-flux2-vae.h"
@@ -121,6 +122,17 @@ public:
   // VaeDecodeStage for why the generic resolver is not enough.
   std::string vae_dir_for_release_() const;
 
+  // Where this stage reads its VAE: resolve_vae_dir(root), or -- when
+  // `video_vae_dir` speaks for this root (minimax-h3-parts.h) and no
+  // registered family claims it -- the H3 video VAE that key names, as
+  // resolve_vae_dir names a partition's (the outer `video_vae/`, or a
+  // Comfy-Org file). A path holding none answers as itself and is
+  // refused at load.
+  std::string vae_resolved_(const std::string& root) const;
+  // The path MiniMax-H3's own resolver reads the video VAE from: `root`,
+  // or `video_vae_dir`'s where it speaks for this root.
+  std::string h3_vae_root_(const std::string& root) const;
+
   // Latch a `model-select` constant before the planning phase, so
   // the claim above is made against the model this graph will
   // actually run rather than against an empty hf_dir.
@@ -169,6 +181,11 @@ private:
   // `vae_dir`: the VAE's WEIGHTS when they are not the model's own (a
   // Draw Things .ckpt); the config is still the model's. Empty: none.
   std::string _vae_weights;
+  // MiniMax-H3's video VAE from a folder of its own (`video_vae_dir`,
+  // stages/minimax-h3-parts.h), read through vae_resolved_() and
+  // h3_vae_root_(); its text encoder's key names the idle rule's peer.
+  // Unset: the model root's.
+  minimax_h3_parts::Parts _h3_parts;
   // `_vae_weights` resolved (a registry key or a path); empty when unset.
   std::string vae_weights_() const;
   // Optional letterbox resize target (both > 0 => enabled). Multiples of 8.

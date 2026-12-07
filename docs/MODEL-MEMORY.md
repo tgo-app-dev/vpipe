@@ -2136,11 +2136,22 @@ take, so a host booking a long context gets a smaller cache, and one that
 wants its model to stay loaded beside picture models has to find the
 limit by subtraction. `expert_cache_mb` on text-chat
 (`load_spec::kExpertCacheMb`) asks for the cache itself: it is at most
-that, within the limit and the box as above -- never more than the
-model's own sizing would take, since a cache past the GPU's working set
-is ruinous (`MetalDeepseekV41ModelExec::lm_expert_cache_bytes`) -- every
-expert resident only where all of them fit in it, and the floor below it
-as ever. The claim books the checkpoint at the rest of the model and that
+that, within the limit. A Qwen MoE's asked cache is sized in the larger
+of the model's own budget and what the GPU keeps resident
+(`recommendedMaxWorkingSetSize`, scaled to a box `VPIPE_RAM_LIMIT_MB`
+simulates: `stream_gpu_working_set`) beside the plan and the run -- the
+irreversible headroom the own sizing keeps is not held back from a size
+chosen, which matters on boxes of about 32 GB and below, where the
+working set beats the box less 8 GiB (Qwen4-35B-A3B's Q4_K_M on a 24 GB
+M6, one session: 4,332 MB on its own at 18.3 tok/s decode, 5,842 MB asked
+for at 20.2, no new swap). Inside the working set a Qwen MoE did not
+page in the two cases measured: that one, and Flash-Next holding 46 GB of
+53.
+DeepSeek-V4.1's stays within the model's own sizing, 85% of the working
+set: past it its cache paged per command buffer, 46 s a token
+(`MetalDeepseekV41ModelExec::lm_expert_cache_bytes`). Every expert is
+resident only where all of them fit in it, and the floor below it as
+ever. The claim books the checkpoint at the rest of the model and that
 cache (under a limit, the smaller of the two). The trade it makes is the
 host's to offer: a smaller cache leaves room for a longer conversation
 and for the models beside it, a larger one reads prompts and decodes
@@ -2170,6 +2181,24 @@ and is weighed with its table (below): the table is filled on a thread of
 its own, so the wired load's count of what it allocated leaves it out,
 and the manager adds it (`LoadedLanguageModel::filled_after_load_bytes`).
 It is held UNWIRED: the wired pool is not charged for it.
+
+**A picture's tower is booked at its bound.** A model that sees books its
+tower's encode beside it, at the largest picture a turn may bring -- by
+default the checkpoint's own bound, a Qwen tower's 16.7 MP: 5,272 MB of
+scratch on Qwen4-35B-A3B, booked whether a picture comes or not, and on a
+small box the largest term the expert cache is sized beside (24 GB: more
+than the rest of the model). `max_picture_tokens` on text-chat holds
+every picture to that many tokens -- a larger one resized under it, its
+shape kept, by the tower's own budget (a Qwen, LFM3-VL or Inkling tower's
+pixel bound, Pixtral's and Gemma-4's token budget) -- and the plan books
+the encode at it: 4,096 tokens, ~4 MP on a Qwen tower, 1,318 MB, the
+rest left to the cache and the model's peers. One figure for both, so
+nothing is booked short. Exact from 256 tokens, below which a tower's
+own floors (Qwen's `min_pixels`, a whole cell on a thin side) win:
+1-255 is refused. Gemma-4's tower scales a picture TO its budget, up as
+well as down, so its bound is held to its own still budget (280).
+DeepSeek-V4.1's tower and Gemma-4 12B unified's read a picture at its
+own size and are booked as before.
 
 Kept warm (text-chat's `keep_loaded`), such a model is weighed at what
 it HOLDS when a launch that does not claim it asks whether it fits beside
