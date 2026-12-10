@@ -324,9 +324,19 @@ LatentPreviewer::due(int step, int total) const noexcept
   return active() && !_port_closed && _spec.due(step, total);
 }
 
+double
+latent_preview_fps(double fps, int tae_frames, int video_frames)
+{
+  if (tae_frames > 0 && video_frames > 0 && tae_frames != video_frames) {
+    return fps * (double)tae_frames / (double)video_frames;
+  }
+  return fps;
+}
+
 void
 LatentPreviewer::submit(std::vector<float> latent, int C, int T, int h,
-                        int w, int step, int total, int picture)
+                        int w, int step, int total, int picture,
+                        int video_frames)
 {
   if (!active()) { return; }
   {
@@ -348,6 +358,7 @@ LatentPreviewer::submit(std::vector<float> latent, int C, int T, int h,
     j.step = step;
     j.total = total;
     j.picture = picture;
+    j.video_frames = video_frames;
     j.seq = ++_seq;
     _have[b] = 1;
   }
@@ -534,12 +545,12 @@ LatentPreviewer::render_(Job& job)
   if (_video_frames > 0) {
     // The rate that plays THIS clip over the real one's duration: a TAE
     // that makes fewer frames than the VAE (a 2D one makes one per latent
-    // frame) plays them slower rather than the clip playing short.
-    double fps = _fps;
-    const int full = _dec->frames_for(job.T, _trim);
-    if (full > 0 && full != _video_frames) {
-      fps = _fps * (double)full / (double)_video_frames;
-    }
+    // frame) plays them slower rather than the clip playing short. The
+    // real one is THIS latent's decode -- the job's where it is a prefix
+    // of the clip, else the scope's whole clip.
+    const double fps = latent_preview_fps(
+        _fps, _dec->frames_for(job.T, _trim),
+        job.video_frames > 0 ? job.video_frames : _video_frames);
     const std::int64_t num = std::llround(fps * 1000.0);
     o.insert_or_assign("frames", FlexData::make_int(f.frames));
     o.insert_or_assign("fps", FlexData::make_real(fps));

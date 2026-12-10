@@ -57,6 +57,31 @@
 using namespace vpipe;
 using vpipe::model_memory::UnloadPolicy;
 
+// A scratch claim's key read back: the label and bytes scratch_claims
+// wrote, a label holding '|' itself, a key with no bytes refused.
+TEST(model_memory, a_scratch_key_reads_back_its_label_and_bytes)
+{
+  using model_memory::scratch_claims;
+  using model_memory::scratch_key_parts;
+  std::string label;
+  std::size_t bytes = 0;
+  const auto c = scratch_claims("vidu-s3:v:denoise", 123456789,
+                                model_memory::kPhaseDenoise);
+  ASSERT_TRUE(c.size() == 1);
+  if (c.size() != 1) { return; }
+  EXPECT_TRUE(c[0].kind == model_memory::kScratchKind);
+  EXPECT_TRUE(scratch_key_parts(c[0].key, &label, &bytes));
+  EXPECT_TRUE(label == "vidu-s3:v:denoise" && bytes == 123456789);
+  const auto p = scratch_claims("a|b", 42, model_memory::kPhaseDecode);
+  ASSERT_TRUE(p.size() == 1);
+  if (p.size() != 1) { return; }
+  EXPECT_TRUE(scratch_key_parts(p[0].key, &label, &bytes));
+  EXPECT_TRUE(label == "a|b" && bytes == 42);
+  EXPECT_FALSE(scratch_key_parts("no-bytes", &label, &bytes));
+  EXPECT_TRUE(scratch_key_parts("x|many", &label, &bytes));
+  EXPECT_TRUE(label == "x" && bytes == 0);
+}
+
 TEST(model_memory, phys_ram_is_plausible)
 {
   const std::size_t ram = model_memory::phys_ram();

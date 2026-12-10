@@ -1658,3 +1658,336 @@ TEST(metal_sage_attention, an_attention_with_sinks_passes_the_gate)
   EXPECT_TRUE(c[0][0] > 0.999 && c[0][1] > 0.999);
   EXPECT_TRUE(mut < c[0][0] - 0.01);
 }
+
+// ---------------------------------------------------------------------
+// HEAD DIM 256 (Ideogram 4.6's). The 128 quantizers stage a 64 x 128
+// tile and hold 32 channels a thread over four threads a row, so a wider
+// head has its own two: sage_quant_block_d256 (the source read twice)
+// and sage_quant_token_d256 (eight threads a row). Optional contract
+// entries, behind MetalSageAttention::d256_available().
+// ---------------------------------------------------------------------
+
+namespace {
+
+std::uint32_t d256_rnd_(std::uint32_t* s)
+{
+  *s = *s * 1664525u + 1013904223u;
+  return *s;
+}
+
+float d256_u_(std::uint32_t* s)
+{
+  return (float)((d256_rnd_(s) >> 8) & 0xffff) / 32768.0f - 1.0f;
+}
+
+}  // namespace
+
+// WHERE BOTH RUN, THE SAME BYTES. The 256 kernels' arithmetic is the 128
+// kernels': a max is a max whatever the split, and the twice-read block
+// kernel rounds each value to the element type as the staged one stores
+// it. So at a head the 128 kernels take, codes and scales must agree to
+// the byte -- block and token, K's mean subtracted and not, a ragged
+// last block, a token-major source. Plain kernels: no matrix cores needed.
+TEST(metal_sage_attention, the_d256_quantizers_are_the_d128_ones_where_both_run)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  for (const bool bf16 : {false, true}) {
+    const ComputeLibrary lib =
+        mc->load_library(bf16 ? "sage_quant_bf16" : "sage_quant");
+    ASSERT_TRUE(lib.valid());
+    if (!lib.valid()) { return; }
+    const ComputeFunction fb = lib.function("sage_quant_block");
+    const ComputeFunction fb2 = lib.function("sage_quant_block_d256");
+    const ComputeFunction ft = lib.function("sage_quant_token");
+    const ComputeFunction ft2 = lib.function("sage_quant_token_d256");
+    ASSERT_TRUE(fb.valid() && fb2.valid() && ft.valid() && ft2.valid());
+    if (!fb2.valid() || !ft2.valid()) { return; }
+    for (const int D : {64, 96, 128}) {
+      const int H = 3, T = 333;
+      const int row = H * D;
+      std::uint32_t sd = 0x5a6e0256u + (unsigned)D;
+      SharedBuffer x = mc->make_shared_buffer((std::size_t)T * row * 2);
+      SharedBuffer mean = mc->make_shared_buffer((std::size_t)H * D * 4);
+      auto* xp = static_cast<std::uint16_t*>(x.contents());
+      auto* mp = static_cast<float*>(mean.contents());
+      for (std::size_t i = 0; i < (std::size_t)T * row; ++i) {
+        const float v = 3.0f * d256_u_(&sd);
+        xp[i] = bf16 ? f2bf_(v) : f2h_(v);
+      }
+      for (int i = 0; i < H * D; ++i) { mp[i] = d256_u_(&sd); }
+      for (const int block : {64, 32}) {
+        for (const int sub : {0, 1}) {
+          const int nb = (T + block - 1) / block;
+          SharedBuffer q1 = mc->make_shared_buffer((std::size_t)H * T * D);
+          SharedBuffer q2 = mc->make_shared_buffer((std::size_t)H * T * D);
+          SharedBuffer s1 = mc->make_shared_buffer((std::size_t)H * nb * 4);
+          SharedBuffer s2 = mc->make_shared_buffer((std::size_t)H * nb * 4);
+          std::memset(q1.contents(), 0x55, q1.byte_size());
+          std::memset(q2.contents(), 0x55, q2.byte_size());
+          CommandStream st = mc->make_command_stream();
+          {
+            ComputeEncoder e = st.begin_compute();
+            for (int arm = 0; arm < 2; ++arm) {
+              e.set_function(arm == 0 ? fb : fb2);
+              e.set_buffer(0, x);
+              e.set_buffer(1, mean);
+              e.set_buffer(2, arm == 0 ? q1 : q2);
+              e.set_buffer(3, arm == 0 ? s1 : s2);
+              e.set_constant(4, T);
+              e.set_constant(5, D);
+              e.set_constant(6, row);
+              e.set_constant(7, 0u);
+              e.set_constant(8, block);
+              e.set_constant(9, sub);
+              e.set_constant(10, D);
+              e.dispatch({256u, (unsigned)H, (unsigned)nb}, {256, 1, 1});
+            }
+          }
+          std::string err;
+          ASSERT_TRUE(st.commit().wait_ok(&err));
+          const bool same =
+              std::memcmp(q1.contents(), q2.contents(), q1.byte_size()) ==
+                  0 &&
+              std::memcmp(s1.contents(), s2.contents(), s1.byte_size()) == 0;
+          std::printf("[sage-d256] %s D %3d block %2d mean %d: per block "
+                      "%s\n", bf16 ? "bf16" : "f16 ", D, block, sub,
+                      same ? "IDENTICAL" : "DIFFERENT");
+          EXPECT_TRUE(same);
+        }
+      }
+      for (const int sub : {0, 1}) {
+        SharedBuffer q1 = mc->make_shared_buffer((std::size_t)H * T * D);
+        SharedBuffer q2 = mc->make_shared_buffer((std::size_t)H * T * D);
+        SharedBuffer s1 = mc->make_shared_buffer((std::size_t)H * T * 4);
+        SharedBuffer s2 = mc->make_shared_buffer((std::size_t)H * T * 4);
+        std::memset(q1.contents(), 0x55, q1.byte_size());
+        std::memset(q2.contents(), 0x55, q2.byte_size());
+        CommandStream st = mc->make_command_stream();
+        {
+          ComputeEncoder e = st.begin_compute();
+          for (int arm = 0; arm < 2; ++arm) {
+            e.set_function(arm == 0 ? ft : ft2);
+            e.set_buffer(0, x);
+            e.set_buffer(1, arm == 0 ? q1 : q2);
+            e.set_buffer(2, arm == 0 ? s1 : s2);
+            e.set_constant(3, T);
+            e.set_constant(4, D);
+            e.set_constant(5, row);
+            e.set_constant(6, 0u);
+            e.set_constant(7, D);
+            e.set_buffer(8, mean);
+            e.set_constant(9, sub);
+            const int rows = arm == 0 ? 64 : 32;
+            e.dispatch({256u, (unsigned)H, (unsigned)((T + rows - 1) / rows)},
+                       {256, 1, 1});
+          }
+        }
+        std::string err;
+        ASSERT_TRUE(st.commit().wait_ok(&err));
+        const bool same =
+            std::memcmp(q1.contents(), q2.contents(), q1.byte_size()) == 0 &&
+            std::memcmp(s1.contents(), s2.contents(), s1.byte_size()) == 0;
+        std::printf("[sage-d256] %s D %3d mean %d: per token %s\n",
+                    bf16 ? "bf16" : "f16 ", D, sub,
+                    same ? "IDENTICAL" : "DIFFERENT");
+        EXPECT_TRUE(same);
+      }
+    }
+  }
+}
+
+// HEAD DIM 256 THROUGH THE DRIVER, as Ideogram 4.6 lays it out: q, k and
+// v token-major [T, H * 256], each read in place (row stride H * 256,
+// head stride 256), into the bd256 NAX flash kernel -- dense, under the
+// int8 QK, and under the int8 QK and P*V -- against attention in double.
+// Then THE GATE: a host without the 256 quantizers (VPIPE_SAGE_NO_D256)
+// refuses the head by name rather than dispatching the 128 kernels past
+// their staging.
+TEST(metal_sage_attention, head_dim_256_runs_the_int8_qk_and_pv)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  if (!MetalSageAttention::available(mc)) {
+    std::printf("  [skip] no matrix cores\n");
+    return;
+  }
+  const int bq = MetalSageAttention::nax_query_block();
+  const int bk = MetalSageAttention::nax_key_block();
+  const int D = 256, H = 4;
+  const ComputeLibrary lib = mc->load_library("attn_steel_nax");
+  ASSERT_TRUE(lib.valid());
+  if (!lib.valid()) { return; }
+  for (const bool bf16 : {false, true}) {
+    std::string err;
+    std::unique_ptr<MetalSageAttention> sage =
+        MetalSageAttention::load(mc, bf16, &err);
+    ASSERT_TRUE(sage != nullptr);
+    if (!sage) { return; }
+    ASSERT_TRUE(sage->d256_available());
+    ASSERT_TRUE(sage->max_head_dim() == 256);
+    auto enc = [&](float x) { return bf16 ? f2bf_(x) : f2h_(x); };
+    auto dec = [&](std::uint16_t x) { return bf16 ? bf2f_(x) : h2f_(x); };
+    for (const int T : {1024, 1000}) {
+      const int I = H * D;
+      SharedBuffer pb = mc->make_shared_buffer(sizeof(AttnP));
+      auto* p = static_cast<AttnP*>(pb.contents());
+      std::memset(p, 0, sizeof(*p));
+      p->B = 1; p->H = H; p->D = D; p->qL = T; p->kL = T; p->gqa = 1;
+      const double scale = 1.0 / std::sqrt((double)D);
+      p->scale = (float)scale;
+      p->NQ = (T + bq - 1) / bq; p->NK = (T + bk - 1) / bk;
+      p->NQa = T / bq; p->NKa = T / bk;
+      p->qL_rem = T - p->NQa * bq; p->kL_rem = T - p->NKa * bk;
+      for (std::int64_t* s : {p->Qs, p->Ks, p->Vs, p->Os}) {
+        s[0] = (std::int64_t)T * I; s[1] = D; s[2] = I;
+      }
+      auto build = [&](bool i8, bool pv8) {
+        FunctionConstants fc;
+        fc.set_bool(200, (T % bq) == 0).set_bool(201, (T % bk) == 0)
+            .set_bool(300, false).set_bool(301, false).set_bool(302, false)
+            .set_bool(303, false).set_bool(304, false).set_bool(305, false)
+            .set_bool(sage::kQkInt8Constant, i8);
+        MetalSageAttention::pv8_constants(fc, pv8);
+        return lib.function(bf16 ? "attn_steel_nax_h_bd256_bf16"
+                                 : "attn_steel_nax_h_bd256", fc);
+      };
+      const ComputeFunction f_d = build(false, false);
+      const ComputeFunction f_qk = build(true, false);
+      const ComputeFunction f_pv = build(true, true);
+      ASSERT_TRUE(f_d.valid() && f_qk.valid() && f_pv.valid());
+      if (!f_pv.valid()) { return; }
+
+      // Head-major float sources for the reference; the GPU's token-major.
+      std::vector<float> q((std::size_t)H * T * D), k(q.size()),
+          v(q.size());
+      std::uint32_t sd = 0xd2560001u + (unsigned)T;
+      std::vector<float> bias((std::size_t)D);
+      for (int c = 0; c < D; ++c) {
+        bias[(std::size_t)c] = 4.0f * d256_u_(&sd);
+      }
+      SharedBuffer qb = mc->make_shared_buffer((std::size_t)T * I * 2);
+      SharedBuffer kb = mc->make_shared_buffer((std::size_t)T * I * 2);
+      SharedBuffer vb = mc->make_shared_buffer((std::size_t)T * I * 2);
+      auto* qp = static_cast<std::uint16_t*>(qb.contents());
+      auto* kp = static_cast<std::uint16_t*>(kb.contents());
+      auto* vp = static_cast<std::uint16_t*>(vb.contents());
+      for (int h = 0; h < H; ++h) {
+        for (int t = 0; t < T; ++t) {
+          for (int c = 0; c < D; ++c) {
+            const std::size_t hm =
+                ((std::size_t)h * T + (std::size_t)t) * D + (std::size_t)c;
+            const std::size_t tm =
+                (std::size_t)t * I + (std::size_t)h * D + (std::size_t)c;
+            qp[tm] = enc(0.5f * d256_u_(&sd));
+            kp[tm] = enc(0.5f * d256_u_(&sd) + bias[(std::size_t)c]);
+            vp[tm] = enc(d256_u_(&sd));
+            q[hm] = dec(qp[tm]); k[hm] = dec(kp[tm]); v[hm] = dec(vp[tm]);
+          }
+        }
+      }
+      sage::Config cfg;
+      cfg.enabled = true;
+      std::vector<SharedBuffer> outs;
+      for (int arm = 0; arm < 3; ++arm) {
+        outs.push_back(mc->make_shared_buffer((std::size_t)T * I * 2));
+        cfg.pv8 = arm == 2;
+        const MetalSageAttention::Operand qo{&qb, 0, I, D};
+        const MetalSageAttention::Operand ko{&kb, 0, I, D};
+        const MetalSageAttention::Operand vo{&vb, 0, I, D};
+        CommandStream st = mc->make_command_stream();
+        {
+          ComputeEncoder e = st.begin_compute();
+          if (arm > 0) {
+            ASSERT_TRUE(sage->prepare(e, qo, ko, H, H, T, T, D, bq, bk, cfg,
+                                      &err, &vo));
+            ASSERT_TRUE(sage->pv8_ready() == (arm == 2));
+          }
+          e.set_function(arm == 0 ? f_d : arm == 1 ? f_qk : f_pv);
+          e.set_buffer(0, qb); e.set_buffer(1, kb); e.set_buffer(2, vb);
+          e.set_buffer(3, outs.back());
+          e.set_buffer(4, pb);
+          if (arm > 0) { sage->bind(e); }
+          e.dispatch({32u * (unsigned)p->NQ, 4u * (unsigned)H, 1},
+                     {32, 4, 1});
+        }
+        ASSERT_TRUE(st.commit().wait_ok(&err));
+      }
+      double cs[3] = {0, 0, 0}, rl[3] = {0, 0, 0};
+      for (int h = 0; h < H; ++h) {
+        // Attention in double for head h (ref_ is 128-wide; inline here).
+        std::vector<double> rf((std::size_t)T * D, 0.0), s((std::size_t)T);
+        const std::size_t base = (std::size_t)h * T * D;
+        for (int i = 0; i < T; ++i) {
+          double m = -1e300;
+          for (int j = 0; j < T; ++j) {
+            double d = 0.0;
+            for (int c = 0; c < D; ++c) {
+              d += (double)q[base + (std::size_t)i * D + c] *
+                   (double)k[base + (std::size_t)j * D + c];
+            }
+            s[(std::size_t)j] = d * scale;
+            m = std::max(m, s[(std::size_t)j]);
+          }
+          double z = 0.0;
+          for (int j = 0; j < T; ++j) {
+            s[(std::size_t)j] = std::exp(s[(std::size_t)j] - m);
+            z += s[(std::size_t)j];
+          }
+          for (int j = 0; j < T; ++j) {
+            const double w = s[(std::size_t)j] / z;
+            for (int c = 0; c < D; ++c) {
+              rf[(std::size_t)i * D + c] +=
+                  w * (double)v[base + (std::size_t)j * D + c];
+            }
+          }
+        }
+        for (int arm = 0; arm < 3; ++arm) {
+          const auto* o = static_cast<const std::uint16_t*>(
+              outs[(std::size_t)arm].contents());
+          std::vector<double> x(rf.size());
+          double num = 0.0, den = 0.0;
+          for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < D; ++c) {
+              const std::size_t r = (std::size_t)t * D + (std::size_t)c;
+              x[r] = (double)dec(o[(std::size_t)t * I + (std::size_t)h * D +
+                                   (std::size_t)c]);
+              num += (x[r] - rf[r]) * (x[r] - rf[r]);
+              den += rf[r] * rf[r];
+            }
+          }
+          cs[arm] += cos_(x, rf) / H;
+          rl[arm] += std::sqrt(num / std::max(den, 1e-300)) / H;
+        }
+      }
+      std::printf("[sage-d256] %s T=%4d: dense cos %.6f rel %.2e | int8 QK "
+                  "cos %.6f rel %.2e | + int8 PV cos %.6f rel %.2e\n",
+                  bf16 ? "bf16" : "f16 ", T, cs[0], rl[0], cs[1], rl[1],
+                  cs[2], rl[2]);
+      EXPECT_TRUE(cs[0] > 0.9999);
+      EXPECT_TRUE(cs[1] > 0.995);
+      EXPECT_TRUE(cs[2] > 0.995);
+      EXPECT_TRUE(cs[2] > cs[1] - 0.002);
+      // A reservation at the head covers the call (one build, then none).
+      const int b0 = sage->scratch_builds();
+      ASSERT_TRUE(sage->reserve(H, H, T, T, D, bq, bk, true, &err));
+      ASSERT_TRUE(sage->scratch_builds() <= b0 + 1);
+    }
+  }
+  // THE GATE: an older host's answer.
+  setenv("VPIPE_SAGE_NO_D256", "1", 1);
+  std::string err;
+  std::unique_ptr<MetalSageAttention> old =
+      MetalSageAttention::load(mc, true, &err);
+  unsetenv("VPIPE_SAGE_NO_D256");
+  ASSERT_TRUE(old != nullptr);
+  if (!old) { return; }
+  EXPECT_TRUE(!old->d256_available() && old->max_head_dim() == 128);
+  err.clear();
+  EXPECT_TRUE(!old->reserve(4, 4, 512, 512, 256, bq, bk, false, &err));
+  std::printf("[sage-d256] without the 256 quantizers: \"%s\"\n",
+              err.c_str());
+  EXPECT_TRUE(err.find("predates") != std::string::npos);
+}

@@ -38,6 +38,7 @@
 #endif
 
 #include <atomic>
+#include <unistd.h>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -2556,6 +2557,58 @@ TEST(ane_module, runtime_module_matches_const)
 // 3, every output checked against the current implementation.
 //
 // VPIPE_ANE_STAGE_BENCH=1 to run.
+// ONE DIRECTORY, BUILT FROM SEVERAL THREADS AT ONCE. Every build of a
+// graph names one directory (the module's shape), writes it, loads it and
+// removes it, so two models building one module together -- a rank beside
+// its peer in one process, the next draft's DiT beside a refine's --
+// deleted each other's files mid-load ("modelWithContentsOfURL failed")
+// and one fell back to the GPU. A lock on the directory serializes them;
+// every build loads, and the directory is gone after with nothing beside
+// it (the lock lives in the temp directory).
+TEST(ane_module, builds_of_one_directory_at_once_all_load)
+{
+  vpipe::Session sess;
+  auto* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  if (!vpipe::genai::AneModule::emitter_usable(&sess)) { return; }
+  using vpipe::genai::AneModule;
+  vpipe::AneGraphSpec spec;
+  spec.kind = vpipe::AneGraphSpec::Kind::SwiGluFfn;
+  spec.M = 64; spec.K = 128; spec.N = 256; spec.bk = 64; spec.bn = 64;
+  spec.runtime_weights = true;
+  spec.weights_out_in = true;
+  ASSERT_TRUE(spec.valid());
+  const std::string dir =
+      std::filesystem::temp_directory_path().string() +
+      "/vpipe-ane-concurrent-build-" + std::to_string(::getpid()) +
+      ".mlmodelc";
+  constexpr int kThreads = 8;
+  constexpr int kRounds = 3;
+  int built = 0, asked = 0;
+  for (int round = 0; round < kRounds; ++round) {
+    std::vector<std::unique_ptr<AneModule>> m(kThreads);
+    std::vector<std::thread> th;
+    for (int i = 0; i < kThreads; ++i) {
+      th.emplace_back([&, i]() {
+        m[(std::size_t)i] = AneModule::build_runtime(&sess, spec, dir);
+      });
+    }
+    for (auto& t : th) { t.join(); }
+    for (const auto& x : m) {
+      ++asked;
+      if (x != nullptr && x->valid()) { ++built; }
+    }
+  }
+  std::error_code ec;
+  const bool gone = !std::filesystem::exists(dir, ec) &&
+                    !std::filesystem::exists(dir + ".lock", ec);
+  std::printf("[ane_module] %d threads x %d rounds building one directory: "
+              "%d of %d loaded; the directory %s\n", kThreads, kRounds,
+              built, asked, gone ? "removed" : "LEFT BEHIND");
+  EXPECT_TRUE(built == asked);
+  EXPECT_TRUE(gone);
+}
+
 TEST(ane_module, stage_conversion_speed)
 {
   if (env_or_null_("VPIPE_ANE_STAGE_BENCH") == nullptr) { return; }

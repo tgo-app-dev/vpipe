@@ -117,6 +117,12 @@ struct LatentPreviewSpec {
 // edge within `max_edge` (1 when it already fits, or max_edge is 0).
 int latent_preview_shrink(int w, int h, int max_edge);
 
+// The rate a video preview's beat is stamped with: the clip's `fps`,
+// slowed where the TAE makes fewer frames (`tae_frames`, of the whole
+// latent) than the real decode makes of it (`video_frames`) -- a 2D TAE
+// makes one a latent frame -- so the preview lasts what the clip does.
+double latent_preview_fps(double fps, int tae_frames, int video_frames);
+
 #ifdef VPIPE_BUILD_APPLE_SILICON
 
 // The ONE checkpoint file a `preview_vae` reference names: a file (a
@@ -242,8 +248,12 @@ public:
   bool active() const noexcept { return _worker.joinable(); }
   bool due(int step, int total) const noexcept;
   // `picture` is the batch picture this latent is of (0 when one).
+  // `video_frames` is what the real decode makes of THIS latent where it
+  // is not the whole clip (a clip previewed as it grows, Vidu's: the
+  // frames so far); 0, the scope's. The beat's rate plays the TAE's
+  // frames over that duration.
   void submit(std::vector<float> latent, int C, int T, int h, int w,
-              int step, int total, int picture = 0);
+              int step, int total, int picture = 0, int video_frames = 0);
   // A batch picture stopped: its cell goes black (re-sent at once) and
   // anything of it still queued is dropped. Any thread.
   void stop_picture(int picture);
@@ -281,6 +291,7 @@ private:
     int C = 0, T = 0, h = 0, w = 0;
     int step = 0, total = 0;
     int picture = 0;
+    int video_frames = 0;       // the real decode's of it; 0, the scope's
     std::uint64_t seq = 0;      // submission order, across pictures
   };
   // A batch picture's latest render, as the mosaic places it.

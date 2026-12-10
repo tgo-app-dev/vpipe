@@ -79,7 +79,7 @@ probe_media_file(const FFmpegLibraries* libs,
                  std::string*           error = nullptr);
 
 struct DecodedAudio {
-  int                sample_rate = 0;   // == requested target rate
+  int                sample_rate = 0;   // the samples' rate
   // PLANAR f32: `channels` consecutive runs of `pcm.size() / channels`
   // samples. Mono (the default) makes that one run, so a caller that
   // never asks for more sees the flat waveform it always did.
@@ -132,7 +132,10 @@ decode_image_bytes(const FFmpegLibraries*         libs,
 // PLANAR). A source with a different channel count is downmixed or
 // upmixed by swresample, in the one pass that also does the rate
 // conversion -- resampling twice is how a waveform ends up filtered
-// twice.
+// twice. 0 for `target_sample_rate` and / or `channels` takes the
+// source's own (its rate; its channel count, past two in its layout):
+// the samples converted to f32 and nothing else, for a caller that
+// resamples or mixes by a rule of its own.
 std::optional<DecodedAudio>
 decode_audio_file(const FFmpegLibraries* libs,
                   const std::string&     path,

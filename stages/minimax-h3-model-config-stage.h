@@ -102,6 +102,8 @@ private:
   std::vector<double> _audio_sigmas;
   // The VDN-H3 release root, or empty for the stock attention.
   std::string _linear_branch;
+  // A two-stage adapter's mode (fast / cinema / draft); empty: its own.
+  std::string _two_stage_mode;
   // The runtime-LoRA slots, `lora` .. `lora8` (stages/lora-slots.h).
   struct LoraSlot {
     std::string path;

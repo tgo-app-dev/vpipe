@@ -441,8 +441,13 @@ private:
   void unload_vae_();
   // Publish this beat's real arena and ratchet the idle policy.
   void revise_decode_arena_(std::size_t bytes);
-  // The same, for an image decode, from its pixel size.
-  void publish_image_arena_(int px_w, int px_h);
+  // The same, for an image decode, from its pixel size; `extra` the
+  // host bytes it holds beside (a resize back, resize_back_bytes_).
+  void publish_image_arena_(int px_w, int px_h, std::size_t extra = 0);
+  // A picture whose latent asks for another size (sideband::kResizeTo)
+  // resized to it, said; a resize asked for and not done warned.
+  void resize_back_said_(const TensorBeatPayload& lat,
+                         std::unique_ptr<TensorBeatPayload>& out);
   void reload_vae_();
 #endif
   // The acceleration settings as a BAG, for a registered VAE family.

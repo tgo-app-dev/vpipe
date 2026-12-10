@@ -2303,6 +2303,45 @@ builtin_catalog_()
                "vae/config.json",
                "vae/diffusion_pytorch_model.safetensors"},
      .needs_tokenizer_json = false},
+    // ---- Ideogram 4.6 dev (text -> image and editing, Ideogram) ----------
+    // ideogram-ai/Ideogram-4.6-dev: a 9.3B single-stream DiT -- text,
+    // the pictures to edit and the picture made in ONE sequence through 34
+    // blocks -- run in 12 steps with no guidance. Sub-models:
+    //   transformer/  = Ideogram46Transformer2DModel (bf16, 18.6 GB).
+    //   text_encoder/ = Qwen3-VL-8B-Instruct (bf16, 16.3 GB): the prompt
+    //     alone, 13 raw hidden states concatenated per token.
+    //   tokenizer/    = its tokenizer.
+    //   vae/          = a FLUX.2-class 32-channel AutoencoderKL whose
+    //     batch norm holds the latent statistics.
+    // Not fetched: magic_prompt_lora/ (a caption-writing adapter for the
+    // text encoder: a prompt is used as written here) and assets/.
+    // GATED, under the Ideogram 4.6 Non-Commercial licence (commercial use
+    // only under US$1M annual revenue): accept the terms on the repo page,
+    // then give model-fetch a token.
+    {.family = "Ideogram", .version = "4.6", .param_class = "9.3B",
+     .variant = "dev, bf16 (ideogram-ai, gated, non-commercial)",
+     .hf_path = "ideogram-ai/Ideogram-4.6-dev",
+     .model_type = "ideogram46",
+     .inputs = {"text", "image"},
+     .outputs = {"image"},
+     .files = {"model_index.json",
+               "README.md",
+               "model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL",
+               "scheduler/scheduler_config.json",
+               "transformer/config.json",
+               "transformer/diffusion_pytorch_model.safetensors.index.json",
+               "transformer/diffusion_pytorch_model-00001-of-00002"
+               ".safetensors",
+               "transformer/diffusion_pytorch_model-00002-of-00002"
+               ".safetensors",
+               "text_encoder/config.json",
+               "text_encoder/model.safetensors",
+               "tokenizer/chat_template.jinja",
+               "tokenizer/tokenizer.json",
+               "tokenizer/tokenizer_config.json",
+               "vae/config.json",
+               "vae/diffusion_pytorch_model.safetensors"},
+     .needs_tokenizer_json = false},
     // ---- Fibo 2.0 Edit Turbo (image editing, Bria) -----------------------
     // briaai/Fibo-2.0-edit-turbo: an 8B DiT distilled to edit in 4 steps
     // with no guidance. Sub-models:
@@ -2847,6 +2886,217 @@ builtin_catalog_()
      .extra = local_subdir_extra_(
          "diffusion_models/relayvsr_x4_int8_convrot.safetensors"),
      .name = "Comfy-Org/RelayVSR-x4"},
+    // ---- Vidu S3 (picture + soundtrack -> talking clip; clip -> edit) --
+    // GensPI/Vidu-S3 (Vidu S3 Model License: NOT licensed in the EU, the
+    // UK, the US or South Korea; a monthly-revenue threshold for
+    // commercial use; "This product is based on Vidu S3." with any copy;
+    // the clip's AI-generated mark must not be removed -- the
+    // vidu-s3-generate stage refuses to emit a clip it cannot mark).
+    // Two tasks in two variants. Pro: a W4A8 backbone (29 blocks at 4096,
+    // 28 of them MoE, 256 experts top-8); Mini: a W8A8 dense one (24
+    // blocks at 4096), under a third of Pro's weights. Each writes a clip
+    // at the preset's area in the same few steps, and the SAME int8
+    // refiner doubles it in 4 -- the LightVAE decoding each window.
+    // Shared: lightvae/ (this repo), the Wan2.2 VAE's encoder, T5Gemma's
+    // encoder (gated) and, for Avatar, a DAC audio encoder (audio_vae/)
+    // and wav2vec2-base. Each record registers its TASK FOLDER (the stage
+    // reads the rest from its parent); the bf16 backbones are not
+    // catalogued (not published).
+    {.family = "Vidu", .version = "S3", .param_class = "Pro",
+     .variant = "Avatar Pro (picture + soundtrack -> clip), W4A8",
+     .hf_path = "GensPI/Vidu-S3",
+     .model_type = "vidu-s3",
+     .inputs = {"text", "image", "audio"}, .outputs = {"video", "audio"},
+     .files = {"model_index.json", "LICENSE", "NOTICE", "README.md",
+               "THIRD_PARTY_NOTICES.md", "avatar-pro/model_index.json",
+               "avatar-pro/backbone/quantized/config.json",
+               "avatar-pro/backbone/quantized/export_manifest.json",
+               "avatar-pro/backbone/quantized/"
+               "calibration_verification.json",
+               "avatar-pro/backbone/quantized/model.safetensors.index.json",
+               "avatar-pro/backbone/quantized/model-00001-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00002-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00003-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00004-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00005-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00006-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00007-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00008-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00009-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00010-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00011-of-00012.safetensors",
+               "avatar-pro/backbone/quantized/model-00012-of-00012.safetensors",
+               "refiner/avatar/quantized/config.json",
+               "refiner/avatar/quantized/export_manifest.json",
+               "refiner/avatar/quantized/model.safetensors.index.json",
+               "refiner/avatar/quantized/model-00001-of-00003.safetensors",
+               "refiner/avatar/quantized/model-00002-of-00003.safetensors",
+               "refiner/avatar/quantized/model-00003-of-00003.safetensors",
+               "lightvae/config.json", "lightvae/decoder.safetensors",
+               "lightvae/LICENSE.Wan-Apache-2.0", "lightvae/NOTICE",
+               "lightvae/README.md", "audio_vae/config.json",
+               "audio_vae/model.safetensors", "audio_vae/LICENSE",
+               "audio_vae/LICENSE.DAC-MIT", "audio_vae/NOTICE",
+               "audio_vae/README.md"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("avatar-pro",
+                                          {"avatar-pro", "avatar"}),
+     .name = "GensPI/Vidu-S3-avatar-pro"},
+    {.family = "Vidu", .version = "S3", .param_class = "Mini",
+     .variant = "Avatar Mini (picture + soundtrack -> clip), W8A8",
+     .hf_path = "GensPI/Vidu-S3",
+     .model_type = "vidu-s3",
+     .inputs = {"text", "image", "audio"}, .outputs = {"video", "audio"},
+     .files = {"model_index.json", "LICENSE", "NOTICE", "README.md",
+               "THIRD_PARTY_NOTICES.md", "avatar-mini/model_index.json",
+               "avatar-mini/backbone/quantized/config.json",
+               "avatar-mini/backbone/quantized/export_manifest.json",
+               "avatar-mini/backbone/quantized/"
+               "model.safetensors.index.json",
+               "avatar-mini/backbone/quantized/"
+               "model-00001-of-00004.safetensors",
+               "avatar-mini/backbone/quantized/"
+               "model-00002-of-00004.safetensors",
+               "avatar-mini/backbone/quantized/"
+               "model-00003-of-00004.safetensors",
+               "avatar-mini/backbone/quantized/"
+               "model-00004-of-00004.safetensors",
+               "refiner/avatar/quantized/config.json",
+               "refiner/avatar/quantized/export_manifest.json",
+               "refiner/avatar/quantized/model.safetensors.index.json",
+               "refiner/avatar/quantized/model-00001-of-00003.safetensors",
+               "refiner/avatar/quantized/model-00002-of-00003.safetensors",
+               "refiner/avatar/quantized/model-00003-of-00003.safetensors",
+               "lightvae/config.json", "lightvae/decoder.safetensors",
+               "lightvae/LICENSE.Wan-Apache-2.0", "lightvae/NOTICE",
+               "lightvae/README.md", "audio_vae/config.json",
+               "audio_vae/model.safetensors", "audio_vae/LICENSE",
+               "audio_vae/LICENSE.DAC-MIT", "audio_vae/NOTICE",
+               "audio_vae/README.md"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("avatar-mini", {"avatar-mini"}),
+     .name = "GensPI/Vidu-S3-avatar-mini"},
+    {.family = "Vidu", .version = "S3", .param_class = "Pro",
+     .variant = "Editing Pro (clip + instruction -> edited clip), W4A8",
+     .hf_path = "GensPI/Vidu-S3",
+     .model_type = "vidu-s3",
+     .inputs = {"text", "video", "image"}, .outputs = {"video"},
+     .files = {"model_index.json", "LICENSE", "NOTICE", "README.md",
+               "THIRD_PARTY_NOTICES.md", "editing-pro/model_index.json",
+               "editing-pro/backbone/quantized/config.json",
+               "editing-pro/backbone/quantized/export_manifest.json",
+               "editing-pro/backbone/quantized/"
+               "calibration_verification.json",
+               "editing-pro/backbone/quantized/model.safetensors.index.json",
+               "editing-pro/backbone/quantized/"
+               "model-00001-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00002-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00003-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00004-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00005-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00006-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00007-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00008-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00009-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00010-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00011-of-00012.safetensors",
+               "editing-pro/backbone/quantized/"
+               "model-00012-of-00012.safetensors",
+               "refiner/editing/quantized/config.json",
+               "refiner/editing/quantized/export_manifest.json",
+               "refiner/editing/quantized/model.safetensors.index.json",
+               "refiner/editing/quantized/model-00001-of-00002.safetensors",
+               "refiner/editing/quantized/model-00002-of-00002.safetensors",
+               "lightvae/config.json", "lightvae/decoder.safetensors",
+               "lightvae/LICENSE.Wan-Apache-2.0", "lightvae/NOTICE",
+               "lightvae/README.md"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("editing-pro",
+                                          {"editing-pro", "editing"}),
+     .name = "GensPI/Vidu-S3-editing-pro"},
+    {.family = "Vidu", .version = "S3", .param_class = "Mini",
+     .variant = "Editing Mini (clip + instruction -> edited clip), W8A8",
+     .hf_path = "GensPI/Vidu-S3",
+     .model_type = "vidu-s3",
+     .inputs = {"text", "video", "image"}, .outputs = {"video"},
+     .files = {"model_index.json", "LICENSE", "NOTICE", "README.md",
+               "THIRD_PARTY_NOTICES.md", "editing-mini/model_index.json",
+               "editing-mini/backbone/quantized/config.json",
+               "editing-mini/backbone/quantized/export_manifest.json",
+               "editing-mini/backbone/quantized/"
+               "model.safetensors.index.json",
+               "editing-mini/backbone/quantized/"
+               "model-00001-of-00003.safetensors",
+               "editing-mini/backbone/quantized/"
+               "model-00002-of-00003.safetensors",
+               "editing-mini/backbone/quantized/"
+               "model-00003-of-00003.safetensors",
+               "refiner/editing/quantized/config.json",
+               "refiner/editing/quantized/export_manifest.json",
+               "refiner/editing/quantized/model.safetensors.index.json",
+               "refiner/editing/quantized/model-00001-of-00002.safetensors",
+               "refiner/editing/quantized/model-00002-of-00002.safetensors",
+               "lightvae/config.json", "lightvae/decoder.safetensors",
+               "lightvae/LICENSE.Wan-Apache-2.0", "lightvae/NOTICE",
+               "lightvae/README.md"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("editing-mini", {"editing-mini"}),
+     .name = "GensPI/Vidu-S3-editing-mini"},
+    // Vidu S3's shared components, fetched from their own repos as its
+    // model_index.json names them. Wan2.2's video VAE: the ENCODER of
+    // Wan2.2_VAE.pth turns the pictures and the source clip into latents
+    // (the LightVAE decodes); only that file of the 5B repo.
+    {.family = "Wan", .version = "2.2", .param_class = "VAE",
+     .variant = "Wan2.2_VAE.pth (the TI2V-5B repo's video VAE alone)",
+     .hf_path = "Wan-AI/Wan2.2-TI2V-5B",
+     .model_type = "wan22-vae",
+     .inputs = {"video"}, .outputs = {},
+     .parent_model_type = "vidu-s3",
+     .files = {"Wan2.2_VAE.pth", "README.md"},
+     .needs_tokenizer_json = false},
+    // wav2vec2-base-960h (Meta): Avatar's speech features, the hidden
+    // states of every layer averaged as the release does. safetensors only.
+    {.family = "wav2vec2", .version = "2.0", .param_class = "base",
+     .variant = "base-960h (Meta)",
+     .hf_path = "facebook/wav2vec2-base-960h",
+     .model_type = "wav2vec2",
+     .inputs = {"audio"}, .outputs = {},
+     .parent_model_type = "vidu-s3",
+     .files = {"config.json", "model.safetensors", "preprocessor_config.json",
+               "feature_extractor_config.json", "vocab.json",
+               "tokenizer_config.json", "special_tokens_map.json",
+               "README.md"},
+     .needs_tokenizer_json = false},
+    // T5Gemma 9B-9B prefix-LM, instruction-tuned (Google; the Gemma
+    // terms): Vidu S3's text encoder, its ENCODER alone read. GATED: accept
+    // the terms on Hugging Face and fetch with a token. The encoder's
+    // tensors are shards 1-4 alone (18.5 GB; 5-9 are the decoder's 22.2),
+    // so only those are fetched: the loader skips an indexed shard that is
+    // absent.
+    {.family = "T5Gemma", .version = "1", .param_class = "9B-9B",
+     .variant = "prefixlm-it (encoder read; gated)",
+     .hf_path = "google/t5gemma-9b-9b-prefixlm-it",
+     .model_type = "t5gemma",
+     .inputs = {"text"}, .outputs = {},
+     .parent_model_type = "vidu-s3",
+     .files = {"config.json", "model.safetensors.index.json",
+               "model-00001-of-00009.safetensors",
+               "model-00002-of-00009.safetensors",
+               "model-00003-of-00009.safetensors",
+               "model-00004-of-00009.safetensors", "tokenizer.json",
+               "tokenizer_config.json", "special_tokens_map.json",
+               "README.md"},
+     .needs_tokenizer_json = false},
     // ---- Wan (text+image -> VIDEO diffusion) --------------------------
     // Wan2.2-I2V-A14B (Wan-AI): the first VIDEO model here, and the first
     // that outputs anything but text / images / audio. Same diffusers
@@ -3860,6 +4110,68 @@ builtin_catalog_()
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_("pi_h3_1_5_2step_adapter"),
      .name = "Lakonik/pi-H3-1.5-2step"},
+    // DWD UltraFrame (Relic-Studios): a pi-Flow-style adapter on ComfyUI's
+    // PRUNED Ref2VA DiT (the two Comfy-Org records below, named by
+    // generate-video's dit_dir), in that model's own tensor names: LoRA
+    // factors on 46 blocks' out / feed-forward projections plus whole-
+    // tensor overwrites (every block's pruned AdaLN, blocks 46-49's
+    // projections in ComfyUI's int8, the output norm and heads) and a DWD
+    // pixel head, so the refine decodes in vae-decode with no VAE decoder.
+    // It samples in TWO STAGES -- a draft at the low size on the first
+    // steps of its grid, the LMS latent upscaler (the record after these),
+    // then a refine of the upscaled draft on the rest, its soundtrack
+    // carried and denoised again; the model config's `two_stage_mode`
+    // picks fast (2 + 1 steps), cinema (3 + 1) or draft (1 + 1). AGPL-3.0
+    // (the adapter); the bases MiniMax H3 Community License.
+    {.family = "MiniMax", .version = "H3-Ref2VA", .param_class = "LoRA",
+     .variant = "DWD UltraFrame two-stage (no VAE decoder), pruned DiT",
+     .hf_path = "Relic-Studios/DWD-UltraFrame",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-ref2va",
+     .files = {"DWD_Ultraframe.safetensors", "README.md"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_("DWD_Ultraframe.safetensors"),
+     .name = "Relic-Studios/DWD-UltraFrame"},
+    {.family = "MiniMax", .version = "H3-Ref2VA", .param_class = "33B",
+     .variant = "pruned DiT, int8 ConvRot (Comfy-Org; DWD UltraFrame's "
+                "base)",
+     .hf_path = "Comfy-Org/MiniMax-H3",
+     .model_type = "minimax-h3-dit",
+     .parent_model_type = "minimax-h3-ref2va",
+     .files = {"diffusion_models/minimax_h3_ref2va_pruned_int8_convrot"
+               ".safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot"
+         ".safetensors"),
+     .name = "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"},
+    {.family = "MiniMax", .version = "H3-Ref2VA", .param_class = "33B",
+     .variant = "pruned DiT, bf16 (Comfy-Org)",
+     .hf_path = "Comfy-Org/MiniMax-H3",
+     .model_type = "minimax-h3-dit",
+     .parent_model_type = "minimax-h3-ref2va",
+     .files = {"diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
+     .name = "Comfy-Org/MiniMax-H3-Ref2VA-pruned-bf16"},
+    // The LMS latent upscaler (Alissonerdx): Open-H3-Regenerate-2K's
+    // network (the same tensors, stored F16), trained on its twice-
+    // normalized latent (`normalization: release`); the upscaler DWD
+    // UltraFrame's workflows run between its stages. The repo states no
+    // licence of its own for it (its upstream terms).
+    {.family = "MiniMax", .version = "H3-Ref2VA",
+     .param_class = "latent upscaler",
+     .variant = "H3 latent upscaler LMS v0.1 (Alissonerdx; DWD UltraFrame's)",
+     .hf_path = "Alissonerdx/Minimax-H3-ComfyUI",
+     .model_type = "minimax-h3-latent-upscaler",
+     .parent_model_type = "minimax-h3-ref2va",
+     .files = {"latent_upscaler/h3_upscaler_lms_v0.1.safetensors",
+               "LICENSES.md", "LICENSE_MINIMAX_H3.txt"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "latent_upscaler/h3_upscaler_lms_v0.1.safetensors"),
+     .name = "Alissonerdx/Minimax-H3-ComfyUI-lms-upscaler"},
     // Video Rebirth's HyperFlow: an 8-step FLOW-MAP self-distillation,
     // and not a Turbo adapter in the sense of the entries above. Beside
     // the ordinary per-block factors it carries an ENDPOINT timestep
@@ -4388,7 +4700,7 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     // upscaled out (kandinsky-image-sr). No prompt.
     set({"image"}, {"image"});
   } else if (mt == "krea2" || mt == "flux2" || mt == "qwen-image-edit"
-             || mt == "flux3" || mt == "fibo2") {
+             || mt == "flux3" || mt == "fibo2" || mt == "ideogram46") {
     set({"text", "image"}, {"image"});
   } else if (mt == "moss-image") {
     // Text to image only: no reference path in this family.
@@ -4432,6 +4744,11 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     // RelayVSR: frames in, the same frames at 4x (or 2x) out
     // (relayvsr-upscale).
     set({"video"}, {"video"});
+  } else if (mt == "vidu-s3") {
+    // Vidu S3 Avatar: a picture, a soundtrack and a prompt in, a talking
+    // clip and its soundtrack out (vidu-s3-generate); Editing's record
+    // states its own (a clip, pictures and an instruction in).
+    set({"text", "image", "audio"}, {"video", "audio"});
   } else if (mt == "magi2") {
     // MAGI-2-preview: a prompt (and optionally a picture) in, a clip and
     // its soundtrack out, from one denoise over both.

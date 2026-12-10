@@ -1,6 +1,7 @@
 #include "minitest.h"
 #include "minimax-h3-block-run.h"
 #include "residency-reserve.h"
+#include "tp-pair-channel.h"
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/compute-library.h"
@@ -20,6 +21,7 @@
 #include "generative-models/z-image/metal-z-image-transformer.h"
 #include "generative-models/fibo2/fibo2-layout.h"
 #include "generative-models/fibo2/metal-fibo2-transformer.h"
+#include "generative-models/ideogram46/metal-ideogram46-transformer.h"
 #include "generative-models/z-image/z-image-layout.h"
 #include "generative-models/quantize/safetensors-writer.h"
 #include "generative-models/shared/tp-overlap.h"
@@ -647,71 +649,6 @@ TEST(tensor_parallel, a_ranks_scratch_is_its_shares)
 }
 
 namespace {
-
-// TWO RANKS IN ONE PROCESS. Each exchange leaves this rank's partial
-// under its `seq` and takes the peer's of the same `seq` -- with two
-// ranks, the sum of the others'. Bytes that differ in length under one
-// `seq` are ranks out of step; a peer that never comes fails the
-// exchange after a minute rather than hanging the suite.
-struct PairLink {
-  std::mutex              mu;
-  std::condition_variable cv;
-  struct Entry {
-    std::vector<std::uint8_t> part[2];
-    bool has[2] = {false, false};
-    int  taken = 0;
-  };
-  std::map<std::uint64_t, Entry> at;
-  std::atomic<int>               mismatched{0};
-};
-
-struct PairChannel final : TpChannel {
-  std::shared_ptr<PairLink>  link;
-  int                        me = 0;
-  std::atomic<std::uint64_t> next{0};
-  std::atomic<int>           out_of_step{0};
-  std::atomic<std::uint64_t> exchanges{0};
-  // Whether a stop was ever set, and whether one is set now.
-  std::atomic<bool>          stop_seen{false}, stop_now{false};
-  void set_stop(std::function<bool()> stop) override
-  {
-    stop_now = (bool)stop;
-    if (stop) { stop_seen = true; }
-  }
-  PairChannel(std::shared_ptr<PairLink> l, int r) : link(std::move(l)), me(r)
-  {
-  }
-  // Rank 1 handing exchange `stall_at` over `stall_ms` late.
-  int stall_at = -1, stall_ms = 0;
-  bool exchange(const void* partial, void* others, std::size_t bytes,
-                TpDType, std::uint64_t seq, std::string* err) override
-  {
-    if (seq != next.fetch_add(1)) { out_of_step.fetch_add(1); }
-    if (me == 1 && (int)seq == stall_at) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
-    }
-    const auto* p = static_cast<const std::uint8_t*>(partial);
-    std::unique_lock<std::mutex> lk(link->mu);
-    PairLink::Entry& e = link->at[seq];
-    e.part[me].assign(p, p + bytes);
-    e.has[me] = true;
-    link->cv.notify_all();
-    if (!link->cv.wait_for(lk, std::chrono::seconds(60),
-                           [&]() { return e.has[1 - me]; })) {
-      if (err != nullptr) { *err = "the peer never came"; }
-      return false;
-    }
-    if (e.part[1 - me].size() != bytes) {
-      link->mismatched.fetch_add(1);
-      if (err != nullptr) { *err = "the ranks are out of step"; }
-      return false;
-    }
-    std::memcpy(others, e.part[1 - me].data(), bytes);
-    exchanges.fetch_add(1);
-    if (++e.taken == 2) { link->at.erase(seq); }
-    return true;
-  }
-};
 
 using T = MetalMiniMaxH3Transformer;
 
@@ -6257,3 +6194,48 @@ TEST(tensor_parallel, a_split_fibo2_runs_through_the_stage)
   std::error_code ec;
   fs::remove_all(root, ec);
 }
+
+// Ideogram 4.6 through generate-image: 1 of its 2 heads on rank 0; two
+// exchanges a block (the sandwich norms complete each sublayer's sum
+// before its post-norm). The model is the `loop` golden's small root
+// (tools/dump_ideogram46_golden.py loop), read in place.
+// Env: VPIPE_IDEOGRAM46_LOOP_GOLDEN -- unset, a vacuous skip.
+TEST(tensor_parallel, a_split_ideogram46_runs_through_the_stage)
+{
+  using IG = MetalIdeogram46Transformer;
+  const char* g = std::getenv("VPIPE_IDEOGRAM46_LOOP_GOLDEN");
+  if (g == nullptr || *g == '\0') {
+    std::printf("  [skip] VPIPE_IDEOGRAM46_LOOP_GOLDEN unset\n");
+    return;
+  }
+  {
+    Session probe;
+    if (probe.metal_compute() == nullptr) { return; }
+  }
+  const fs::path root = fs::path(g) / "root";
+  const std::string dit = (root / "transformer").string();
+  IG::Config c0;
+  ASSERT_TRUE(IG::Config::read_dims(dit, &c0));
+  if (c0.n_heads != 2) { return; }
+  const TensorBeat cond = flux3_cond_(30, c0.llm_dim);
+  StageSplitCase sc;
+  sc.name = "ideogram46";
+  sc.root = root;
+  sc.cond = &cond;
+  sc.h0 = "[0, 1]";
+  sc.h1 = "[1, 2]";
+  sc.n_heads = c0.n_heads;
+  sc.heads0 = 1;
+  // Two steps a picture, one forward a step (no negative wired), two
+  // exchanges a block.
+  sc.per_picture = 2 * 2 * (std::uint64_t)c0.n_layers;
+  ASSERT_TRUE(TpShare::from_flex(
+      image_tp_cfg_(0, sc.h0, stage_pair_transport_()->name().data()),
+      c0.n_heads, c0.ffn, &c0.tp, nullptr));
+  {
+    Session plan_sess;
+    sc.booked = IG::tp_held_bytes(dit, c0, plan_sess.metal_compute());
+  }
+  EXPECT_TRUE(split_runs_through_the_stage_(sc));
+}
+

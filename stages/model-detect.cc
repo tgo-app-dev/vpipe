@@ -4,6 +4,7 @@
 #include "generative-models/kandinsky-sr/kandinsky-sr.h"
 #include "generative-models/relayvsr/relayvsr-stream.h"
 #include "generative-models/rife/metal-rife.h"
+#include "generative-models/vidu-s3/vidu-s3-media.h"
 #include "generative-models/krea2/krea2-native-checkpoint.h"
 #include "generative-models/detect-profile.h"
 #include "generative-models/image-model-registry.h"
@@ -215,6 +216,9 @@ family_version_(const std::string& mt, std::string& family,
       {"fibo2",                  "Fibo",        "2.0"},
       {"fibo2-dit",              "Fibo",        "2.0"},
       {"fibo2-lora",             "Fibo",        "2.0"},
+      {"ideogram46",             "Ideogram",    "4.6"},
+      {"ideogram46-dit",         "Ideogram",    "4.6"},
+      {"ideogram46-lora",        "Ideogram",    "4.6"},
       {"qwen-image",             "Qwen-Image",  "2512"},
       {"qwen-image-edit",        "Qwen-Image",  "Edit-2511"},
       {"qwen-image-21",          "Qwen-Image",  "2.1"},
@@ -248,6 +252,7 @@ family_version_(const std::string& mt, std::string& family,
       {"rife",                   "RIFE",        "Practical-RIFE 4"},
       {"relayvsr",               "RelayVSR",    "1.0"},
       {"kandinsky-image-sr",     "Kandinsky",   "ImageSR 2.0"},
+      {"vidu-s3",                "Vidu",        "S3"},
       {"magi2",                  "MAGI-2",      "preview"},
       {"dflash",                 "DFlash",      "1"},
       {"dflash2",                "DFlash",      "2"},
@@ -387,6 +392,9 @@ dit_tag_(const std::string& cls, const std::string& name_lc,
   // Fibo 2.0 (Bria). One tag for the edit and generation checkpoints:
   // the pictures to edit are an optional input of the same DiT.
   if (cls == "BriaFibo2Transformer2DModel")  { return "fibo2"; }
+  // Ideogram 4.6: one tag for generation and editing (the pictures to
+  // edit are reference tokens in the same single-stream sequence).
+  if (cls == "Ideogram46Transformer2DModel") { return "ideogram46"; }
   if (cls == "Krea2Transformer2DModel")      { return "krea2"; }
   if (cls == "QwenImageTransformer2DModel")  { return "qwen-image-edit"; }
   // Qwen-Image-2.1. NOT split on `edit` the way Boogu is: one checkpoint
@@ -537,6 +545,7 @@ dit_component_tag_(const std::string& cls)
   if (cls == "Flux2Transformer2DModel")      { return "flux2-dit"; }
   if (cls == "Flux3Transformer2DModel")      { return "flux3-dit"; }
   if (cls == "BriaFibo2Transformer2DModel")  { return "fibo2-dit"; }
+  if (cls == "Ideogram46Transformer2DModel") { return "ideogram46-dit"; }
   if (cls == "Krea2Transformer2DModel")      { return "krea2-dit"; }
   if (cls == "QwenImageTransformer2DModel")  { return "qwen-image-edit-dit"; }
   if (cls == "QwenImage21Transformer2DModel") { return "qwen-image-21-dit"; }
@@ -884,6 +893,22 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     d.model_type  = "p-h3-image";
     d.detected_by = "p-h3-image-manifest";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
+  }
+  // Vidu S3, by its model_index.json: the repository's root
+  // (ViduS3Pipeline) or one task's folder (ViduS3AvatarTask /
+  // ViduS3EditingTask), the vidu-s3-generate stage's.
+  if (d.is_dir && d.model_type.empty()) {
+    std::string task;
+    if (genai::vidu_s3::is_vidu_s3(dir, &task)) {
+      d.model_type  = "vidu-s3";
+      d.detected_by = "vidu-s3-manifest";
+      if (task == "editing") {
+        d.inputs  = {"text", "video", "image"};
+        d.outputs = {"video"};
+      } else {
+        catalog_default_io(d.model_type, d.inputs, d.outputs);
+      }
+    }
   }
   // Kandinsky ImageSR, by its model_index.json (KandinskyImageSRPipeline):
   // its transformer/ is a baked Kandinsky 5 DiT no class table knows.

@@ -3320,16 +3320,16 @@ const STRINGS = {
       + 'uint8 对照该行的当前最大值，V 每通道一个覆盖整条序列的 scale，再加 '
       + '128 偏移——只在某行最大值增大时才重新缩放保持的和；Q 按 token 量化。'
       + '每一步、每一行都用，包括 prompt 的行。在 M5 Pro 上实测，8 头 x 20036 '
-      + '行 x 128 bf16：44.0 毫秒，sage_attn 为 50.6。flux2、flux3、krea2、'
-      + 'moss-image、qwen-image 与 z-image 支持它；与 sage_attn 一样仅限矩阵'
+      + '行 x 128 bf16：44.0 毫秒，sage_attn 为 50.6。flux2、flux3、ideogram46、'
+      + 'krea2、moss-image、qwen-image 与 z-image 支持它；与 sage_attn 一样仅限矩阵'
       + '核心',
       '配合 sage_attn：P*V 乘積也放到 INT8 上做（失真，比單開 sage_attn 更'
       + '甚）。flash 核心把乘積以 int32 跨 key 塊保持，不留 f32 輸出塊——P 以 '
       + 'uint8 對照該列的當前最大值，V 每通道一個涵蓋整條序列的 scale，再加 '
       + '128 偏移——只在某列最大值增大時才重新縮放保持的和；Q 按 token 量化。'
       + '每一步、每一列都用，包括 prompt 的列。在 M5 Pro 上實測，8 頭 x 20036 '
-      + '行 x 128 bf16：44.0 毫秒，sage_attn 為 50.6。flux2、flux3、krea2、'
-      + 'moss-image、qwen-image 與 z-image 支援它；與 sage_attn 一樣僅限矩陣'
+      + '行 x 128 bf16：44.0 毫秒，sage_attn 為 50.6。flux2、flux3、ideogram46、'
+      + 'krea2、moss-image、qwen-image 與 z-image 支援它；與 sage_attn 一樣僅限矩陣'
       + '核心'],
   'cfg.generate-image.i8_gemm': ['',
       '加速模式（有损）：DiT 大块矩阵乘改用动态 int8 GEMM，速率约为 f16 的 '
@@ -4296,7 +4296,10 @@ const STRINGS = {
       + '<Video 1>，用 Ref2VA 权重）。调度由模型配置的 '
       + '`refine_start_sigma` / `refine_shift` 在本阶段的 `steps` 上给出——3 '
       + '即发布版的取值；挂了流映射适配器（HyperFlow）时，则取其自身网格的最'
-      + '后 `steps` 步。请在模型配置上接上发布版的适配器',
+      + '后 `steps` 步。请在模型配置上接上发布版的适配器。在两阶段适配器'
+      + '（DWD UltraFrame）下这是它的第二阶段：放大后的草稿被重新加噪到适配'
+      + '器网格的其余部分（模型配置的 `two_stage_mode`），关键帧输入保留——'
+      + '按精修的尺寸编码——草稿的音轨经 `init_audio_latent` 带入',
       '可選：要精修而非從雜訊產生的片段（MiniMax-H3：Open-H3-Regenerate-2K）'
       + '：f32 [z, T, H/16, W/16]，已白化——草稿的 vae-encode，或其 '
       + 'latent-upscale 結果。片段被送回精修的第一個 sigma，再在它自己的幾何'
@@ -4306,7 +4309,21 @@ const STRINGS = {
       + '<Video 1>，用 Ref2VA 權重）。排程由模型設定的 '
       + '`refine_start_sigma` / `refine_shift` 在本階段的 `steps` 上給出——3 '
       + '即發布版的取值；掛了流映射適配器（HyperFlow）時，則取其自身網格的最'
-      + '後 `steps` 步。請在模型設定上接上發布版的適配器'],
+      + '後 `steps` 步。請在模型設定上接上發布版的適配器。在兩階段適配器'
+      + '（DWD UltraFrame）下這是它的第二階段：放大後的草稿被重新加雜訊到適'
+      + '配器網格的其餘部分（模型設定的 `two_stage_mode`），關鍵影格輸入保'
+      + '留——按精修的尺寸編碼——草稿的音軌經 `init_audio_latent` 帶入'],
+  'port.generate-video.init_audio_latent': ['',
+      '可选（MiniMax-H3）：init latent 的音轨，即草稿 `audio_latent` 输出'
+      + '端口写出的音频潜在 f32 [2, 32, m]。在两阶段适配器（DWD UltraFrame）'
+      + '下，它随片段一起被重新加噪，在映射到音频 shift 的精修 sigma 上再次'
+      + '去噪，由精修写出音轨；未接时，精修保持一段编码后的静音且不写音轨。'
+      + '其他精修忽略它',
+      '可選（MiniMax-H3）：init latent 的音軌，即草稿 `audio_latent` 輸出'
+      + '埠寫出的音訊潛在 f32 [2, 32, m]。在兩階段適配器（DWD UltraFrame）'
+      + '下，它隨片段一起被重新加雜訊，在映射到音訊 shift 的精修 sigma 上'
+      + '再次去噪，由精修寫出音軌；未接時，精修保持一段編碼後的靜音且不寫'
+      + '音軌。其他精修忽略它'],
   'port.generate-video.latent': ['',
       'f32 潜在视频 [z, T, H/r, W/r]（已白化），边带 {fps, frames}。z/r 即'
       + '常驻模型族的 VAE 几何参数',
@@ -5259,6 +5276,17 @@ const STRINGS = {
       + '此把原始圖片直接送進參考輸入埠的圖應當設定這一項：一張不限尺寸的 '
       + '4K 靜態圖約合 220 個 VAE 分塊和 8160 個 DiT 列，相當於一次典型請求'
       + '打包序列的一半，另外還要加上相應的視覺 token'],
+  'cfg.video-ref-encoder.reference_image_upscale': ['',
+      '短边小于 `reference_image_short_edge` 的图像参考，是放大到该短边（'
+      + 'true，发布流水线的规则），还是保持自身尺寸（false：该短边只是上限'
+      + '——即 ComfyUI 的 MiniMax H3 参考节点的 \'max\'）。每个参考的行在每一'
+      + '步都要参与计算，所以一张 1024^2 的图被放大到 2048 时，它的行数是原'
+      + '来的四倍',
+      '短邊小於 `reference_image_short_edge` 的影像參考，是放大到該短邊（'
+      + 'true，發布管線的規則），還是保持自身尺寸（false：該短邊只是上限'
+      + '——即 ComfyUI 的 MiniMax H3 參考節點的 \'max\'）。每個參考的列在每一'
+      + '步都要參與計算，所以一張 1024^2 的圖被放大到 2048 時，它的列數是原'
+      + '來的四倍'],
   'cfg.video-ref-encoder.reference_video_short_edge': ['',
       '视频参考在编码前其短边被缩放到多少（发布检查点为 768），并受 `'
       + 'reference_video_max_pixels` 限制。0 表示用片段自身的短边——同一条规'
@@ -6670,6 +6698,110 @@ const STRINGS = {
       + 'vl_max_pixels，'
       + '+lora .. +lora8 與它們的強度，+preview_vae 與它的選項}，供 '
       + 'generate-image 或 diffusion-conditioner 的 model_config 輸入埠使用'],
+  'stage.ideogram46-model-config.name': ['',
+      'Ideogram 4.6 模型配置',
+      'Ideogram 4.6 模型設定'],
+  'stage.ideogram46-model-config.doc': ['',
+      '源：Ideogram 4.6 的参数——采样器（步数，以及 logit-normal 调度的 mu / '
+      + 'std / alpha；未设置时即发布的 12 步预设）、引导（未设置时不用无分类器'
+      + '引导）、运行时 LoRA 槽位和实时预览。按发布方式运行时一个都不需要。发一'
+      + '个节拍即结束；若接了 trigger 输入端口，则每收到一个节拍发一次。',
+      '來源：Ideogram 4.6 的參數——取樣器（步數，以及 logit-normal 排程的 mu '
+      + '/ std / alpha；未設定時即發佈的 12 步預設）、引導（未設定時不用無分類'
+      + '器引導）、執行階段 LoRA 槽位和即時預覽。按發佈方式執行時一個都不需要。'
+      + '發一個節拍即結束；若接了 trigger 輸入埠，則每收到一個節拍發一次。'],
+  'cfg.ideogram46-model-config.steps': ['',
+      '去噪步数，每步一次前向。留空 => 发布预设的 12 步（V4_6_TURBO_12），'
+      + '或接入的 scheduler-select、generate-image 自己的 `steps` 所给的步数',
+      '去噪步數，每步一次前向。留空 => 發佈預設的 12 步（V4_6_TURBO_12），'
+      + '或接入的 scheduler-select、generate-image 自己的 `steps` 所給的步數'],
+  'cfg.ideogram46-model-config.mu': ['',
+      '调度在训练分辨率下的 logit-normal 均值：第 u 个区间的时间 t 为 '
+      + 'sigmoid(mean + std * probit(u))，均值随图片面积移动，与参考实现的 '
+      + 'get_schedule_for_resolution 相同（见 alpha）。越大，越多的步数花在'
+      + '接近成图处。留空 => 1.25',
+      '排程在訓練解析度下的 logit-normal 均值：第 u 個區間的時間 t 為 '
+      + 'sigmoid(mean + std * probit(u))，均值隨圖片面積移動，與參考實作的 '
+      + 'get_schedule_for_resolution 相同（見 alpha）。越大，越多的步數花在'
+      + '接近成圖處。留空 => 1.25'],
+  'cfg.ideogram46-model-config.std': ['',
+      '调度的 logit-normal 离散度（> 0）。留空 => 2.25',
+      '排程的 logit-normal 離散度（> 0）。留空 => 2.25'],
+  'cfg.ideogram46-model-config.alpha': ['',
+      '调度均值随图片面积移动的幅度：mean = mu + alpha * ln(像素数 / '
+      + '1024^2)。留空 => 0.25',
+      '排程均值隨圖片面積移動的幅度：mean = mu + alpha * ln(像素數 / '
+      + '1024^2)。留空 => 0.25'],
+  'cfg.ideogram46-model-config.guidance_scale': ['',
+      '无分类器引导：取值不为 1 时，每步对负向条件（diffusion-conditioner 的 '
+      + 'oport1，接到 generate-image 的 iport1：负向提示词，仅文本、不带图片）'
+      + '再做一次前向，取 v_neg + g (v - v_neg)——即 diffusers 的移植。发布的'
+      + '模型不用引导，也未为引导训练；它是给为引导训练过的适配器用的。留空 '
+      + '=> generate-image 自己的 guidance_scale（默认 1）',
+      '無分類器引導：取值不為 1 時，每步對負向條件（diffusion-conditioner 的 '
+      + 'oport1，接到 generate-image 的 iport1：負向提示詞，僅文字、不帶圖片）'
+      + '再做一次前向，取 v_neg + g (v - v_neg)——即 diffusers 的移植。發佈的'
+      + '模型不用引導，也未為引導訓練；它是給為引導訓練過的轉接器用的。留空 '
+      + '=> generate-image 自己的 guidance_scale（預設 1）'],
+  'cfg.ideogram46-model-config.lora': ['',
+      '在运行时生效的 LoRA——每个被适配的投影计算 W x + scale * B (A x)。可'
+      + '以是一个已注册的模型、一个含单个 .safetensors 的目录，或指向该文件'
+      + '的路径。模块名采用检查点自身的写法（layers.N.attention.to_q / to_k '
+      + '/ to_v / to_out.0、layers.N.feed_forward.w1 / w2 / w3），可以带 '
+      + '`diffusion_model.` 或 `transformer.` 前缀；为其他模型准备的适配器一'
+      + '个都绑不上，并会明确报告。加载时生效：在 DiT 构建之前读取，之后再改'
+      + '的节拍只会被报告并忽略（强度仍可实时调整）',
+      '在執行階段生效的 LoRA——每個被套用的投影計算 W x + scale * B (A x)。'
+      + '可以是一個已註冊的模型、一個含單個 .safetensors 的目錄，或指向該檔'
+      + '案的路徑。模組名採用檢查點自身的寫法（layers.N.attention.to_q / '
+      + 'to_k / to_v / to_out.0、layers.N.feed_forward.w1 / w2 / w3），可以'
+      + '帶 `diffusion_model.` 或 `transformer.` 前綴；為其他模型準備的轉接器'
+      + '一個都綁不上，並會明確報告。載入時生效：在 DiT 建構之前讀取，之後再'
+      + '改的節拍只會被報告並忽略（強度仍可即時調整）'],
+  'cfg.ideogram46-model-config.lora_scale': ['',
+      '适配器强度，按每次前向生效：可实时调整，无需重新加载即可扫参。1.0 '
+      + '= 与训练时一致；0 会跳过两个适配器 GEMM，所以关掉就是真的关掉',
+      '轉接器強度，按每次前向生效：可即時調整，無需重新載入即可掃參。1.0 '
+      + '= 與訓練時一致；0 會跳過兩個轉接器 GEMM，所以關掉就是真的關掉'],
+  'cfg.ideogram46-model-config.preview_vae': ['',
+      '可选：用于实时预览的小型自编码器（TAE）。Ideogram 4.6 用的是 FLUX.2 '
+      + '的 VAE，所以 FLUX.2 的 TAE（madebyollin 的 taef2）可原样预览它。每'
+      + '走完一个去噪步，模型对成片的干净估计会由它解码，写到去噪阶段的 '
+      + '`preview` 输出端口。留空（默认）即关闭预览——那时什么都不加载、不'
+      + '解码',
+      '可選：用於即時預覽的小型自編碼器（TAE）。Ideogram 4.6 用的是 FLUX.2 '
+      + '的 VAE，所以 FLUX.2 的 TAE（madebyollin 的 taef2）可原樣預覽它。每'
+      + '走完一個去噪步，模型對成片的乾淨估計會由它解碼，寫到去噪階段的 '
+      + '`preview` 輸出埠。留空（預設）即關閉預覽——那時什麼都不載入、不'
+      + '解碼'],
+  'cfg.ideogram46-model-config.preview_every': ['',
+      '每 N 个去噪步渲染一次预览；最后一步总会渲染。解码在单独的线程上进'
+      + '行，绝不让生成等待。它与去噪共用 GPU，所以 N 越大，还给去噪的 GPU '
+      + '时间越多。填 0 即关闭预览',
+      '每 N 個去噪步渲染一次預覽；最後一步總會渲染。解碼在單獨的執行緒上進'
+      + '行，絕不讓生成等待。它與去噪共用 GPU，所以 N 越大，還給去噪的 GPU '
+      + '時間越多。填 0 即關閉預覽'],
+  'cfg.ideogram46-model-config.preview_max_edge': ['',
+      '预览画面的最长边（像素）；解码出的画面会按整数倍做盒式缩小，直到放'
+      + '得下。填 0 即按解码原样发送',
+      '預覽畫面的最長邊（像素）；解碼出的畫面會按整數倍做盒式縮小，直到放'
+      + '得下。填 0 即按解碼原樣傳送'],
+  'port.ideogram46-model-config.trigger': ['',
+      '可选的节拍，用于控制何时重新发出配置（chrono 滴答、提示词源、反馈回'
+      + '路等）。负载内容不限——收到本身就是信号。未接时，本阶段每次运行只发'
+      + '一次',
+      '可選的節拍，用於控制何時重新發出設定（chrono 滴答、提示詞來源、回饋'
+      + '迴路等）。負載內容不限——收到本身就是訊號。未接時，本階段每次執行只'
+      + '發一次'],
+  'port.ideogram46-model-config.model_config': ['',
+      'Ideogram 4.6 参数，作为一个 FlexData 对象 {model_family: ideogram46, '
+      + '+steps，+mu，+std，+alpha，+guidance_scale，+lora .. +lora8 与它们'
+      + '的强度，+preview_vae 与它的选项}，供 generate-image 的 model_config '
+      + '输入端口使用',
+      'Ideogram 4.6 參數，作為一個 FlexData 物件 {model_family: ideogram46, '
+      + '+steps，+mu，+std，+alpha，+guidance_scale，+lora .. +lora8 與它們'
+      + '的強度，+preview_vae 與它的選項}，供 generate-image 的 model_config '
+      + '輸入埠使用'],
 
   // ---- MOSS-Image Model Config (model-specific-config) ----
   'stage.moss-image-model-config.name': ['',
@@ -6965,6 +7097,19 @@ const STRINGS = {
       + '（-1）：發布版針對該步數自己的網格——3 步為 0.909375、0.857、0.667；'
       + '2 步為 0.7、0.494。越低保留的輸入越多；其後的步按 `refine_shift` 排'
       + '。掛了流映射適配器時不使用：精修取其自身網格的最後 `steps` 步'],
+  'cfg.minimax-h3-model-config.two_stage_mode': ['',
+      '两阶段适配器（DWD UltraFrame）的模式：草稿在低分辨率上跑几步、放大'
+      + '后的草稿从哪里开始精修。`fast`（默认）2 + 1 步，`cinema` 3 + 1，'
+      + '`draft` 1 + 1——即发布版的三种。两个阶段的配置里用同一模式：草稿的 '
+      + 'generate-video（未接 init_latent）跑网格的前一部分，精修的（接了 '
+      + 'init_latent）跑其余部分。不设：适配器自己的（fast）。其他适配器忽'
+      + '略此项',
+      '兩階段適配器（DWD UltraFrame）的模式：草稿在低解析度上跑幾步、放大'
+      + '後的草稿從哪裡開始精修。`fast`（預設）2 + 1 步，`cinema` 3 + 1，'
+      + '`draft` 1 + 1——即發布版的三種。兩個階段的設定裡用同一模式：草稿的 '
+      + 'generate-video（未接 init_latent）跑網格的前一部分，精修的（接了 '
+      + 'init_latent）跑其餘部分。不設：適配器自己的（fast）。其他適配器忽'
+      + '略此項'],
   'cfg.minimax-h3-model-config.refine_shift': ['',
       '仅用于精修：从 `refine_start_sigma` 往后各步所遵循的 shift，即在均匀'
       + '间隔的未平移 sigma 上取 s x / (1 + (s - 1) x)。6 为发布版的取值',
@@ -9318,12 +9463,79 @@ const STRINGS = {
   'port.alpha-mix.out.image': ['',
       '合成结果：依 output 为平面 [3,H,W] 或 [4,H,W]，dtype 跟随 front',
       '合成結果：依 output 為平面 [3,H,W] 或 [4,H,W]，dtype 跟隨 front'],
+  'stage.diff-snapback.name': ['', '差异回贴', '差異回貼'],
+  'stage.diff-snapback.doc': ['',
+      '把一次图像编辑**没有改动**的像素从被编辑的原图中恢复回来，改动之处'
+      + '保留模型的像素：对差异做模糊后取阈值，按距离羽化边缘，并在改动区'
+      + '域周围以 LAB 匹配明暗（即 Ideogram 4.6 的 diff_snapback，按其自身'
+      + '的 OpenCV 与 numpy 算法逐字节复现）。',
+      '把一次影像編輯**沒有改動**的像素從被編輯的原圖中恢復回來，改動之處'
+      + '保留模型的像素：對差異做模糊後取閾值，按距離羽化邊緣，並在改動區'
+      + '域周圍以 LAB 匹配明暗（即 Ideogram 4.6 的 diff_snapback，按其自身'
+      + '的 OpenCV 與 numpy 演算法逐位元組重現）。'],
+  'cfg.diff-snapback.threshold': ['',
+      '模糊后各通道平均差异的阈值，以 8 位色阶计；达到它的像素视为被编辑'
+      + '改动过（参考实现的 CHANGE_THRESHOLD）',
+      '模糊後各通道平均差異的閾值，以 8 位元色階計；達到它的像素視為被編輯'
+      + '改動過（參考實作的 CHANGE_THRESHOLD）'],
+  'cfg.diff-snapback.blur': ['',
+      '取阈值前对差异做高斯模糊的 sigma，以像素计；0 表示不模糊（参考实现'
+      + '的 BLUR）',
+      '取閾值前對差異做高斯模糊的 sigma，以像素計；0 表示不模糊（參考實作'
+      + '的 BLUR）'],
+  'cfg.diff-snapback.feather': ['',
+      '模型像素与恢复像素之间过渡带的宽度，以像素计；0 表示硬边（参考实现'
+      + '的 FEATHER）',
+      '模型像素與恢復像素之間過渡帶的寬度，以像素計；0 表示硬邊（參考實作'
+      + '的 FEATHER）'],
+  'cfg.diff-snapback.shade_match': ['',
+      '在改动区域周围的一圈像素上，把模型的像素在 LAB 中平移到原图的均值，'
+      + '使两者相接处没有明暗的台阶',
+      '在改動區域周圍的一圈像素上，把模型的像素在 LAB 中平移到原圖的均值，'
+      + '使兩者相接處沒有明暗的台階'],
+  'cfg.diff-snapback.size_rule': ['',
+      'same_size | fit。same_size（参考流程的规则）：只恢复与其参考图同尺寸'
+      + '的图，其他尺寸原样输出。fit：尺寸不同的参考图先缩放到该图的尺寸'
+      + '（Pillow 的 LANCZOS，与 diff_snapback 本身一致）',
+      'same_size | fit。same_size（參考流程的規則）：只恢復與其參考圖同尺寸'
+      + '的圖，其他尺寸原樣輸出。fit：尺寸不同的參考圖先縮放到該圖的尺寸'
+      + '（Pillow 的 LANCZOS，與 diff_snapback 本身一致）'],
+  'port.diff-snapback.in.image': ['',
+      '被编辑后的图：平面 RGB [3,H,W]（不读取 alpha 通道），u8 或 f16 / '
+      + 'f32 0..1。每输入一张输出一张',
+      '被編輯後的圖：平面 RGB [3,H,W]（不讀取 alpha 通道），u8 或 f16 / '
+      + 'f32 0..1。每輸入一張輸出一張'],
+  'port.diff-snapback.in.reference': ['',
+      '编辑所依据的原图（第一张参考图），任意尺寸，格式同上。只有一拍时它'
+      + '服务所有图；多拍时每次生成取一拍',
+      '編輯所依據的原圖（第一張參考圖），任意尺寸，格式同上。只有一拍時它'
+      + '服務所有圖；多拍時每次生成取一拍'],
+  'port.diff-snapback.in.mask': ['',
+      '可选：要求编辑改动的像素，无论差异如何都保留模型的结果——create-mask '
+      + '的 [1,H,W] / [H,W]（u8 或 f32 覆盖度），或按亮度读取的 RGB 图；'
+      + '大于 127 即算在内。以最近邻缩放到图的尺寸',
+      '可選：要求編輯改動的像素，無論差異如何都保留模型的結果——create-mask '
+      + '的 [1,H,W] / [H,W]（u8 或 f32 覆蓋度），或按亮度讀取的 RGB 圖；'
+      + '大於 127 即算在內。以最近鄰縮放到圖的尺寸'],
+  'port.diff-snapback.in.change_reference': ['',
+      '可选：用来代替 reference 衡量差异的图（例如经过编解码的参考图）；'
+      + '恢复的像素仍取自 reference',
+      '可選：用來代替 reference 衡量差異的圖（例如經過編解碼的參考圖）；'
+      + '恢復的像素仍取自 reference'],
+  'port.diff-snapback.out.image': ['',
+      '未改动像素已恢复的图：平面 u8 [3,H,W]，附带输入图的 sideband。原样'
+      + '传出的图（无参考图、尺寸不同、被停止或被拒绝）保持其形状，浮点图'
+      + '取整为 u8 RGB',
+      '未改動像素已恢復的圖：平面 u8 [3,H,W]，附帶輸入圖的 sideband。原樣'
+      + '傳出的圖（無參考圖、尺寸不同、被停止或被拒絕）保持其形狀，浮點圖'
+      + '取整為 u8 RGB'],
   'stage.image-resample.doc': ['',
       '把 rgb-frames 重采样到固定的宽 x 高，宽高比的处理方式（填充 / 裁剪 /'
       + ' 拉伸 / 手动）与填充色均可配置——或用 pad_to_grid / crop_to_grid 按源'
       + '图自身的宽高比落到边长网格上（FLUX.3 的参考图规则），或用 '
       + 'crop_to_area 落到某个面积附近、按其宽高比裁掉最少的尺寸（Fibo 2.0 '
-      + '的训练尺寸）。'
+      + '的训练尺寸），或用 shrink_to_grid 只缩不放、每边向下取整到网格'
+      + '（Ideogram 4.6 的参考图规则）。'
       + '默认使用 Lanczos-3 重采样；\'bilinear\''
       + ' 更省，\'bicubic\' 与 PIL 一致。f16 与 f32 帧（RGB 或 RGBA）以任一滤'
       + '波器在 GPU 上重采样；u8 RGB 帧用 bilinear 或 lanczos 时走 GPU；其余'
@@ -9332,7 +9544,8 @@ const STRINGS = {
       + ' / 拉伸 / 手動）與填充色均可設定——或用 pad_to_grid / crop_to_grid '
       + '依來源自身的長寬比落到邊長網格上（FLUX.3 的參考圖規則），或用 '
       + 'crop_to_area 落到某個面積附近、依其長寬比裁掉最少的尺寸（Fibo 2.0 '
-      + '的訓練尺寸）。'
+      + '的訓練尺寸），或用 shrink_to_grid 只縮不放、每邊向下取整到網格'
+      + '（Ideogram 4.6 的參考圖規則）。'
       + '預設使用 Lanczos-3 重新取樣；'
       + '\'bilinear\' 更省，\'bicubic\' 與 PIL 一致。f16 與 f32 影格（RGB 或 '
       + 'RGBA）以任一濾波器在 GPU 上重新取樣；u8 RGB 影格用 bilinear 或 '
@@ -9358,7 +9571,12 @@ const STRINGS = {
       + 'max_pixels，每边向下取整到 `grid` 并居中裁剪——FLUX.3 对多张参考图'
       + '中每一张的规则）| crop_to_area（在 `grid` 上、与 `megapixels` 相差 '
       + '10% 以内、按图片宽高比裁掉最少的尺寸，覆盖后居中裁剪，可放大也可'
-      + '缩小——Fibo 2.0 的训练尺寸，即 Bria 的 get_image_size）',
+      + '缩小——Fibo 2.0 的训练尺寸，即 Bria 的 get_image_size）| '
+      + 'shrink_to_grid（只缩小、绝不放大，到不超过 max_pixels，再把每边向下'
+      + '取整到 `grid`（至少一格），把图拉伸到该尺寸——Ideogram 4.6 的参考图'
+      + '规则，grid 32、max_pixels 16777216，algorithm 为 bicubic 时在 8 位图'
+      + '上按 Pillow 的方式计算；原尺寸以 `resize_to` 随附，在此尺寸上做的编'
+      + '辑结果会被缩放回去）',
       '長寬比處理方式：pad（對齊長邊並用 pad_color 填充）| crop（對齊短邊並'
       + '置中裁剪）| stretch（改變長寬比）| manual（從 src_x,src_y 起按 '
       + 'scale 取樣，其餘填充）。另有兩種依來源決定輸出尺寸、忽略 '
@@ -9369,12 +9587,17 @@ const STRINGS = {
       + 'max_pixels，每邊向下取整到 `grid` 並置中裁剪——FLUX.3 對多張參考圖'
       + '中每一張的規則）| crop_to_area（在 `grid` 上、與 `megapixels` 相差 '
       + '10% 以內、依圖片長寬比裁掉最少的尺寸，覆蓋後置中裁剪，可放大也可'
-      + '縮小——Fibo 2.0 的訓練尺寸，即 Bria 的 get_image_size）'],
+      + '縮小——Fibo 2.0 的訓練尺寸，即 Bria 的 get_image_size）| '
+      + 'shrink_to_grid（只縮小、絕不放大，到不超過 max_pixels，再把每邊向下'
+      + '取整到 `grid`（至少一格），把圖拉伸到該尺寸——Ideogram 4.6 的參考圖'
+      + '規則，grid 32、max_pixels 16777216，algorithm 為 bicubic 時在 8 位元'
+      + '圖上按 Pillow 的方式計算；原尺寸以 `resize_to` 隨附，在此尺寸上做的'
+      + '編輯結果會被縮放回去）'],
   'cfg.image-resample.grid': ['',
-      'pad_to_grid / crop_to_grid / crop_to_area：每条输出边都落在其倍数上'
-      + '（16：一个 FLUX VAE 潜变量格）',
-      'pad_to_grid / crop_to_grid / crop_to_area：每條輸出邊都落在其倍數上'
-      + '（16：一個 FLUX VAE 潛變量格）'],
+      'pad_to_grid / crop_to_grid / crop_to_area / shrink_to_grid：每条输出'
+      + '边都落在其倍数上（16：一个 FLUX VAE 潜变量格）',
+      'pad_to_grid / crop_to_grid / crop_to_area / shrink_to_grid：每條輸出'
+      + '邊都落在其倍數上（16：一個 FLUX VAE 潛變量格）'],
   'cfg.image-resample.megapixels': ['',
       'crop_to_area：选取尺寸所依据的面积，以 1024 x 1024 为单位。Fibo 2.0 '
       + '在约 1 上训练；Bria 的服务也提供 4（1:1 为 2048 x 2048，16:9 为 '
@@ -9383,12 +9606,12 @@ const STRINGS = {
       + '在約 1 上訓練；Bria 的服務也提供 4（1:1 為 2048 x 2048，16:9 為 '
       + '2816 x 1584）'],
   'cfg.image-resample.max_pixels': ['',
-      'pad_to_grid / crop_to_grid：输出最多的像素数（pad_to_grid 计入填充后'
-      + '的画布）。FLUX.3 单张参考图用 4194304（4 MiB），多张时每张用 '
-      + '1048576（1 MiB）',
-      'pad_to_grid / crop_to_grid：輸出最多的像素數（pad_to_grid 計入填補後'
-      + '的畫布）。FLUX.3 單張參考圖用 4194304（4 MiB），多張時每張用 '
-      + '1048576（1 MiB）'],
+      'pad_to_grid / crop_to_grid / shrink_to_grid：输出最多的像素数'
+      + '（pad_to_grid 计入填充后的画布）。FLUX.3 单张参考图用 4194304'
+      + '（4 MiB），多张时每张用 1048576（1 MiB）；Ideogram 4.6 用 16777216',
+      'pad_to_grid / crop_to_grid / shrink_to_grid：輸出最多的像素數'
+      + '（pad_to_grid 計入填補後的畫布）。FLUX.3 單張參考圖用 4194304'
+      + '（4 MiB），多張時每張用 1048576（1 MiB）；Ideogram 4.6 用 16777216'],
   'cfg.image-resample.min_side': ['',
       'pad_to_grid：画布最短的边长；更小的图像会被填充到该长度',
       'pad_to_grid：畫布最短的邊長；更小的影像會被填補到該長度'],
@@ -10415,6 +10638,337 @@ const STRINGS = {
       + '输出一张，带着输入的边带',
       '修復（x1）或放大（x2、x4）後的影像，平面 RGB [3, sH, sW]，每輸入一張'
       + '輸出一張，帶著輸入的邊帶'],
+
+  // ---- Vidu S3 Generate (visual) ----
+  'stage.vidu-s3-generate.name': ['', 'Vidu S3 生成', 'Vidu S3 生成'],
+  'stage.vidu-s3-generate.doc': ['',
+      'Vidu S3 Pro / Mini：由一张图片和它的音轨生成会说话的人物（Avatar），'
+      + '或按一条指令编辑一段视频（Editing），24 fps（GensPI/Vidu-S3：主干'
+      + '——Pro 的 MoE 或 Mini 的稠密主干——、2 倍细化器、T5Gemma、Wan2.2 '
+      + 'VAE 的编码器与 LightVAE 解码器）',
+      'Vidu S3 Pro / Mini：由一張圖片和它的音軌產生會說話的人物（Avatar），'
+      + '或按一條指令編輯一段影片（Editing），24 fps（GensPI/Vidu-S3：主幹'
+      + '——Pro 的 MoE 或 Mini 的稠密主幹——、2 倍細化器、T5Gemma、Wan2.2 '
+      + 'VAE 的編碼器與 LightVAE 解碼器）'],
+  'cfg.vidu-s3-generate.hf_dir': ['',
+      'Vidu S3 模型：GensPI/Vidu-S3-avatar-pro、-avatar-mini、-editing-pro '
+      + '或 -editing-mini（模型库中的键），或一个路径——存放 '
+      + 'model_index.json 的任务目录（avatar-pro/、avatar-mini/、'
+      + 'editing-pro/、editing-mini/），或由 `task`（及 `variant`）指定的'
+      + '仓库根目录',
+      'Vidu S3 模型：GensPI/Vidu-S3-avatar-pro、-avatar-mini、-editing-pro '
+      + '或 -editing-mini（模型庫中的鍵），或一個路徑——存放 '
+      + 'model_index.json 的任務目錄（avatar-pro/、avatar-mini/、'
+      + 'editing-pro/、editing-mini/），或由 `task`（及 `variant`）指定的'
+      + '倉庫根目錄'],
+  'cfg.vidu-s3-generate.task': ['',
+      'avatar | editing，用于 `hf_dir` 是仓库根目录的情况；留空（默认）取'
+      + '任务目录自己的任务',
+      'avatar | editing，用於 `hf_dir` 是倉庫根目錄的情況；留空（預設）取'
+      + '任務目錄自己的任務'],
+  'cfg.vidu-s3-generate.variant': ['',
+      'pro | mini，用于 `hf_dir` 是仓库根目录的情况：Pro（29 个块，MoE，'
+      + 'W4A8）或 Mini（24 个稠密块，W8A8：不到 Pro 权重的三分之一）；留空'
+      + '（默认）取任务目录自己的版本，根目录两者皆有时取 Pro',
+      'pro | mini，用於 `hf_dir` 是倉庫根目錄的情況：Pro（29 個區塊，MoE，'
+      + 'W4A8）或 Mini（24 個稠密區塊，W8A8：不到 Pro 權重的三分之一）；留空'
+      + '（預設）取任務目錄自己的版本，根目錄兩者皆有時取 Pro'],
+  'cfg.vidu-s3-generate.text_encoder_dir': ['',
+      'T5Gemma（google/t5gemma-9b-9b-prefixlm-it，需授权：先在 Hugging '
+      + 'Face 上接受其条款）：它的配置、分词器与权重',
+      'T5Gemma（google/t5gemma-9b-9b-prefixlm-it，需授權：先在 Hugging '
+      + 'Face 上接受其條款）：它的設定、分詞器與權重'],
+  'cfg.vidu-s3-generate.video_vae': ['',
+      'Wan2.2 的视频 VAE：Wan2.2_VAE.pth，或存放它的目录'
+      + '（Wan-AI/Wan2.2-TI2V-5B）',
+      'Wan2.2 的影片 VAE：Wan2.2_VAE.pth，或存放它的目錄'
+      + '（Wan-AI/Wan2.2-TI2V-5B）'],
+  'cfg.vidu-s3-generate.wav2vec_dir': ['',
+      'Avatar 的语音编码器（facebook/wav2vec2-base-960h）',
+      'Avatar 的語音編碼器（facebook/wav2vec2-base-960h）'],
+  'cfg.vidu-s3-generate.prompt': ['',
+      '片段的内容：一段文字，或提示时间线的 JSON——[{"start": 0, "end": 2, '
+      + '"prompt": "..."}, ...]（仅 Avatar；Editing 只取一条提示）。接上 '
+      + 'prompt 端口时，其节拍会取代它',
+      '片段的內容：一段文字，或提示時間軸的 JSON——[{"start": 0, "end": 2, '
+      + '"prompt": "..."}, ...]（僅 Avatar；Editing 只取一條提示）。接上 '
+      + 'prompt 連接埠時，其節拍會取代它'],
+  'cfg.vidu-s3-generate.image': ['',
+      'Avatar：说话的那张图片', 'Avatar：說話的那張圖片'],
+  'cfg.vidu-s3-generate.audio': ['',
+      'Avatar：它的音轨，长度至少为 `duration`（任何 FFmpeg 能读的文件；按'
+      + '其自身采样率读入，再像发布版本那样重采样到 48 kHz）',
+      'Avatar：它的音軌，長度至少為 `duration`（任何 FFmpeg 能讀的檔案；按'
+      + '其自身取樣率讀入，再像發佈版本那樣重新取樣到 48 kHz）'],
+  'cfg.vidu-s3-generate.video': ['',
+      'Editing：源视频（像发布版本那样按 24 fps 读取：每个输出帧取不晚于它'
+      + '的最后一个源帧）',
+      'Editing：來源影片（像發佈版本那樣按 24 fps 讀取：每個輸出影格取不晚'
+      + '於它的最後一個來源影格）'],
+  'cfg.vidu-s3-generate.reference_images': ['',
+      'Editing：至多两张图片，表示编辑要带入的东西（路径）；不给则取源视频'
+      + '的第一帧',
+      'Editing：至多兩張圖片，表示編輯要帶入的東西（路徑）；不給則取來源影'
+      + '片的第一格'],
+  'cfg.vidu-s3-generate.reference_timeline': ['',
+      'Avatar：随时间变化的参考图片——一个 JSON 文件的路径，或数组本身：'
+      + '[{"start": 0, "images": [至多 3 个路径]}, ...]（文件里的相对路径从'
+      + '它所在的目录算起）',
+      'Avatar：隨時間變化的參考圖片——一個 JSON 檔案的路徑，或陣列本身：'
+      + '[{"start": 0, "images": [至多 3 個路徑]}, ...]（檔案裡的相對路徑從'
+      + '它所在的目錄算起）'],
+  'cfg.vidu-s3-generate.duration': ['',
+      '秒数：Avatar 片段的长度（0.5 的正整数倍；默认 1），Editing 截取源'
+      + '视频的长度（默认：全部）',
+      '秒數：Avatar 片段的長度（0.5 的正整數倍；預設 1），Editing 截取來源'
+      + '影片的長度（預設：全部）'],
+  'cfg.vidu-s3-generate.resolution': ['',
+      '主干的面积预设（384、512、768 为边长；360p 480、480p 640、540p 720、'
+      + '720p 960、1080p 1440）：片段以它的两倍、按输入的宽高比输出',
+      '主幹的面積預設（384、512、768 為邊長；360p 480、480p 640、540p 720、'
+      + '720p 960、1080p 1440）：片段以它的兩倍、按輸入的長寬比輸出'],
+  'cfg.vidu-s3-generate.seed': ['',
+      '噪声的种子（主干与细化器共用）', '雜訊的種子（主幹與細化器共用）'],
+  'cfg.vidu-s3-generate.seed_sequence': ['',
+      '每次生成的种子：increment（seed + n）、randomize、keep',
+      '每次產生的種子：increment（seed + n）、randomize、keep'],
+  'cfg.vidu-s3-generate.i8_gemm': ['',
+      '加速模式（有损）：T5Gemma 的投影走 int8 GEMM 档位。主干与细化器按发布'
+      + '时就是 int8（W4A8、W8A8），无论这里如何设置都在矩阵核心上运行。仅矩阵'
+      + '核心（M5 及以后）：其他机器上不起作用。环境变量 VPIPE_I8_GEMM 优先',
+      '加速模式（失真）：T5Gemma 的投影走 int8 GEMM 檔位。主幹與細化器按發布'
+      + '時就是 int8（W4A8、W8A8），無論這裡如何設定都在矩陣核心上執行。僅矩陣'
+      + '核心（M5 及以後）：其他機器上不起作用。環境變數 VPIPE_I8_GEMM 優先'],
+  'cfg.vidu-s3-generate.i8_gemm_tier': ['',
+      'i8_gemm 用哪种 int8（与 generate-image 同义）：\'accurate\'（默认）每'
+      + '次调用按 64 一组量化 bf16 权重；\'fast\' 与 \'token\' 把投影以 int8 '
+      + '常驻（T5Gemma 18 GB 的投影约 9 GB），分别按旋转后的组或按通道；'
+      + '\'token_plain\' 相同但不旋转',
+      'i8_gemm 用哪種 int8（與 generate-image 同義）：\'accurate\'（預設）每'
+      + '次呼叫按 64 一組量化 bf16 權重；\'fast\' 與 \'token\' 把投影以 int8 '
+      + '常駐（T5Gemma 18 GB 的投影約 9 GB），分別按旋轉後的組或按通道；'
+      + '\'token_plain\' 相同但不旋轉'],
+  'cfg.vidu-s3-generate.sage_attn': ['',
+      '加速模式（有损）：在矩阵核心上用 SageAttention 的 int8 QK——主干中视频'
+      + '对所有键的注意力（以及 Editing 中源视频对自身的注意力）和细化器的联合'
+      + '注意力，从 4096 个查询行起，那里才划算。仅矩阵核心（M5 及以后）：其他'
+      + '机器上不起作用',
+      '加速模式（失真）：在矩陣核心上用 SageAttention 的 int8 QK——主幹中影片'
+      + '對所有鍵的注意力（以及 Editing 中來源影片對自身的注意力）和細化器的聯合'
+      + '注意力，從 4096 個查詢列起，那裡才划算。僅矩陣核心（M5 及以後）：其他'
+      + '機器上不起作用'],
+  'cfg.vidu-s3-generate.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8（P 相对每行的当前最大值，V 按通道量化，'
+      + '累加保持在 int32）',
+      '配合 sage_attn：P*V 也用 int8（P 相對每列的當前最大值，V 按通道量化，'
+      + '累加保持在 int32）'],
+  'cfg.vidu-s3-generate.sol_attn': ['',
+      '加速注意力（有损）：在主干中视频对所有键的注意力上用 Sol-Attn——在在线'
+      + 'softmax 中按整块路由键，未保留的块以其键的质心和值的和代替。历史帧与'
+      + '当前块被路由（当前块自身的键块始终精确，见 sol_local_radius）；条件部分'
+      + '——Avatar 的参考、音频和字幕，Editing 的源视频、参考和字幕——精确参与。'
+      + '键少于 16 块的调用保持稠密，把块提交到历史的那次前向也是（见 '
+      + 'sol_route_commits）。在矩阵核心上配合 sage_attn，保留的块走 '
+      + 'SageAttention 的 int8。所有 GPU 可用；细化器（见 refine_sol_attn）'
+      + '和主干的其他注意力不受影响',
+      '加速注意力（失真）：在主幹中影片對所有鍵的注意力上用 Sol-Attn——在線上'
+      + 'softmax 中按整塊路由鍵，未保留的塊以其鍵的質心和值的和代替。歷史影格與'
+      + '當前區塊被路由（當前區塊自身的鍵塊始終精確，見 sol_local_radius）；條件'
+      + '部分——Avatar 的參考、音訊和字幕，Editing 的來源影片、參考和字幕——精確'
+      + '參與。鍵少於 16 塊的呼叫保持稠密，把區塊提交到歷史的那次前向也是（見 '
+      + 'sol_route_commits）。在矩陣核心上配合 sage_attn，保留的塊'
+      + '走 SageAttention 的 int8。所有 GPU 可用；細化器（見 refine_sol_attn）'
+      + '和主幹的其他注意力不受影響'],
+  'cfg.vidu-s3-generate.sol_tau': ['',
+      'Sol-Attn 的路由阈值，以查询块自身代理分数的标准差计：越高保留的块越少'
+      + '（更快，更不精确）',
+      'Sol-Attn 的路由閾值，以查詢塊自身代理分數的標準差計：越高保留的塊越少'
+      + '（更快，更不精確）'],
+  'cfg.vidu-s3-generate.sol_tau_steps': ['',
+      '逐步的 sol_tau，逗号分隔（"1.0,1.5"）：第 i 项用于每个块的第 i 个去噪'
+      + '步，超出列表的步用最后一项；为空时用 sol_tau',
+      '逐步的 sol_tau，逗號分隔（"1.0,1.5"）：第 i 項用於每個區塊的第 i 個'
+      + '去噪步，超出列表的步用最後一項；為空時用 sol_tau'],
+  'cfg.vidu-s3-generate.sol_dense_layers': ['',
+      '主干前面保持稠密的块数（0 表示每块都路由）',
+      '主幹前面保持稠密的區塊數（0 表示每塊都路由）'],
+  'cfg.vidu-s3-generate.sol_dense_steps': ['',
+      '每个块前面保持稠密的去噪步数（0，默认，表示每步都路由）',
+      '每個區塊前面保持稠密的去噪步數（0，預設，表示每步都路由）'],
+  'cfg.vidu-s3-generate.sol_key_block': ['',
+      '一个路由块概括的键数：32 或 64；0（默认）取 64',
+      '一個路由塊概括的鍵數：32 或 64；0（預設）取 64'],
+  'cfg.vidu-s3-generate.sol_threshold': ['',
+      '路由如何估计查询块的离散度：\'diag\'（默认）用键质心的逐通道方差，'
+      + '\'exact\' 用其协方差（同一 tau 下保留的块更少）',
+      '路由如何估計查詢塊的離散度：\'diag\'（預設）用鍵質心的逐通道變異數，'
+      + '\'exact\' 用其共變異數（同一 tau 下保留的塊更少）'],
+  'cfg.vidu-s3-generate.sol_local_radius': ['',
+      '查询自身所在块两侧始终精确参与的键块数',
+      '查詢自身所在塊兩側始終精確參與的鍵塊數'],
+  'cfg.vidu-s3-generate.sol_route_commits': ['',
+      '提交一个块到历史的那次前向也做路由。关闭（默认）时它走稠密注意力：'
+      + '之后的每个块都读取它写入的键和值，路由误差会留在历史中并逐块累积',
+      '提交一個塊到歷史的那次前向也做路由。關閉（預設）時它走稠密注意力：'
+      + '之後的每個塊都讀取它寫入的鍵和值，路由誤差會留在歷史中並逐塊累積'],
+  'cfg.vidu-s3-generate.refine_sol_attn': ['',
+      '加速注意力（有损）：在细化器的联合注意力上用 Sol-Attn——视频的查询对'
+      + '所有键路由（每块自己的相邻键块精确，见 sol_local_radius），音频的查询'
+      + '稠密参与，音频的键精确，开启 refine_sol_exact_reference 时窗口开头的'
+      + '干净帧也精确。sol_key_block、sol_threshold 和 sol_local_radius 与 '
+      + 'sol_attn 共用；在矩阵核心上配合 sage_attn，保留的块走 SageAttention '
+      + '的 int8。所有 GPU 可用',
+      '加速注意力（失真）：在細化器的聯合注意力上用 Sol-Attn——影片的查詢對'
+      + '所有鍵路由（每塊自己的相鄰鍵塊精確，見 sol_local_radius），音訊的查詢'
+      + '稠密參與，音訊的鍵精確，開啟 refine_sol_exact_reference 時視窗開頭的'
+      + '乾淨影格也精確。sol_key_block、sol_threshold 和 sol_local_radius 與 '
+      + 'sol_attn 共用；在矩陣核心上配合 sage_attn，保留的塊走 SageAttention '
+      + '的 int8。所有 GPU 可用'],
+  'cfg.vidu-s3-generate.refine_sol_tau': ['',
+      '细化器 Sol-Attn 的路由阈值（同 sol_tau：越高保留的块越少）',
+      '細化器 Sol-Attn 的路由閾值（同 sol_tau：越高保留的塊越少）'],
+  'cfg.vidu-s3-generate.refine_sol_dense_layers': ['',
+      '细化器前面保持稠密的块数（0 表示每块都路由）',
+      '細化器前面保持稠密的區塊數（0 表示每塊都路由）'],
+  'cfg.vidu-s3-generate.refine_sol_exact_reference': ['',
+      '在 refine_sol_attn 下让细化窗口开头的干净帧（参考图，或上一窗口的最后'
+      + '一帧）像音频一样精确参与（默认开启）',
+      '在 refine_sol_attn 下讓細化視窗開頭的乾淨影格（參考圖，或上一視窗的最後'
+      + '一格）像音訊一樣精確參與（預設開啟）'],
+  'cfg.vidu-s3-generate.autotune': ['',
+      'int8 accurate 档的 split-K 调优器是否实测：false 时什么都不计时，也不'
+      + '读取保存的调优结果，直接采用这块 GPU 上被认为最快的选择，因此一次运行'
+      + '可以原样重现（accel-keys.h kAutotune）。默认 true',
+      'int8 accurate 檔的 split-K 調校器是否實測：false 時什麼都不計時，也不'
+      + '讀取保存的調校結果，直接採用這塊 GPU 上被認為最快的選擇，因此一次執行'
+      + '可以原樣重現（accel-keys.h kAutotune）。預設 true'],
+  'cfg.vidu-s3-generate.tensor_parallel': ['',
+      '让本 stage 作为 Vidu S3 跨主机拆分中的一个 RANK '
+      + '（generative-models/tensor-parallel.h）：{rank, ranks, heads: 模型 32 '
+      + '个头中的 [first, end]——不写则平均拆分；Pro 取整四分之一（8 的倍数，'
+      + '即发布版本自己的四个 rank），Mini 可在任意头边界拆分——transport: '
+      + '插件注册传输时使用的名称，params: 该传输自己的参数，原样传递；'
+      + 'checkpoint_id: true 时每段视频的第一次交换为其 checkpoint 的身份，'
+      + 'checkpoint 不同的 rank 会失败，须对每个 rank 同样设置}。backbone 和 '
+      + 'refiner 各自持有该 rank 在每个 block 中的那部分头及随之而来的前馈行'
+      + '（Pro 的专家为这些发布 rank 的切片，路由器完整运行），并在每个门控'
+      + '残差之前通过传输加上其他 rank 的部分和，每段视频一个通道。不读取 '
+      + '`ffn`：前馈跟随头。条件编码（T5Gemma、声音、VAE 编码）、解码和标记'
+      + '在每个 rank 上完整运行，每个 rank 都输出这段视频：请给每个 rank '
+      + '相同的提示词、文件、种子和设置',
+      '讓本 stage 作為 Vidu S3 跨主機拆分中的一個 RANK '
+      + '（generative-models/tensor-parallel.h）：{rank, ranks, heads: 模型 32 '
+      + '個頭中的 [first, end]——不寫則平均拆分；Pro 取整四分之一（8 的倍數，'
+      + '即發佈版本自己的四個 rank），Mini 可在任意頭邊界拆分——transport: '
+      + '外掛註冊傳輸時使用的名稱，params: 該傳輸自己的參數，原樣傳遞；'
+      + 'checkpoint_id: true 時每段影片的第一次交換為其 checkpoint 的身分，'
+      + 'checkpoint 不同的 rank 會失敗，須對每個 rank 同樣設定}。backbone 和 '
+      + 'refiner 各自持有該 rank 在每個 block 中的那部分頭及隨之而來的前饋列'
+      + '（Pro 的專家為這些發佈 rank 的切片，路由器完整執行），並在每個門控'
+      + '殘差之前透過傳輸加上其他 rank 的部分和，每段影片一個通道。不讀取 '
+      + '`ffn`：前饋跟隨頭。條件編碼（T5Gemma、聲音、VAE 編碼）、解碼和標記'
+      + '在每個 rank 上完整執行，每個 rank 都輸出這段影片：請給每個 rank '
+      + '相同的提示詞、檔案、種子和設定'],
+  'cfg.vidu-s3-generate.watermark': ['',
+      '在每一帧上绘制标记（默认），与发布版本绘制 "AI-generated" 的方式相同。'
+      + 'Vidu S3 许可（V.1.j）禁止移除、遮盖或改动其输出上的 AI 生成标识，'
+      + '除非许可方或适用法律允许：关闭标记或在下面修改它，由运营者决定并'
+      + '承担责任（关闭时本 stage 会发出警告）',
+      '在每一格上繪製標記（預設），與發佈版本繪製 "AI-generated" 的方式相同。'
+      + 'Vidu S3 授權（V.1.j）禁止移除、遮蓋或改動其輸出上的 AI 生成標識，'
+      + '除非授權方或適用法律允許：關閉標記或在下面修改它，由營運者決定並'
+      + '承擔責任（關閉時本 stage 會發出警告）'],
+  'cfg.vidu-s3-generate.watermark_text': ['',
+      '标记的文字，一行（默认为发布版本的 "AI-generated"）',
+      '標記的文字，一行（預設為發佈版本的 "AI-generated"）'],
+  'cfg.vidu-s3-generate.watermark_size': ['',
+      '标记的字号，以输出帧的像素计，最大 4096；0（默认）为发布版本的 '
+      + 'max(18, width / 32)',
+      '標記的字級，以輸出影格的像素計，最大 4096；0（預設）為發佈版本的 '
+      + 'max(18, width / 32)'],
+  'cfg.vidu-s3-generate.watermark_opacity': ['',
+      '文字的不透明度，大于 0、至多为 1（默认为发布版本的 0.15）；其黑色阴影'
+      + '为它的三分之二（发布版本的 0.10）',
+      '文字的不透明度，大於 0、至多為 1（預設為發佈版本的 0.15）；其黑色陰影'
+      + '為它的三分之二（發佈版本的 0.10）'],
+  'cfg.vidu-s3-generate.watermark_position': ['',
+      '标记所在的帧角：bottom_right（默认，发布版本的位置）、bottom_left、'
+      + 'top_right、top_left',
+      '標記所在的影格角落：bottom_right（預設，發佈版本的位置）、'
+      + 'bottom_left、top_right、top_left'],
+  'cfg.vidu-s3-generate.watermark_margin': ['',
+      '从帧的边缘到文字框的像素数（默认为发布版本的 10）；放不下标记的片段'
+      + '会在生成之前被拒绝',
+      '從影格的邊緣到文字框的像素數（預設為發佈版本的 10）；放不下標記的片段'
+      + '會在產生之前被拒絕'],
+  'port.vidu-s3-generate.in.prompt': ['',
+      '可选：一条提示（字符串或 {text}），或一个对象，含一次生成要用的配置'
+      + '键；每个节拍生成一个片段',
+      '可選：一條提示（字串或 {text}），或一個物件，含一次產生要用的設定'
+      + '鍵；每個節拍產生一個片段'],
+  'port.vidu-s3-generate.out.frames': ['',
+      '片段的帧，平面 u8 [3, H, W]，24 fps，像发布版本那样标上 '
+      + '"AI-generated"（`watermark` 系列键）',
+      '片段的影格，平面 u8 [3, H, W]，24 fps，像發佈版本那樣標上 '
+      + '"AI-generated"（`watermark` 系列鍵）'],
+  'port.vidu-s3-generate.out.audio': ['',
+      'Avatar 的音轨，与发布版本混流时相同：f32 [2, n]，48 kHz（前面一帧的'
+      + '静音），每个片段一个节拍',
+      'Avatar 的音軌，與發佈版本混流時相同：f32 [2, n]，48 kHz（前面一格的'
+      + '靜音），每個片段一個節拍'],
+  'port.vidu-s3-generate.out.preview': ['',
+      '可选：主干去噪时的实时预览：平面 u8 RGB [F, 3, H, W]，即到目前为止'
+      + '的片段——已提交的块，加上当前块的干净估计——以主干的尺寸，每渲染'
+      + '一步一个节拍，按片段的 24 fps 播放，由 `preview_vae` 指定的小型'
+      + '自编码器（madebyollin 的 taew2_2）解码。推送式（DropOldest，单个'
+      + '消费者）：没人读的预览会被丢弃，绝不等待。不接线时什么都不解码',
+      '可選：主幹去噪時的即時預覽：平面 u8 RGB [F, 3, H, W]，即到目前為止'
+      + '的片段——已提交的區塊，加上目前區塊的乾淨估計——以主幹的尺寸，每渲染'
+      + '一步一個節拍，按片段的 24 fps 播放，由 `preview_vae` 指定的小型'
+      + '自編碼器（madebyollin 的 taew2_2）解碼。推送式（DropOldest，單一'
+      + '消費者）：沒人讀的預覽會被丟棄，絕不等待。不接線時什麼都不解碼'],
+  'cfg.vidu-s3-generate.preview_vae': ['',
+      '可选：用于实时预览的小型自编码器（TAE）。主干每走完一个 Euler 步，'
+      + '到目前为止的片段会由它解码，写到 `preview` 输出端口。主干的潜空间是'
+      + 'Wan2.2 的（经白化），所以用 madebyollin 的 taew2_2。留空（默认）'
+      + '即关闭预览，什么都不登记、不解码；设了但端口不接时会登记内存（计划'
+      + '看不到端口的下游），但不解码',
+      '可選：用於即時預覽的小型自編碼器（TAE）。主幹每走完一個 Euler 步，'
+      + '到目前為止的片段會由它解碼，寫到 `preview` 輸出埠。主幹的潛空間是'
+      + 'Wan2.2 的（經白化），所以用 madebyollin 的 taew2_2。留空（預設）'
+      + '即關閉預覽，什麼都不登記、不解碼；設了但埠不接時會登記記憶體（計畫'
+      + '看不到埠的下游），但不解碼'],
+  'cfg.vidu-s3-generate.preview_every': ['',
+      '每 N 次主干前向渲染一次预览；最后一次总会渲染。每次渲染都解码到'
+      + '目前为止的整段片段，所以长片段的代价随长度的平方增长。填 0 即关闭'
+      + '预览',
+      '每 N 次主幹前向渲染一次預覽；最後一次總會渲染。每次渲染都解碼到'
+      + '目前為止的整段片段，所以長片段的代價隨長度的平方增長。填 0 即關閉'
+      + '預覽'],
+  'cfg.vidu-s3-generate.preview_max_edge': ['',
+      '预览画面的最长边（像素）；解码出的画面会按整数倍做盒式缩小，直到放'
+      + '得下。解码本身总以 TAE 自己的尺寸进行。填 0 即按解码原样发送',
+      '預覽畫面的最長邊（像素）；解碼出的畫面會按整數倍做盒式縮小，直到放'
+      + '得下。解碼本身總以 TAE 自己的尺寸進行。填 0 即按解碼原樣傳送'],
+  'cfg.vidu-s3-generate.preview_frames': ['',
+      '可选：预览的长度上限（帧）。0（默认）预览到目前为止的整段，N 只解码'
+      + '前 N 帧',
+      '可選：預覽的長度上限（影格）。0（預設）預覽到目前為止的整段，N 只解碼'
+      + '前 N 格'],
+  'cfg.vidu-s3-generate.preview_limit': ['',
+      '每个片段最多渲染 N 次预览（包括最后一次），均匀分布在主干的前向上：'
+      + '前向被切成 N 段，每段至多一次，所以第 ceil(前向数 / N) 次之前没有'
+      + '预览。0（默认）不设上限',
+      '每個片段最多渲染 N 次預覽（包括最後一次），均勻分布在主幹的前向上：'
+      + '前向被切成 N 段，每段至多一次，所以第 ceil(前向數 / N) 次之前沒有'
+      + '預覽。0（預設）不設上限'],
+  'cfg.vidu-s3-generate.preview_pace': ['',
+      '`step`（默认）：按 `preview_every`；`playback`：此外，上一次预览以 '
+      + '24 fps 播完一遍之前不渲染下一次（按它实际播放的帧数，至多 '
+      + '`preview_frames`）。最后一次前向的预览总会渲染',
+      '`step`（預設）：按 `preview_every`；`playback`：此外，上一次預覽以 '
+      + '24 fps 播完一遍之前不渲染下一次（按它實際播放的影格數，至多 '
+      + '`preview_frames`）。最後一次前向的預覽總會渲染'],
 
   // ---- Temporal Slice (visual) ----
   'stage.temporal-slice.name': ['', '时间切片', '時間切片'],

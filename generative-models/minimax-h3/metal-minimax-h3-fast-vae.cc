@@ -614,6 +614,14 @@ MetalMiniMaxH3FastVae::bind_kernels_(std::string* err)
     _fn_mma = _lib_mma.function("dense_gemm_mma_t_n128_f16");
     _fn_mma_wide = _lib_mma.function("dense_gemm_mma_t_n128x256_f16");
     _use_mma2 = _fn_mma.valid() && _fn_mma_wide.valid();
+    // The bias in the tile's epilogue, the product rounded ONCE as steel
+    // rounds it: added in a pass over a product already rounded to bf16,
+    // the DWD head read 1.39x the reference's bf16 distance from fp32 on
+    // an M5 Ultra (steel 0.98-1.05x). VPIPE_H3_FVAE_BIAS_PASS=1 is the A/B.
+    _fn_mma_b = _lib_mma.function("dense_gemm_mma_t_n128_bias_f16");
+    _fn_mma_wide_b = _lib_mma.function("dense_gemm_mma_t_n128x256_bias_f16");
+    _mma_bias = _use_mma2 && _fn_mma_b.valid() && _fn_mma_wide_b.valid() &&
+                std::getenv("VPIPE_H3_FVAE_BIAS_PASS") == nullptr;
     if (const char* e = std::getenv("VPIPE_H3_MMA_MIN_M")) {
       _mma_min_m = std::max(1, std::atoi(e));
     }
@@ -1091,10 +1099,12 @@ MetalMiniMaxH3FastVae::dense_(ComputeEncoder& enc, const SharedBuffer& x,
   if (_use_mma2 && M >= _mma_min_m && N >= 16 && M <= mma_row_band(N, K)) {
     const bool wide = mma_use_wide_tile(N, K);
     const int BN = wide ? 256 : 128;
-    enc.set_function(wide ? _fn_mma_wide : _fn_mma);
+    const bool fused = bias != nullptr && _mma_bias;
+    enc.set_function(fused ? (wide ? _fn_mma_wide_b : _fn_mma_b)
+                           : (wide ? _fn_mma_wide : _fn_mma));
     enc.set_buffer(0, x, xe * 2);
     enc.set_buffer(1, w);
-    enc.set_buffer(2, w);          // the bias slot, unread
+    enc.set_buffer(2, fused ? *bias : w);   // the plain tiles do not read it
     enc.set_buffer(3, y, ye * 2);
     enc.set_constant(4, K);
     enc.set_constant(5, N);
@@ -1102,7 +1112,7 @@ MetalMiniMaxH3FastVae::dense_(ComputeEncoder& enc, const SharedBuffer& x,
     enc.set_constant(7, 0);
     enc.dispatch({(unsigned)(((N + BN - 1) / BN) * 256),
                   (unsigned)((M + 127) / 128), 1}, {256, 1, 1});
-    if (bias != nullptr) {
+    if (bias != nullptr && !fused) {
       enc.set_function(_fn_bias_add);
       enc.set_buffer(0, y, ye * 2);
       enc.set_buffer(1, *bias);

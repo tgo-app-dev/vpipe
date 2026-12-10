@@ -316,6 +316,34 @@ add_vpipe_metal_kernel(affine_qmm_steel_bf16
                        SRC quant/affine_qmm_steel.metal
                        DEFINES VPIPE_ELT=bfloat
                        DEPENDS ${STEEL_GEMM_HDRS} quant/affine_qmm_loaders.h)
+# Vidu-S3 Pro (generative-models/vidu-s3/): its W4A8 projections -- the
+# smoothed per-row activation quantizer and the int8 GEMM over 4-bit
+# sign-magnitude codes times a per-16 u8 scale, dense and over the sorted
+# expert tiles, exact to the int32 sum. bf16 only: the model runs bf16.
+add_vpipe_metal_kernel(vidu_w4a8_bf16 SRC quant/vidu_w4a8.metal
+                       DEFINES VPIPE_ELT=bfloat
+                       DEPENDS ${STEEL_GEMM_HDRS} quant/vidu_w4a8.h)
+# ...and their matrix-core twins (int8 x int8 into int32: the same sums,
+# bit for bit), the W4A8 codes widened in registers. metal4.0 + MPP; bound
+# only where the GPU has matrix cores.
+add_vpipe_metal_kernel(vidu_w4a8_nax_bf16 SRC quant/vidu_w4a8_nax.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS quant/vidu_w4a8.h)
+# ...and its own small ops: the modulated RMSNorm, the gated residual, the
+# q / k norm and rotary, the router and the experts' combine.
+add_vpipe_metal_kernel(vidu_s3_bf16 SRC ops/vidu_s3.metal
+                       DEFINES VPIPE_ELT=bfloat)
+# ...and its video VAE (Wan2.2's causal encoder, the LightVAE decoder): the
+# implicit-GEMM convolution over f32 channel-last activations, the RMS
+# norm, patching, the shortcuts and the mid block's attention. A library of
+# its own: only the VAE loads it.
+add_vpipe_metal_kernel(vidu_vae SRC ops/vidu_vae.metal
+                       DEPENDS ${STEEL_GEMM_HDRS})
+# ...and its convolution on the matrix cores (metal4.0 + MPP): bound only
+# where the GPU has them.
+add_vpipe_metal_kernel(vidu_vae_nax SRC ops/vidu_vae_nax.metal
+                       STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS})
 # LoRA training: the backward's elementwise ops, loss and optimizers; the
 # GEMM shapes the forward's NT kernels do not cover (TN over the rows,
 # NN against a small factor); and the flash attention's backward.

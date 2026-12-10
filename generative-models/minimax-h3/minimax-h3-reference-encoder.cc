@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -294,7 +295,7 @@ reference_work_(const MediaReference& m, const ReferencePlan& plan,
     if (!resolve_reference_image_size(m.height, m.width, edge,
                                       plan.canvas_multiple,
                                       plan.reference_image_max_pixels, &th,
-                                      &tw)) {
+                                      &tw, plan.reference_image_upscale)) {
       return 1;
     }
     nf = 1;
@@ -522,7 +523,8 @@ reference_geometry_(const MediaReference& m, std::size_t i,
     if (!resolve_reference_image_size(m.height, m.width, edge,
                                       plan.canvas_multiple,
                                       plan.reference_image_max_pixels,
-                                      &g->th, &g->tw)) {
+                                      &g->th, &g->tw,
+                                      plan.reference_image_upscale)) {
       return false;
     }
     g->nf = 1;
@@ -856,6 +858,16 @@ encode_references(const std::vector<MediaReference>& refs,
     ReferenceFit fit;
     long long ms_audio = 0, ms_norm = 0, ms_vision = 0, ms_vae = 0;
     int vision_frames = 0;
+    // perf-flops: each model's count before this reference, for the
+    // timing line's TFLOP/s.
+    const std::uint64_t fl_vis0 =
+        models.vision != nullptr ? models.vision->flops_counted() : 0;
+    const std::uint64_t fl_vae0 =
+        models.video_vae != nullptr
+            ? models.video_vae->gpu_flops().flushed() : 0;
+    const std::uint64_t fl_aud0 =
+        models.audio_vae != nullptr
+            ? models.audio_vae->gpu_flops().flushed() : 0;
     fit.kind       = m.kind;
     fit.src_h      = m.height;
     fit.src_w      = m.width;
@@ -1071,7 +1083,8 @@ encode_references(const std::vector<MediaReference>& refs,
         if (!normalize_image_reference(m.rgb.data(), m.height, m.width, edge,
                                        plan.canvas_multiple,
                                        plan.reference_image_max_pixels, &px,
-                                       &th, &tw, &nerr)) {
+                                       &th, &tw, &nerr,
+                                       plan.reference_image_upscale)) {
           return fail(where + ": " + nerr);
         }
         nf = 1;
@@ -1318,6 +1331,25 @@ encode_references(const std::vector<MediaReference>& refs,
     }
 
     if (timing) {
+      // "N ms (X TFLOP, Y TFLOP/s)" where the model counted any.
+      auto rate = [](long long ms, std::uint64_t f) {
+        std::string t = std::to_string(ms) + " ms";
+        if (f == 0) { return t; }
+        const double tf = (double)f * 1e-12;
+        char b[64];
+        std::snprintf(b, sizeof b, " (%.3f TFLOP, %.1f TFLOP/s)", tf,
+                      ms > 0 ? tf / ((double)ms * 1e-3) : 0.0);
+        return t + b;
+      };
+      const std::uint64_t fl_vis =
+          models.vision != nullptr
+              ? models.vision->flops_counted() - fl_vis0 : 0;
+      const std::uint64_t fl_vae =
+          models.video_vae != nullptr
+              ? models.video_vae->gpu_flops().flushed() - fl_vae0 : 0;
+      const std::uint64_t fl_aud =
+          models.audio_vae != nullptr
+              ? models.audio_vae->gpu_flops().flushed() - fl_aud0 : 0;
       models.log(
           "[h3-refenc] " + where + " (" + kind + " " +
           std::to_string(m.num_frames) + "f " + std::to_string(m.width) + "x" +
@@ -1326,12 +1358,12 @@ encode_references(const std::vector<MediaReference>& refs,
           std::to_string(fit.canvas_h) + "): resize " +
           std::to_string(ms_norm) + " ms, vision tower " +
           std::to_string(vision_frames) + " frames " +
-          std::to_string(ms_vision) + " ms, video VAE " +
+          rate(ms_vision, fl_vis) + ", video VAE " +
           std::to_string(fit.vae_frames) + "f -> " +
           std::to_string(L.num_latent_frames) + " latent " +
-          std::to_string(ms_vae) + " ms, audio VAE " +
+          rate(ms_vae, fl_vae) + ", audio VAE " +
           std::to_string(L.num_audio_latents) + " latents " +
-          std::to_string(ms_audio) + " ms");
+          rate(ms_audio, fl_aud));
     }
 
     L.kind = m.kind == MediaReference::Kind::kImage ? Reference::Kind::kImage
@@ -1391,6 +1423,7 @@ encode_references(const std::vector<MediaReference>& refs,
                                       " reference(s)");
     }
     if (timing) { (void)tick(); }
+    const std::uint64_t fl_txt0 = models.text->flops_counted();
     r.conditioning = models.text->encode_references(pres, prompt,
                                                     &r.token_tags,
                                                     &r.n_tokens, &cerr);
@@ -1399,8 +1432,14 @@ encode_references(const std::vector<MediaReference>& refs,
                   (cerr.empty() ? "unknown error" : cerr) + ")");
     }
     if (timing) {
+      const long long ms = tick();
+      const double tf =
+          (double)(models.text->flops_counted() - fl_txt0) * 1e-12;
+      char b[96];
+      std::snprintf(b, sizeof b, " (%.3f TFLOP derived, %.1f TFLOP/s)", tf,
+                    ms > 0 ? tf / ((double)ms * 1e-3) : 0.0);
       models.log("[h3-refenc] presentation: " + std::to_string(r.n_tokens) +
-                 " tokens, conditioner " + std::to_string(tick()) + " ms");
+                 " tokens, conditioner " + std::to_string(ms) + " ms" + b);
     }
   }
 

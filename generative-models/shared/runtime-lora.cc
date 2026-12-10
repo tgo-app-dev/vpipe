@@ -251,12 +251,30 @@ Adapter::open(const std::string& path, MetalCompute* mc, std::string* err,
   }
   // An FP8 adapter (plain or scaled) is read factor by factor below; one
   // in an encoding that cannot be decoded is refused HERE, by name,
-  // rather than binding nothing and reporting success.
+  // rather than binding nothing and reporting success. ComfyUI's int8 and
+  // NVFP4 pass: a file can carry WHOLE weights beside its factors (a
+  // model's overwrites, read by the model, which decodes them), and a
+  // FACTOR in either is refused where it is read (take_ reads float or
+  // FP8 factors only).
   {
     fp8::Layout l;
     std::string ferr;
-    if (!fp8::scan(*w, &l, &ferr)) {
+    if (!fp8::scan(*w, &l, &ferr, /*int8=*/true, /*nvfp4=*/true)) {
       if (err != nullptr) { *err = path + ": " + ferr; }
+      return nullptr;
+    }
+    for (const std::string& t : w->tensor_names()) {
+      const auto* ti = w->info(t);
+      if (ti == nullptr || fp8::is_aux_name(t) ||
+          (ti->dtype != "I8" && ti->dtype != "U8") ||
+          t.find("lora") == std::string::npos) {
+        continue;
+      }
+      if (err != nullptr) {
+        *err = path + ": '" + t + "' is a LoRA factor stored as " +
+               ti->dtype + " codes, which this build does not read (float "
+               "and FP8 factors only)";
+      }
       return nullptr;
     }
   }

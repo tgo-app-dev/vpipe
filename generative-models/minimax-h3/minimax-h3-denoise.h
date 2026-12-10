@@ -162,6 +162,11 @@ struct DenoiseReport {
   StepUpdate update = StepUpdate::kEuler;
   std::vector<float> video_sigmas;
   std::vector<float> audio_sigmas;
+  // Wall seconds spent inside the steps' forwards (the DiT's, dial
+  // branches' included; a reused step's prediction too), against the
+  // whole loop's: a stage's TFLOP/s reads the DiT's count over these.
+  double forward_seconds = 0.0;
+  double seconds         = 0.0;
 };
 
 struct DenoiseRequest {
@@ -257,6 +262,16 @@ struct DenoiseRequest {
   // (1 - sigma[i], 1 - sigma[i + 1]), every held row r = t. A sampling
   // contract is refused.
   std::vector<double> refine_sigmas;
+  // A refine whose SOUNDTRACK IS STEPPED rather than held: a TWO-STAGE
+  // adapter's second stage (DWD UltraFrame; SamplingContract::split).
+  // The audio runs `refine_sigmas` mapped to the audio's shift
+  // (MiniMaxH3Scheduler::set_sigmas_mapped, as ComfyUI carries it), and
+  // the caller puts the draft's soundtrack in `audio` re-noised to the
+  // first of them, (1 - s_a0) a + s_a0 noise (a scheduler at the audio's
+  // shift, set_sigmas_mapped, gives s_a0). The adapter's contract is
+  // allowed here (it is its own second stage), its grid not read: the
+  // caller names the sigmas.
+  bool refine_audio = false;
   // The seed of the FRESH NOISE a re-noising sampler draws each step
   // (MetalMiniMaxH3Transformer::SamplingContract): the video's
   // generated rows, then the audio's, every step but the last. Its own
@@ -266,6 +281,17 @@ struct DenoiseRequest {
   // Leading steps whose attention runs DENSE with Sol-Attn on (see
   // Step::dense_attention). 0 routes every step.
   int sol_dense_steps = 0;
+  // This request's place in the SCHEDULE it continues: the index of its
+  // first step there, and the schedule's length (0: this request's own
+  // num_steps). A two-stage contract's second stage (DWD UltraFrame's
+  // refine) is the steps after its draft's, so every knob keyed by a step
+  // -- sol_dense_steps, sol_tau_steps, vdn_range_steps, Sage's
+  // pv8_from_step and its default, the first quarter of the steps --
+  // reads the two stages as one schedule. A one-step refine counted from
+  // 0 ran Sage's int8 P*V nowhere, and `sol_dense_steps: 1` left its one
+  // step dense where it meant the draft's first.
+  int schedule_step0 = 0;
+  int schedule_steps = 0;
   // Sol-Attn's tau STEP BY STEP (Step::sol_routing): entry i for step i,
   // the last for every step past the list; the threshold form stays the
   // DiT's. Empty: the DiT's own tau every step. A step sol_dense_steps

@@ -128,8 +128,24 @@ attention<bfloat, 32, 16, 120, 4, 1, bfloat, float>;
 
 // (Qwen3.5 head_dim 256 full-attention prefill uses the paged-KV variant
 // attn_steel_paged_bd256 below -- it serves both fresh and mid-context prefill
-// straight from the paged pool, so the contiguous bd256 entry point is not
-// instantiated.)
+// straight from the paged pool.)
+//
+// head_dim=256, contiguous, bf16: the Ideogram 4.6 DiT (18 heads x 256) on
+// a GPU without matrix cores. MLX's unsplit tile at BD 256 -- one simdgroup
+// a query row group holds the whole 256-wide accumulator (64 floats a
+// thread) and the threadgroup ~29 KB of 32 KB. The paged kernel's head-dim
+// split measured 1.38x this shape on causal LM prefill; this one is the
+// plain kernel, numerically the same as bd128's.
+template [[host_name("attn_steel_h_bd256_bf16")]] [[kernel]] decltype(attention<
+                                                                 bfloat,
+                                                                 32,
+                                                                 16,
+                                                                 256,
+                                                                 4,
+                                                                 1,
+                                                                 bfloat,
+                                                                 float>)
+attention<bfloat, 32, 16, 256, 4, 1, bfloat, float>;
 
 // head_dim=64 variant for the Qwen3-VL vision tower / Qwen3-ASR audio
 // encoder (both d_model/n_heads == 64). Same BQ/BK/WM/WN as bd128; only

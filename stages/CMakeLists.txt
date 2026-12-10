@@ -39,6 +39,7 @@ set(LOCAL_SOURCES
   flux2-model-config-stage.cc
   flux3-model-config-stage.cc
   fibo2-model-config-stage.cc
+  ideogram46-model-config-stage.cc
   moss-image-model-config-stage.cc
   krea2-model-config-stage.cc
   boogu-image-model-config-stage.cc
@@ -128,6 +129,7 @@ set(LOCAL_HEADERS
   flux2-model-config-stage.h
   flux3-model-config-stage.h
   fibo2-model-config-stage.h
+  ideogram46-model-config-stage.h
   moss-image-model-config-stage.h
   krea2-model-config-stage.h
   boogu-image-model-config-stage.h
@@ -184,6 +186,10 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_HEADERS audio-video/content-aware-continuation-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/alpha-mix-stage.cc)
   list(APPEND LOCAL_HEADERS audio-video/alpha-mix-stage.h)
+  list(APPEND LOCAL_SOURCES audio-video/diff-snapback.cc)
+  list(APPEND LOCAL_HEADERS audio-video/diff-snapback.h)
+  list(APPEND LOCAL_SOURCES audio-video/diff-snapback-stage.cc)
+  list(APPEND LOCAL_HEADERS audio-video/diff-snapback-stage.h)
   list(APPEND LOCAL_SOURCES save-tensor-stage.cc)
   list(APPEND LOCAL_HEADERS save-tensor-stage.h)
   list(APPEND LOCAL_SOURCES load-tensor-stage.cc)
@@ -194,6 +200,8 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_HEADERS audio-video/temporal-resample-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/relayvsr-upscale-stage.cc)
   list(APPEND LOCAL_HEADERS audio-video/relayvsr-upscale-stage.h)
+  list(APPEND LOCAL_SOURCES audio-video/vidu-s3-generate-stage.cc)
+  list(APPEND LOCAL_HEADERS audio-video/vidu-s3-generate-stage.h)
   list(APPEND LOCAL_SOURCES kandinsky-image-sr-stage.cc)
   list(APPEND LOCAL_HEADERS kandinsky-image-sr-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/audio-temporal-resample-stage.cc)

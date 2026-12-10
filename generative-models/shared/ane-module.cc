@@ -12,10 +12,15 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace vpipe {
 namespace genai {
@@ -23,6 +28,53 @@ namespace genai {
 namespace {
 
 namespace fs = std::filesystem;
+
+// ONE BUILD OF A DIRECTORY AT A TIME. A build writes `work_dir`, loads it
+// and removes it, and every build of one graph names the same directory
+// (CoreML's compile cache keys on the file's identity, so a fresh name
+// would compile cold every time). Two builds at once -- two models in one
+// process, a draft's DiT beside a refine's, two processes -- deleted each
+// other's files mid-load ("modelWithContentsOfURL failed"). An flock on a
+// file beside the directory serializes them across threads and processes
+// alike (each open() is its own lock owner); the second build then loads
+// warm. The lock file is the temp directory's, named by a hash of the
+// path (FNV-1a: the same in the host and in a plugin's toolkit copy), so
+// a directory the graph names gets nothing beside it; it stays, since
+// removing it would let a third build lock a new file while the second
+// still holds the old one.
+class BuildLock {
+public:
+  explicit BuildLock(const std::string& work_dir)
+  {
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    for (const unsigned char ch : work_dir) {
+      h = (h ^ ch) * 0x100000001b3ull;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "vpipe-ane-build-%016llx.lock",
+                  (unsigned long long)h);
+    std::error_code ec;
+    const std::string path =
+        (fs::temp_directory_path(ec) / name).string();
+    _fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (_fd >= 0 && ::flock(_fd, LOCK_EX) != 0) {
+      ::close(_fd);
+      _fd = -1;
+    }
+  }
+  ~BuildLock()
+  {
+    if (_fd >= 0) {
+      ::flock(_fd, LOCK_UN);
+      ::close(_fd);
+    }
+  }
+  BuildLock(const BuildLock&) = delete;
+  BuildLock& operator=(const BuildLock&) = delete;
+
+private:
+  int _fd = -1;
+};
 
 // The weight blob's on-disk shape, confirmed by stamping sparse
 // markers at known coordinates and locating them: a 64-byte file
@@ -142,6 +194,7 @@ AneModule::build(const SessionContextIntf* session,
   }
 
   std::error_code ec;
+  BuildLock lock(work_dir);
   if (!fs::exists(fs::path(template_dir) / "weights" / "weight.bin", ec)) {
     session->warn(fmt("ane-module: template has no weight blob: {}",
                       template_dir));
@@ -384,6 +437,7 @@ AneModule::build_emitted(const SessionContextIntf* session,
 
   std::string err;
   std::error_code ec;
+  BuildLock lock(work_dir);
   if (!AneEmitter::emit(spec, slabs, work_dir, &err)) {
     session->warn(fmt("ane-module: emit failed ({}); the caller should "
                       "keep its GPU path", err));
@@ -525,6 +579,7 @@ AneModule::build_runtime(const SessionContextIntf* session,
 
   std::string err;
   std::error_code ec;
+  BuildLock lock(work_dir);
   if (!AneEmitter::emit(spec, {}, work_dir, &err)) {
     session->warn(fmt("ane-module: runtime-weight emit failed ({}); the "
                       "caller should keep its GPU path", err));

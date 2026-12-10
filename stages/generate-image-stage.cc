@@ -12,6 +12,7 @@
 #include "common/flex-data.h"
 #include "common/size-about-area.h"
 #include "common/oport-policy.h"
+#include "common/perf-flops.h"
 #include "common/vpipe-format.h"
 #include "generative-models/image-model-registry.h"
 #include "generative-models/krea2/krea2-native-checkpoint.h"
@@ -139,7 +140,8 @@ constexpr int kMaxBatch = 64;
 // until it has been fetched. (Z-Image has no catalogued adapter to
 // offer.)
 constexpr std::string_view kLoraTypes =
-    "krea2-lora,flux2-lora,flux3-lora,qwen-image-21-lora,fibo2-lora";
+    "krea2-lora,flux2-lora,flux3-lora,qwen-image-21-lora,fibo2-lora,"
+    "ideogram46-lora";
 // Slots 3..8 here: the shared doc, plus what is true only on this stage.
 constexpr std::string_view kLoraMoreDoc =
     "one more runtime LoRA slot, read exactly as `lora2` is: applied "
@@ -152,14 +154,16 @@ constexpr std::string_view kLoraMoreDoc =
 const ConfigKey kAttrs[] = {
   {.key = "tensor_parallel", .type = ConfigType::Object, .required = false,
    .doc = "this stage as one RANK of a FLUX.3, Qwen-Image-2.1, Krea-2, "
-          "MOSS-Image, Z-Image or Fibo 2.0 DiT split across machines "
+          "MOSS-Image, Z-Image, Fibo 2.0 or Ideogram 4.6 DiT split across "
+          "machines "
           "(generative-models/tensor-parallel.h): {rank, ranks, heads: "
           "[first, end], ffn: [first, end] -- unsaid, an even split -- "
           "transport: the name a plugin registered its transport under, "
           "params: that transport's own, passed through; min_band_rows: "
           "given -- alike to every rank, and only to a peer whose libvpipe "
           "lists tensor-parallel-flux3/2, -qwen-image-21/2, -krea2/1, "
-          "-moss-image/1, -z-image/1 or -fibo2/1 -- each block's rows are "
+          "-moss-image/1, -z-image/1, -fibo2/1 or -ideogram46/1 -- each "
+          "block's rows are "
           "cut into bands of at least that many, each band's partial "
           "crossing under the next band's work; unsaid, whole blocks}. The "
           "rank holds its share of every block's projections -- streamed, "
@@ -168,11 +172,12 @@ const ConfigKey kAttrs[] = {
           "through the transport: once a block (a band) for FLUX.3, twice "
           "for Qwen-Image-2.1, Krea-2 (whose shares are whole groups of "
           "the query heads one kv head serves: four), MOSS-Image (whose two "
-          "text blocks run whole) and Z-Image, and three times in Fibo "
-          "2.0's injection blocks (their cross-attention a third partial). "
-          "Dense or affine weights (an affine pack's columns cut in whole "
-          "groups of 64); no ANE, no runtime LoRA. Every other family "
-          "refuses it"},
+          "text blocks run whole), Z-Image and Ideogram 4.6, and three "
+          "times in Fibo 2.0's injection blocks (their cross-attention a "
+          "third partial). Dense or affine weights (an affine pack's "
+          "columns cut in whole groups of 64); no ANE, no runtime LoRA -- "
+          "but Ideogram 4.6's, its adapters cut as its weights. Every "
+          "other family refuses it"},
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the models' kernel tuners MEASURE (int8 split-K, GEMM "
           "routes and tiles, a VAE's conv route and mid-attention, a "
@@ -187,7 +192,8 @@ const ConfigKey kAttrs[] = {
           "overrides it",
    .suggest_db = kModelRegistryDb, .suggest_db_type =
        "krea2,flux2,qwen-image,qwen-image-edit,qwen-image-21,"
-       "boogu-image,boogu-image-edit,z-image,flux3,moss-image,fibo2,vosr",
+       "boogu-image,boogu-image-edit,z-image,flux3,moss-image,fibo2,vosr,"
+       "ideogram46",
    .model_channel = "diffusion-model"},
   {.key = "dit_dir", .type = ConfigType::String, .required = false,
    .doc = "override DiT dir (e.g. a quantized 4/8-bit DiT); else "
@@ -199,7 +205,8 @@ const ConfigKey kAttrs[] = {
    .suggest_db = kModelRegistryDb,
    .suggest_db_type =
        "krea2-dit,flux2-dit,qwen-image-edit-dit,qwen-image-21-dit,"
-       "boogu-image-dit,z-image-dit,flux3-dit,moss-image-dit,fibo2-dit",
+       "boogu-image-dit,z-image-dit,flux3-dit,moss-image-dit,fibo2-dit,"
+       "ideogram46-dit",
    .is_path = true, .path_filter = "*.safetensors,*.ckpt"},
   {.key = "strength", .type = ConfigType::Real, .required = false,
    .doc = "img2img strength in [0,1]; 0 (default) = text-to-image from noise "
@@ -207,7 +214,7 @@ const ConfigKey kAttrs[] = {
   {.key = "height", .type = ConfigType::Int, .required = false,
    .doc = "output height, multiple of 16. Unset TOGETHER with width = infer "
           "from ref_latent0 (iport5) at its family's VAE scale; 256 if there "
-          "is no reference either"},
+          "is no reference either (Fibo 2.0 1024, Ideogram 4.6 2048)"},
   {.key = "width", .type = ConfigType::Int, .required = false,
    .doc = "output width, multiple of 16. Unset TOGETHER with height = infer "
           "from ref_latent0 (iport5); 256 if there is no reference either"},
@@ -361,8 +368,8 @@ const ConfigKey kAttrs[] = {
           "only when a row's max grows; Q goes per token. Every step and "
           "every row, the prompt's included. MEASURED on an M5 Pro, 8 heads "
           "x 20036 rows x 128 bf16: 44.0 ms against sage_attn's 50.6. "
-          "Taken by flux2, flux3, krea2, moss-image, qwen-image and "
-          "z-image; matrix cores only, as sage_attn",
+          "Taken by flux2, flux3, ideogram46, krea2, moss-image, "
+          "qwen-image and z-image; matrix cores only, as sage_attn",
    .def_bool = false},
   {.key = "i8_gemm", .type = ConfigType::Bool, .required = false,
    .doc = "accelerated mode (LOSSY): dynamic-int8 GEMMs for the DiT's big "
@@ -792,7 +799,7 @@ int8_layout_bytes_(const std::string& family, const std::string& dit)
   std::vector<std::string_view> stems;
   if (family == "z-image" || family == "fibo2") {
     stems = {"noise_refiner.", "layers."};
-  } else if (family == "moss-image") {
+  } else if (family == "moss-image" || family == "ideogram46") {
     stems = {"layers."};
   } else if (family == "krea2" || family == "qwen-image-21") {
     stems = {"transformer_blocks."};
@@ -818,6 +825,11 @@ int8_layout_bytes_(const std::string& family, const std::string& dit)
     // trunk, off the layout: it runs once a prompt, at the text's rows.
     if (family == "fibo2" &&
         nm.find(".cross_attention.") != std::string::npos) {
+      continue;
+    }
+    // Ideogram 4.6's modulation is one row a block: off the layout.
+    if (family == "ideogram46" &&
+        nm.find(".adaln_modulation.") != std::string::npos) {
       continue;
     }
     // FLUX.2's double blocks keep their TEXT stream (add_*, to_add_out,
@@ -919,6 +931,14 @@ dit_floor_bytes_(const std::string& root, const std::string& dit)
     genai::MetalFibo2Transformer::Config bc;
     if (genai::MetalFibo2Transformer::Config::read_dims(dit, &bc)) {
       return genai::MetalFibo2Transformer::streaming_floor_bytes(dit);
+    }
+  }
+  // IDEOGRAM 4.6 ANSWERS FOR ITSELF: its blocks are `layers.N.` beside a
+  // trunk the stem rule would read as another stack's.
+  {
+    genai::MetalIdeogram46Transformer::Config ic;
+    if (genai::MetalIdeogram46Transformer::Config::read_dims(dit, &ic)) {
+      return genai::MetalIdeogram46Transformer::streaming_floor_bytes(dit);
     }
   }
   // FLUX.3 ANSWERS FOR ITSELF too: its four stacks (three per-mode, one
@@ -1349,6 +1369,7 @@ constexpr const char* kWarmZImage = "z-image-dit";
 constexpr const char* kWarmFlux3  = "flux3-dit";
 constexpr const char* kWarmMoss   = "moss-image-dit";
 constexpr const char* kWarmFibo2  = "fibo2-dit";
+constexpr const char* kWarmIdeo46 = "ideogram46-dit";
 
 }  // namespace
 
@@ -1370,6 +1391,7 @@ GenerateImageStage::keep_models_warm_()
   keep_warm_dit_(kWarmFlux3, _flux3_dit_dir, _flux3_dit, "FLUX.3");
   keep_warm_dit_(kWarmMoss, _moss_dit_dir, _moss_dit, "MOSS-Image");
   keep_warm_dit_(kWarmFibo2, _fibo2_dit_dir, _fibo2_dit, "Fibo 2.0");
+  keep_warm_dit_(kWarmIdeo46, _ideo_dit_dir, _ideo_dit, "Ideogram 4.6");
 }
 
 template <class Cfg, class Spec>
@@ -1502,14 +1524,16 @@ GenerateImageStage::keep_warm_dit_(const char* kind, const std::string& dir,
   } else {
     bytes = model_memory::dir_weights_bytes(dir);
   }
-  if (dit->ane_armed()) {
-    if constexpr (requires { Dit::ane_plan_seq(_width, _height); }) {
-      bytes += Dit::ane_runtime_bytes(dit->config(),
-                                      Dit::ane_plan_seq(_width, _height));
-    } else {   // FLUX.2: sized by its image rows
-      bytes += Dit::ane_runtime_bytes(
-          dit->config(), ((_width > 0 ? _width : 1024) / 16) *
-                             ((_height > 0 ? _height : 1024) / 16));
+  if constexpr (requires { dit->ane_armed(); }) {
+    if (dit->ane_armed()) {
+      if constexpr (requires { Dit::ane_plan_seq(_width, _height); }) {
+        bytes += Dit::ane_runtime_bytes(dit->config(),
+                                        Dit::ane_plan_seq(_width, _height));
+      } else {   // FLUX.2: sized by its image rows
+        bytes += Dit::ane_runtime_bytes(
+            dit->config(), ((_width > 0 ? _width : 1024) / 16) *
+                               ((_height > 0 ? _height : 1024) / 16));
+      }
     }
   }
   session()->info(fmt(
@@ -1582,6 +1606,7 @@ unclaimed_class_(const std::string& transformer_dir)
                           "Flux3Transformer2DModel",
                           "MOSSImageTransformer",
                           "BriaFibo2Transformer2DModel",
+                          "Ideogram46Transformer2DModel",
                           "BooguImageTransformer2DModel"}) {
     if (cls == own) { return {}; }
   }
@@ -1619,7 +1644,8 @@ latent_scale_(const std::string& family)
   // Fibo 2.0 takes FLUX.2's VAE too (its own 2x patch is the same one
   // the VAE stage's latent already carries).
   if (family == "flux2" || family == "flux3" || family == "qwen-image-21" ||
-      family == "moss-image" || family == "fibo2") {
+      family == "moss-image" || family == "fibo2" ||
+      family == "ideogram46") {
     return 16;
   }
   return 8;
@@ -1686,6 +1712,9 @@ t2i_family_(const std::string& transformer_dir)
         // Fibo 2.0: Z-Image's block around a Perceiver and injection
         // blocks, on FLUX.2's VAE.
         if (cls == "BriaFibo2Transformer2DModel") { return "fibo2"; }
+        // Ideogram 4.6: a single-stream DiT on FLUX.2's VAE (a 32-channel
+        // one), its text the taps of a Qwen3-VL-8B.
+        if (cls == "Ideogram46Transformer2DModel") { return "ideogram46"; }
         if (cls == "QwenImageTransformer2DModel") { return "qwen-image-edit"; }
         // Qwen-Image-2.1. A DIFFERENT network from the line above --
         // single-stream, /16 VAE, RGBA -- and named here because the
@@ -1982,7 +2011,7 @@ GenerateImageStage::reset_run_state()
   // reloading on top of a resident copy is exactly what doubles peak
   // memory.
   if (!_dit && !_flux2_dit && !_qie_dit && !_boogu_dit && !_qi21_dit &&
-      !_zi_dit && !_flux3_dit && !_moss_dit && !_fibo2_dit) {
+      !_zi_dit && !_flux3_dit && !_moss_dit && !_fibo2_dit && !_ideo_dit) {
     _load_attempted = false;
     _dit_unloaded   = false;
     // The holding correction describes a DiT that is no longer here. A
@@ -2057,6 +2086,10 @@ GenerateImageStage::reset_run_state()
   // model config, read by declare_resources, which has run by now.
   _fibo2_guidance_cfg = -1.0;
   _fibo2_megapixels = 0.0;
+  // Ideogram 4.6's sampler: "no opinion" again.
+  _ideo_steps_cfg = 0;
+  _ideo_mu_cfg = _ideo_std_cfg = _ideo_alpha_cfg = -1e300;
+  _ideo_guidance_cfg = -1.0;
   _plan_model_cfg = FlexData{};
   // MOSS-Image's guidance, skipped blocks and shift: "no opinion" again.
   _moss_guidance_cfg = -1.0;
@@ -2127,6 +2160,7 @@ GenerateImageStage::dit_resident_bytes_() const
   if (_flux3_dit) { return (std::size_t)_flux3_dit->resident_bytes(); }
   if (_moss_dit) { return (std::size_t)_moss_dit->resident_bytes(); }
   if (_fibo2_dit) { return (std::size_t)_fibo2_dit->resident_bytes(); }
+  if (_ideo_dit) { return (std::size_t)_ideo_dit->resident_bytes(); }
   // A whole Krea-2, FLUX.2, Boogu and Qwen-Image-Edit are asked for no
   // total of their own:
   // what their set CACHED (the trunk, and every block when preloaded --
@@ -2209,6 +2243,7 @@ GenerateImageStage::release_idle_slots_()
   if (_flux3_dit) { (void)_flux3_dit->release_idle_slots(); }
   if (_moss_dit) { (void)_moss_dit->release_idle_slots(); }
   if (_fibo2_dit) { (void)_fibo2_dit->release_idle_slots(); }
+  if (_ideo_dit) { (void)_ideo_dit->release_idle_slots(); }
   if (_boogu_dit) { (void)_boogu_dit->release_idle_slots(); }
 }
 
@@ -2328,6 +2363,8 @@ GenerateImageStage::int8_slot_bytes_(const std::string& dit) const
     stacks = {{"layers.0.", {"adaLN"}}};
   } else if (fam == "moss-image") {
     stacks = {{"layers.0.", {}}};
+  } else if (fam == "ideogram46") {
+    stacks = {{"layers.0.", {"adaln_modulation"}}};
   } else if (fam == "flux2") {
     stacks = {{"transformer_blocks.0.",
                {"add_q_proj", "add_k_proj", "add_v_proj", "to_add_out",
@@ -2789,6 +2826,55 @@ GenerateImageStage::declare_resources() const
       out.push_back(std::move(c));
     }
   }
+  // IDEOGRAM 4.6's ACTIVATIONS, for FLUX.3's reason. Unsized, at the
+  // text-to-image default (2048^2, 16,384 image rows) with a 512-token
+  // prompt. An EDIT graph (a reference latent wired: iport5, 6 or the
+  // list on 8) is made at its first picture's size, which no plan sees;
+  // it books that canvas with the picture beside it as a reference
+  // (4,096 tokens of 32 x 32 pixels) -- a photo past 4 MP is larger (a
+  // 12 MP one 47,628 + 11,907 rows), and generate_ideogram46_ revises the
+  // booking to the real rows before the first forward.
+  if (t2i_family_(dit) == "ideogram46") {
+    genai::MetalIdeogram46Transformer::Config ic;
+    std::size_t bytes = model_memory::kUnknownArena;
+    if (genai::MetalIdeogram46Transformer::Config::read_dims(dit, &ic)) {
+      ic.i8_gemm = _i8_gemm;
+      ic.autotune = _autotune;
+      ic.i8_tier = _i8_tier;
+      ic.sage = _sage;
+      // A rank's widths, its exchange buffers beside them.
+      ic.tp = tp_share;
+      auto* mcm = session() != nullptr
+                      ? session()->services()->metal_compute()
+                      : nullptr;
+      const int w = _width > 0 ? _width : 2048;
+      const int h = _height > 0 ? _height : 2048;
+      const int img = (w / 16) * (h / 16);
+      auto wired = [this](unsigned p) {
+        return iport_edges().size() > p && iport_edges()[p].v != nullptr;
+      };
+      const int refs = wired(5) || wired(6) || wired(8)
+                           ? (w / 32) * (h / 32) : 0;
+      // With the ANE asked, the larger of its arm (the int8 tiers on the
+      // accurate route) and the GPU's: the grant is decided after this.
+      for (const bool ane :
+           {false, genai::accel::flag(&_accel, genai::accel::kAneFfn) &&
+                       !tp_share.active()}) {
+        ic.ane_ffn = ane;
+        const std::size_t b =
+            genai::MetalIdeogram46Transformer::forward_scratch_bytes(
+                ic, img + refs + 512, 512, img,
+                dit_config_quant_bits_(dit) > 0,
+                mcm != nullptr && mcm->supports_matrix_cores());
+        bytes = std::max(bytes, b);
+      }
+    }
+    for (auto& c : model_memory::scratch_claims(
+             fmt("ideogram46-dit:{}", this->id())(), bytes,
+             model_memory::kPhaseDenoise)) {
+      out.push_back(std::move(c));
+    }
+  }
   // MOSS-Image's ACTIVATIONS, for the same reason as FLUX.3's: a
   // streamed DiT holds little beside them. Sized at the picture with a
   // 512-token prompt (the reference allows 4096; a longer prompt grows
@@ -2928,6 +3014,24 @@ GenerateImageStage::declare_resources() const
                  bc, genai::MetalFibo2Transformer::ane_plan_seq(
                          _width > 0 ? _width : def.first,
                          _height > 0 ? _height : def.second)),
+             1, model_memory::kPhaseDenoise)) {
+      out.push_back(std::move(c));
+    }
+  }
+  // Ideogram 4.6's tiers: the blocks' feed-forward and, with ane_qkv,
+  // its q / k / v -- a module each, one unit, at the joint sequence the
+  // picture implies (2048^2 where unsized). (Not a rank's: it runs none.)
+  if (genai::accel::flag(&_accel, genai::accel::kAneFfn) &&
+      t2i_family_(dit) == "ideogram46" && !tp_share.active()) {
+    genai::MetalIdeogram46Transformer::Config ic;
+    (void)genai::MetalIdeogram46Transformer::Config::read_dims(dit, &ic);
+    ic.ane_ffn = true;
+    ic.ane_qkv = genai::accel::flag(&_accel, genai::accel::kAneQkv);
+    for (auto& c : model_memory::coreml_claims(
+             ane_claim_label_(),
+             genai::MetalIdeogram46Transformer::ane_runtime_bytes(
+                 ic, genai::MetalIdeogram46Transformer::ane_plan_seq(
+                         _width, _height)),
              1, model_memory::kPhaseDenoise)) {
       out.push_back(std::move(c));
     }
@@ -3213,6 +3317,52 @@ GenerateImageStage::apply_model_config_()
       }
     }
   }
+  if (_family == "ideogram46") {
+    adapter_keys("Ideogram 4.6", _ideo_dit != nullptr, [&](int i, float s) {
+      if (_ideo_dit && _ideo_dit->lora_modules(i) > 0) {
+        _ideo_dit->set_lora_scale(i, s);
+      }
+    });
+    // The sampler (steps, mu, std, alpha -- V4_6_TURBO_12's unless said)
+    // and guidance_scale (1, CFG-free, unless said: diffusers' port runs a
+    // second pass on the negative when it is not 1). Absent is "no
+    // opinion".
+    if (_model_cfg.is_object()) {
+      auto o = _model_cfg.as_object();
+      if (o.contains("steps")) {
+        const int n = (int)o.at("steps").as_int(0);
+        if (n > 0) {
+          _ideo_steps_cfg = n;
+        } else {
+          session()->warn(fmt("GenerateImageStage('{}'): model_config "
+                              "`steps` must be > 0; IGNORED", this->id()));
+        }
+      }
+      if (o.contains("mu")) { _ideo_mu_cfg = o.at("mu").as_real(0.0); }
+      if (o.contains("alpha")) {
+        _ideo_alpha_cfg = o.at("alpha").as_real(0.0);
+      }
+      if (o.contains("std")) {
+        const double v = o.at("std").as_real(0.0);
+        if (v > 0.0) {
+          _ideo_std_cfg = v;
+        } else {
+          session()->warn(fmt("GenerateImageStage('{}'): model_config "
+                              "`std` must be > 0; IGNORED", this->id()));
+        }
+      }
+      if (o.contains("guidance_scale")) {
+        const double g = o.at("guidance_scale").as_real(-1.0);
+        if (g >= 0.0) {
+          _ideo_guidance_cfg = g;
+        } else {
+          session()->warn(fmt(
+              "GenerateImageStage('{}'): model_config `guidance_scale` must "
+              "be >= 0; IGNORED", this->id()));
+        }
+      }
+    }
+  }
   if (_family == "moss-image") {
     // guidance_scale (the reference's 3; 1 runs no negative at all),
     // uncond_skip_layers (its [22]; [] disables the skip) and shift (the
@@ -3446,8 +3596,8 @@ GenerateImageStage::ensure_loaded_()
     return;
   }
   // A RANK of a split DiT: FLUX.3's, Qwen-Image-2.1's, Krea-2's,
-  // MOSS-Image's, Z-Image's or Fibo 2.0's (its share read in the
-  // family's branch below, against the checkpoint's widths).
+  // MOSS-Image's, Z-Image's, Fibo 2.0's or Ideogram 4.6's (its share read
+  // in the family's branch below, against the checkpoint's widths).
   _tp_cfg = FlexData();
   _tp_share = genai::TpShare{};
   if (this->config().is_object() &&
@@ -3455,12 +3605,13 @@ GenerateImageStage::ensure_loaded_()
     _tp_cfg = this->config().as_object().at("tensor_parallel");
     if (_family != "flux3" && _family != "qwen-image-21" &&
         _family != "krea2" && _family != "moss-image" &&
-        _family != "z-image" && _family != "fibo2") {
+        _family != "z-image" && _family != "fibo2" &&
+        _family != "ideogram46") {
       session()->error(fmt(
           "GenerateImageStage('{}'): tensor_parallel: the {} family is "
           "not split -- FLUX.3's, Qwen-Image-2.1's, Krea-2's, "
-          "MOSS-Image's, Z-Image's and Fibo 2.0's alone; inert",
-          this->id(), _family));
+          "MOSS-Image's, Z-Image's, Fibo 2.0's and Ideogram 4.6's alone; "
+          "inert", this->id(), _family));
       return;
     }
   }
@@ -3633,6 +3784,7 @@ GenerateImageStage::ensure_loaded_()
       _family == "flux2" ? "FLUX.2"
       : _family == "flux3" ? "FLUX.3 Image Klein"
       : _family == "fibo2" ? "Fibo 2.0"
+      : _family == "ideogram46" ? "Ideogram 4.6 single-stream"
       : _family == "moss-image" ? "MOSS-Image single-stream"
       : _family == "qwen-image-edit" ? "Qwen-Image-Edit MMDiT"
       : _family == "qwen-image-21" ? "Qwen-Image-2.1 single-stream"
@@ -4172,6 +4324,64 @@ GenerateImageStage::ensure_loaded_()
           "'{}'; inert", this->id(), dit_dir));
       return;
     }
+  } else if (_family == "ideogram46") {
+    // A 13.6B DiT (27 GB bf16) beside a Qwen3-VL-8B encoder (~17 GB). The
+    // one plan_streaming() rule; VPIPE_IDEOGRAM46_STREAM overrides.
+    const auto plan = model_memory::plan_streaming(
+        session(), dit_dir, enc_dir, model_memory::kStreamHeadroom);
+    // STREAM, THEN RETAIN; `bounded` is the tight box's.
+    bool stream_blocks = model_memory::stream_blocks_by_default(plan);
+    if (const char* e = std::getenv("VPIPE_IDEOGRAM46_STREAM")) {
+      stream_blocks = (std::atoi(e) != 0);
+    }
+    // A RANK streams its SHARE, then keeps it; the plan above weighed the
+    // share (its claim's held bytes).
+    if (_tp_cfg.is_object()) {
+      genai::MetalIdeogram46Transformer::Config ic;
+      if (!genai::MetalIdeogram46Transformer::Config::read_dims(dit_dir,
+                                                               &ic)) {
+        session()->error(fmt("GenerateImageStage('{}'): tensor_parallel: "
+                             "no Ideogram 4.6 config to read the widths "
+                             "from; inert", this->id()));
+        return;
+      }
+      if (!take_tp_share_(ic.n_heads, ic.ffn)) { return; }
+    }
+    const bool bounded = plan.stream && stream_blocks;
+    session()->log_debug(fmt(
+        "GenerateImageStage('{}'): Ideogram 4.6 footprint {} GB (others {} "
+        "GB) + {} GB headroom vs {} GB RAM -> {}", this->id(),
+        plan.footprint >> 30, plan.others >> 30,
+        model_memory::kStreamHeadroom >> 30, phys_ram() >> 30,
+        !stream_blocks ? "PRELOAD"
+        : bounded      ? "STREAM blocks"
+                       : "STREAM blocks, kept as the box allows"));
+    _ideo_dit_dir = dit_dir;
+    _dit_holding_dir = dit_dir;
+    _ideo_stream = stream_blocks;
+    // HELD by the box's room, streamed or not: residency converts each
+    // block it keeps into the layout (clone_block_); a slot converts per
+    // GEMM either way.
+    _i8_hold_w4 = hold_w4_int8_(plan, bounded, dit_dir);
+    // FLUX.2's VAE class (a 32-channel AutoencoderKL), so FLUX.2's decode
+    // peak.
+    _vae_base = flux2_vae_base_(root);
+    _release_scratch = bounded;
+    _dit_bounded = bounded;
+    if (bounded) { revise_dit_declaration_(dit_dir); }
+    if (bounded) {
+      _dit_unloaded = true;
+      session()->info(fmt(
+          "GenerateImageStage('{}'): memory-bounded -- the Ideogram 4.6 DiT "
+          "loads on the first conditioning beat (block streaming on) and is "
+          "freed for the vae-decode, so it never shares the box with the "
+          "text encoder", this->id()));
+    } else if (!load_ideogram46_dit_()) {
+      session()->error(fmt(
+          "GenerateImageStage('{}'): failed to load the Ideogram 4.6 DiT "
+          "from '{}'; inert", this->id(), dit_dir));
+      return;
+    }
   } else if (_family == "moss-image") {
     // A 5B DiT (9.5 GB bf16) beside a Qwen3.5-9B encoder (~18 GB). The
     // one plan_streaming() rule; VPIPE_MOSS_IMAGE_STREAM overrides.
@@ -4446,7 +4656,8 @@ GenerateImageStage::ensure_loaded_()
   // and a graph that asked for fast deserves to know which it got.
   if (_i8_gemm && _i8_tier != 0 && _family != "qwen-image-21" &&
       _family != "krea2" && _family != "flux2" && _family != "z-image" &&
-      _family != "moss-image" && _family != "fibo2") {
+      _family != "moss-image" && _family != "fibo2" &&
+      _family != "ideogram46") {
     session()->warn(fmt(
         "GenerateImageStage('{}'): i8_gemm_tier is '{}' and the built-in "
         "'{}' denoiser implements only the accurate tier, which it runs",
@@ -4908,6 +5119,13 @@ GenerateImageStage::plan_tp_share_(const std::string& dit) const
     }
     heads = c.n_heads;
     ffn = c.ffn_inner;
+  } else if (fam == "ideogram46") {
+    genai::MetalIdeogram46Transformer::Config c;
+    if (!genai::MetalIdeogram46Transformer::Config::read_dims(dit, &c)) {
+      return sh;
+    }
+    heads = c.n_heads;
+    ffn = c.ffn;
   } else {
     return sh;
   }
@@ -4980,6 +5198,18 @@ GenerateImageStage::tp_held_bytes_(const std::string& dit,
     c.i8_tier = _i8_tier;
     c.i8_hold_w4 = _i8_hold_decided && _i8_hold_w4;
     return genai::MetalFibo2Transformer::tp_held_bytes(dit, c, mc, floor);
+  }
+  if (t2i_family_(dit) == "ideogram46") {
+    genai::MetalIdeogram46Transformer::Config c;
+    if (!genai::MetalIdeogram46Transformer::Config::read_dims(dit, &c)) {
+      return 0;
+    }
+    c.tp = sh;
+    c.i8_gemm = _i8_gemm;
+    c.i8_tier = _i8_tier;
+    c.i8_hold_w4 = _i8_hold_decided && _i8_hold_w4;
+    return genai::MetalIdeogram46Transformer::tp_held_bytes(dit, c, mc,
+                                                            floor);
   }
   genai::MetalQwenImage21Transformer::Config c;
   if (!genai::MetalQwenImage21Transformer::Config::read_dims(dit, &c)) {
@@ -5198,6 +5428,96 @@ GenerateImageStage::free_fibo2_dit_for_decode_(int gen_w, int gen_h)
     mgr->pool_weights(_fibo2_dit_dir);
   }
   _fibo2_dit.reset();
+  _dit_unloaded = true;
+}
+
+bool
+GenerateImageStage::load_ideogram46_dit_()
+{
+  auto* mc = session() ? session()->services()->metal_compute() : nullptr;
+  if (mc == nullptr || _ideo_dit_dir.empty()) { return false; }
+  genai::MetalIdeogram46Transformer::Config cfg;
+  if (!genai::MetalIdeogram46Transformer::Config::read_dims(_ideo_dit_dir,
+                                                           &cfg)) {
+    session()->warn(fmt(
+        "GenerateImageStage('{}'): '{}' does not hold an "
+        "Ideogram46Transformer2DModel config this build runs", this->id(),
+        _ideo_dit_dir));
+    return false;
+  }
+  cfg.i8_gemm = _i8_gemm;
+  cfg.autotune = _autotune;
+  cfg.i8_tier = _i8_tier;
+  cfg.i8_hold_w4 = _i8_hold_w4;
+  cfg.sage = _sage;
+  cfg.tp = _tp_share;
+  using Dit = genai::MetalIdeogram46Transformer;
+  // THE ANE TIERS: granted by the plan (declare_resources claims both
+  // modules), never on a rank -- its share is a slice of the widths the
+  // modules are built at.
+  cfg.ane_ffn = genai::accel::flag(&_accel, genai::accel::kAneFfn) &&
+                !cfg.tp.active();
+  cfg.ane_qkv = cfg.ane_ffn &&
+                genai::accel::flag(&_accel, genai::accel::kAneQkv);
+  if (cfg.ane_ffn &&
+      !ane_granted_(
+          Dit::ane_runtime_bytes(cfg, Dit::ane_plan_seq(_width, _height)),
+          "Ideogram 4.6")) {
+    cfg.ane_ffn = false;
+    cfg.ane_qkv = false;
+  }
+  if (cfg.tp.active() &&
+      genai::accel::flag(&_accel, genai::accel::kAneFfn)) {
+    session()->info(fmt(
+        "GenerateImageStage('{}'): ane_ffn is not taken on a tensor-"
+        "parallel rank; its blocks run on the GPU", this->id()));
+  }
+  cfg.ane_int8 =
+      cfg.ane_ffn && genai::accel::flag(&_accel, genai::accel::kAneInt8);
+  cfg.ane_int8_plain = cfg.ane_int8 && ane_int8_plain_(_accel);
+  cfg.ane_rows =
+      (float)genai::accel::real(&_accel, genai::accel::kAneRows, 0.0);
+  cfg.ane_layers = (int)genai::accel::integer(&_accel,
+                                              genai::accel::kAneLayers, 0);
+  const auto loras = lora_specs_<Dit::LoraSpec>();
+  _ideo_dit = take_warm_dit_<Dit>(kWarmIdeo46, _ideo_dit_dir,
+                                  warm_key_(cfg, _ideo_stream, loras,
+                                            tp_warm_key(cfg.tp)),
+                                  "Ideogram 4.6");
+  if (_ideo_dit) { return true; }
+  _ideo_dit = Dit::load(weight_set_(_ideo_dit_dir), mc, cfg, _ideo_stream,
+                        loras);
+  if (_ideo_dit && _ideo_stream) {
+    session()->info(fmt(
+        "GenerateImageStage('{}'): Ideogram 4.6 DiT streaming its {} "
+        "blocks; the resident set grows as the box allows", this->id(),
+        _ideo_dit->config().n_layers));
+  }
+  return (bool)_ideo_dit;
+}
+
+void
+GenerateImageStage::free_ideogram46_dit_for_decode_(int gen_w, int gen_h)
+{
+  if (!_ideo_dit) { return; }
+  auto* mc = session() ? session()->services()->metal_compute() : nullptr;
+  if (mc == nullptr) { return; }
+  const std::size_t peak =
+      flux2_decode_peak_(gen_w, gen_h, _vae_base > 0 ? _vae_base : 128);
+  // SETTLED: the last forward's scratch is still on its way back to the
+  // system when this runs.
+  const std::size_t budget =
+      mc->memory_budget_settled().available_physical;
+  if (peak <= budget) { return; }
+  session()->info(fmt(
+      "GenerateImageStage('{}'): freeing the Ideogram 4.6 DiT before a {}x{} "
+      "decode ({} MB wanted, {} MB free)", this->id(), gen_w, gen_h,
+      peak >> 20, budget >> 20));
+  publish_decode_arena_(peak);
+  if (auto* mgr = session()->services()->generative_model_manager()) {
+    mgr->pool_weights(_ideo_dit_dir);
+  }
+  _ideo_dit.reset();
   _dit_unloaded = true;
 }
 
@@ -6994,6 +7314,357 @@ GenerateImageStage::fibo2_plan_megapixels_() const
   return o.at("megapixels").as_real(0.0);
 }
 
+// Ideogram 4.6: the reference pipeline's loop (pipeline_ideogram4_6.py,
+// Ideogram4_6Pipeline.__call__), where a bit matters:
+//   - noise torch.randn([tokens, 128]) f32 off the picture's seed, the
+//     token's features (patch row, patch column, channel), the order the
+//     DiT reads;
+//   - the schedule a logit-normal in f64 (ideogram46::schedule), run from
+//     noise (t 0) to the picture (t 1): z + v (s - t), the difference
+//     taken in f64 of two f32 times and narrowed, then one f32 multiply
+//     and one add, as torch does them;
+//   - guidance only where the scale is not 1 (diffusers' port; the
+//     reference has none), the negative a text-only sequence of its own
+//     beside the same image rows: v_neg + g (v - v_neg) in f32.
+std::vector<std::vector<float>>
+GenerateImageStage::generate_ideogram46_(
+    const metal_compute::SharedBuffer& text, int n_rows,
+    const metal_compute::SharedBuffer& neg, int n_neg, int gen_h,
+    int gen_w, const std::vector<RefLatent>& refs,
+    const std::vector<float>* init_packed,
+    const ImagePictures& pics) const
+{
+  namespace ig = genai::ideogram46;
+  const int NP = pics.count();
+  auto* mc = session()->services()->metal_compute();
+  using metal_compute::SharedBuffer;
+  if (mc == nullptr || !_ideo_dit) { return {}; }
+  const auto& dcfg = _ideo_dit->config();
+  constexpr int PD = ig::kTokenDim;            // 128
+  constexpr int RD = ig::kRefTokenDim;         // 512
+  constexpr int LC = ig::kAeChannels;          // 32
+  if (dcfg.in_channels != PD || dcfg.ref_in_channels != RD) {
+    session()->warn(fmt(
+        "GenerateImageStage('{}'): this Ideogram 4.6 DiT takes {} / {} "
+        "channels; the layout here is {} / {}", this->id(),
+        dcfg.in_channels, dcfg.ref_in_channels, PD, RD));
+    return {};
+  }
+  {
+    std::string why;
+    if ((gen_h % ig::kTokenPixels) != 0 || (gen_w % ig::kTokenPixels) != 0 ||
+        !ig::check_image_size(gen_w, gen_h, &why)) {
+      session()->warn(fmt(
+          "GenerateImageStage('{}'): Ideogram 4.6 cannot make a {}x{} "
+          "picture: {}", this->id(), gen_w, gen_h,
+          why.empty() ? std::string("sides must be multiples of 16") : why));
+      return {};
+    }
+  }
+  const int gh = gen_h / ig::kTokenPixels, gw = gen_w / ig::kTokenPixels;
+  const int img_rows = gh * gw;
+  const std::size_t llm_row = (std::size_t)dcfg.llm_dim * 2;
+  if (n_rows <= 0 || text.byte_size() < (std::size_t)n_rows * llm_row) {
+    session()->warn(fmt(
+        "GenerateImageStage('{}'): the Ideogram 4.6 DiT wants [rows, {}] "
+        "bf16 conditioning (the diffusion-conditioner's ideogram46 family)",
+        this->id(), dcfg.llm_dim));
+    return {};
+  }
+
+  // ---- guidance ------------------------------------------------------------
+  const double g = _ideo_guidance_cfg >= 0.0 ? _ideo_guidance_cfg
+                                             : _guidance_scale;
+  const bool want_cfg = g != 1.0;
+  const bool cfg = want_cfg && !neg.empty() && n_neg > 0 &&
+                   neg.byte_size() >= (std::size_t)n_neg * llm_row;
+  if (want_cfg && !cfg) {
+    session()->warn(fmt(
+        "GenerateImageStage('{}'): Ideogram 4.6 guidance {} wants a negative "
+        "conditioning (the diffusion-conditioner emits one on oport1 when it "
+        "is wired -- connect it to iport1); running WITHOUT guidance",
+        this->id(), g));
+  }
+
+  // ---- the pictures to edit, as reference tokens ----------------------
+  std::vector<ig::RefGrid> grids;
+  std::vector<const RefLatent*> used;
+  int ref_rows = 0;
+  for (const RefLatent& r : refs) {
+    if (r.empty()) { continue; }
+    if (r.c != PD || (r.h % 2) != 0 || (r.w % 2) != 0) {
+      session()->warn(fmt(
+          "GenerateImageStage('{}'): a reference latent is [{}, {}, {}]; "
+          "Ideogram 4.6 takes [{}, even, even] (FLUX.2's VAE through "
+          "vae-encode, the picture a multiple of 32 -- image-resample "
+          "`shrink_to_grid` with grid 32); ignoring it", this->id(), r.c,
+          r.h, r.w, PD));
+      continue;
+    }
+    const int rt = (r.h / 2) * (r.w / 2);
+    if (ref_rows + rt > ig::kMaxReferenceTokens) {
+      session()->warn(fmt(
+          "GenerateImageStage('{}'): Ideogram 4.6 takes at most {} "
+          "reference tokens; ignoring the pictures past {}", this->id(),
+          ig::kMaxReferenceTokens, ref_rows));
+      break;
+    }
+    grids.push_back({r.h / 2, r.w / 2});
+    used.push_back(&r);
+    ref_rows += rt;
+  }
+  ig::Layout lay, lay_neg;
+  {
+    std::string lerr;
+    if (!ig::build_layout(n_rows, grids, gh, gw, &lay, &lerr) ||
+        (cfg && !ig::build_layout(n_neg, {}, gh, gw, &lay_neg, &lerr))) {
+      session()->warn(fmt("GenerateImageStage('{}'): Ideogram 4.6 layout: "
+                          "{}", this->id(), lerr));
+      return {};
+    }
+  }
+  SharedBuffer refbuf;
+  if (!used.empty()) {
+    refbuf = mc->make_shared_buffer((std::size_t)ref_rows * RD * 2);
+    if (refbuf.empty()) { return {}; }
+    auto* d = static_cast<std::uint16_t*>(refbuf.contents());
+    std::vector<float> tok;
+    for (const RefLatent* r : used) {
+      const std::size_t nt = (std::size_t)(r->h / 2) * (r->w / 2);
+      tok.assign(nt * RD, 0.0f);
+      ig::patchified_to_ref_tokens(r->chw.data(), r->h, r->w, tok.data());
+      for (std::size_t i = 0; i < tok.size(); ++i) {
+        d[i] = f32_to_bf16_(tok[i]);
+      }
+      d += tok.size();
+    }
+    session()->info(fmt(
+        "GenerateImageStage('{}'): Ideogram 4.6 editing {} picture(s), {} "
+        "reference tokens", this->id(), used.size(), ref_rows));
+  }
+  SharedBuffer imgbuf =
+      mc->make_shared_buffer((std::size_t)img_rows * PD * 2);
+  if (imgbuf.empty()) { return {}; }
+
+  // ---- the schedule ------------------------------------------------------
+  note_run_sigmas_count_only_("Ideogram 4.6", true);
+  const int S = _ideo_steps_cfg > 0 ? _ideo_steps_cfg
+                : _scheduler_latched && _scheduler_spec.steps > 0
+                    ? _scheduler_spec.steps
+                : _steps_set ? _steps
+                             : ig::kDefaultSteps;
+  if (S <= 0) { return {}; }
+  const double mu = _ideo_mu_cfg > -1e299 ? _ideo_mu_cfg : ig::kDefaultMu;
+  const double sd = _ideo_std_cfg > -1e299 ? _ideo_std_cfg
+                                           : ig::kDefaultStd;
+  const double al = _ideo_alpha_cfg > -1e299 ? _ideo_alpha_cfg
+                                             : ig::kDefaultAlpha;
+  const std::vector<ig::Step> sched =
+      ig::schedule(S, gen_h, gen_w, mu, sd, al);
+  if ((int)sched.size() != S) { return {}; }
+
+  // ---- the noise, one a picture off its seed ------------------------------
+  std::vector<std::vector<float>> xs((std::size_t)NP);
+  for (int b = 0; b < NP; ++b) {
+    std::vector<float>& x = xs[(std::size_t)b];
+    genai::TorchCpuRandn rng(pics.seeds[(std::size_t)b]);
+    x = rng.randn((std::size_t)img_rows * PD);
+    if (x.size() != (std::size_t)img_rows * PD) { return {}; }
+    if (init_packed != nullptr && init_packed->size() == x.size()) {
+      x = *init_packed;                // supplied (repro / golden)
+    }
+  }
+
+  UiProgress bar = session()->open_progress("denoise");
+  if (!pics.progress_detail.empty()) { bar.set_detail(pics.progress_detail); }
+  DenoiseProgress prog(&bar, S, (cfg ? 2 : 1) * NP);
+  ScopedBlockProgress<std::remove_reference_t<decltype(*_ideo_dit)>>
+      prog_guard(_ideo_dit.get(), prog);
+
+  // ---- how much of the stack this run may KEEP --------------------------
+  if (_ideo_dit->streams_blocks()) {
+    const std::size_t peak =
+        flux2_decode_peak_(gen_w, gen_h, _vae_base > 0 ? _vae_base : 128);
+    const auto mb = mc->memory_budget();
+    const bool decode_runs_beside_us =
+        mb.recommended == 0 || (mb.fits(peak) && mb.fits_physical(peak));
+    _ideo_dit->set_residency_reserve((decode_runs_beside_us ? peak : 0) +
+                                     _batch_reserve);
+    _ideo_dit->set_residency_schedule(S * NP);
+  }
+
+  // The forward's activations at the geometry this run really has: the
+  // plan booked a 2048^2 picture with a 512-token prompt.
+  if (auto* mgr = session()->services()->generative_model_manager()) {
+    // Sage's scratch only where it loaded (a host or box without it runs
+    // dense whatever the config asked).
+    genai::MetalIdeogram46Transformer::Config bcfg = dcfg;
+    bcfg.sage.enabled = _ideo_dit->uses_sage_attn();
+    mgr->revise_scratch(
+        fmt("ideogram46-dit:{}", this->id())(),
+        genai::MetalIdeogram46Transformer::forward_scratch_bytes(
+            bcfg, std::max(lay.rows(), cfg ? lay_neg.rows() : 0),
+            std::max(n_rows, cfg ? n_neg : 0), img_rows,
+            _ideo_dit->quant_bits() > 0, mc->supports_matrix_cores()) +
+            _ideo_dit->lora_scratch_bytes(
+                std::max(lay.rows(), cfg ? lay_neg.rows() : 0)));
+  }
+
+  std::vector<X0Tap> taps((std::size_t)NP);
+  auto unpack = [&](const std::vector<float>& tk) {
+    std::vector<float> latent((std::size_t)PD * gh * gw);
+    ig::tokens_to_patchified(tk.data(), gh, gw, latent.data());
+    return latent;
+  };
+
+  // THE ACHIEVED RATE (perf-flops): the DiT's own count -- every GEMM,
+  // adapter GEMM and attention it encoded -- over the forwards' wall
+  // time, and what the process-wide meter was credited over the loop
+  // (every stage's GPU work, a peer's too).
+  const std::uint64_t flops0 = _ideo_dit->gpu_flops().flushed();
+  const bool meter = perf_flops::available();
+  const perf_flops::Totals mg0 =
+      meter ? perf_flops::totals(perf_flops::kGpu) : perf_flops::Totals{};
+  // The ANE tiers credit their own rows (the GPU counts only its share).
+  const perf_flops::Totals ma0 =
+      meter ? perf_flops::totals(perf_flops::kAne) : perf_flops::Totals{};
+  double fwd_secs = 0.0;
+  int fwds = 0;
+  bool ane_checked = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool stepped = pics.step(0, S, [&](int b, int k) -> bool {
+    std::vector<float>& x = xs[(std::size_t)b];
+    X0Tap& tap = taps[(std::size_t)b];
+    tap.arm(_preview && _preview->due(k + 1, S));
+    {
+      auto* ib = static_cast<std::uint16_t*>(imgbuf.contents());
+      for (std::size_t i = 0; i < x.size(); ++i) {
+        ib[i] = f32_to_bf16_(x[i]);
+      }
+    }
+    const ig::Step st = sched[(std::size_t)k];
+    auto pass = [&](const SharedBuffer& llm, const ig::Layout& l,
+                    const SharedBuffer* ref) {
+      genai::MetalIdeogram46Transformer::Request req;
+      req.llm = &llm;
+      req.img = &imgbuf;
+      req.ref = ref;
+      req.layout = &l;
+      req.t = st.t;
+      std::string e;
+      const auto f0 = std::chrono::steady_clock::now();
+      SharedBuffer v = _ideo_dit->forward(req, &e);
+      fwd_secs += std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - f0).count();
+      ++fwds;
+      prog.end_forward();
+      // The ANE claim revised to what the first forward built (nothing,
+      // where a module declined or was refused).
+      if (!ane_checked && _ideo_dit->ane_attempted()) {
+        ane_checked = true;
+        if (auto* mgr = session()->services()->generative_model_manager()) {
+          mgr->revise_scratch("coreml:" + ane_claim_label_(),
+                              _ideo_dit->ane_held_bytes(l.rows()));
+        }
+      }
+      std::vector<float> out;
+      if (v.empty()) {
+        // A cooperative stop comes back empty with NO reason.
+        if (!e.empty()) {
+          session()->warn(fmt("GenerateImageStage('{}'): Ideogram 4.6 "
+                              "forward failed: {}", this->id(), e));
+        }
+        return out;
+      }
+      const auto* vp = static_cast<const std::uint16_t*>(v.contents());
+      out.resize(x.size());
+      for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = bf16_to_f32_(vp[i]);
+      }
+      return out;
+    };
+    std::vector<float> vel =
+        pass(text, lay, used.empty() ? nullptr : &refbuf);
+    if (vel.empty()) { return false; }
+    if (cfg) {
+      const std::vector<float> vu = pass(neg, lay_neg, nullptr);
+      if (vu.empty()) { return false; }
+      {
+#pragma clang fp contract(off)
+        const float gs = (float)g;
+        for (std::size_t i = 0; i < vel.size(); ++i) {
+          vel[i] = vu[i] + gs * (vel[i] - vu[i]);
+        }
+      }
+    }
+    // x0 = x + (1 - t) v, X0Tap's x - sigma v at sigma t - 1.
+    tap.take(x, (double)st.t - 1.0, vel);
+    {
+#pragma clang fp contract(off)
+      const float dt = (float)((double)st.s - (double)st.t);
+      for (std::size_t i = 0; i < x.size(); ++i) { x[i] += vel[i] * dt; }
+    }
+    if (pics.emit_step) { pics.emit_step(b, unpack(x)); }
+    if (tap.ready()) {
+      // [32, 2gh, 2gw], the VAE's own grid, still normalized: the space
+      // taef2 reads for FLUX.2's VAE.
+      const int H2 = 2 * gh, W2 = 2 * gw;
+      std::vector<float> lat((std::size_t)LC * H2 * W2);
+      for (int i = 0; i < gh; ++i) {
+        for (int j = 0; j < gw; ++j) {
+          const float* tk =
+              tap.x0.data() + ((std::size_t)i * gw + j) * PD;
+          for (int py = 0; py < ig::kPatch; ++py) {
+            for (int px = 0; px < ig::kPatch; ++px) {
+              for (int c = 0; c < LC; ++c) {
+                lat[((std::size_t)c * H2 + 2 * i + py) * W2 + 2 * j + px] =
+                    tk[(py * ig::kPatch + px) * LC + c];
+              }
+            }
+          }
+        }
+      }
+      _preview->submit(std::move(lat), LC, 1, H2, W2, k + 1, S, b);
+    }
+    return true;
+  }, [&](int k) { prog.end_step(k); });
+  if (!stepped) { return {}; }
+  const double secs = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - t0).count();
+  session()->info(fmt(
+      "GenerateImageStage('{}'): Ideogram 4.6 latent generated in {:.2f}s "
+      "({} steps, mu {} std {} alpha {}, {}, {} text + {} reference + {} "
+      "image rows)", this->id(), secs, S, mu, sd, al,
+      cfg ? fmt("guidance {} against {} negative rows", g, n_neg)()
+          : std::string("no guidance"),
+      n_rows, ref_rows, img_rows));
+  if (fwds > 0) {
+    const double tf =
+        (double)(_ideo_dit->gpu_flops().flushed() - flops0) * 1e-12;
+    const double mg =
+        meter ? (double)(perf_flops::totals(perf_flops::kGpu).flops -
+                         mg0.flops) * 1e-12
+              : 0.0;
+    const double ma =
+        meter ? (double)(perf_flops::totals(perf_flops::kAne).flops -
+                         ma0.flops) * 1e-12
+              : 0.0;
+    session()->info(fmt(
+        "GenerateImageStage('{}'): Ideogram 4.6 denoise {} forward(s) in "
+        "{:.1f} s, {:.1f} s of them in the forwards: {:.1f} TFLOP counted, "
+        "{:.1f} TFLOP/s over the forwards ({:.1f} over the loop); the "
+        "meter credited {:.1f} TFLOP to the GPU over the loop{}",
+        this->id(), fwds, secs, fwd_secs, tf,
+        fwd_secs > 0.0 ? tf / fwd_secs : 0.0, secs > 0.0 ? tf / secs : 0.0,
+        mg,
+        ma > 0.0
+            ? fmt(" and {:.1f} TFLOP to the ANE ({:.1f} TFLOP/s over the "
+                  "forwards)", ma, fwd_secs > 0.0 ? ma / fwd_secs : 0.0)()
+            : std::string()));
+  }
+  return pics.results(xs, unpack);
+}
+
 // Fibo 2.0: the reference pipeline's loop (pipeline_bria_fibo2.py,
 // BriaFibo2Pipeline.__call__), where a bit matters:
 //   * the schedule: sigmas linspace(1, 1/S, S), shifted by
@@ -8465,6 +9136,29 @@ GenerateImageStage::tag_output_(TensorBeat& tb) const
   // "local/Krea-2-Turbo-8bit", or a path), which is the meaningful
   // identity of the generator -- not the resolved directory.
   provenance::set_model_name(tb.sideband, _hf_dir);
+  // Ideogram 4.6's edit generates at its first reference's size snapped
+  // to the reference grid (image-resample `shrink_to_grid`) and goes back
+  // to the size that picture came in at, by Pillow's BICUBIC (vae-decode
+  // does it): only when the size was taken from that reference and the
+  // latent grids agree, any number of references (the reference's
+  // _size_from_references reads the first alone).
+  if (_family == "ideogram46" && _infer_size && !_ref.empty() &&
+      !_ref[0].empty() && _ref[0].resize_to.is_array()) {
+    const RefLatent& r = _ref[0];
+    const std::size_t n = tb.shape.size();
+    if (n >= 2 && tb.shape[n - 2] == r.h && tb.shape[n - 1] == r.w) {
+      if (!tb.sideband.is_object()) {
+        tb.sideband = FlexData::make_object();
+      }
+      auto so = tb.sideband.as_object();
+      so.insert_or_assign(sideband::kResizeTo, r.resize_to);
+      so.insert_or_assign(
+          sideband::kResizeFilter,
+          FlexData::make_string(r.resize_filter.empty() ? "bicubic"
+                                                        : r.resize_filter));
+    }
+    return;
+  }
   // BFL's single-reference edit generates on the reference's padded canvas
   // and cuts the result back to the picture: the box comes from
   // image-resample `pad_to_grid` through vae-encode, and vae-decode cuts.
@@ -8727,7 +9421,7 @@ long long
 batch_latent_floats_(const std::string& family, long long w, long long h)
 {
   if (family == "flux2" || family == "flux3" || family == "fibo2" ||
-      family == "moss-image") {
+      family == "moss-image" || family == "ideogram46") {
     return 128 * (h / 16) * (w / 16);
   }
   if (family == "qwen-image-21") { return 64 * (h / 16) * (w / 16); }
@@ -8898,6 +9592,13 @@ GenerateImageStage::read_inputs_(RuntimeContext& ctx, bool* ended)
       if (so.contains(sideband::kCropBox)) {
         dst.crop_box = so.at(sideband::kCropBox);
       }
+      dst.resize_to = so.contains(sideband::kResizeTo)
+                          ? so.at(sideband::kResizeTo)
+                          : FlexData{};
+      dst.resize_filter =
+          so.contains(sideband::kResizeFilter)
+              ? std::string(so.at(sideband::kResizeFilter).as_string(""))
+              : std::string();
     }
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): {} = [{}, {}, {}]", this->id(), what,
@@ -9164,6 +9865,11 @@ GenerateImageStage::process(RuntimeContext& ctx)
       const auto [w, h] = fibo2_default_size_(_fibo2_megapixels);
       gen_w = w; gen_h = h;
     }
+    // Ideogram 4.6's text-to-image, unsized: 2048^2 (its reference
+    // wants a size; 4 MP is what it was published at).
+    if ((gen_h <= 0 || gen_w <= 0) && _family == "ideogram46") {
+      gen_w = 2048; gen_h = 2048;
+    }
     if (gen_h <= 0 || gen_w <= 0) { gen_h = 256; gen_w = 256; }
     session()->log_debug(fmt(
         "GenerateImageStage('{}'): output size {}x{} ({})", this->id(), gen_w,
@@ -9283,6 +9989,12 @@ GenerateImageStage::process(RuntimeContext& ctx)
         "prompt", this->id()));
     if (load_fibo2_dit_()) { _dit_unloaded = false; }
   }
+  if (_family == "ideogram46" && _dit_unloaded && !_ideo_dit) {
+    session()->info(fmt(
+        "GenerateImageStage('{}'): reloading the Ideogram 4.6 DiT for the "
+        "next prompt", this->id()));
+    if (load_ideogram46_dit_()) { _dit_unloaded = false; }
+  }
   if (_family == "flux3" && _dit_unloaded && !_flux3_dit) {
     session()->info(fmt(
         "GenerateImageStage('{}'): reloading the FLUX.3 DiT for the next "
@@ -9309,6 +10021,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
       : _family == "z-image" ? (bool)_zi_dit
       : _family == "flux3" ? (bool)_flux3_dit
       : _family == "fibo2" ? (bool)_fibo2_dit
+      : _family == "ideogram46" ? (bool)_ideo_dit
       : _family == "moss-image" ? (bool)_moss_dit
       : _family == "vosr" ? (bool)_vosr
       : (bool)_dit;
@@ -9495,6 +10208,7 @@ GenerateImageStage::process(RuntimeContext& ctx)
     // Fibo 2.0, FLUX.3, MOSS-Image and Boogu step their own loops.
     const bool own_loop = _family == "fibo2" || _family == "flux3" ||
                           _family == "moss-image" ||
+                          _family == "ideogram46" ||
                           _family == "boogu-image";
     const long long floats = batch_latent_floats_(_family, gen_w, gen_h);
     const long long hist =
@@ -10208,6 +10922,82 @@ GenerateImageStage::process(RuntimeContext& ctx)
       _fibo2_dit->release_forward_scratch();
     }
     free_fibo2_dit_for_decode_(gen_w, gen_h);
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+      co_await ctx.write(0, std::move(outs[i]));
+      picture_out_(pic0 + (int)i);
+    }
+    co_return;
+  }
+
+  // ---- Ideogram 4.6: text (+ the pictures to edit) -> [128, H/16, W/16],
+  // FLUX.2's VAE's patchified latent in the checkpoint's normalization,
+  // which vae-decode un-normalizes as the VAE's batch norm says. ----
+  if (_family == "ideogram46") {
+    const int LD = _ideo_dit->config().llm_dim;
+    if (ctb->shape.size() != 2 || ctb->shape[1] != LD ||
+        ctb->dtype != TensorBeat::DType::Bf16) {
+      session()->warn(fmt(
+          "GenerateImageStage('{}'): Ideogram 4.6 wants the diffusion-"
+          "conditioner's ideogram46 conditioning, [rows, {}] bf16; dropping "
+          "beat", this->id(), LD));
+      co_return;
+    }
+    const int rows = (int)ctb->shape[0];
+    int rows_neg = 0;
+    if (!cond_neg.empty()) {
+      const auto* ntb = dynamic_cast<const TensorBeatPayload*>(
+          _neg_beat.get());
+      if (ntb != nullptr && ntb->shape.size() == 2 && ntb->shape[1] == LD &&
+          ntb->dtype == TensorBeat::DType::Bf16) {
+        rows_neg = (int)ntb->shape[0];
+      } else {
+        session()->warn(fmt(
+            "GenerateImageStage('{}'): the Ideogram 4.6 negative is not the "
+            "conditioner's ideogram46 conditioning; ignoring it",
+            this->id()));
+      }
+    }
+    std::vector<RefLatent> irefs;
+    for (const RefLatent& r : _ref) { irefs.push_back(r); }
+    _ideo_dit->set_stream_stop(stopping);
+    DitPictureScope<genai::MetalIdeogram46Transformer> picture{&_ideo_dit};
+    // A RANK opens this picture's channel to the other ranks (it waits
+    // for them there, as the transport does) and a fresh exchange count.
+    if (_tp_share.active()) {
+      std::string terr;
+      std::shared_ptr<genai::TpChannel> ch = open_tp_channel_(&terr);
+      if (!ch || !_ideo_dit->begin_tp_generation(std::move(ch), &terr)) {
+        session()->warn(fmt("GenerateImageStage('{}'): tensor_parallel: "
+                            "{}; skipping", this->id(), terr));
+        co_return;
+      }
+    }
+    LatentPreviewer::Scope preview_scope(_preview.get(), ctx, kPreviewPort,
+                                         0.0, 0, npic);
+    constexpr int PD = genai::ideogram46::kTokenDim;
+    const int lh = gen_h / 16, lw = gen_w / 16;
+    const metal_compute::SharedBuffer no_neg;
+    const std::vector<std::vector<float>> il = generate_ideogram46_(
+        cond, rows, rows_neg > 0 ? cond_neg : no_neg, rows_neg, gen_h,
+        gen_w, irefs, init_ptr, with_steps({PD, lh, lw}));
+    picture.end();
+    if (il.empty()) {
+      session()->info(fmt(
+          "GenerateImageStage('{}'): Ideogram 4.6 generation {}; dropping "
+          "beat", this->id(), ctx.stop_requested() ? "stopped" : "failed"));
+      co_return;
+    }
+    auto outs = latent_beats_(il, {PD, lh, lw}, pic0, gen_w, gen_h);
+    _latents_emitted += outs.size();
+    session()->info(fmt(
+        "GenerateImageStage('{}'): Ideogram 4.6 latent [{}, {}, {}] @ {}x{}",
+        this->id(), PD, lh, lw, gen_w, gen_h));
+    release_idle_slots_();
+    correct_dit_holding_("after a generation");
+    if (_release_scratch && _ideo_dit) {
+      _ideo_dit->release_forward_scratch();
+    }
+    free_ideogram46_dit_for_decode_(gen_w, gen_h);
     for (std::size_t i = 0; i < outs.size(); ++i) {
       co_await ctx.write(0, std::move(outs[i]));
       picture_out_(pic0 + (int)i);

@@ -1,0 +1,453 @@
+{
+  "id": "dwd-ultraframe-first-last-to-video",
+  "stages": [
+    {
+      "id": "model-select",
+      "type": "model-select",
+      "iports": [],
+      "config": {
+        "hf_dir": "MiniMaxAI/MiniMax-H3-Ref2VA"
+      }
+    },
+    {
+      "id": "minimax-h3-model-config",
+      "type": "minimax-h3-model-config",
+      "iports": [],
+      "config": {
+        "video_shift": 12.0,
+        "audio_shift": 6.0,
+        "audio_seconds": 0.0,
+        "lora": "Relic-Studios/DWD-UltraFrame",
+        "lora_scale": 1.0,
+        "two_stage_mode": "fast"
+      }
+    },
+    {
+      "id": "text-prompt",
+      "type": "text-prompt",
+      "iports": [],
+      "config": {
+        "text": "summary:\nSeamless first-to-last frame seasonal transition.\n\ndetailed_description:\n[Shot 1] Seamless continuous 24fps time-lapse metamorphosis from the start frame into the end frame, keeping architecture locked while seasons, light, and atmosphere evolve organically.\n\noverall_soundscape:\nNatural ambient wind, subtle environmental foley, crisp grounded acoustics.\n\nnon_diegetic_music:\nGentle emotive orchestral underscore."
+      }
+    },
+    {
+      "id": "load-first",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "start_frame.png"
+        ]
+      }
+    },
+    {
+      "id": "first-lo",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "load-first",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 768,
+        "height": 1344,
+        "fit": "crop",
+        "algorithm": "lanczos"
+      }
+    },
+    {
+      "id": "vae-encode-first-lo",
+      "type": "vae-encode",
+      "iports": [
+        {
+          "src": "first-lo",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "first-hi",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "load-first",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 1440,
+        "height": 2560,
+        "fit": "crop",
+        "algorithm": "lanczos"
+      }
+    },
+    {
+      "id": "vae-encode-first-hi",
+      "type": "vae-encode",
+      "iports": [
+        {
+          "src": "first-hi",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "load-last",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "end_frame.png"
+        ]
+      }
+    },
+    {
+      "id": "last-lo",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "load-last",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 768,
+        "height": 1344,
+        "fit": "crop",
+        "algorithm": "lanczos"
+      }
+    },
+    {
+      "id": "vae-encode-last-lo",
+      "type": "vae-encode",
+      "iports": [
+        {
+          "src": "last-lo",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "last-hi",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "load-last",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 1440,
+        "height": 2560,
+        "fit": "crop",
+        "algorithm": "lanczos"
+      }
+    },
+    {
+      "id": "vae-encode-last-hi",
+      "type": "vae-encode",
+      "iports": [
+        {
+          "src": "last-hi",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "conditioner-draft",
+      "type": "diffusion-conditioner",
+      "iports": [
+        {
+          "src": "text-prompt",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "first-lo",
+          "oport": 0
+        },
+        {
+          "src": "last-lo",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "conditioner-refine",
+      "type": "diffusion-conditioner",
+      "iports": [
+        {
+          "src": "text-prompt",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "first-hi",
+          "oport": 0
+        },
+        {
+          "src": "last-hi",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "draft",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "conditioner-draft",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "vae-encode-first-lo",
+          "oport": 0
+        },
+        {
+          "src": "vae-encode-last-lo",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 768,
+        "height": 1344,
+        "frames": 124,
+        "fps": 24,
+        "seed": 3001,
+        "unload_when_idle": "always",
+        "dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+      }
+    },
+    {
+      "id": "latent-upscale",
+      "type": "latent-upscale",
+      "iports": [
+        {
+          "src": "draft",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "Alissonerdx/Minimax-H3-ComfyUI-lms-upscaler",
+        "width": 1440,
+        "height": 2560,
+        "frames": 124
+      }
+    },
+    {
+      "id": "refine",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "conditioner-refine",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "vae-encode-first-hi",
+          "oport": 0
+        },
+        {
+          "src": "vae-encode-last-hi",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "latent-upscale",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "draft",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "width": 1440,
+        "height": 2560,
+        "frames": 124,
+        "fps": 24,
+        "seed": 3002,
+        "unload_when_idle": "always",
+        "dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+      }
+    },
+    {
+      "id": "vae-decode",
+      "type": "vae-decode",
+      "iports": [
+        {
+          "src": "refine",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "refine",
+          "oport": 1
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "fps": 24
+      }
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        },
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_url": "dwd-ultraframe-first-last-to-video.mp4",
+        "enable_video": true,
+        "enable_audio": true
+      }
+    }
+  ],
+  "subpipelines": []
+}

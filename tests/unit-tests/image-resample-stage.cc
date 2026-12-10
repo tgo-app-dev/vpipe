@@ -1,8 +1,10 @@
 #include "minitest.h"
 #include "stages/audio-video/image-resample-stage.h"
+#include "generative-models/pil-resize.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/tensor-beat.h"
 #include "common/beat-keys.h"
+#include "common/beat-payload-intf.h"
 #include "common/flex-data.h"
 #include "common/job.h"
 #include "common/session.h"
@@ -10,11 +12,19 @@
 #include "pipeline/pipeline.h"
 #include "pipeline/runtime-context.h"
 #include "pipeline/typed-stage.h"
+#include "generative-models/generative-model-manager.h"
+#include "interfaces/session-services-intf.h"
+
+#include <malloc/malloc.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <utility>
 #include <cstring>
 #include <memory>
@@ -1108,4 +1118,288 @@ TEST(image_resample_stage, crop_to_area_is_crop_at_bria_s_size)
   }
   ImageResampleStage none(&sess, "none", {}, area(0.0));
   EXPECT_FALSE(none.config_error().empty());
+}
+
+namespace {
+
+// A [3, H, W] u8 picture of hashed bytes: no filter reproduces it by
+// accident (a ramp, which every cubic keeps exactly, would pass any).
+class NoiseSource : public TypedStage<NoiseSource> {
+public:
+  static constexpr const char* kTypeName = "ut-resample-src-noise";
+  using TypedStage::TypedStage;
+  int H = 0, W = 0;
+  static uint8_t at(size_t i)
+  {
+    uint32_t x = (uint32_t)i * 2654435761u + 12345u;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    return (uint8_t)(x >> 7);
+  }
+  Job process(RuntimeContext& ctx) override
+  {
+    if (_sent) { ctx.signal_done(); co_return; }
+    _sent = true;
+    TensorBeat tb;
+    tb.dtype = TensorBeat::DType::U8;
+    tb.shape = { 3, H, W };
+    tb.resize_contiguous(static_cast<size_t>(3) * H * W);
+    uint8_t* d = tb.as_u8();
+    for (size_t i = 0; i < (size_t)3 * H * W; ++i) { d[i] = at(i); }
+    co_await ctx.write(0, make_payload<TensorBeatPayload>(tb));
+  }
+private:
+  bool _sent = false;
+};
+
+vector<TensorBeat> run_noise(Session& sess, int H, int W, FlexData cfg)
+{
+  auto pl = std::make_unique<Pipeline>("p", &sess);
+  auto s = std::make_unique<NoiseSource>(
+      &sess, "src", vector<InEdge>{}, FlexData::make_object());
+  s->H = H; s->W = W;
+  s->allocate_oports(1);
+  auto* src = static_cast<NoiseSource*>(pl->insert_stage(std::move(s)));
+  auto rs = std::make_unique<ImageResampleStage>(
+      &sess, "rs", vector<InEdge>{ { src, 0 } }, std::move(cfg));
+  auto* rst = static_cast<ImageResampleStage*>(
+      pl->insert_stage(std::move(rs)));
+  auto sk = std::make_unique<Sink>(
+      &sess, "sink", vector<InEdge>{ { rst, 0 } }, FlexData::make_object());
+  auto* sink = static_cast<Sink*>(pl->insert_stage(std::move(sk)));
+  PipelineRuntime rt(pl.get(), &sess);
+  if (!rt.launch()) { return {}; }
+  rt.wait_idle();
+  rt.stop();
+  return sink->out();
+}
+
+}  // namespace
+
+// shrink_to_grid, Ideogram 4.6's reference rule: sizes from
+// _snap_reference_size (computed by its Python for these cases), the
+// pixels Pillow's bicubic byte for byte, the size it came in at on the
+// beat as `resize_to` with its filter, and a picture already on the grid
+// passed through untouched with no `resize_to`.
+TEST(image_resample_stage, shrink_to_grid_is_the_reference_rule)
+{
+  Session sess;
+  auto cfg = [] {
+    FlexData c = FlexData::make_object();
+    c.as_object().insert("fit", FlexData::make_string("shrink_to_grid"));
+    c.as_object().insert("grid", FlexData::make_int(32));
+    c.as_object().insert("max_pixels", FlexData::make_int(16777216));
+    c.as_object().insert("algorithm", FlexData::make_string("bicubic"));
+    return c;
+  };
+  ImageResampleStage st(&sess, "st", {}, cfg());
+  ASSERT_TRUE(st.fit_mode() == 7 && st.config_error().empty());
+  struct Want { int w, h, ow, oh; };
+  const Want cases[] = {
+    {1000, 700, 992, 672},   {5000, 4000, 4576, 3648},
+    {20, 900, 32, 896},      {4096, 4096, 4096, 4096},
+    {8192, 2048, 8192, 2048}, {6000, 6000, 4096, 4096},
+    {1920, 1080, 1920, 1056}, {33, 31, 32, 32},
+  };
+  int bad = 0;
+  for (const Want& c : cases) {
+    const auto got = st.shrink_fit(c.w, c.h);
+    if (got != std::make_pair(c.ow, c.oh)) {
+      std::printf("[shrink] %dx%d -> %dx%d, want %dx%d\n", c.w, c.h,
+                  got.first, got.second, c.ow, c.oh);
+      ++bad;
+    }
+  }
+  EXPECT_TRUE(bad == 0);
+
+  // 70 x 50 -> 64 x 32: Pillow's bicubic of the same bytes.
+  auto out = run_noise(sess, 50, 70, cfg());
+  ASSERT_TRUE(out.size() == 1);
+  if (out.size() == 1) {
+    EXPECT_TRUE(out[0].shape == (std::vector<int64_t>{3, 32, 64}));
+    std::vector<uint8_t> src((size_t)3 * 50 * 70);
+    for (size_t i = 0; i < src.size(); ++i) { src[i] = NoiseSource::at(i); }
+    std::vector<uint8_t> want((size_t)3 * 32 * 64);
+    vpipe::genai::pil_resize_bicubic_u8(src.data(), 3, 50, 70, want.data(),
+                                        32, 64);
+    const auto got = out[0].materialize_contiguous();
+    EXPECT_TRUE(got.size() == want.size() &&
+                std::memcmp(got.data(), want.data(), want.size()) == 0);
+    FlexData sb = out[0].sideband;
+    ASSERT_TRUE(sb.is_object());
+    if (sb.is_object()) {
+      auto o = sb.as_object();
+      ASSERT_TRUE(o.contains(sideband::kResizeTo));
+      if (o.contains(sideband::kResizeTo)) {
+        FlexData rz = o.at(sideband::kResizeTo);
+        EXPECT_TRUE(rz.as_array().size() == 2 &&
+                    rz.as_array().at(0).as_int(0) == 70 &&
+                    rz.as_array().at(1).as_int(0) == 50);
+      }
+      EXPECT_TRUE(o.contains(sideband::kResizeFilter) &&
+                  o.at(sideband::kResizeFilter).as_string("") ==
+                      "bicubic");
+    }
+  }
+  // On the grid already: the bytes as they came, no resize_to.
+  auto same = run_where(sess, 64, 96, cfg());
+  ASSERT_TRUE(same.size() == 1);
+  if (same.size() == 1) {
+    EXPECT_TRUE(same[0].shape == (std::vector<int64_t>{3, 64, 96}));
+    const auto b = same[0].materialize_contiguous();
+    bool where = b.size() == (size_t)3 * 64 * 96;
+    for (int y = 0; where && y < 64; ++y) {
+      for (int x = 0; x < 96; ++x) {
+        const size_t i = (size_t)y * 96 + x;
+        if (b[i] != (uint8_t)y || b[(size_t)64 * 96 + i] != (uint8_t)x) {
+          where = false;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(where);
+    FlexData sb = same[0].sideband;
+    EXPECT_TRUE(!sb.is_object() ||
+                !sb.as_object().contains(sideband::kResizeTo));
+  }
+}
+
+namespace {
+
+std::size_t
+heap_in_use_()
+{
+  malloc_statistics_t st{};
+  malloc_zone_statistics(nullptr, &st);
+  return st.size_in_use;
+}
+
+std::atomic<std::size_t> g_shrink_base{0};
+std::atomic<bool> g_shrink_armed{false};
+
+// One noise picture, built straight into its payload; the heap's
+// baseline taken once it is (the beat is the producer's, not the
+// resampler's).
+class BigNoiseSource : public TypedStage<BigNoiseSource> {
+public:
+  static constexpr const char* kTypeName = "ut-resample-src-big";
+  using TypedStage::TypedStage;
+  int H = 0, W = 0;
+  Job process(RuntimeContext& ctx) override
+  {
+    if (_sent) { ctx.signal_done(); co_return; }
+    _sent = true;
+    auto p = std::make_unique<TensorBeatPayload>();
+    p->dtype = TensorBeat::DType::U8;
+    p->shape = { 3, H, W };
+    p->resize_contiguous(static_cast<size_t>(3) * H * W);
+    uint8_t* d = p->as_u8();
+    for (size_t i = 0; i < (size_t)3 * H * W; ++i) {
+      d[i] = NoiseSource::at(i);
+    }
+    g_shrink_base.store(heap_in_use_());
+    g_shrink_armed.store(true);
+    co_await ctx.write(0, std::move(p));
+  }
+private:
+  bool _sent = false;
+};
+
+// Keeps what it reads as it came: no copy in the heap.
+class KeepSink : public TypedStage<KeepSink> {
+public:
+  static constexpr const char* kTypeName = "ut-resample-sink-keep";
+  using TypedStage::TypedStage;
+  std::vector<std::unique_ptr<BeatPayloadIntf>> kept;
+  Job process(RuntimeContext& ctx) override
+  {
+    auto p = co_await ctx.read(0);
+    if (!p) { ctx.signal_done(); co_return; }
+    kept.push_back(std::move(p));
+  }
+};
+
+}  // namespace
+
+// shrink_to_grid books what a beat holds beside the beat it reads -- the
+// picture it writes and Pillow's horizontal pass -- before it builds it,
+// under image-resample:<id>; the launch states the cap's figure. The
+// heap's peak over one 12 MP picture shrunk to 4 MP, against the
+// revision.
+TEST(image_resample_stage, shrink_to_grid_books_what_a_beat_holds)
+{
+  Session sess;
+  FlexData c = FlexData::make_object();
+  c.as_object().insert("fit", FlexData::make_string("shrink_to_grid"));
+  c.as_object().insert("grid", FlexData::make_int(32));
+  c.as_object().insert("max_pixels", FlexData::make_int(4194304));
+  c.as_object().insert("algorithm", FlexData::make_string("bicubic"));
+  constexpr int H = 3000, W = 4000;
+  auto pl = std::make_unique<Pipeline>("p", &sess);
+  auto s = std::make_unique<BigNoiseSource>(&sess, "src", vector<InEdge>{},
+                                            FlexData::make_object());
+  s->H = H; s->W = W;
+  s->allocate_oports(1);
+  auto* src = pl->insert_stage(std::move(s));
+  auto rs = std::make_unique<ImageResampleStage>(
+      &sess, "rs", vector<InEdge>{ { src, 0 } }, c);
+  auto* rst = static_cast<ImageResampleStage*>(
+      pl->insert_stage(std::move(rs)));
+  const std::size_t launch = rst->declare_memory().scratch;
+  auto sk = std::make_unique<KeepSink>(
+      &sess, "sink", vector<InEdge>{ { rst, 0 } }, FlexData::make_object());
+  auto* sink = static_cast<KeepSink*>(pl->insert_stage(std::move(sk)));
+  // TRAP: libmalloc serves a request from a cached FREED block up to
+  // about twice its size and counts the whole block (an earlier test's
+  // frees: 46 MB counted for 32 in the suite, 32 alone). Drain both sizes
+  // the beat asks for first -- decoys held until one comes back at its
+  // own size -- as kandinsky_image_sr does.
+  const auto [dw, dh] = rst->shrink_fit(W, H);
+  std::vector<void*> decoys;
+  for (const std::size_t bytes : {(std::size_t)3 * H * dw,
+                                  (std::size_t)3 * dh * dw}) {
+    for (int i = 0; i < 64; ++i) {
+      const std::size_t a = heap_in_use_();
+      decoys.push_back(std::malloc(bytes));
+      if (heap_in_use_() - a <= bytes + 16384) { break; }
+    }
+  }
+  g_shrink_armed.store(false);
+  std::atomic<bool> run{true};
+  std::atomic<std::size_t> peak{0};
+  std::thread sampler([&] {
+    while (run.load()) {
+      if (g_shrink_armed.load()) {
+        const std::size_t now = heap_in_use_();
+        if (now > peak.load()) { peak.store(now); }
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+  });
+  PipelineRuntime rt(pl.get(), &sess);
+  const bool ok = rt.launch();
+  if (ok) { rt.wait_idle(); }
+  run.store(false);
+  sampler.join();
+  for (void* d : decoys) { std::free(d); }
+  std::size_t booked = 0, planned = 0;
+  if (auto* mgr = sess.services()->generative_model_manager()) {
+    booked = mgr->declared_scratch("image-resample:rs");
+  }
+  planned = rst->shrink_bytes(3, W, H, 1, true, true);
+  const std::size_t base = g_shrink_base.load();
+  const std::size_t grew = peak.load() > base ? peak.load() - base : 0;
+  const int sw = dw, sh = dh;
+  std::printf("[image_resample_stage] %dx%d -> %dx%d: heap grew %.2f MB, "
+              "booked %.2f MB (launch %.2f MB)\n", W, H, sw, sh,
+              grew / 1048576.0, booked / 1048576.0, launch / 1048576.0);
+  ASSERT_TRUE(ok && sink->kept.size() == 1);
+  EXPECT_TRUE(launch == (std::size_t)4194304 * 6);
+  EXPECT_TRUE(booked == planned);
+  // The picture out and the pass: 3 x sh x sw + 3 x H x sw.
+  EXPECT_TRUE(grew >= (std::size_t)3 * sw * (sh + H));
+  EXPECT_TRUE(booked >= grew);
+  EXPECT_TRUE((double)booked <= 1.05 * (double)grew + (1 << 20));
+  if (ok) { rt.stop(); }
 }

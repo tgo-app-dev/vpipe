@@ -17,6 +17,7 @@
 #include "stages/model-provenance.h"
 #include "stages/model-registry.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -787,6 +788,10 @@ AudioVaeDecodeStage::process(RuntimeContext& ctx)
 
   std::vector<float> pcm;
   std::string err;
+  // THE ACHIEVED RATE (perf-flops): what the decoder counted over the
+  // decode's wall time.
+  const auto dec_t0 = std::chrono::steady_clock::now();
+  const std::uint64_t dec_f0 = _h3_vae->gpu_flops().flushed();
   {
     PerfAuxScope _perf(session(), kPerfLaneLLM, kGvidLlmVae,
                        kPerfLlmVaeBegin,
@@ -821,11 +826,16 @@ AudioVaeDecodeStage::process(RuntimeContext& ctx)
   }
   provenance::carry_model_name(tbp->sideband, out->sideband);
   ++_clips;
+  const double dec_s = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - dec_t0).count();
+  const double dec_tf =
+      (double)(_h3_vae->gpu_flops().flushed() - dec_f0) * 1e-12;
   session()->info(fmt(
       "AudioVaeDecodeStage('{}'): decoded clip #{} -- {} latent frames -> "
-      "{} x {} samples ({:.2f} s at {} Hz)", this->id(), _clips, T, B,
-      samples, c.sample_rate > 0 ? (double)samples / c.sample_rate : 0.0,
-      c.sample_rate));
+      "{} x {} samples ({:.2f} s at {} Hz) in {:.2f} s: {:.3f} TFLOP "
+      "counted, {:.1f} TFLOP/s", this->id(), _clips, T, B, samples,
+      c.sample_rate > 0 ? (double)samples / c.sample_rate : 0.0,
+      c.sample_rate, dec_s, dec_tf, dec_s > 0.0 ? dec_tf / dec_s : 0.0));
   if (_unload_idle) { unload_vae_(); }
   co_await ctx.write(0, std::move(out));
   co_return;

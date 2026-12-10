@@ -404,6 +404,29 @@ TEST(flexdata, json_uint_above_int64_max_roundtrips_as_uint) {
   EXPECT_TRUE(v2.get_uint() == 0xFFFFFFFFFFFFFFFEULL);
 }
 
+// An integer literal past every 64-bit kind (Python's json writes them;
+// Hugging Face's tokenizer_config.json has model_max_length
+// 1000000000000000019884624838656) reads as the nearest Real, both signs,
+// in an object beside the keys a loader wants; the edges of the 64-bit
+// kinds stay integers.
+TEST(flexdata, json_integer_past_64_bits_reads_as_real) {
+  auto v = FlexData::from_json(
+      "{\"model_max_length\": 1000000000000000019884624838656, "
+      "\"add_bos_token\": true}");
+  auto o = v.as_object();
+  EXPECT_TRUE(o.at("model_max_length").is_real());
+  EXPECT_TRUE(o.at("model_max_length").get_real() == 1e30);
+  EXPECT_TRUE(o.at("add_bos_token").get_bool());
+  auto big = FlexData::from_json("18446744073709551616");
+  EXPECT_TRUE(big.is_real() && big.get_real() == 18446744073709551616.0);
+  auto neg = FlexData::from_json("-9223372036854775809");
+  EXPECT_TRUE(neg.is_real() && neg.get_real() == -9223372036854775809.0);
+  EXPECT_TRUE(FlexData::from_json("18446744073709551615").is_uint());
+  auto lo = FlexData::from_json("-9223372036854775808");
+  EXPECT_TRUE(lo.is_int() &&
+              lo.get_int() == std::numeric_limits<int64_t>::min());
+}
+
 TEST(flexdata, json_uint_in_int64_range_roundtrips_as_int) {
   auto v = FlexData::make_uint(uint64_t{42});
   auto v2 = FlexData::from_json(v.to_json());

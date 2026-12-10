@@ -39,6 +39,9 @@ struct T {
   // "F32", or "I64" for the integer alpha musubi-tuner's converter
   // writes -- the values are then rounded to int64 on the way out.
   std::string               dtype = "F32";
+  // Any other dtype: the bytes as stored (ComfyUI's int8 codes, a U8
+  // record), `v` unused.
+  std::vector<std::uint8_t> raw = {};
 };
 
 // A minimal F32 safetensors: 8-byte header length, JSON header, data.
@@ -57,7 +60,9 @@ write_st(const fs::path& p, const std::vector<T>& ts,
     hdr += "},";
   }
   for (std::size_t i = 0; i < ts.size(); ++i) {
-    const std::size_t n = ts[i].v.size() * (ts[i].dtype == "I64" ? 8 : 4);
+    const std::size_t n =
+        !ts[i].raw.empty() ? ts[i].raw.size()
+                           : ts[i].v.size() * (ts[i].dtype == "I64" ? 8 : 4);
     if (i) { hdr += ","; }
     hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype +
            "\",\"shape\":[";
@@ -77,6 +82,11 @@ write_st(const fs::path& p, const std::vector<T>& ts,
   f.write(reinterpret_cast<const char*>(&hl), 8);
   f.write(hdr.data(), (std::streamsize)hdr.size());
   for (const auto& t : ts) {
+    if (!t.raw.empty()) {
+      f.write(reinterpret_cast<const char*>(t.raw.data()),
+              (std::streamsize)t.raw.size());
+      continue;
+    }
     if (t.dtype == "I64") {
       for (float x : t.v) {
         const std::int64_t q = (std::int64_t)std::lround(x);
@@ -150,6 +160,72 @@ TEST(runtime_lora, binds_either_publisher_spelling)
   EXPECT_TRUE(ad->skipped() == 0);
   EXPECT_TRUE(ad->max_rank() == R);
   fs::remove(p, ec);
+}
+
+// A file can carry WHOLE weights beside its factors -- a model's
+// overwrites, which the model reads and decodes (DWD UltraFrame stores
+// four blocks' projections as ComfyUI's int8). Those must not stop the
+// adapter opening; a FACTOR stored as codes is a different matter: the
+// factor reader takes float and FP8 alone, so it is refused by name
+// rather than read as garbage.
+TEST(runtime_lora, int8_overwrites_open_and_int8_factors_are_refused)
+{
+  Session sess;
+  auto* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  std::error_code ec;
+  fs::create_directories(scratch(), ec);
+  const int R = 4, K = 8, N = 6;
+  const std::string rec = "{\"format\": \"int8_tensorwise\"}";
+  const std::vector<std::uint8_t> recb(rec.begin(), rec.end());
+  std::vector<std::uint8_t> codes((std::size_t)N * K);
+  for (std::size_t i = 0; i < codes.size(); ++i) {
+    codes[i] = (std::uint8_t)(std::int8_t)((int)(i % 15) - 7);
+  }
+  const T a{"attn.to_q.lora_A.weight", {R, K}, ramp(R * K, 0.5f, 0.01f)};
+  const T b{"attn.to_q.lora_B.weight", {N, R}, ramp(N * R, 0.2f, 0.01f)};
+  const T scale{"blocks.1.mlp.fc2.weight_scale", {N, 1}, ramp(N, 0.01f,
+                                                              0.001f)};
+
+  // Float factors beside an int8 whole weight: opens, binds the factors.
+  const fs::path p = scratch() / "int8-overwrite.safetensors";
+  ASSERT_TRUE(write_st(p, {
+      a, b,
+      {"blocks.1.mlp.fc2.weight", {N, K}, {}, "I8", codes},
+      scale,
+      {"blocks.1.mlp.fc2.comfy_quant", {(std::int64_t)recb.size()}, {},
+       "U8", recb},
+  }));
+  std::string err;
+  auto ad = genai::lora::Adapter::open(p.string(), mc, &err);
+  std::printf("  float factors + an int8 whole weight: %s %s\n",
+              ad != nullptr ? "opened" : "REFUSED", err.c_str());
+  ASSERT_TRUE(ad != nullptr);
+  if (ad != nullptr) {
+    genai::lora::Factors q;
+    EXPECT_TRUE(ad->bind("attn.to_q", N, K, &q));
+    EXPECT_TRUE(q.rank == R && ad->modules() == 1);
+  }
+
+  // A factor as int8 codes: refused, naming it.
+  const fs::path p2 = scratch() / "int8-factor.safetensors";
+  std::vector<std::uint8_t> acodes((std::size_t)R * K, 3);
+  ASSERT_TRUE(write_st(p2, {
+      {"attn.to_q.lora_A.weight", {R, K}, {}, "I8", acodes},
+      {"attn.to_q.lora_A.weight_scale", {R, 1}, ramp(R, 0.01f, 0.0f)},
+      {"attn.to_q.lora_A.comfy_quant", {(std::int64_t)recb.size()}, {},
+       "U8", recb},
+      b,
+  }));
+  err.clear();
+  auto ad2 = genai::lora::Adapter::open(p2.string(), mc, &err);
+  std::printf("  an int8 factor: %s (%s)\n",
+              ad2 != nullptr ? "OPENED" : "refused", err.c_str());
+  EXPECT_TRUE(ad2 == nullptr);
+  EXPECT_TRUE(err.find("attn.to_q.lora_A.weight") != std::string::npos &&
+              err.find("codes") != std::string::npos);
+  fs::remove(p, ec);
+  fs::remove(p2, ec);
 }
 
 // alpha/rank is folded into A at bind, because it is a property of the

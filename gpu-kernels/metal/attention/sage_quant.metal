@@ -254,6 +254,134 @@ kernel void sage_quant_token(
   }
 }
 
+// HEAD DIM 256: sage_quant_block and sage_quant_token for heads up to
+// 256 wide (Ideogram 4.6's). Optional entries -- a host older than them
+// finds them invalid and MetalSageAttention::d256_available() is false,
+// so a toolkit keeps such an attention dense there.
+//
+// sage_quant_block_d256: the per-block kernel's arguments and answer, the
+// source READ TWICE instead of staged -- a 64-row block of 256 channels
+// is 32 KB as VPIPE_ELT, which with the reduction's 1 KB is past a
+// threadgroup's 32. The first pass takes the absmax of x - mean in f32,
+// the second rounds each value to VPIPE_ELT exactly as the staged kernel
+// stores it and quantizes that, so at a head the staged kernel takes
+// (D <= 128) the two write the same bytes (metal_sage_attention.
+// the_d256_quantizers_are_the_d128_ones_where_both_run).
+//   0:x 1:mean 2:q 3:scale 4:L 5:D 6:row_stride 7:base_off 8:block
+//   9:sub_mean 10:head_stride
+// grid (256, BH, NB) THREADS; threadgroup (256, 1, 1).
+kernel void sage_quant_block_d256(
+    const device VPIPE_ELT* x           [[buffer(0)]],
+    const device float*     mean        [[buffer(1)]],
+    device char*            q           [[buffer(2)]],
+    device float*           scale       [[buffer(3)]],
+    constant int&           L           [[buffer(4)]],
+    constant int&           D           [[buffer(5)]],
+    constant int&           row_stride  [[buffer(6)]],
+    constant uint&          base_off    [[buffer(7)]],
+    constant int&           block       [[buffer(8)]],
+    constant int&           sub_mean    [[buffer(9)]],
+    constant int&           head_stride [[buffer(10)]],
+    uint3 tid  [[threadgroup_position_in_grid]],
+    uint  lid  [[thread_index_in_threadgroup]])
+{
+  constexpr int kThreads = 256;
+  threadgroup float red[kThreads];
+
+  const int bh = (int)tid.y;
+  const int b  = (int)tid.z;
+  const int r0 = b * block;
+  const int r1 = min(L, r0 + block);
+  if (r0 >= L) { return; }
+
+  const device VPIPE_ELT* src =
+      x + (ulong)base_off + (ulong)bh * (ulong)head_stride;
+  const device float* mn = mean + (uint)bh * D;
+  device char* dst = q + (ulong)bh * (ulong)L * (ulong)D;
+
+  const int n = (r1 - r0) * D;
+  float am = 0.0f;
+  for (int i = (int)lid; i < n; i += kThreads) {
+    const int r = r0 + i / D, c = i - (i / D) * D;
+    float v = (float)src[(ulong)r * (ulong)row_stride + c];
+    if (sub_mean != 0) { v -= mn[c]; }
+    am = max(am, fabs(v));
+  }
+  red[lid] = am;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int s = kThreads / 2; s > 0; s >>= 1) {
+    if ((int)lid < s) { red[lid] = max(red[lid], red[lid + s]); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float amax = red[0];
+  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+  if (lid == 0) { scale[(uint)bh * ((L + block - 1) / block) + b] =
+                      amax / 127.0f; }
+
+  for (int i = (int)lid; i < n; i += kThreads) {
+    const int r = r0 + i / D, c = i - (i / D) * D;
+    float v = (float)src[(ulong)r * (ulong)row_stride + c];
+    if (sub_mean != 0) { v -= mn[c]; }
+    const float qv = rint((float)(VPIPE_ELT)v * inv);
+    dst[(ulong)r * (ulong)D + c] = (char)clamp(qv, -127.0f, 127.0f);
+  }
+}
+
+// sage_quant_token_d256: sage_quant_token's arguments and answer, EIGHT
+// threads a row (32 rows a threadgroup), each ceil(D / 8) <= 32 channels
+// of it -- the four-thread kernel holds 32 a thread, so D <= 128 there.
+// A row's absmax is a max over its threads, the same value whatever the
+// split, so where both run they write the same bytes.
+//   0:x 1:q 2:scale 3:L 4:D 5:row_stride 6:base_off 7:head_stride
+//   8:mean 9:sub_mean
+// grid (256, BH, ceil(L/32)) THREADS; threadgroup (256, 1, 1).
+kernel void sage_quant_token_d256(
+    const device VPIPE_ELT* x           [[buffer(0)]],
+    device char*            q           [[buffer(1)]],
+    device float*           scale       [[buffer(2)]],
+    constant int&           L           [[buffer(3)]],
+    constant int&           D           [[buffer(4)]],
+    constant int&           row_stride  [[buffer(5)]],
+    constant uint&          base_off    [[buffer(6)]],
+    constant int&           head_stride [[buffer(7)]],
+    const device float*     mean        [[buffer(8)]],
+    constant int&           sub_mean    [[buffer(9)]],
+    uint3 tid  [[threadgroup_position_in_grid]],
+    uint  lid  [[thread_index_in_threadgroup]])
+{
+  threadgroup float red[256];
+  const int bh = (int)tid.y;
+  const int r = (int)tid.z * 32 + (int)lid / 8;
+  const int part = (int)lid % 8;
+  const int per = (D + 7) / 8;
+  const int c0 = part * per;
+  const int n = max(0, min(per, D - c0));
+  const device VPIPE_ELT* src =
+      x + (ulong)base_off + (ulong)bh * (ulong)head_stride;
+  float am = 0.0f;
+  float v[32];
+  if (r < L) {
+    for (int c = 0; c < n; ++c) {
+      v[c] = (float)src[(ulong)r * (ulong)row_stride + (ulong)(c0 + c)];
+      if (sub_mean != 0) { v[c] -= mean[(uint)bh * D + c0 + c]; }
+      am = max(am, fabs(v[c]));
+    }
+  }
+  red[lid] = am;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int b8 = (int)lid & ~7;
+  am = red[b8];
+  for (int j = 1; j < 8; ++j) { am = max(am, red[b8 + j]); }
+  if (r >= L) { return; }
+  const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+  if (part == 0) { scale[(uint)bh * L + r] = am / 127.0f; }
+  device char* dst =
+      q + ((ulong)bh * (ulong)L + (ulong)r) * (ulong)D + (ulong)c0;
+  for (int c = 0; c < n; ++c) {
+    dst[c] = (char)clamp(rint(v[c] * inv), -127.0f, 127.0f);
+  }
+}
+
 // V's SCALE for the INT8 P*V: one per channel over the WHOLE sequence,
 // its absmax over V minus its mean (the mean is sage_k_sum_chunk /
 // sage_k_mean_reduce run over V). One a channel and not one a block: the

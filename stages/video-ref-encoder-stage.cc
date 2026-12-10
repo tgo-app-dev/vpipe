@@ -190,6 +190,15 @@ constexpr ConfigKey kAttrs[] = {
           "4K still is ~220 VAE tiles and 8160 DiT rows, half the packed "
           "sequence of a typical request, plus the vision tokens to match",
    .def_int = 0},
+  {.key = "reference_image_upscale", .type = ConfigType::Bool,
+   .required = false,
+   .doc = "whether an image reference SMALLER than "
+          "`reference_image_short_edge` is scaled up to it (true, the "
+          "released pipeline's rule) or kept at its own size (false: the "
+          "edge is a ceiling -- ComfyUI's MiniMax H3 reference node in "
+          "'max'). Every reference's rows ride every step, so a 1024^2 "
+          "picture taken to 2048 is four times its rows",
+   .def_bool = true},
   {.key = "reference_video_short_edge", .type = ConfigType::Int,
    .required = false,
    .doc = "what a video reference's short edge is scaled to before it is "
@@ -519,6 +528,7 @@ VideoRefEncoderStage::VideoRefEncoderStage(const SessionContextIntf* s,
   _vid_short_edge   = attr_int("reference_video_short_edge");
   _vid_max_pixels   = attr_int("reference_video_max_pixels");
   _img_max_pixels   = attr_int("reference_image_max_pixels");
+  _img_upscale      = attr_bool("reference_image_upscale");
   {
     auto c = this->config().as_object();
     // A list of reference iport numbers, 1..kNumRefPorts.
@@ -1026,6 +1036,7 @@ VideoRefEncoderStage::launch_reference_bytes_(const std::string& root,
   plan.canvas_short_edge = _vid_short_edge;
   plan.canvas_max_pixels = (std::int64_t)_vid_max_pixels;
   plan.reference_image_max_pixels = (std::int64_t)_img_max_pixels;
+  plan.reference_image_upscale = _img_upscale;
   plan.video_sample_fps = _video_sample_fps;
   const bool h3i = genai::h3i::is_root(root);
   genai::ph3::Manifest man;
@@ -2407,6 +2418,7 @@ VideoRefEncoderStage::process(RuntimeContext& ctx)
   plan.canvas_short_edge = _vid_short_edge;
   plan.canvas_max_pixels = (std::int64_t)_vid_max_pixels;
   plan.reference_image_max_pixels = (std::int64_t)_img_max_pixels;
+  plan.reference_image_upscale = _img_upscale;
   plan.video_sample_fps = _video_sample_fps;
   plan.condition_noise_aug = _cond_noise_aug;
   {

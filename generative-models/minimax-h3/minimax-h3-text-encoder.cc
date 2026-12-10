@@ -9,6 +9,7 @@
 #include "generative-models/minimax-h3/p-h3-image.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/shared/comfy-checkpoint.h"
+#include "generative-models/shared/dit-flops.h"
 #include "generative-models/shared/fp8-expand.h"
 #include "generative-models/shared/fp8-layout.h"
 #include "generative-models/shared/fp8.h"
@@ -831,10 +832,41 @@ MiniMaxH3TextEncoder::encode_ids(const std::vector<std::int32_t>& ids,
   ContextManager* cm = _lm->context_manager();
   if (cm == nullptr) { return fail("encoder has no context manager"); }
   const ContextId cid = cm->acquire_root();
+  const std::uint64_t t0 = perf_flops::now_ns();
   SharedBuffer h = _lm->forward_embeddings_taps(cid, x, n, taps);
   cm->release(cid);
   if (h.empty()) { return fail("encoder forward failed"); }
+  credit_(n, t0);
   return finish_(std::move(h), n, err);
+}
+
+std::uint64_t
+MiniMaxH3TextEncoder::prefill_flops(const MetalQwenModel::Config& lm,
+                                    int layers, int n)
+{
+  if (layers <= 0 || n <= 0) { return 0; }
+  const long long H = lm.hidden, F = lm.ffn_inner;
+  const long long qd = (long long)lm.qd() * (lm.attn_output_gate ? 2 : 1);
+  const long long kd = lm.kd();
+  const std::uint64_t layer =
+      gemm_flops(n, qd, H) + 2 * gemm_flops(n, kd, H) +
+      gemm_flops(n, H, lm.qd()) + gemm_flops(n, 2 * F, H) +
+      gemm_flops(n, H, F) +
+      attention_flops(lm.n_heads, causal_pairs(n, 0), lm.head_dim);
+  return layer * (std::uint64_t)layers;
+}
+
+void
+MiniMaxH3TextEncoder::credit_(int n, std::uint64_t t0_ns)
+{
+  // The forward runs to its deepest tap and no further.
+  int layers = 0;
+  for (int t : tap_layers_()) { layers = std::max(layers, t + 1); }
+  layers = std::min(layers, _cfg.lm.n_layers);
+  const std::uint64_t f = prefill_flops(_cfg.lm, layers, n);
+  if (f == 0 || !perf_flops::available()) { return; }
+  _flops += f;
+  perf_flops::credit(perf_flops::kGpu, f, t0_ns, perf_flops::now_ns());
 }
 
 std::vector<int>
@@ -1274,11 +1306,13 @@ MiniMaxH3TextEncoder::encode_references(const std::vector<Reference>& refs,
   ContextManager* cm = _lm->context_manager();
   if (cm == nullptr) { return fail("encoder has no context manager"); }
   const ContextId cid = cm->acquire_root();
+  const std::uint64_t t0 = perf_flops::now_ns();
   SharedBuffer h = _lm->forward_embeddings_taps_mrope(
       cid, x, n, pos, taps, /*key_valid_len=*/0,
       ds.feats.empty() ? nullptr : &ds);
   cm->release(cid);
   if (h.empty()) { return fail("encoder forward failed"); }
+  credit_(n, t0);
   h = finish_(std::move(h), n, err);
   if (h.empty()) { return {}; }
 

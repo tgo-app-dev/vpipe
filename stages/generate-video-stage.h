@@ -452,6 +452,12 @@ private:
   // resolves them -- read off the pre-launch constant, so the plan books
   // their factors and their scratch before anything loads.
   std::vector<std::string> h3_plan_lora_files_() const;
+  // A live adapter on the model config states a TWO-STAGE contract
+  // (SamplingContract::split; DWD UltraFrame): this stage is its draft
+  // without an init latent, its refine with one.
+  bool h3_plan_two_stage_() const;
+  // The init_audio_latent port is wired (a two-stage refine's soundtrack).
+  bool refines_audio_() const;
   // The model config's DIALS (minimax-h3-dials.h) for one clip: the
   // constant rows set on the DiT (set_dials), the rows on a time curve
   // as `branches` over `lt` video latent frames and `alat` audio
@@ -523,12 +529,13 @@ private:
   // one, so it is read with each fresh conditioning and held with it.
   GenerationInput _cond_in, _sampler_in, _scheduler_in, _cfg_in;
   GenerationInput _ref0_in, _ref1_in, _ref_video_in, _ref_audio_in,
-                  _audio_cond_in, _init_in, _guide_in, _guide_audio_in;
+                  _audio_cond_in, _init_in, _guide_in, _guide_audio_in,
+                  _init_audio_in;
   std::unique_ptr<BeatPayloadIntf> _cond_beat, _neg_beat;
   std::unique_ptr<BeatPayloadIntf> _ref0_beat, _ref1_beat, _ref_video_beat,
                                    _ref_audio_beat, _audio_cond_beat,
                                    _init_beat, _guide_beat,
-                                   _guide_audio_beat;
+                                   _guide_audio_beat, _init_audio_beat;
 
   // The last model-config beat, held UNPARSED. Which family's parser
   // reads it is not known until the checkpoint resolves, and a config
@@ -906,6 +913,17 @@ private:
     int frames = 0;                  // aligned pixel frames (17n + 5)
     std::vector<float>  audio_rows;  // [2 * alat, 32], DiT space
     std::vector<double> sigmas;
+    // A TWO-STAGE adapter's second stage (DWD UltraFrame): the keyframe
+    // anchors are kept, and `audio_rows` is the draft's soundtrack,
+    // re-noised to the audio's first sigma and STEPPED (else the silence
+    // the refine is held at).
+    bool two_stage = false;
+    bool audio_stepped = false;
+    // Its place in the two stages' one schedule
+    // (DenoiseRequest::schedule_step0 / schedule_steps): the draft's
+    // steps before it, and both stages'. 0: a refine of its own.
+    int step0 = 0;
+    int schedule_steps = 0;
   };
   // A GUIDE (iport12 / iport13): latent frames and their soundtrack,
   // pinned from pixel frame `frame` of the clip (minimax_h3::Guide).
@@ -945,6 +963,7 @@ private:
                         int* alat);
   bool _refine_ref2va_said = false, _refine_audio_said = false;
   bool _refine_in_context_said = false;
+  bool _refine_two_stage_audio_said = false;
   std::vector<float> _h3_silence;
   int    _h3_silence_frames = 0;
   double _h3_silence_fps    = 0.0;

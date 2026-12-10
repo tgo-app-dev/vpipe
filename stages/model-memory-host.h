@@ -26,6 +26,15 @@ namespace vpipe {
 class SessionContextIntf;
 namespace model_memory {
 
+// scratch_claims' key read back into its label and bytes, for the
+// planner and for an in-tree stage revising what it booked, so the
+// encoding is spelled in one place. The label is everything before the
+// LAST '|' (a label may hold one). False where the key has no '|'; bytes
+// 0 where they do not read as a number. Host-only: a plugin writes keys
+// through scratch_claims and never reads one back.
+bool scratch_key_parts(std::string_view key, std::string* label,
+                       std::size_t* bytes);
+
 // THE ROUTED-EXPERT CACHE a Mixture-of-Experts model takes on this box
 // (MetalQwenModel::Config::expert_cache_bytes): 0 when its whole preload
 // fits beside its peers -- plan_streaming's rule, total RAM and the

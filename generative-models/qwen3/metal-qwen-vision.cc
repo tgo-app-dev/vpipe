@@ -4,6 +4,7 @@
 #include "generative-models/model-loader.h"
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/weight-set.h"
+#include "generative-models/shared/dit-flops.h"
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/compute-library.h"
@@ -981,6 +982,7 @@ MetalQwenVisionEncoder::encode_(const std::uint8_t* rgb, int n_frames, int H,
   if (trace_dir != nullptr) { fn_copy = _lib_elt.function("copy_f16"); }
 
   metal_compute::CommandStream stream = _mc->make_command_stream();
+  GpuFlopsTally flops;
   {
     ComputeEncoder enc = stream.begin_compute();
     auto tap = [&](std::string name, const SharedBuffer& src, std::size_t nn) {
@@ -999,6 +1001,7 @@ MetalQwenVisionEncoder::encode_(const std::uint8_t* rgb, int n_frames, int H,
     auto gemm = [&](const SharedBuffer& xin, const SharedBuffer& w,
                     const SharedBuffer& bias, const SharedBuffer& y, int M,
                     int N, int Kk) {
+      flops.gemm(M, N, Kk);
       if (_use_mma2) {
         // M5 matrix-core matmul2d GEMM y = x @ w^T (no bias), then fold the
         // linear bias over the rows. Same NAX path as the LM prefill; the
@@ -1263,6 +1266,9 @@ MetalQwenVisionEncoder::encode_(const std::uint8_t* rgb, int n_frames, int H,
           transpose(kr, tok, kt, hmj, attn_len, heads);
           transpose(v3, tok, vt, hmj, attn_len, heads);
         }
+        if (!skip_attn) {
+          flops.attention(heads, (long long)attn_len * attn_len, hd);
+        }
         if (skip_attn) {
           // probe: leave atb/att untouched (no attention compute)
         } else if (_use_mma2_attn) {
@@ -1358,6 +1364,8 @@ MetalQwenVisionEncoder::encode_(const std::uint8_t* rgb, int n_frames, int H,
     tap("18_tower_out", emb, (std::size_t)n_im * outh);
   }
   const auto t_host = Clock::now();
+  flops.flush(stream);
+  _flops_counted.fetch_add(flops.flushed(), std::memory_order_relaxed);
   stream.commit().wait();
 
   // Write the block-0 trace as f32 (decoded from the tower's own dtype), one

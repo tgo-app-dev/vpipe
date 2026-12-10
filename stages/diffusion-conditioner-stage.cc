@@ -15,6 +15,7 @@
 #include "generative-models/qwen-image/qwen-image21-layout.h"
 #include "generative-models/z-image/z-image-layout.h"
 #include "generative-models/fibo2/fibo2-layout.h"
+#include "generative-models/ideogram46/ideogram46-layout.h"
 #include "generative-models/moss-image/metal-moss-image-transformer.h"
 #include "generative-models/magi2/magi2-family.h"
 #include "generative-models/magi2/magi2-layout.h"
@@ -90,7 +91,7 @@ constexpr ConfigKey kAttrs[] = {
           "model-select source on the model iport overrides it",
    .suggest_db = kModelRegistryDb,
    .suggest_db_type = "krea2,flux2,flux3,qwen-image,qwen-image-edit,"
-       "qwen-image-21,boogu-image,boogu-image-edit,fibo2,"
+       "qwen-image-21,boogu-image,boogu-image-edit,fibo2,ideogram46,"
        "wan-t2v,wan-i2v,minimax-h3-fl2va,vosr",
    .model_channel = "diffusion-model"},
   {.key = "encoder_dir", .type = ConfigType::String, .required = false,
@@ -824,6 +825,16 @@ genai::MetalQwenModel::Config encoder_config_boogu_(const std::string& enc_dir)
           c.ffn_inner = geti("intermediate_size", c.ffn_inner);
           c.vocab = geti("vocab_size", c.vocab);
           c.rope_theta = getf("rope_theta", c.rope_theta);
+          // transformers 5 nests the base under rope_parameters (as
+          // Ideogram 4.6's encoder config does).
+          if (!o.contains("rope_theta") && o.contains("rope_parameters")) {
+            const FlexData rp = o.at("rope_parameters");
+            if (rp.is_object() &&
+                rp.as_object().contains("rope_theta")) {
+              c.rope_theta = (float)rp.as_object().at("rope_theta").as_real(
+                  c.rope_theta);
+            }
+          }
           c.rms_eps = getf("rms_norm_eps", c.rms_eps);
         }
       }
@@ -869,6 +880,36 @@ encoder_config_fibo2_(const std::string& enc_dir)
   }
   c.n_layers = std::min(c.n_layers, deepest);
   c.max_seq = 8192;
+  return c;
+}
+
+// Ideogram 4.6's text encoder is a stock Qwen3-VL-8B (36 layers, hidden
+// 4096), read as Qwen-Image-2.1's is, and run to its deepest tap -- the
+// output of layer 35, its last, taken before the final norm. Prompts are
+// at most 2048 tokens.
+genai::MetalQwenModel::Config
+encoder_config_ideogram46_(const std::string& enc_dir)
+{
+  genai::MetalQwenModel::Config c = encoder_config_boogu_(enc_dir);
+  int deepest = 0;
+  for (int k : genai::ideogram46::kTapLayers) {
+    deepest = std::max(deepest, k + 1);
+  }
+  c.n_layers = std::min(c.n_layers, deepest);
+  c.max_seq = genai::ideogram46::kMaxTextTokens;
+  // The release saves its encoder as a bare Qwen3VLModel, the stack
+  // under `language_model.`; a Qwen3VLForConditionalGeneration (Qwen-
+  // Image-2.1's, say) wraps it as `model.language_model.`. Read it off
+  // the checkpoint: every read here -- the embedding table, the dense
+  // probe, the run's booking -- takes this prefix.
+  if (const auto w = genai::MetalLlamaWeights::open_model(enc_dir)) {
+    for (const char* p : {"model.language_model.", "language_model."}) {
+      if (w->has(std::string(p) + "layers.0.input_layernorm.weight")) {
+        c.weight_prefix = p;
+        break;
+      }
+    }
+  }
   return c;
 }
 
@@ -1068,6 +1109,11 @@ std::string family_(const std::string& transformer_dir)
         // default would load -- and condition with Krea-2's 12 taps and
         // system prompt instead of fifteen normalized taps in six bundles.
         if (cls == "BriaFibo2Transformer2DModel") { return "fibo2"; }
+        // Ideogram 4.6. Its encoder is a stock Qwen3-VL-8B that the
+        // "krea2" default would load -- and condition with Krea-2's 12
+        // normed taps and system prompt instead of thirteen raw layer
+        // outputs stacked channel by channel.
+        if (cls == "Ideogram46Transformer2DModel") { return "ideogram46"; }
         // Boogu-Image. The t2i and edit repos ship the SAME transformer config
         // (only the weights differ), so there is one family string; the edit
         // path turns on when a reference image is wired, the way a profile
@@ -1553,6 +1599,7 @@ DiffusionConditionerStage::load_encoder_(metal_compute::MetalCompute* mc)
       _family == "flux2" ? encoder_config_flux2_(_enc_cfg_dir)
       : _family == "flux3" ? encoder_config_flux3_(_enc_cfg_dir)
       : _family == "fibo2" ? encoder_config_fibo2_(_enc_cfg_dir)
+      : _family == "ideogram46" ? encoder_config_ideogram46_(_enc_cfg_dir)
       : _family == "qwen-image-edit" ? encoder_config_qie_()
       : _family == "boogu-image" ? encoder_config_boogu_(_enc_cfg_dir)
       : _family == "qwen-image-21"
@@ -2054,6 +2101,34 @@ DiffusionConditionerStage::declare_resources() const
         2 * (std::size_t)(n + 1) * (std::size_t)ec.hidden * 2;
     for (auto& c : model_memory::scratch_claims(
              "magi2-text:" + this->id(), rb,
+             model_memory::kPhaseCondition)) {
+      out.push_back(std::move(c));
+    }
+  }
+  // IDEOGRAM 4.6'S ENCODER RUN: a Qwen3-VL-8B prefill of up to its
+  // 2048-token prompt, the thirteen taps it returns and the stack built
+  // from them -- [rows, 13 x 4096] bf16 each, 218 MB at the cap, beside
+  // the prefill's own working set. The weights stream (the floor above);
+  // this is what the encode runs in, booked in the condition phase.
+  if (!dit.empty() && !enc.empty() && family_(dit) == "ideogram46") {
+    const genai::MetalQwenModel::Config ec = encoder_config_ideogram46_(enc);
+    const auto w = genai::MetalLlamaWeights::open_model(enc);
+    auto* svc = session() != nullptr ? session()->services() : nullptr;
+    auto* mc = svc != nullptr ? svc->metal_compute() : nullptr;
+    const bool mma = mc != nullptr && mc->supports_matrix_cores();
+    const std::int64_t n = genai::ideogram46::kMaxTextTokens;
+    const bool dense =
+        w.has_value() && genai::MetalQwenModel::dense_checkpoint(
+                             *w, ec.weight_prefix + "layers.");
+    const std::size_t row = (std::size_t)ec.hidden * 2;
+    const std::size_t rb =
+        genai::MetalQwenModel::run_bytes(ec, n, 1, /*one_pass=*/true,
+                                         /*plain_mlp=*/true, mma, n,
+                                         dense) +
+        (std::size_t)n * row +                                  // embeds
+        2 * (std::size_t)genai::ideogram46::kNumTaps * n * row; // taps, out
+    for (auto& c : model_memory::scratch_claims(
+             "ideogram46-text:" + this->id(), rb,
              model_memory::kPhaseCondition)) {
       out.push_back(std::move(c));
     }
@@ -2583,6 +2658,7 @@ DiffusionConditionerStage::ensure_loaded_()
       _family == "flux2" ? "Qwen3 dense"
       : _family == "flux3" ? "Qwen3-VL, 8 taps"
       : _family == "fibo2" ? "Qwen3-VL, 15 taps in 6 bundles"
+      : _family == "ideogram46" ? "Qwen3-VL, 13 raw layer outputs"
       : _family == "qwen-image-edit" ? "Qwen2.5-VL"
       : _family == "boogu-image" ? "Qwen3-VL (mllm)"
       : _family == "wan" ? "umT5-XXL"
@@ -4069,6 +4145,69 @@ DiffusionConditionerStage::encode_(const std::string& text, const char* which,
     return txt;
   }
 
+  if (_family == "ideogram46") {
+    // Ideogram 4.6 (pipeline_ideogram4_6.py _tokenize / _encode_text):
+    // a bare user turn -- and the assistant's opening when no picture is
+    // edited -- no system prompt, at most 2048 tokens (more is refused,
+    // as there). Thirteen decoder layers' OUTPUTS (0, 3, ..., 33 and the
+    // last, 35, before the final norm), stacked CHANNEL by channel: row
+    // r's feature h * 13 + j is layer kTapLayers[j]'s channel h. The
+    // reference hands the DiT those in f32; they are the encoder's bf16
+    // states, so bf16 carries them exactly. The pictures go to the DiT
+    // as latents; the encoder never sees them, only whether there are
+    // any (the template).
+    const std::string body =
+        genai::ideogram46::prompt_template(text, n_img > 0);
+    std::vector<std::int32_t> ids = encode_with_specials_(*_tokenizer, body);
+    if (ids.empty()) { return {}; }
+    if ((int)ids.size() > genai::ideogram46::kMaxTextTokens) {
+      session()->warn(fmt(
+          "DiffusionConditionerStage('{}'): the {} prompt is {} tokens, past "
+          "Ideogram 4.6's {}; dropping beat", this->id(), which, ids.size(),
+          genai::ideogram46::kMaxTextTokens));
+      return {};
+    }
+    const int n = (int)ids.size();
+    SharedBuffer x = embed_rows_(ids);
+    if (x.empty()) { return {}; }
+    constexpr int NT = genai::ideogram46::kNumTaps;
+    const std::vector<int> taps_l(genai::ideogram46::kTapLayers,
+                                  genai::ideogram46::kTapLayers + NT);
+    genai::ContextManager* cm = _encoder->context_manager();
+    const genai::ContextId cid = cm->acquire_root();
+    SharedBuffer taps;
+    {
+      PerfAuxScope _perf(session(), kPerfLaneLLM, kGvidLlmDitText,
+                         kPerfLlmDitTextBegin, (std::uint64_t)n);
+      taps = _encoder->forward_embeddings_taps(cid, x, n, taps_l,
+                                               /*key_valid_len=*/0, nullptr);
+    }
+    cm->release(cid);
+    if (taps.empty() ||
+        taps.byte_size() < (std::size_t)NT * n * EH * 2) {
+      return {};
+    }
+    SharedBuffer out = mc->make_shared_buffer((std::size_t)n * NT * EH * 2);
+    if (out.empty()) { return {}; }
+    const auto* tp = static_cast<const std::uint16_t*>(taps.contents());
+    auto* op = static_cast<std::uint16_t*>(out.contents());
+    for (int r = 0; r < n; ++r) {
+      std::uint16_t* dst = op + (std::size_t)r * NT * EH;
+      for (int j = 0; j < NT; ++j) {
+        const std::uint16_t* src = tp + ((std::size_t)j * n + r) * EH;
+        for (int h = 0; h < EH; ++h) {
+          dst[(std::size_t)h * NT + j] = src[h];
+        }
+      }
+    }
+    n_real_out = n;
+    session()->log_debug(fmt(
+        "DiffusionConditionerStage('{}'): [{}] ideogram46 -> [{}, {}] bf16 "
+        "({} taps, {})", this->id(), which, n, NT * EH, NT,
+        n_img > 0 ? "an edit" : "text to image"));
+    return out;
+  }
+
   if (_family == "fibo2") {
     // Fibo 2.0 (BriaFibo2Pipeline._get_qwen_prompt_embeds): fifteen of
     // Qwen3-VL's hidden states, each scaled to unit RMS per token in f32
@@ -5283,6 +5422,11 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
           "first of the {} wired is the clip's", this->id(), n_img));
       n_img = 1;
     }
+  } else if (_family == "ideogram46") {
+    // Ideogram 4.6 edits from the pictures' LATENTS (vae-encode ->
+    // generate-image); the encoder is told only that there are some.
+    n_img = (_n_ref > 0 && !_ref_rgb.empty() && !_ref_rgb[0].empty())
+                ? _n_ref : 0;
   } else {
     vtok = vision_tokens_(mc, n_img);
   }
@@ -5297,6 +5441,9 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
     }
     if (_family == "flux2") { return {rows, 3 * _enc_hidden}; }
     if (_family == "flux3") { return {rows, 8 * _enc_hidden}; }
+    if (_family == "ideogram46") {
+      return {rows, genai::ideogram46::kNumTaps * _enc_hidden};
+    }
     return {rows, _enc_hidden};   // the single-tap families
   };
   // Element type the paired DiT consumes: krea2/flux2 -> f16, the single-tap
@@ -5305,7 +5452,7 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
   // Qwen3-VL's deep residuals are not guaranteed to sit inside f16's range.
   const TensorBeat::DType cdt =
       (single_tap_(_family, _profile) || _family == "flux3" ||
-       _family == "fibo2")
+       _family == "fibo2" || _family == "ideogram46")
           ? TensorBeat::DType::Bf16
           : TensorBeat::DType::F16;
 
@@ -5363,9 +5510,16 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
   // the encode.
   const bool fibo2_neg = _family == "fibo2" && ctx.num_oports() > 1 &&
                          ctx.has_consumers(1);
+  // Ideogram 4.6 runs without guidance; a graph that asks for it wires
+  // oport1, and its negative is text alone (diffusers' pipeline encodes
+  // it with no pictures).
+  const bool ideo_neg = _family == "ideogram46" && ctx.num_oports() > 1 &&
+                        ctx.has_consumers(1);
   const bool emit_neg =
       _family == "fibo2"
           ? fibo2_neg
+      : _family == "ideogram46"
+          ? ideo_neg
           : !_negative_prompt.empty()
                 || (_grounded_negative && n_img > 0 && !vtok.empty())
                 || _family == "moss-image" || _family == "magi2";
@@ -5410,6 +5564,9 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
                           : _negative_prompt,
                       "negative", n_neg, SharedBuffer{}, 0,
                       /*as_given=*/true)
+            : _family == "ideogram46"
+                ? encode_(_negative_prompt, "negative", n_neg, SharedBuffer{},
+                          0, /*as_given=*/true)
             : _family == "magi2"
                 ? encode_(_negative_prompt.empty()
                               ? genai::magi2::negative_prompt()

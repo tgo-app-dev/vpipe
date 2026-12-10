@@ -465,6 +465,7 @@ private:
   int           _vid_max_pixels = 768 * 1344;
   // 0 = uncapped, the released checkpoint's image rule.
   int           _img_max_pixels = 0;
+  bool          _img_upscale = true;
   // Reference iport numbers (1-based) whose audio is the SOUNDTRACK of
   // the reference before it. A beat's own `attach` sideband overrides.
   std::vector<int> _attach_audio;

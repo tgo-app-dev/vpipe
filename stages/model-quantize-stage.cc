@@ -179,6 +179,7 @@ dit_class_family_(const std::string& class_name)
   }
   if (class_name == "ZImageTransformer2DModel") { return "z-image"; }
   if (class_name == "BriaFibo2Transformer2DModel") { return "fibo2"; }
+  if (class_name == "Ideogram46Transformer2DModel") { return "ideogram46"; }
   if (class_name == "MOSSImageTransformer") { return "moss-image"; }
   if (class_name == "QwenImageTransformer2DModel") { return "qwen-image-edit"; }
   if (class_name == "BooguImageTransformer2DModel") { return "boogu-image"; }
@@ -612,6 +613,14 @@ dit_quant_linears_(const std::string& family)
     // five injection blocks' cross-attention projections -- the text
     // path, run once a prompt -- which the exclude list keeps dense with
     // everything model-level.
+    return {"to_q", "to_k", "to_v", "0", "w1", "w2", "w3"};
+  }
+  if (family == "ideogram46") {
+    // Ideogram 4.6's single-stream block: attention.to_q / to_k / to_v /
+    // to_out.0 (leaf "0", the only "0" in the checkpoint) and the
+    // feed-forward's w1 (gate) / w3 (up) / w2 (down). The block's own
+    // adaln_modulation is quant_modulation's (8-bit); everything
+    // model-level stays bf16 by the exclude list.
     return {"to_q", "to_k", "to_v", "0", "w1", "w2", "w3"};
   }
   if (family == "moss-image") {
@@ -1569,6 +1578,18 @@ ModelQuantizeStage::quantize_dit_component_(
         "separate them -- the modulation is quantized either way and this "
         "key changes nothing", this->id(), family));
   }
+  if (_quant_modulation && family == "ideogram46") {
+    // Each block's adaln_modulation ([4 x hidden, 512] + bias; leaf
+    // "adaln_modulation", which final_layer's shares and the exclude list
+    // keeps dense). 8-bit regardless of the body, as every family's
+    // modulation.
+    opt.quant_linears.push_back("adaln_modulation");
+    opt.high_bit_leaves.push_back("adaln_modulation");
+    opt.high_bits = 8;
+    session()->info(fmt(
+        "ModelQuantizeStage('{}'): quantizing Ideogram 4.6's per-block "
+        "adaln_modulation at 8-bit; body stays {}-bit", this->id(), _bits));
+  }
   if (_quant_modulation && family == "moss-image") {
     // ONE shared Linear (113 MB) feeds every block's modulation; there is
     // no per-block table to quantize, and this one stays bf16.
@@ -1652,6 +1673,15 @@ ModelQuantizeStage::quantize_dit_component_(
     opt.quant_exclude = {"x_embedder", "t_embedder.", "final_layer.",
                          "perceiver.", ".cross_attention."};
   }
+  if (family == "ideogram46") {
+    // The model-level weights: the latent and reference-token embedders
+    // (every token enters through one), the 53248-wide text projection,
+    // the timestep MLP and the shared adaLN projection (every block's
+    // modulation is read off it), and the final layer -- whose
+    // adaln_modulation shares the per-block leaf.
+    opt.quant_exclude = {"input_proj", "ref_latent_proj", "llm_cond_proj",
+                         "t_embedding.", "adaln_proj", "final_layer."};
+  }
   if (is_boogu) {
     // Keep the precision-sensitive heads out despite their shared leaf names
     // (see dit_quant_linears_): the final LuminaLayerNormContinuous projection
@@ -1693,6 +1723,9 @@ ModelQuantizeStage::quantize_dit_component_(
     } else if (family == "fibo2") {
       // Rank the 44 main blocks (`layers.N`; n_layers counts only them);
       // the two noise-refiner blocks keep the base width.
+      opt.layer_prefix = "layers.";
+    } else if (family == "ideogram46") {
+      // Rank the 34 blocks (`layers.N`): the whole stack.
       opt.layer_prefix = "layers.";
     } else if (family == "moss-image") {
       // Rank the 42 main blocks (`layers.N`; num_layers counts only
@@ -1739,6 +1772,16 @@ ModelQuantizeStage::quantize_dit_component_(
       session()->warn(fmt(
           "ModelQuantizeStage('{}'): fibo2 has no AWQ fold or collector -- "
           "refusing. Use plain or mixed quantization", this->id()));
+      return false;
+    }
+    if (family == "ideogram46") {
+      // Not even from a calib_dir: the generic DiT fold below reads
+      // Krea-2's tensor names, and no collector drives Ideogram 4.6's
+      // encoder.
+      session()->warn(fmt(
+          "ModelQuantizeStage('{}'): ideogram46 has no AWQ fold or "
+          "collector -- refusing. Use plain or mixed quantization",
+          this->id()));
       return false;
     }
     if (family == "moss-image") {

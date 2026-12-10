@@ -639,7 +639,7 @@ Coverage, and what each family's plan-time bound is actually worth:
 
 | family | declares from | revised by | bound vs truth |
 |---|---|---|---|
-| FLUX.2, FLUX.3, Fibo 2.0 | `AutoencoderKLFlux2`, `block_out` ×14 | generate-image, vae-decode | exact |
+| FLUX.2, FLUX.3, Fibo 2.0, Ideogram 4.6 | `AutoencoderKLFlux2`, `block_out` ×14 | generate-image, vae-decode | exact |
 | Boogu | `AutoencoderKL`, `block_out` ×14 | generate-image, vae-decode | exact |
 | Z-Image | `AutoencoderKL`, `block_out` ×14 | generate-image, vae-decode | exact |
 | MOSS-Image | `AutoencoderKLFlux2`, `decoder_block_out` ×14 (its small decoder) | generate-image, vae-decode | exact |
@@ -650,6 +650,20 @@ Coverage, and what each family's plan-time bound is actually worth:
 | MiniMax-H3 | rounded config geometry | vae-decode (video path) | exact |
 | wan | rounded config geometry | vae-decode (video path) | exact |
 | MAGI-2-preview | its turbo decoder's walk at the model's one clip length (`video_vae_working_bytes`) | vae-decode (family path: the frames plus the decoder's own working set) | the decode's device peak within its booking |
+
+**The encode side books its working set too.** `vae-encode` declares a
+`vae-encode:<id>` arena at launch (a 1024×1024 picture, or its configured
+target) and revises it to each picture's figure before it uploads: the
+upload, the latent and its beat, and the encoder's own working set. The
+2D `AutoencoderKL` encoder (FLUX.2's VAE and the plain one) is **not
+tiled**: at full resolution it holds three planes of its widest top
+level beside the picture, so its working set is linear in the pixels and
+large -- `MetalFlux2Vae::encode_peak_bytes` walks it (its buffer pool, a
+command buffer a down stage, the im2col band, the int8 route's copy):
+321 MB at 512×512, 2.45 GB at 2048×1536, 9.1 GB for a 12 MP photo,
+within 0.1% of the device's measured peak at each. A graph that encodes
+large references (an edit of a phone photo) has that much in the
+condition phase.
 
 > **The Qwen-Image VAE spells its width `base_dim` and ships no
 > `block_out_channels` at all** — every quantized Krea-2 and

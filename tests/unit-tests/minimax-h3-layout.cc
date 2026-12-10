@@ -1062,8 +1062,29 @@ TEST(minimax_h3_layout, reference_image_size)
   EXPECT_FALSE(
       h3::resolve_reference_image_size(500, 100, 2048, 32, 0, &oh, &ow));
   EXPECT_FALSE(h3::resolve_reference_image_size(0, 100, 2048, 32, 0, &oh, &ow));
+  // DOWN ONLY (upscale false): ComfyUI's MiniMaxH3ReferenceToVideo in
+  // 'max' -- scale = min(1, 2048 / short edge), each side then
+  // max(32, round(side * scale / 32) * 32) with Python's half-even round.
+  const Case kDown[] = {
+      {512, 768, 512, 768},        // kept: under the edge
+      {1000, 1500, 992, 1504},     // kept, sides rounded to 32
+      {528, 528, 512, 512},        // 16.5 rounds to even: 16
+      {900, 900, 896, 896},
+      {2160, 3840, 2048, 3648},    // over it: scaled down as before
+  };
+  for (const Case& c : kDown) {
+    int dh = 0, dw = 0;
+    ASSERT_TRUE(h3::resolve_reference_image_size(c.h, c.w, 2048, 32, 0, &dh,
+                                                 &dw, /*upscale=*/false));
+    if (dh != c.oh || dw != c.ow) {
+      std::printf("[minimax_h3_layout] down only %dx%d -> %dx%d, expected "
+                  "%dx%d\n", c.h, c.w, dh, dw, c.oh, c.ow);
+    }
+    EXPECT_TRUE(dh == c.oh && dw == c.ow);
+  }
   std::printf("[minimax_h3_layout] reference image sizing matches the "
-              "reference (no area cap, upscaling included)\n");
+              "reference (no area cap, upscaling included; and down only "
+              "as ComfyUI's 'max')\n");
 }
 
 TEST(minimax_h3_layout, reference_audio_truncation)

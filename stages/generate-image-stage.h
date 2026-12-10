@@ -23,6 +23,7 @@
 #include "generative-models/flux3/metal-flux3-transformer.h"
 #include "generative-models/moss-image/metal-moss-image-transformer.h"
 #include "generative-models/fibo2/metal-fibo2-transformer.h"
+#include "generative-models/ideogram46/metal-ideogram46-transformer.h"
 #include "generative-models/vosr/metal-vosr-transformer.h"
 #include "stages/generation-input.h"
 #include "stages/latent-preview.h"
@@ -707,6 +708,11 @@ private:
     // the canvas it was padded to (image-resample `pad_to_grid`). Null:
     // none.
     FlexData crop_box;
+    // sideband::kResizeTo / kResizeFilter: the size the reference picture
+    // was shrunk from (image-resample `shrink_to_grid`) and how. Null /
+    // empty: none.
+    FlexData resize_to;
+    std::string resize_filter;
     bool empty() const { return chw.empty(); }
   };
   // What each reference INPUT holds: ref_latent0 / ref_latent1, then
@@ -887,6 +893,33 @@ private:
   // Euler), guided against `neg` (its bundles, n_neg rows) when the
   // guidance is above 1.
   std::vector<std::vector<float>> generate_fibo2_(
+      const metal_compute::SharedBuffer& text, int n_rows,
+      const metal_compute::SharedBuffer& neg, int n_neg, int gen_h,
+      int gen_w, const std::vector<RefLatent>& refs,
+      const std::vector<float>* init_packed,
+      const ImagePictures& pics) const;
+
+  // ---- Ideogram 4.6 -------------------------------------------------------
+  std::shared_ptr<genai::MetalIdeogram46Transformer> _ideo_dit;
+  std::string _ideo_dit_dir;
+  bool _ideo_stream = false;
+  // ideogram46-model-config's sampler: steps (<= 0), mu, std, alpha
+  // (-1e300: no opinion -- the published preset V4_6_TURBO_12), guidance
+  // (< 0: no opinion, then the stage's own guidance_scale, 1 by default:
+  // the model is CFG-free). Reset per launch with the other parsed
+  // values.
+  int _ideo_steps_cfg = 0;
+  double _ideo_mu_cfg = -1e300, _ideo_std_cfg = -1e300,
+         _ideo_alpha_cfg = -1e300;
+  double _ideo_guidance_cfg = -1.0;
+  bool load_ideogram46_dit_();
+  void free_ideogram46_dit_for_decode_(int gen_w, int gen_h);
+  // Text rows [n_rows, 13 x 4096] (+ the pictures to edit, as latents)
+  // -> [128, H/16, W/16], FLUX.2's VAE's patchified latent: the
+  // reference pipeline's loop (a logit-normal schedule in f64, torch's
+  // noise token-major, f32 Euler), guided against `neg` (text alone,
+  // n_neg rows) when the guidance is not 1 (diffusers' port).
+  std::vector<std::vector<float>> generate_ideogram46_(
       const metal_compute::SharedBuffer& text, int n_rows,
       const metal_compute::SharedBuffer& neg, int n_neg, int gen_h,
       int gen_w, const std::vector<RefLatent>& refs,

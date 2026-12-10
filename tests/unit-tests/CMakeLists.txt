@@ -231,6 +231,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         minimax-h3-guide.cc
         pika-h3-flex.cc
         pi-h3.cc
+        dwd-ultraframe.cc
         minimax-h3-sampler.cc
         minimax-h3-pruned.cc
         hyperflow-h3-flash.cc
@@ -279,6 +280,10 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         z-image-dit.cc
         fibo2-dit.cc
         fibo2-pipeline.cc
+        ideogram46-layout.cc
+        ideogram46-pipeline.cc
+        ideogram46-dit.cc
+        ideogram46-stage.cc
         moss-image-dit.cc
         moss-image-pipeline.cc
         yue2.cc
@@ -289,6 +294,10 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         relayvsr.cc
         kandinsky-image-sr.cc
         magi2.cc
+        vidu-s3-kernels.cc
+        vidu-s3-media.cc
+        vidu-s3-stage.cc
+        vidu-s3.cc
         drama3.cc
         deepseek-v41.cc
         host-handshake.cc
@@ -325,6 +334,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         image-resample-stage.cc
         image-levels-stage.cc
         alpha-mix-stage.cc
+        diff-snapback.cc
         tensor-io-stage.cc
         temporal-slice-stage.cc
         vae-encode-range.cc

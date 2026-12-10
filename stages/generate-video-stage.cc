@@ -14,6 +14,7 @@
 #include "common/beat-payload-intf.h"
 #include "common/flex-data.h"
 #include "common/oport-policy.h"
+#include "common/perf-flops.h"
 #include "common/perf-scope.h"
 #include "common/vpipe-format.h"
 #include "interfaces/session-context-intf.h"
@@ -739,7 +740,12 @@ const PortSpec kIports[] = {
           "`refine_start_sigma` / `refine_shift` over this stage's `steps` "
           "-- 3 is the release's -- or, under a flow-map adapter "
           "(HyperFlow), the last `steps` of its own grid. Wire the "
-          "release's adapters on the model config",
+          "release's adapters on the model config. Under a TWO-STAGE "
+          "adapter (DWD UltraFrame) this is its second stage: the "
+          "upscaled draft re-noised to the rest of the adapter's grid "
+          "(the model config's `two_stage_mode`), the keyframe inputs "
+          "KEPT -- encoded at the refine's size -- and the draft's "
+          "soundtrack carried on `init_audio_latent`",
    .type = &typeid(TensorBeatPayload),
    .tags = "latent", .clock_group = 0},
   {.name = "guide_latent",
@@ -768,6 +774,16 @@ const PortSpec kIports[] = {
           "timestep`); may come without a video guide",
    .type = &typeid(TensorBeatPayload),
    .tags = "latent", .clock_group = 0},
+  {.name = "init_audio_latent",
+   .doc = "OPTIONAL (MiniMax-H3) the init latent's SOUNDTRACK: audio "
+          "latents f32 [2, 32, m] as the draft's `audio_latent` oport "
+          "wrote them. Under a TWO-STAGE adapter (DWD UltraFrame) it is "
+          "re-noised with the clip and denoised again on the refine's "
+          "sigmas mapped to the audio's shift, and the refine writes the "
+          "soundtrack; unwired, the refine holds an encoded silence and "
+          "writes none. Ignored by any other refine",
+   .type = &typeid(TensorBeatPayload),
+   .tags = "latent", .clock_group = 0},
 };
 [[maybe_unused]] constexpr unsigned kModelPort   = 2;
 [[maybe_unused]] constexpr unsigned kSamplerPort = 3;
@@ -781,6 +797,7 @@ const PortSpec kIports[] = {
 [[maybe_unused]] constexpr unsigned kInitPort         = 11;
 [[maybe_unused]] constexpr unsigned kGuidePort        = 12;
 [[maybe_unused]] constexpr unsigned kGuideAudioPort   = 13;
+[[maybe_unused]] constexpr unsigned kInitAudioPort    = 14;
 
 // The keys that MOVED to the per-family config stages. Named here so a
 // pipeline written against the old union says what to do instead of
@@ -1754,7 +1771,11 @@ GenerateVideoStage::h3_plan_seq_(int* text) const
   // 512 are generous); the release's 2K x 124 ~177k, where the canvas
   // and two anchors alone had booked ~141k.
   const bool refine = refines_();
-  const bool in_context = refine &&
+  // A two-stage adapter's refine (DWD UltraFrame) keeps its keyframe
+  // anchors and its references are the request's own pictures -- the
+  // draft is the init latent, not a reference.
+  const bool two_stage = refine && h3_plan_two_stage_();
+  const bool in_context = refine && !two_stage &&
                           iport_edges().size() > kRefVideoRowsPort &&
                           iport_edges()[kRefVideoRowsPort].v != nullptr;
   // The presentation's tokens are the PROMPT's rows: the text refiner's,
@@ -1773,7 +1794,7 @@ GenerateVideoStage::h3_plan_seq_(int* text) const
     }
   }
   if (text != nullptr) { *text = kTextRows + present; }
-  return (std::max(0, lf) + (refine ? 0 : kCondFrames) +
+  return (std::max(0, lf) + (refine && !two_stage ? 0 : kCondFrames) +
           (guided ? kGuideFrames : 0)) *
              gh * gw +
          draft + present + audio + (guided ? 2 * kGuideAudio : 0) +
@@ -1837,8 +1858,8 @@ GenerateVideoStage::h3_tp_held_bytes_(const std::string& dit,
     steps = std::max(steps, T::flow_map_steps(f));
     T::SamplingContract sc;
     std::string cerr;
-    if (T::sampling_contract_of(f, &sc, &cerr)) {
-      steps = std::max(steps, (int)sc.sigmas.size() - 1);
+    if (T::contract_of(f, &sc, &cerr)) {
+      steps = std::max(steps, T::contract_clip_steps(sc));
     }
   }
   return T::tp_held_bytes(dit, tc, 4 * steps, mc, floor);
@@ -2078,11 +2099,40 @@ GenerateVideoStage::plugin_tp_share_(genai::VideoModelFamily* fam,
   return true;
 }
 
+bool
+GenerateVideoStage::h3_plan_two_stage_() const
+{
+#ifdef VPIPE_BUILD_APPLE_SILICON
+  if (!_model_cfg.is_object()) { return false; }
+  const auto o = _model_cfg.as_object();   // a view: `_model_cfg` owns it
+  for (int i = 0; i < kH3LoraSlots; ++i) {
+    const std::string_view kp = lora_slots::kPath[i];
+    if (!o.contains(kp)) { continue; }
+    const std::string p(o.at(kp).as_string(""));
+    if (p.empty()) { continue; }
+    const std::string_view ks = lora_slots::kScale[i];
+    if (o.contains(ks) && o.at(ks).as_real(1.0) == 0.0) { continue; }
+    std::string ignored;
+    const std::string f = resolve_adapter_file(session(), p, &ignored);
+    genai::MetalMiniMaxH3Transformer::SamplingContract sc;
+    if (!f.empty() &&
+        genai::MetalMiniMaxH3Transformer::contract_of(f, &sc, &ignored) &&
+        sc.split > 0) {
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
 std::string
 GenerateVideoStage::planned_dwd_head() const
 {
 #ifdef VPIPE_BUILD_APPLE_SILICON
   if (!_model_cfg.is_object()) { return {}; }
+  // A two-stage adapter's DRAFT writes its latent for the upscaler; only
+  // the refine of it (an init latent) hands the pixel head features.
+  if (!refines_() && h3_plan_two_stage_()) { return {}; }
   const auto o = _model_cfg.as_object();   // a view: `_model_cfg` owns it
   for (int i = 0; i < kH3LoraSlots; ++i) {
     const std::string_view kp = lora_slots::kPath[i];
@@ -2242,6 +2292,13 @@ GenerateVideoStage::refines_() const
 {
   return iport_edges().size() > kInitPort &&
          iport_edges()[kInitPort].v != nullptr;
+}
+
+bool
+GenerateVideoStage::refines_audio_() const
+{
+  return refines_() && iport_edges().size() > kInitAudioPort &&
+         iport_edges()[kInitAudioPort].v != nullptr;
 }
 
 // Carry the settled ANE tier out of the accel bag and onto _h3_cfg.
@@ -2430,8 +2487,20 @@ GenerateVideoStage::declare_resources() const
       arena_bytes = a;
     }
   }
-  std::vector<ResourceClaim> arena = model_memory::scratch_claims(
-      "vae-decode", arena_bytes, model_memory::kPhaseDecode);
+  // A two-stage adapter's DRAFT (DWD UltraFrame) decodes nothing: its
+  // latent goes to the upscaler and its soundtrack to the refine -- the
+  // second generate-video, which books both decodes. Its latent lives
+  // from its denoise to the refine's.
+  const bool h3_draft =
+      fam == nullptr && !refines_() && h3_plan_two_stage_();
+  // ... and that refine writes the draft's soundtrack, denoised again,
+  // where any other refine holds a silence and writes none.
+  const bool h3_refine_writes_audio =
+      fam == nullptr && refines_audio_() && h3_plan_two_stage_();
+  std::vector<ResourceClaim> arena =
+      h3_draft ? std::vector<ResourceClaim>{}
+               : model_memory::scratch_claims("vae-decode", arena_bytes,
+                                              model_memory::kPhaseDecode);
   // The LATENT this stage emits, alive from the denoise that writes it
   // through the last decode that reads it.
   //
@@ -2454,7 +2523,9 @@ GenerateVideoStage::declare_resources() const
     if (latent > 0) {
       for (auto& c : model_memory::payload_claims(
                fmt("{}-latent", this->id())(), latent,
-               model_memory::kPhaseDenoise, model_memory::kPhaseDecode)) {
+               model_memory::kPhaseDenoise,
+               h3_draft ? model_memory::kPhaseDenoise
+                        : model_memory::kPhaseDecode)) {
         arena.push_back(std::move(c));
       }
     }
@@ -2485,10 +2556,13 @@ GenerateVideoStage::declare_resources() const
     std::size_t alat = 0, pcm = 0, aarena = 0;
     bool has_audio = false;
     // A MiniMax-H3 refine writes no soundtrack: it is held at the
-    // silence it was conditioned on, and nothing decodes one.
-    if (_fps > 0.0 &&
-        !(fam == nullptr && (refines_() || genai::ph3::is_root(root) ||
-                             genai::h3i::is_root(root)))) {
+    // silence it was conditioned on, and nothing decodes one -- unless it
+    // is a two-stage adapter's, which writes its draft's. The draft
+    // decodes nothing.
+    if (_fps > 0.0 && !h3_draft &&
+        !(fam == nullptr &&
+          ((refines_() && !h3_refine_writes_audio) ||
+           genai::ph3::is_root(root) || genai::h3i::is_root(root)))) {
       if (fam != nullptr) {
         has_audio = fam->audio_cost(root, af, _fps, &alat, &pcm, &aarena);
       } else {
@@ -2621,11 +2695,21 @@ GenerateVideoStage::declare_resources() const
     tc.time_mlp_dir = h3_time_mlp_dir_(root, part, tc);
     // A rank holds its cut of the split projections' factors.
     const genai::TpShare share = h3_tp_share_(tc);
+    // ...and an int8 ConvRot overwrite is held as its codes where the
+    // DiT's token tier runs them as stored (DWD UltraFrame's).
+    tc.i8_gemm = _i8_gemm;
+    tc.i8_tier = _i8_tier;
+    tc.autotune = _autotune;
+    tc.ane_ffn = genai::accel::flag(&_accel, genai::accel::kAneFfn);
+    auto* lmc = session() != nullptr
+                    ? session()->services()->metal_compute()
+                    : nullptr;
     bool off_curve = false;
     int bound_steps = h3_steps_();
     for (const std::string& f : h3_plan_lora_files_()) {
       const auto fp = T::lora_footprint(f, nl, &tc,
-                                        share.active() ? &share : nullptr);
+                                        share.active() ? &share : nullptr,
+                                        lmc);
       off_curve = off_curve || (tc.pruned() && T::moves_time_embedding(f));
       bound_steps = std::max(bound_steps, T::flow_map_steps(f));
       if (fp.whole == 0) { continue; }
@@ -2649,8 +2733,9 @@ GenerateVideoStage::declare_resources() const
   }
   // A REFINE encodes the silence its soundtrack is held at with the audio
   // VAE, loaded at the denoise's start and let go before the first
-  // forward (h3_silence_rows_).
-  if (refines_()) {
+  // forward (h3_silence_rows_) -- not a two-stage refine handed its
+  // draft's soundtrack, which it steps.
+  if (refines_() && !(refines_audio_() && h3_plan_two_stage_())) {
     // Never the root in its place: that would book the repository. Where
     // `audio_vae_dir` names it, there and not the root's copy; nothing
     // where that path holds none (the encode refuses it by name).
@@ -2834,9 +2919,17 @@ GenerateVideoStage::declare_memory() const
     (void)T::on_stock_curve(tc, nullptr);
     tc.time_mlp_dir = h3_time_mlp_dir_(root, part, tc);
     const genai::TpShare share = h3_tp_share_(tc);
+    tc.i8_gemm = _i8_gemm;
+    tc.i8_tier = _i8_tier;
+    tc.autotune = _autotune;
+    tc.ane_ffn = genai::accel::flag(&_accel, genai::accel::kAneFfn);
+    auto* lmc = session() != nullptr
+                    ? session()->services()->metal_compute()
+                    : nullptr;
     for (const std::string& f : h3_plan_lora_files_()) {
       const auto fp = T::lora_footprint(f, nl, &tc,
-                                        share.active() ? &share : nullptr);
+                                        share.active() ? &share : nullptr,
+                                        lmc);
       m.hold(f, fp.whole, fp.streamed,
              _unload_cfg == model_memory::UnloadPolicy::kDestroy);
     }
@@ -2858,7 +2951,11 @@ GenerateVideoStage::declare_memory() const
       m.outputs[0] = f;
     }
   }
-  if (_fps > 0.0 && !refines_() && !genai::ph3::is_root(root) &&
+  // A refine writes no soundtrack -- but a two-stage adapter's refine
+  // of its draft writes the draft's, denoised again.
+  const bool writes_audio =
+      !refines_() || (refines_audio_() && h3_plan_two_stage_());
+  if (_fps > 0.0 && writes_audio && !genai::ph3::is_root(root) &&
       !genai::h3i::is_root(root)) {
     const int alf = genai::MetalMiniMaxH3AudioVae::latent_frames_for_seconds(
         (double)af / _fps);
@@ -2935,7 +3032,7 @@ GenerateVideoStage::reset_run_state()
                               &_cfg_in, &_ref0_in, &_ref1_in,
                               &_ref_video_in, &_ref_audio_in,
                               &_audio_cond_in, &_init_in, &_guide_in,
-                              &_guide_audio_in}) {
+                              &_guide_audio_in, &_init_audio_in}) {
     in->reset();
   }
   _cond_beat.reset();
@@ -2948,6 +3045,7 @@ GenerateVideoStage::reset_run_state()
   _init_beat.reset();
   _guide_beat.reset();
   _guide_audio_beat.reset();
+  _init_audio_beat.reset();
   _guide_ignored_said = false;
 #ifdef VPIPE_BUILD_APPLE_SILICON
   // A keyframe ignored is said once a RUN: a relaunch says it again.
@@ -4069,12 +4167,13 @@ GenerateVideoStage::ensure_expert_(int which)
             bound_steps,
             genai::MetalMiniMaxH3Transformer::flow_map_steps(f));
         // So does an adapter's sampling contract, read off the manifest
-        // beside it.
+        // beside it or the file's own header.
         genai::MetalMiniMaxH3Transformer::SamplingContract sc;
         std::string cerr;
-        if (genai::MetalMiniMaxH3Transformer::sampling_contract_of(
-                f, &sc, &cerr)) {
-          bound_steps = std::max(bound_steps, (int)sc.sigmas.size() - 1);
+        if (genai::MetalMiniMaxH3Transformer::contract_of(f, &sc, &cerr)) {
+          bound_steps = std::max(
+              bound_steps,
+              genai::MetalMiniMaxH3Transformer::contract_clip_steps(sc));
         }
       }
       const int max_rows = bound_steps > 0 ? bound_steps * kRowsPerStep : 0;
@@ -4566,6 +4665,28 @@ GenerateVideoStage::ensure_expert_(int which)
               this->id(), who, sc->slot, (int)sc->sigmas.size() - 1,
               sc->renoise ? " with fresh noise each step" : "",
               _h3_params.sigmas.size() - 1));
+        } else if (sc->split > 0) {
+          const std::string mode = _h3_params.two_stage_mode.empty()
+                                       ? std::string("fast")
+                                       : _h3_params.two_stage_mode;
+          using H3T = genai::MetalMiniMaxH3Transformer;
+          const auto d = H3T::two_stage_sigmas(
+              *sc, _h3_params.two_stage_mode, 1, _h3_params.video_shift);
+          const auto r = H3T::two_stage_sigmas(
+              *sc, _h3_params.two_stage_mode, 2, _h3_params.video_shift);
+          session()->info(fmt(
+              "GenerateVideoStage('{}'): {} on lora slot {} -- a TWO-STAGE "
+              "sampling contract, mode '{}': {} ({} steps by Euler{}) "
+              "(`steps: {}` is not used while it is live)", this->id(), who,
+              sc->slot, mode,
+              refines_() ? "this stage REFINES the upscaled draft"
+                         : "this stage is the DRAFT",
+              refines_() ? (int)r.size() - 1 : (int)d.size() - 1,
+              refines_() ? ""
+                         : ", the last landing on its denoised estimate; "
+                           "its refine is a second generate-video fed the "
+                           "upscaled latent on init_latent",
+              _steps));
         } else {
           session()->info(fmt(
               "GenerateVideoStage('{}'): {} on lora slot {} -- its "
@@ -5803,7 +5924,7 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // trained on, so asked for, never assumed.
   const bool with_refs = h3_keyframes_beside_references(
       _kf_with_refs, r2v != nullptr, _h3i);
-  if (refine == nullptr && ref != nullptr && !_h3i) {
+  if ((refine == nullptr || refine->two_stage) && ref != nullptr && !_h3i) {
     for (H3AnchorEnd e : h3_anchor_ends(r2v != nullptr && !with_refs,
                                         ref_frames,
                                         ref_last_only, &kf_ignored)) {
@@ -6029,8 +6150,59 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
           refine->audio_rows.size(), tail));
       return false;
     }
-    std::memcpy(aud.data() + nca * AC, refine->audio_rows.data(),
-                tail * sizeof(float));
+    if (!refine->audio_stepped) {
+      std::memcpy(aud.data() + nca * AC, refine->audio_rows.data(),
+                  tail * sizeof(float));
+    } else {
+#pragma clang fp contract(off)
+      // The draft's soundtrack put back to the audio's first sigma --
+      // the refine's first mapped to the audio's shift -- over the noise
+      // drawn for its rows: ComfyUI's CONST noise scaling of the carried
+      // latent, which is this on the audio's own clock.
+      genai::MiniMaxH3Scheduler sa(_h3_params.audio_shift);
+      if (!sa.set_sigmas_mapped(refine->sigmas, _h3_params.video_shift)) {
+        session()->warn(fmt(
+            "GenerateVideoStage('{}'): the refine's sigmas do not map to "
+            "the audio's shift; skipping", this->id()));
+        return false;
+      }
+      const float sa0 = sa.sigmas().front();
+      const float ka = 1.0f - sa0;
+      float* dst = aud.data() + nca * AC;
+      for (std::size_t k = 0; k < tail; ++k) {
+        const float p0 = ka * refine->audio_rows[k];
+        const float p1 = sa0 * dst[k];
+        dst[k] = p0 + p1;
+      }
+    }
+  }
+  // A TWO-STAGE adapter's DRAFT (DWD UltraFrame's first stage): its
+  // grid's first part, which starts below 1 -- the release's empty
+  // latent noised there, sigma_0 * noise (ComfyUI's CONST scaling of a
+  // zero latent), the audio at its own first sigma.
+  const genai::MetalMiniMaxH3Transformer::SamplingContract* draft_sc =
+      refine == nullptr && _h3_params.sigmas.empty() && !_h3i && !_ph3
+          ? _h3_dit->sampling_contract()
+          : nullptr;
+  if (draft_sc != nullptr && draft_sc->split <= 0) { draft_sc = nullptr; }
+  std::vector<double> draft_sigmas;
+  if (draft_sc != nullptr && h3_sched_sigmas_().empty()) {
+#pragma clang fp contract(off)
+    draft_sigmas = genai::MetalMiniMaxH3Transformer::two_stage_sigmas(
+        *draft_sc, _h3_params.two_stage_mode, 1, _h3_params.video_shift);
+    genai::MiniMaxH3Scheduler sa(_h3_params.audio_shift);
+    if (draft_sigmas.size() < 2 ||
+        !sa.set_sigmas_mapped(draft_sigmas, _h3_params.video_shift)) {
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): {}'s first stage has no grid in "
+          "mode '{}'; skipping", this->id(), draft_sc->release,
+          _h3_params.two_stage_mode));
+      return false;
+    }
+    const float sv0 = (float)draft_sigmas.front();
+    const float sa0 = sa.sigmas().front();
+    for (std::size_t k = ncv * PE; k < vid.size(); ++k) { vid[k] *= sv0; }
+    for (std::size_t k = nca * AC; k < aud.size(); ++k) { aud[k] *= sa0; }
   }
   if (refine != nullptr) {
 #pragma clang fp contract(off)
@@ -6285,7 +6457,10 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   req.num_steps   = _steps;
   if (refine != nullptr) {
     req.refine_sigmas = refine->sigmas;
+    req.refine_audio = refine->audio_stepped;
     req.num_steps = (int)refine->sigmas.size() - 1;
+    req.schedule_step0 = refine->step0;
+    req.schedule_steps = refine->schedule_steps;
   }
   // The model config's sigmas, the video's as run, in place of every
   // grid but a refine's (which took them already: see process()). The
@@ -6410,6 +6585,29 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // GenerationParams reaches the loop without this call site changing.
   req.set_params(_h3_params);
   if (scheduled) { req.video_sigmas = sched; }
+  // The two-stage draft's partial grid, as the video's sigmas as run
+  // (the audio mapped to its shift), Euler as the contract says.
+  if (!draft_sigmas.empty() && !given && !scheduled) {
+    req.video_sigmas = draft_sigmas;
+    req.num_steps = (int)draft_sigmas.size() - 1;
+    // ...the first steps of both stages' one schedule (H3Refine::step0).
+    const std::size_t rs =
+        genai::MetalMiniMaxH3Transformer::two_stage_sigmas(
+            *draft_sc, _h3_params.two_stage_mode, 2, _h3_params.video_shift)
+            .size();
+    if (rs >= 2) { req.schedule_steps = req.num_steps + (int)rs - 1; }
+    std::string g;
+    for (double sg : draft_sigmas) {
+      g += (g.empty() ? "" : ", ") + fmt("{:.6f}", sg)();
+    }
+    session()->info(fmt(
+        "GenerateVideoStage('{}'): {}'s FIRST STAGE ({}): {} steps over "
+        "[{}] -- the draft, its clean estimate written for the upscaler "
+        "and the second stage", this->id(), draft_sc->release,
+        _h3_params.two_stage_mode.empty() ? std::string("its own mode")
+                                          : _h3_params.two_stage_mode,
+        req.num_steps, g));
+  }
   // The audio's sigmas where they do not run: a refine holds its audio,
   // and the picture models keep none. Said once, not run.
   if (!req.audio_sigmas.empty() && (refine != nullptr || _h3i || _ph3)) {
@@ -6562,10 +6760,47 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // latent the VAE would decode.
   _h3_dwd_feats = metal_compute::SharedBuffer{};
   _h3_dwd_file.clear();
-  if (_h3_dit->dwd_slot() >= 0) { req.dwd_features = &_h3_dwd_feats; }
+  // Not a two-stage adapter's draft: the upscaler reads its latent.
+  if (_h3_dit->dwd_slot() >= 0 && draft_sigmas.empty()) {
+    req.dwd_features = &_h3_dwd_feats;
+  }
   std::string derr;
+  // THE ACHIEVED RATE (perf-flops): the DiT's own count -- every GEMM and
+  // attention it encoded, Sol's routed share included -- over the
+  // forwards' wall time, and what the process-wide meter was credited
+  // over the same span (every stage's GPU work, so a peer's too).
+  genai::DenoiseReport rep;
+  req.report = &rep;
+  const std::uint64_t flops0 = _h3_dit->flops_counted();
+  const bool meter = perf_flops::available();
+  const perf_flops::Totals mg0 =
+      meter ? perf_flops::totals(perf_flops::kGpu) : perf_flops::Totals{};
+  const perf_flops::Totals ma0 =
+      meter ? perf_flops::totals(perf_flops::kAne) : perf_flops::Totals{};
   const bool ok = genai::denoise(req, &derr);
   bar.finish();
+  if (ok && rep.forwards + rep.dial_forwards > 0) {
+    const double tf =
+        (double)(_h3_dit->flops_counted() - flops0) * 1e-12;
+    const double mg =
+        meter ? (double)(perf_flops::totals(perf_flops::kGpu).flops -
+                         mg0.flops) * 1e-12
+              : 0.0;
+    const double ma =
+        meter ? (double)(perf_flops::totals(perf_flops::kAne).flops -
+                         ma0.flops) * 1e-12
+              : 0.0;
+    const double fs = rep.forward_seconds;
+    session()->info(fmt(
+        "GenerateVideoStage('{}'): denoise {} forward(s) in {:.1f} s, {:.1f} "
+        "s of them in the forwards: {:.1f} TFLOP counted, {:.1f} TFLOP/s "
+        "over the forwards ({:.1f} over the loop); the meter credited "
+        "{:.1f} TFLOP to the GPU{} over the loop", this->id(),
+        rep.forwards + rep.dial_forwards, rep.seconds, fs, tf,
+        fs > 0.0 ? tf / fs : 0.0,
+        rep.seconds > 0.0 ? tf / rep.seconds : 0.0, mg,
+        ma > 0.0 ? fmt(" and {:.1f} to the ANE", ma)() : std::string()));
+  }
   // After a denoise, whose first forward is where the ANE tier arms or
   // declines: set the module booking to what is HELD -- the bytes at this
   // clip's sequence when the tier armed, 0 when it did not (the emitter did
@@ -7034,6 +7269,7 @@ GenerateVideoStage::process(RuntimeContext& ctx)
     {kInitPort, &_init_in, &_init_beat},
     {kGuidePort, &_guide_in, &_guide_beat},
     {kGuideAudioPort, &_guide_audio_in, &_guide_audio_beat},
+    {kInitAudioPort, &_init_audio_in, &_init_audio_beat},
   };
   for (const HeldInput& h : held) {
     if (ctx.num_iports() <= h.port || !ctx.iport_connected(h.port) ||
@@ -7372,7 +7608,13 @@ GenerateVideoStage::process(RuntimeContext& ctx)
     // The keyframe anchor arrives on the SAME port Wan's i2v latent
     // does, from a vae-encode over the keyframe image -- so a graph
     // changes checkpoints without being rewired.
-    const int lh0 = _height / 16, lw0 = _width / 16;
+    // Under a refine (a two-stage adapter's, which keeps them) the
+    // anchors are at the init latent's grid, not this stage's size.
+    const auto* init0 = tensor_of(_init_beat);
+    const bool init_grid = init0 != nullptr && init0->shape.size() == 4;
+    const int lh0 = init_grid ? (int)init0->shape[2] : _height / 16;
+    const int lw0 = init_grid ? (int)init0->shape[3] : _width / 16;
+    const int refp_h = lh0, refp_w = lw0;
     auto anchor_ok = [&](const TensorBeatPayload* t) {
       return t != nullptr && t->shape.size() == 4 &&
              (int)t->shape[0] == _h3_cfg.video_channels &&
@@ -7530,10 +7772,35 @@ GenerateVideoStage::process(RuntimeContext& ctx)
       const genai::MetalMiniMaxH3Transformer::FlowMap* fmap =
           _h3_dit && _h3_dit->two_time_active() ? _h3_dit->flow_map()
                                                 : nullptr;
+      // A TWO-STAGE adapter's contract (DWD UltraFrame): this refine is
+      // its second stage, the rest of its grid from the split.
+      const genai::MetalMiniMaxH3Transformer::SamplingContract* tsc =
+          _h3_dit ? _h3_dit->sampling_contract() : nullptr;
+      if (tsc != nullptr && tsc->split <= 0) { tsc = nullptr; }
+      refine.two_stage = tsc != nullptr;
       std::string sig_from = "the refine's rule";
       if (!_h3_params.sigmas.empty()) {
         refine.sigmas = _h3_params.sigmas;
         sig_from = "the model config's sigmas";
+      } else if (tsc != nullptr) {
+        refine.sigmas = genai::MetalMiniMaxH3Transformer::two_stage_sigmas(
+            *tsc, _h3_params.two_stage_mode, 2, _h3_params.video_shift);
+        sig_from = fmt("{}'s second stage ({})", tsc->release,
+                       _h3_params.two_stage_mode.empty()
+                           ? std::string("its own mode")
+                           : _h3_params.two_stage_mode)();
+        // Its steps follow the draft's in one schedule, which every
+        // step-keyed knob counts (Sage's int8 P*V from the first
+        // quarter, sol_dense_steps, sol_tau_steps).
+        const std::size_t ds =
+            genai::MetalMiniMaxH3Transformer::two_stage_sigmas(
+                *tsc, _h3_params.two_stage_mode, 1, _h3_params.video_shift)
+                .size();
+        if (ds >= 2 && refine.sigmas.size() >= 2) {
+          refine.step0 = (int)ds - 1;
+          refine.schedule_steps =
+              refine.step0 + (int)refine.sigmas.size() - 1;
+        }
       } else if (fmap != nullptr && fmap->sigmas.size() >= 2) {
         const int fsteps = (int)fmap->sigmas.size() - 1;
         refine.sigmas = genai::MiniMaxH3Scheduler::grid_tail(
@@ -7559,17 +7826,62 @@ GenerateVideoStage::process(RuntimeContext& ctx)
             _steps, _h3_params.refine_start_sigma,
             _h3_params.refine_shift);
       }
+      // The draft's SOUNDTRACK, under a two-stage contract: denoised
+      // again with the clip (ComfyUI carries it through the upscaler
+      // into the second sampler), not held at a silence.
       int salat = 0;
+      const auto* ia = tensor_of(_init_audio_beat);
+      if (refine.two_stage && ia != nullptr) {
+        const int AC = hc.audio_channels;
+        if (ia->dtype != TensorBeat::DType::F32 || ia->shape.size() != 3 ||
+            ia->shape[0] != h3::kAudioChannels || (int)ia->shape[1] != AC ||
+            ia->shape[2] <= 0) {
+          session()->warn(fmt(
+              "GenerateVideoStage('{}'): the init audio latent must be f32 "
+              "[{}, {}, m] as the draft's audio_latent wrote it; got {}; "
+              "skipping", this->id(), h3::kAudioChannels, AC,
+              ia->describe()));
+          co_return;
+        }
+        salat = (int)ia->shape[2];
+        refine.audio_rows.resize((std::size_t)h3::kAudioChannels * salat *
+                                 AC);
+        h3::pack_audio_latent_rows(ia->as_f32(), AC, salat, salat,
+                                   refine.audio_rows.data());
+        refine.audio_stepped = true;
+      } else if (refine.two_stage && !_refine_two_stage_audio_said) {
+        _refine_two_stage_audio_said = true;
+        session()->warn(fmt(
+            "GenerateVideoStage('{}'): the second stage of {} with no "
+            "init_audio_latent (iport{}): its soundtrack is held at an "
+            "encoded silence and none is written -- wire the draft's "
+            "audio_latent there", this->id(), tsc->release,
+            kInitAudioPort));
+      }
       if (refine.frames <= 0 || refine.sigmas.size() < 2 ||
-          !h3_silence_rows_(refine.frames, rfps, &refine.audio_rows,
-                            &salat)) {
+          (!refine.audio_stepped &&
+           !h3_silence_rows_(refine.frames, rfps, &refine.audio_rows,
+                             &salat))) {
         session()->warn(fmt(
             "GenerateVideoStage('{}'): cannot set up the refine of a {}-"
             "latent-frame clip ({} steps); skipping", this->id(), refine.lt,
             _steps));
         co_return;
       }
-      if (refp != nullptr) {
+      // A two-stage refine keeps its keyframes -- the release anchors
+      // both stages, each at its own size -- on the refine's grid.
+      if (refine.two_stage && refp != nullptr &&
+          (refp_h != refine.lh || refp_w != refine.lw)) {
+        session()->warn(fmt(
+            "GenerateVideoStage('{}'): the keyframe latents are {}x{} "
+            "where the init latent is {}x{}; the refine runs without "
+            "them (encode the keyframes at the refine's size)", this->id(),
+            refp_w, refp_h, refine.lw, refine.lh));
+        refp = nullptr;
+        ref_frames = 0;
+        last_only = false;
+      }
+      if (refp != nullptr && !refine.two_stage) {
         session()->warn(fmt(
             "GenerateVideoStage('{}'): a refine re-noises the init latent; "
             "the keyframe inputs are IGNORED (its layout has no keyframe "
@@ -7584,13 +7896,16 @@ GenerateVideoStage::process(RuntimeContext& ctx)
       if (have_r2v && !r2v.refs.empty() && !_refine_in_context_said) {
         _refine_in_context_said = true;
         session()->info(fmt(
-            "GenerateVideoStage('{}'): a refine IN CONTEXT -- {} "
-            "reference{} held clean ahead of the re-noised clip, on the "
-            "reference layout (Open-H3-Regenerate-2K-IC: the draft as "
-            "<Video 1>)", this->id(), r2v.refs.size(),
-            r2v.refs.size() == 1 ? "" : "s"));
+            "GenerateVideoStage('{}'): a refine {} -- {} reference{} held "
+            "clean ahead of the re-noised clip, on the reference layout{}",
+            this->id(), refine.two_stage ? "with references" : "IN CONTEXT",
+            r2v.refs.size(), r2v.refs.size() == 1 ? "" : "s",
+            refine.two_stage ? " (the second stage's own)"
+                             : " (Open-H3-Regenerate-2K-IC: the draft as "
+                               "<Video 1>)"));
       }
-      if (_h3_partition == "ref2va" && !have_r2v && !_refine_ref2va_said) {
+      if (_h3_partition == "ref2va" && !have_r2v && !refine.two_stage &&
+          !_refine_ref2va_said) {
         _refine_ref2va_said = true;
         session()->warn(fmt(
             "GenerateVideoStage('{}'): refining with the Ref2VA weights. "
@@ -7605,10 +7920,14 @@ GenerateVideoStage::process(RuntimeContext& ctx)
       session()->info(fmt(
           "GenerateVideoStage('{}'): REFINE of [{}, {}, {}, {}] ({} frames "
           "at {:.3g} fps) -- {} steps over sigmas [{}] ({}){}, the audio "
-          "an encoded silence of {} latents held clean", this->id(),
+          "{} of {} latents{}", this->id(),
           hc.video_channels, refine.lt, refine.lh, refine.lw, refine.frames,
           rfps, refine.sigmas.size() - 1, grid, sig_from,
-          fmap != nullptr ? ", each step its flow-map jump" : "", salat));
+          fmap != nullptr ? ", each step its flow-map jump" : "",
+          refine.audio_stepped ? "the draft's soundtrack" : "an encoded "
+                                                           "silence",
+          salat,
+          refine.audio_stepped ? " re-noised and stepped" : " held clean"));
       rp = &refine;
     }
     // MiniMax-H3-Image makes one picture: there is no clip to pin a
@@ -7885,7 +8204,7 @@ GenerateVideoStage::process(RuntimeContext& ctx)
     // should not have to wire a sink for a beat it will not read. A
     // refine generates none -- its soundtrack was the silence it was
     // conditioned on -- so the draft's own goes in the file.
-    if (rp != nullptr) {
+    if (rp != nullptr && !rp->audio_stepped) {
       if (ctx.num_oports() > 1 && !_refine_audio_said) {
         _refine_audio_said = true;
         session()->info(fmt(

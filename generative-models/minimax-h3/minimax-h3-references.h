@@ -71,11 +71,17 @@ bool resolve_canvas_within(int height, int width, int multiple,
 // the size it arrived, which is what a caller that has already sized it
 // -- a resample stage, a crop, a generated still -- is asking for.
 //
+// `upscale` false makes the short edge a CEILING: a picture whose short
+// edge is under it keeps its size (rounded to `multiple`), ComfyUI's
+// MiniMaxH3ReferenceToVideo 'max' rule (min(1, 2048 / short edge)).
+// True, the default, is the released pipeline's: scaled to it either way.
+//
 // False when the geometry is not positive or the aspect is outside the
 // trained 1:4 .. 4:1 range -- the same bound the target canvas holds to.
 bool resolve_reference_image_size(int height, int width, int short_edge,
                                   int multiple, std::int64_t max_pixels,
-                                  int* out_h, int* out_w);
+                                  int* out_h, int* out_w,
+                                  bool upscale = true);
 
 // How many times each source frame is held to put `num_frames` frames at
 // `src_fps` onto `dst_fps`.
@@ -157,7 +163,8 @@ bool normalize_image_reference(const std::uint8_t* rgb, int height, int width,
                                int short_edge, int multiple,
                                std::int64_t max_pixels,
                                std::vector<std::uint8_t>* out, int* out_h,
-                               int* out_w, std::string* err = nullptr);
+                               int* out_w, std::string* err = nullptr,
+                               bool upscale = true);
 
 // A video reference onto 24 fps, truncated to the generated length, and
 // onto the canvas its OWN aspect ratio resolves to.

@@ -269,6 +269,13 @@ inline constexpr ToolkitKernel kToolkitKernels[] = {
   // (MetalSageAttention::sinks_available() false). Dispatched, it writes
   // 311 into its one output word.
   {"sage_quant", "sage_sinks_marker"},
+  // ...and its quantizers at HEAD DIM 256 (the two above stop at 128):
+  // per block, read twice where the 128 kernel stages its tile, and per
+  // token, eight threads a row. Optional: a toolkit on a host older than
+  // them finds them invalid and keeps an attention past 128 dense
+  // (MetalSageAttention::d256_available() false).
+  {"sage_quant", "sage_quant_block_d256"},
+  {"sage_quant", "sage_quant_token_d256"},
   // Sol-Attn's routing (shared/metal-sol-attention.h); its exact blocks
   // run on the steel kernels above.
   {"sol_attn_mma", "sol_summaries_mma"},

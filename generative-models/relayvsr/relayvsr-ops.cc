@@ -2,6 +2,7 @@
 
 #include "common/vpipe-format.h"
 #include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/shared/dit-flops.h"
 #include "generative-models/shared/fp8-expand.h"
 #include "generative-models/shared/fp8-layout.h"
 #include "generative-models/shared/fp8.h"
@@ -632,11 +633,19 @@ Ops::widen_bytes(int tier, bool int8, const std::vector<int>& n,
 }
 
 void
+Ops::count_gemm_(long long m, long long n, long long k) const
+{
+  if (_flops != nullptr) { _flops->gemm(m, n, k); }
+}
+
+void
 Ops::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
           const Proj& p, const SharedBuffer& y, std::size_t y_off,
           int M) const
 {
   if (M <= 0) { return; }
+  // Counted once, whatever route runs it: a dense route through gemm(),
+  // which counts, an int8 one where it returns.
   const std::size_t xe = x_off / 2, ye = y_off / 2;
   if (p.held()) {
     // ComfyUI's ConvRot codes as the token layout: the activation rotated
@@ -648,6 +657,7 @@ Ops::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
                               ye, M, p.n, p.k)) {
       ++_n_i8;
       if (p.cr) { ++_n_cr; }
+      count_gemm_(M, p.n, p.k);
       return;
     }
     // Declined (the tier's row floor): widened back to the element type.
@@ -679,6 +689,7 @@ Ops::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
   // stays accurate), else the dense GEMM.
   if (_i8 && _i8->gemm(enc, x, xe, *w, p.b, y, ye, M, p.n, p.k)) {
     ++_n_i8;
+    count_gemm_(M, p.n, p.k);
     return;
   }
   ++_n_dense;
@@ -707,6 +718,7 @@ Ops::proj_shared(ComputeEncoder& enc, const SharedBuffer& x,
                                    *o.y, o.y_off / 2, M, o.p->n, K)) {
         ++_n_i8;
         if (cr) { ++_n_cr; }
+        count_gemm_(M, o.p->n, K);
       } else {
         // Its own route; it quantizes the same rows the same way.
         proj(enc, x, x_off, *o.p, *o.y, o.y_off, M);
@@ -959,6 +971,7 @@ Ops::gemm(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
           std::size_t y_off, int M, int N, int K) const
 {
   if (M <= 0) { return; }
+  count_gemm_(M, N, K);
   const bool has_b = b != nullptr && !b->empty();
   if (_mma && M >= 64 && N >= 64 && K % 32 == 0) {
     const bool wide = mma_use_wide_tile(N, K);
@@ -1018,6 +1031,7 @@ Ops::conv3x3(ComputeEncoder& enc, const SharedBuffer& in,
       stride == 2 ? (silu ? _fn_conv_s2_silu : _fn_conv_s2)
                   : _fn_conv_s1_silu;
   const int BN = (stride == 2 && !silu) ? 128 : 64;
+  count_gemm_((long long)OH * OW, Cout, 9LL * Cin);
   enc.set_function(fn);
   enc.set_buffer(0, in); enc.set_buffer(1, w); enc.set_buffer(2, b);
   enc.set_buffer(3, out);
@@ -1179,6 +1193,12 @@ Ops::window_attention(ComputeEncoder& enc, const SharedBuffer& q,
   enc.dispatch({32u * (unsigned)tiles, 4u * (unsigned)Hq, 1}, {32, 4, 1});
 }
 
+int
+Ops::sage_min_rows()
+{
+  return cross_sage_min_rows();
+}
+
 std::uint64_t
 Ops::cross_int8_bytes(int heads, int n, int kn, int i8)
 {
@@ -1188,10 +1208,25 @@ Ops::cross_int8_bytes(int heads, int n, int kn, int i8)
       MetalSageAttention::nax_key_block(), i8 >= 2);
 }
 
+bool
+Ops::reserve_cross_int8(int heads, int n, int kn, int i8) const
+{
+  if (!_xnax || !_sage_x || i8 <= 0 || n < cross_sage_min_rows()) {
+    return false;
+  }
+  const bool pv8 = i8 >= 2 && _sage_x->pv8_available();
+  std::string err;
+  return _sage_x->reserve(heads, heads, n, kn, 128,
+                          MetalSageAttention::nax_query_block(),
+                          MetalSageAttention::nax_key_block(), pv8, &err);
+}
+
 void
 Ops::cross_attention(ComputeEncoder& enc, const SharedBuffer& q, int n,
                      const SharedBuffer& k, const SharedBuffer& v, int kn,
-                     const SharedBuffer& out, int heads, int i8) const
+                     const SharedBuffer& out, int heads, int i8,
+                     std::size_t q_off, std::size_t kv_off,
+                     std::size_t o_off, const CrossLayout* lay) const
 {
   constexpr int HD = 128;
   const bool nax = _xnax;
@@ -1211,14 +1246,25 @@ Ops::cross_attention(ComputeEncoder& enc, const SharedBuffer& q, int n,
   pp->qL_rem = n - pp->NQ_aligned * BQ;
   pp->kL_rem = kn - pp->NK_aligned * BK;
   pp->qL_off = 0;
-  // TOKEN-MAJOR everywhere: a head is HD columns of a row, a row is the
-  // whole width -- the projections' output as it lies.
-  for (std::int64_t* s : {pp->Q_strides, pp->K_strides, pp->V_strides,
-                          pp->O_strides}) {
-    s[0] = 0; s[1] = HD; s[2] = ld;
-  }
-  pp->Q_strides[0] = pp->O_strides[0] = (std::int64_t)n * ld;
-  pp->K_strides[0] = pp->V_strides[0] = (std::int64_t)kn * ld;
+  // TOKEN-MAJOR by default: a head is HD columns of a row, a row is the
+  // whole width -- the projections' output as it lies. HEAD-MAJOR where
+  // `lay` says: a row is HD, a head `rows` of them.
+  const CrossLayout L = lay != nullptr ? *lay : CrossLayout{};
+  auto strides = [&](std::int64_t* s, int rows, int count) {
+    if (rows > 0) {
+      s[1] = (std::int64_t)rows * HD;
+      s[2] = HD;
+      s[0] = (std::int64_t)heads * s[1];
+    } else {
+      s[1] = HD;
+      s[2] = ld;
+      s[0] = (std::int64_t)count * ld;
+    }
+  };
+  strides(pp->Q_strides, L.q_rows, n);
+  strides(pp->K_strides, L.kv_rows, kn);
+  strides(pp->V_strides, L.kv_rows, kn);
+  strides(pp->O_strides, L.o_rows, n);
   // The params go by value (setBytes): every block encodes its own, and
   // a shared buffer rewritten between encodes would hand the GPU the last.
   const int al = (n % BQ == 0 ? 1 : 0) | (kn % BK == 0 ? 2 : 0);
@@ -1233,9 +1279,13 @@ Ops::cross_attention(ComputeEncoder& enc, const SharedBuffer& q, int n,
     sage::Config cfg;
     cfg.enabled = true;
     cfg.pv8 = mode == 2;
-    const MetalSageAttention::Operand qo{&q, 0, (int)ld, HD};
-    const MetalSageAttention::Operand ko{&k, 0, (int)ld, HD};
-    const MetalSageAttention::Operand vo{&v, 0, (int)ld, HD};
+    // (The operands count ELEMENTS, two bytes each.)
+    const MetalSageAttention::Operand qo{
+        &q, q_off / 2, (int)pp->Q_strides[2], (int)pp->Q_strides[1]};
+    const MetalSageAttention::Operand ko{
+        &k, kv_off / 2, (int)pp->K_strides[2], (int)pp->K_strides[1]};
+    const MetalSageAttention::Operand vo{
+        &v, kv_off / 2, (int)pp->V_strides[2], (int)pp->V_strides[1]};
     std::string serr;
     if (!_sage_x->prepare(enc, qo, ko, heads, heads, n, kn, HD, BQ, BK,
                           cfg, &serr, &vo) ||
@@ -1244,11 +1294,17 @@ Ops::cross_attention(ComputeEncoder& enc, const SharedBuffer& q, int n,
       mode = 0;
     }
   }
+  if (_flops != nullptr) {
+    _flops->attention(heads, (long long)n * kn, HD);
+  }
   enc.set_function(nax ? _fn_xnax[mode][al] : _fn_xattn[al]);
-  enc.set_buffer(0, q); enc.set_buffer(1, k); enc.set_buffer(2, v);
-  enc.set_buffer(3, out);
+  enc.set_buffer(0, q, q_off); enc.set_buffer(1, k, kv_off);
+  enc.set_buffer(2, v, kv_off); enc.set_buffer(3, out, o_off);
   enc.set_constant_bytes(4, pp, sizeof(SteelAttnParams));
-  if (mode > 0) { _sage_x->bind(enc); }
+  if (mode > 0) {
+    _sage_x->bind(enc);
+    ++_x8_calls[mode - 1];
+  }
   enc.dispatch({32u * (unsigned)pp->NQ, 4u * (unsigned)heads, 1},
                {32, 4, 1});
 }

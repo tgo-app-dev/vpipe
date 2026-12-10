@@ -56,6 +56,7 @@ const char* const kSources[] = {
   "flux3-model-config", "krea2-model-config", "boogu-image-model-config",
   "qwen-image-edit-model-config", "qwen-image-21-model-config",
   "z-image-model-config", "moss-image-model-config", "fibo2-model-config",
+  "ideogram46-model-config",
 };
 
 }  // namespace
@@ -731,11 +732,13 @@ TEST(model_config, every_lora_key_offers_a_filtered_model_picker)
     {"flux2-model-config",         "flux2-lora"},
     {"flux3-model-config",         "flux3-lora"},
     {"fibo2-model-config",         "fibo2-lora"},
+    {"ideogram46-model-config",    "ideogram46-lora"},
     {"moss-image-model-config",    "moss-image-lora"},
     {"minimax-h3-model-config",    "minimax-h3-lora"},
     {"qwen-image-21-model-config", "qwen-image-21-lora"},
     {"generate-image",
-     "krea2-lora,flux2-lora,flux3-lora,qwen-image-21-lora,fibo2-lora"},
+     "krea2-lora,flux2-lora,flux3-lora,qwen-image-21-lora,fibo2-lora,"
+     "ideogram46-lora"},
   };
   std::vector<Row> rows;
   for (const Family& f : families) {

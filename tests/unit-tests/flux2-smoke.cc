@@ -44,6 +44,7 @@
 #include "stages/vae-decode-stage.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -4679,3 +4680,120 @@ TEST(flux2_smoke, forward_credits_its_flops)
   EXPECT_TRUE(gpu == flushed);
 }
 
+
+// THE ENCODER'S WORKING SET IS BOOKED (vae-encode states
+// encode_peak_bytes before it encodes). The device's peak allocation
+// over one encode, sampled from a thread, against the figure -- the
+// picture and the returned latent left out of both, as the stage books
+// them apart. FLUX.2's VAE (VPIPE_FLUX2_VAE_DIR, or the vae/ of
+// VPIPE_FLUX2_TEST_MODEL_PATH / VPIPE_IDEOGRAM46_TEST_MODEL_PATH) and the
+// plain AutoencoderKL (the vae/ of VPIPE_Z_IMAGE_TEST_MODEL_PATH), at
+// sizes VPIPE_FLUX2_VAE_ENCODE_SIZES ("WxH,..."; default 512x512,
+// 1024x768, 2048x1536). On an M5 the int8 route too.
+TEST(flux2_smoke, an_encode_allocates_what_it_books)
+{
+  namespace fs = std::filesystem;
+  std::vector<std::string> dirs;
+  auto add = [&](const char* env, const char* sub) {
+    const char* r = std::getenv(env);
+    if (r == nullptr || *r == '\0') { return; }
+    const fs::path d = fs::path(r) / sub;
+    if (fs::exists(d / "config.json")) { dirs.push_back(d.string()); }
+  };
+  add("VPIPE_FLUX2_VAE_DIR", "");
+  if (dirs.empty()) { add("VPIPE_FLUX2_TEST_MODEL_PATH", "vae"); }
+  if (dirs.empty()) { add("VPIPE_IDEOGRAM46_TEST_MODEL_PATH", "vae"); }
+  add("VPIPE_Z_IMAGE_TEST_MODEL_PATH", "vae");
+  if (dirs.empty()) { return; }
+  std::vector<std::pair<int, int>> sizes = {
+      {512, 512}, {1024, 768}, {2048, 1536}};
+  if (const char* e = std::getenv("VPIPE_FLUX2_VAE_ENCODE_SIZES")) {
+    sizes.clear();
+    std::string s(e);
+    std::size_t at = 0;
+    while (at < s.size()) {
+      std::size_t end = s.find(',', at);
+      if (end == std::string::npos) { end = s.size(); }
+      const std::string t = s.substr(at, end - at);
+      const std::size_t x = t.find('x');
+      if (x != std::string::npos) {
+        sizes.emplace_back(std::atoi(t.c_str()),
+                           std::atoi(t.c_str() + x + 1));
+      }
+      at = end + 1;
+    }
+  }
+  vpipe::Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const bool nax = mc->supports_matrix_cores();
+  for (const std::string& vdir : dirs) {
+    for (int arm = 0; arm < (nax ? 2 : 1); ++arm) {
+      auto m = MetalFlux2Vae::load(vdir, mc, MetalFlux2Vae::Config{},
+                                   /*with_encoder=*/true);
+      ASSERT_TRUE(m != nullptr && m->has_encoder());
+      if (m == nullptr || !m->has_encoder()) { return; }
+      if (arm == 1) { m->set_accel({true, 2}); }
+      MetalFlux2Vae::Config fc;
+      ASSERT_TRUE(MetalFlux2Vae::read_config(vdir, &fc));
+      const int px = 8 * m->config().patch;
+      // Warm: the conv route's tune and every pipeline, once.
+      {
+        SharedBuffer w = mc->make_shared_buffer((std::size_t)3 * 64 * 64 * 2);
+        std::memset(w.contents(), 0, w.byte_size());
+        ASSERT_TRUE(!m->encode(w, 64, 64).empty());
+      }
+      for (const auto& [W, H] : sizes) {
+        if (W % px != 0 || H % px != 0) { continue; }
+        SharedBuffer img =
+            mc->make_shared_buffer((std::size_t)3 * H * W * 2);
+        ASSERT_TRUE(!img.empty());
+        if (img.empty()) { continue; }
+        {
+          std::mt19937 rng(7);
+          std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+          auto* p = static_cast<_Float16*>(img.contents());
+          for (std::size_t i = 0; i < (std::size_t)3 * H * W; ++i) {
+            p[i] = (_Float16)d(rng);
+          }
+        }
+        const std::size_t a0 = mc->memory_budget().allocated;
+        std::atomic<bool> done{false};
+        std::atomic<std::size_t> peak{a0};
+        std::thread sampler([&] {
+          while (!done.load()) {
+            const std::size_t a = mc->memory_budget().allocated;
+            std::size_t p = peak.load();
+            while (a > p && !peak.compare_exchange_weak(p, a)) {}
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+          }
+        });
+        SharedBuffer lat = m->encode(img, H, W);
+        done.store(true);
+        sampler.join();
+        ASSERT_TRUE(!lat.empty());
+        if (lat.empty()) { continue; }
+        const std::size_t top =
+            std::max(peak.load(), mc->memory_budget().allocated);
+        const std::size_t lat_b = lat.byte_size();
+        const std::size_t grew =
+            top > a0 + lat_b ? top - a0 - lat_b : 0;
+        const std::size_t booked = m->encode_peak_bytes(H, W);
+        const std::size_t planned = MetalFlux2Vae::encode_peak_bytes(
+            fc, H, W, nax && std::getenv("VPIPE_VAE_NO_HWCONV") == nullptr,
+            arm == 1);
+        std::printf("[flux2_smoke] %s%s %dx%d: encode grew %.1f MB, "
+                    "booked %.1f MB (%.3fx), planned %.1f MB\n",
+                    fs::path(vdir).parent_path().filename().c_str(),
+                    arm == 1 ? " int8" : "", W, H, grew / 1048576.0,
+                    booked / 1048576.0,
+                    grew > 0 ? (double)booked / (double)grew : 0.0,
+                    planned / 1048576.0);
+        EXPECT_TRUE(grew > 0);
+        EXPECT_TRUE(booked >= grew);
+        EXPECT_TRUE((double)booked <= 1.15 * (double)grew + (8 << 20));
+        EXPECT_TRUE(planned == booked);
+      }
+    }
+  }
+}

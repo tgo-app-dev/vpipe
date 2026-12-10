@@ -5,6 +5,7 @@
 #include "apple-silicon/metal-compute/image-ops.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/pil-resize.h"
 #include "generative-models/weight-set.h"
 
 #include <algorithm>
@@ -72,140 +73,16 @@ py_round_(double x)
   return ((long long)f % 2 == 0) ? (long long)f : (long long)f + 1;
 }
 
-// Pillow's 8-bit BICUBIC resize of planar u8 [3, sh, sw] -> [3, dh, dw]:
-// Pillow's BICUBIC resize on 8 bits a channel (libImaging/Resample.c), as
-// the release's ImageOps.pad runs it: each output pixel's taps from the
-// filter (a = -0.5, support 2, widened by the scale when shrinking),
-// normalized in double, rounded to integers of PRECISION_BITS = 22, summed
-// as integers from a half unit and shifted back, clipped -- a horizontal
-// pass, then a vertical one, a pass the size does not change skipped.
-// Integers make it exact (Pillow's bytes) and the rows independent, so
-// they split over threads.
-struct PilTaps {
-  std::vector<int> lo, n;       // each output's first input and its count
-  std::vector<std::int32_t> k;  // [out][ksize]
-  int ksize = 0;
-};
-
-double
-pil_bicubic_(double x)
-{
-  constexpr double a = -0.5;
-  x = std::fabs(x);
-  if (x < 1.0) { return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0; }
-  if (x < 2.0) { return (((x - 5.0) * x + 8.0) * x - 4.0) * a; }
-  return 0.0;
-}
-
-PilTaps
-pil_taps_(int in_size, int out_size)
-{
-  constexpr int kPrecisionBits = 32 - 8 - 2;
-  PilTaps t;
-  const double scale = (double)in_size / (double)out_size;
-  const double fscale = std::max(scale, 1.0);
-  const double support = 2.0 * fscale;
-  t.ksize = (int)std::ceil(support) * 2 + 1;
-  t.lo.resize((std::size_t)out_size);
-  t.n.resize((std::size_t)out_size);
-  t.k.assign((std::size_t)out_size * t.ksize, 0);
-  std::vector<double> w((std::size_t)t.ksize);
-  const double ss = 1.0 / fscale;
-  for (int xx = 0; xx < out_size; ++xx) {
-    const double center = (xx + 0.5) * scale;
-    int xmin = (int)(center - support + 0.5);
-    if (xmin < 0) { xmin = 0; }
-    int xmax = (int)(center + support + 0.5);
-    if (xmax > in_size) { xmax = in_size; }
-    xmax -= xmin;
-    double ww = 0.0;
-    for (int x = 0; x < xmax; ++x) {
-      const double v = pil_bicubic_((x + xmin - center + 0.5) * ss);
-      w[(std::size_t)x] = v;
-      ww += v;
-    }
-    for (int x = 0; x < xmax; ++x) {
-      double v = ww != 0.0 ? w[(std::size_t)x] / ww : w[(std::size_t)x];
-      v *= (double)(1 << kPrecisionBits);
-      t.k[(std::size_t)xx * t.ksize + x] =
-          (std::int32_t)(v < 0 ? std::trunc(-0.5 + v) : std::trunc(0.5 + v));
-    }
-    t.lo[(std::size_t)xx] = xmin;
-    t.n[(std::size_t)xx] = xmax;
-  }
-  return t;
-}
-
+// Pillow's 8-bit BICUBIC resize of planar u8 [3, sh, sw] -> [3, dh, dw],
+// as the release's ImageOps.pad runs it (generative-models/pil-resize.h).
 void
 resize_bicubic_u8_(const std::uint8_t* src, int sh, int sw,
                    std::uint8_t* dst, int dh, int dw)
 {
-  constexpr int kPrecisionBits = 32 - 8 - 2;
-  auto clip8 = [](std::int32_t v) -> std::uint8_t {
-    v >>= kPrecisionBits;
-    return (std::uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
-  };
-  constexpr std::int32_t kHalf = 1 << (kPrecisionBits - 1);
   // (VPIPE_DSV41_VISION_THREADS=1: one thread -- the bench's check)
   const char* te = std::getenv("VPIPE_DSV41_VISION_THREADS");
-  const int nt = te != nullptr ? std::max(1, std::atoi(te))
-                               : (int)std::clamp<unsigned>(
-                                     std::thread::hardware_concurrency(), 1u,
-                                     8u);
-  auto rows = [nt](int n, const auto& body) {
-    if (nt == 1 || n < 64) { body(0, n); return; }
-    std::vector<std::thread> ts;
-    const int step = (n + nt - 1) / nt;
-    for (int a0 = 0; a0 < n; a0 += step) {
-      ts.emplace_back([&, a0] { body(a0, std::min(n, a0 + step)); });
-    }
-    for (auto& t : ts) { t.join(); }
-  };
-  // horizontal: [3][sh][sw] -> [3][sh][dw], skipped at the same width
-  std::vector<std::uint8_t> mid;
-  const std::uint8_t* h = src;
-  if (dw != sw) {
-    const PilTaps tx = pil_taps_(sw, dw);
-    mid.resize((std::size_t)3 * sh * dw);
-    rows(3 * sh, [&](int r0, int r1) {
-      for (int r = r0; r < r1; ++r) {
-        const std::uint8_t* in = src + (std::size_t)r * sw;
-        std::uint8_t* out = mid.data() + (std::size_t)r * dw;
-        for (int x = 0; x < dw; ++x) {
-          const std::int32_t* k = &tx.k[(std::size_t)x * tx.ksize];
-          const int lo = tx.lo[(std::size_t)x], n = tx.n[(std::size_t)x];
-          std::int32_t acc = kHalf;
-          for (int t = 0; t < n; ++t) {
-            acc += (std::int32_t)in[lo + t] * k[t];
-          }
-          out[x] = clip8(acc);
-        }
-      }
-    });
-    h = mid.data();
-  }
-  // vertical: [3][sh][dw] -> [3][dh][dw], skipped at the same height
-  if (dh == sh) {
-    std::memcpy(dst, h, (std::size_t)3 * dh * dw);
-    return;
-  }
-  const PilTaps ty = pil_taps_(sh, dh);
-  rows(3 * dh, [&](int r0, int r1) {
-    for (int r = r0; r < r1; ++r) {
-      const int c = r / dh, y = r % dh;
-      const std::uint8_t* in = h + (std::size_t)c * sh * dw;
-      std::uint8_t* out = dst + (std::size_t)r * dw;
-      const std::int32_t* k = &ty.k[(std::size_t)y * ty.ksize];
-      const int lo = ty.lo[(std::size_t)y], n = ty.n[(std::size_t)y];
-      for (int x = 0; x < dw; ++x) {
-        std::int32_t acc = kHalf;
-        for (int t = 0; t < n; ++t) {
-          acc += (std::int32_t)in[(std::size_t)(lo + t) * dw + x] * k[t];
-        }
-        out[x] = clip8(acc);
-      }
-    }
-  });
+  const int nt = te != nullptr ? std::max(1, std::atoi(te)) : 0;
+  pil_resize_bicubic_u8(src, 3, sh, sw, dst, dh, dw, nt);
 }
 
 }  // namespace

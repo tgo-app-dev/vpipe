@@ -32,6 +32,7 @@ set(LOCAL_SOURCES
   quantize-family-registry.cc
   hidden-state-encoder.cc
   model-loader.cc
+  pil-resize.cc
   sampler.cc
   tokenizer.cc
   video-turn.cc
@@ -120,6 +121,8 @@ set(LOCAL_SOURCES
   z-image/z-image-layout.cc
   z-image/metal-z-image-transformer.cc
   fibo2/fibo2-layout.cc
+  ideogram46/ideogram46-layout.cc
+  ideogram46/metal-ideogram46-transformer.cc
   fibo2/metal-fibo2-transformer.cc
   moss-image/metal-moss-image-transformer.cc
   yue2/yue2-protocol.cc
@@ -139,6 +142,14 @@ set(LOCAL_SOURCES
   relayvsr/relayvsr-stream.cc
   kandinsky-sr/metal-kandinsky-sr-dit.cc
   kandinsky-sr/kandinsky-sr.cc
+  vidu-s3/metal-vidu-s3-backbone.cc
+  vidu-s3/metal-vidu-s3-refiner.cc
+  vidu-s3/metal-vidu-s3-vae.cc
+  vidu-s3/vidu-s3-audio.cc
+  vidu-s3/metal-vidu-s3-text.cc
+  vidu-s3/vidu-s3-pipeline.cc
+  vidu-s3/vidu-s3-media.cc
+  vidu-s3/vidu-s3-tp.cc
   magi2/metal-magi2-dit.cc
   magi2/metal-magi2-refiner.cc
   magi2/magi2-accel.cc
@@ -240,6 +251,7 @@ set(LOCAL_HEADERS
   video-model-registry.h
   quantize-family-registry.h
   model-loader.h
+  pil-resize.h
   sampler.h
   token-muxer.h
   tokenizer.h
@@ -277,6 +289,14 @@ set(LOCAL_HEADERS
   relayvsr/relayvsr-stream.h
   kandinsky-sr/metal-kandinsky-sr-dit.h
   kandinsky-sr/kandinsky-sr.h
+  vidu-s3/metal-vidu-s3-backbone.h
+  vidu-s3/metal-vidu-s3-refiner.h
+  vidu-s3/metal-vidu-s3-vae.h
+  vidu-s3/vidu-s3-audio.h
+  vidu-s3/metal-vidu-s3-text.h
+  vidu-s3/vidu-s3-pipeline.h
+  vidu-s3/vidu-s3-media.h
+  vidu-s3/vidu-s3-tp.h
   magi2/metal-magi2-dit.h
   magi2/metal-magi2-refiner.h
   magi2/magi2-accel.h
@@ -328,6 +348,8 @@ set(LOCAL_HEADERS
   z-image/z-image-layout.h
   z-image/metal-z-image-transformer.h
   fibo2/fibo2-layout.h
+  ideogram46/ideogram46-layout.h
+  ideogram46/metal-ideogram46-transformer.h
   fibo2/metal-fibo2-transformer.h
   moss-image/metal-moss-image-transformer.h
   flux3/metal-flux3-transformer.h

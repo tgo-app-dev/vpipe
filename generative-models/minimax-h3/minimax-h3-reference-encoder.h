@@ -230,6 +230,9 @@ struct ReferencePlan {
   // picture as it arrived, and an uncapped 4K still is 8160 DiT rows and
   // ~220 VAE tiles, so a graph that feeds raw pictures wants this set.
   std::int64_t reference_image_max_pixels = 0;
+  // False: `reference_image_short_edge` is a ceiling, a smaller picture
+  // kept at its size (ComfyUI's 'max'); true scales it up to the edge.
+  bool         reference_image_upscale    = true;
 
   // The rate the CONDITIONER reads a video reference at -- every
   // `fps / video_sample_fps`-th of the normalized frames. Not the rate

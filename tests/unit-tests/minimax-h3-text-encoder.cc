@@ -34,6 +34,7 @@
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
 #include "common/flex-data.h"
+#include "common/perf-flops.h"
 #include "common/session.h"
 #include "stages/model-quantize-stage.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
@@ -405,10 +406,46 @@ TEST(minimax_h3_text_enc, vision_image_matches_golden)
     }
   }
 
+  namespace pf = vpipe::perf_flops;
+  const std::uint64_t f0 = tower->flops_counted();
+  const pf::Totals g0 = pf::totals(pf::kGpu);
   genai::MetalQwenVisionEncoder::Result r = tower->encode(rgb.data(), Hh, Ww);
   std::printf("[minimax_h3_text_enc] image %dx%d -> grid %dx%dx%d, %d tokens "
               "(golden %d)\n", Hh, Ww, r.grid_t, r.grid_h, r.grid_w,
               r.n_tokens, n_tok);
+  {
+    // perf-flops: the tower's count against its shapes -- patch embed,
+    // per block q|k|v, o, fc1, fc2 and the cell's attention, every
+    // deepstack merger, the main merger -- and the meter credited it.
+    const auto& vc = tower->config();
+    const std::uint64_t np = (std::uint64_t)r.grid_t * r.grid_h * r.grid_w;
+    const std::uint64_t S2 = (std::uint64_t)vc.spatial_merge *
+                             vc.spatial_merge;
+    const std::uint64_t ni = np / S2, h = vc.hidden, I = vc.intermediate;
+    const std::uint64_t md = S2 * h, oh = vc.out_hidden;
+    const std::uint64_t fd = (std::uint64_t)vc.temporal_patch *
+                             vc.patch_size * vc.patch_size * 3;
+    const std::uint64_t cell = (std::uint64_t)r.grid_h * r.grid_w;
+    const std::uint64_t block =
+        2 * np * (3 * h * h + h * h + 2 * h * I) +
+        4ull * vc.n_heads * vc.head_dim() * cell * cell * r.grid_t;
+    const std::uint64_t merger = 2 * ni * (md * md + oh * md);
+    const std::uint64_t derived =
+        2 * np * h * fd + block * (std::uint64_t)vc.depth +
+        merger * (1 + vc.deepstack_indexes.size());
+    const std::uint64_t counted = tower->flops_counted() - f0;
+    std::uint64_t credited = 0;
+    for (int i = 0; i < 400; ++i) {
+      credited = pf::totals(pf::kGpu).flops - g0.flops;
+      if (credited >= counted) { break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::printf("[minimax_h3_text_enc] tower: counted %.6f TFLOP, derived "
+                "%.6f, credited %.6f\n", counted * 1e-12, derived * 1e-12,
+                credited * 1e-12);
+    EXPECT_TRUE(counted == derived);
+    EXPECT_TRUE(credited == counted);
+  }
   EXPECT_TRUE(r.grid_t == 1);
   EXPECT_TRUE(r.grid_h == g_h);
   EXPECT_TRUE(r.grid_w == g_w);
@@ -684,8 +721,11 @@ TEST(minimax_h3_text_enc, prompt_only_presentation_is_the_prompt)
   std::vector<int> tags;
   int rn = 0, tn = 0;
   std::string rerr, terr;
+  namespace pf = vpipe::perf_flops;
+  const pf::Totals g0 = pf::totals(pf::kGpu);
   SharedBuffer r = m->encode_references({}, kPrompt, &tags, &rn, &rerr);
   SharedBuffer t = m->encode(kPrompt, &tn, &terr);
+  const std::uint64_t credited = pf::totals(pf::kGpu).flops - g0.flops;
   if (r.empty()) { std::printf("[minimax_h3_text_enc] %s\n", rerr.c_str()); }
   if (t.empty()) { std::printf("[minimax_h3_text_enc] %s\n", terr.c_str()); }
   ASSERT_TRUE(!r.empty() && !t.empty());
@@ -701,6 +741,24 @@ TEST(minimax_h3_text_enc, prompt_only_presentation_is_the_prompt)
   std::printf("[minimax_h3_text_enc] prompt-only ref2va: %d tokens, %s the "
               "t2va conditioning\n", n,
               same ? "byte-identical to" : "DIFFERS from");
+
+  // perf-flops: each of the two prefills credited at its derived figure,
+  // written out here from the shapes (2 layers of a dense stack, no
+  // output gate), and the meter credited exactly that.
+  const auto& lm = cfg.lm;
+  const std::uint64_t H = lm.hidden, F = lm.ffn_inner, N = n;
+  const std::uint64_t qd = (std::uint64_t)lm.n_heads * lm.head_dim;
+  const std::uint64_t kd = (std::uint64_t)lm.n_kv_heads * lm.head_dim;
+  const std::uint64_t layer =
+      2 * N * (H * qd + 2 * H * kd + qd * H + 3 * H * F) +
+      4ull * lm.n_heads * lm.head_dim * (N * (N + 1) / 2);
+  const std::uint64_t derived = 2 * 2 * layer;
+  std::printf("[minimax_h3_text_enc] two prefills: counted %.6f TFLOP, "
+              "derived %.6f, credited %.6f\n", m->flops_counted() * 1e-12,
+              derived * 1e-12, credited * 1e-12);
+  EXPECT_TRUE(!lm.attn_output_gate);
+  EXPECT_TRUE(m->flops_counted() == derived);
+  EXPECT_TRUE(credited >= derived);
 }
 
 // A request of SOUNDTRACKS ALONE, no picture or clip: each is its

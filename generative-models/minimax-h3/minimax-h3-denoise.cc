@@ -287,6 +287,9 @@ denoise(const DenoiseRequest& req, std::string* err)
   const bool two_time = req.dit->two_time_active();
   const MetalMiniMaxH3Transformer::FlowMap* fm = req.dit->flow_map();
   const bool refine = !req.refine_sigmas.empty();
+  // A refine's audio is HELD (Open-H3-Regenerate-2K: an encoded
+  // silence) unless it is a two-stage adapter's second stage.
+  const bool hold_audio = refine && !req.refine_audio;
   // The video's sigmas as given, below a refine's (which are the same
   // thing for a refine) and above every other grid.
   const bool given = !refine && !req.video_sigmas.empty();
@@ -359,7 +362,9 @@ denoise(const DenoiseRequest& req, std::string* err)
     // jumps from sigma i to sigma i + 1, so the generated rows carry
     // (1 - sigma_i, 1 - sigma_i+1) -- set_sigmas_as_run's timesteps and
     // endpoints -- and the rows a refine holds, r = t.
-    if (sc != nullptr) {
+    // A TWO-STAGE contract's second stage is a refine of its own draft:
+    // allowed, its sigmas the caller's (the contract's tail).
+    if (sc != nullptr && sc->split <= 0) {
       return fail("denoise: a refine names its own sigmas and cannot run "
                   "an adapter's sampling contract (" + sc->release + ")");
     }
@@ -367,6 +372,16 @@ denoise(const DenoiseRequest& req, std::string* err)
       return fail(fmt("denoise: the refine's {} sigmas are not a strictly "
                       "decreasing grid from at most 1 to exactly 0",
                       req.refine_sigmas.size())());
+    }
+    // Its soundtrack stepped on the same sigmas mapped to the audio's
+    // shift: ComfyUI's carried audio, (sigma_v / sigma_a) x_audio on the
+    // video's schedule, is exactly this Euler on the audio's own.
+    if (req.refine_audio &&
+        !sa.set_sigmas_mapped(req.refine_sigmas, req.video_shift)) {
+      return fail(fmt("denoise: the refine's {} sigmas do not stay a "
+                      "strictly decreasing grid mapped to the audio's "
+                      "shift ({:.4g} from {:.4g})", req.refine_sigmas.size(),
+                      req.audio_shift, req.video_shift)());
     }
   } else if (given) {
     std::string why;
@@ -439,9 +454,9 @@ denoise(const DenoiseRequest& req, std::string* err)
   // grid points ITS shift happens to collide -- so the two schedules can
   // come back with different lengths from the same request. Step i of
   // one has to pair with step i of the other, so run the shorter.
-  const int steps = refine ? sv.num_inference_steps()
-                           : std::min(sv.num_inference_steps(),
-                                      sa.num_inference_steps());
+  const int steps = hold_audio ? sv.num_inference_steps()
+                               : std::min(sv.num_inference_steps(),
+                                          sa.num_inference_steps());
   if (steps <= 0) { return fail("denoise: empty schedule"); }
 
   metal_compute::MetalCompute* mc = req.dit->metal_compute();
@@ -469,12 +484,12 @@ denoise(const DenoiseRequest& req, std::string* err)
   auto plan = [&](int i, std::vector<float>* u, std::vector<float>* ur,
                   std::vector<int>* ri) {
     const float tv = sv.timesteps()[(std::size_t)i];
-    // A refine's audio is clean at every step.
-    const float ta = refine ? req.condition_audio_timestep
-                            : sa.timesteps()[(std::size_t)i];
+    // A refine's held audio is clean at every step.
+    const float ta = hold_audio ? req.condition_audio_timestep
+                                : sa.timesteps()[(std::size_t)i];
     if (two_time) {
       // Held audio stays where it is: r = t.
-      const float ra = refine ? ta : sa.endpoints()[(std::size_t)i];
+      const float ra = hold_audio ? ta : sa.endpoints()[(std::size_t)i];
       minimax_h3::build_row_time_pairs(
           L, tv, sv.endpoints()[(std::size_t)i], ta, ra,
           req.condition_timestep, u, ur, ri, req.condition_audio_timestep);
@@ -556,14 +571,24 @@ denoise(const DenoiseRequest& req, std::string* err)
   // Sage's int8 P*V from this step on (sage::Config::pv8_from_step): the
   // steps before, which settle a clip's layout, keep the int8 QK alone.
   // Unsaid, the first quarter of the steps.
+  // Steps are counted in the schedule this request continues
+  // (schedule_step0): a two-stage refine's first is the draft's last + 1.
+  const int step0 = std::max(0, req.schedule_step0);
+  const int sched_steps = req.schedule_steps > 0
+                              ? std::max(req.schedule_steps,
+                                         step0 + req.num_steps)
+                              : step0 + req.num_steps;
   const sage::Config sage_cfg = sage::config_from_flex(req.accel);
   const int pv8_from_cfg = sage_cfg.pv8_from_step;
   const int pv8_from =
-      pv8_from_cfg >= 0 ? pv8_from_cfg : (req.num_steps + 3) / 4;
+      pv8_from_cfg >= 0 ? pv8_from_cfg : (sched_steps + 3) / 4;
   if (sess != nullptr && sage_cfg.pv8) {
-    sess->info(fmt("h3-denoise: sage_pv8 from step {} of {}{}, {}",
-                   pv8_from, req.num_steps,
+    sess->info(fmt("h3-denoise: sage_pv8 from step {} of {}{}{}, {}",
+                   pv8_from, sched_steps,
                    pv8_from_cfg >= 0 ? "" : " (default)",
+                   step0 > 0 ? fmt(" -- this request its steps {}..{}",
+                                   step0, step0 + req.num_steps - 1)()
+                             : std::string(),
                    sage_cfg.pv8_all_rows ? "every row"
                                          : "the video's rows"));
   }
@@ -607,6 +632,8 @@ denoise(const DenoiseRequest& req, std::string* err)
   // whose head wrote none leaves nothing to reuse there.
   bool cached_audio = false;
   int forwards = 0, reused_steps = 0, steps_run = 0;
+  double forward_s = 0.0;
+  const auto t_loop0 = std::chrono::steady_clock::now();
 
   // DIAL BRANCHES (DialBranch): which run at each step, decided here so
   // the forward count is known before the first one.
@@ -899,20 +926,22 @@ denoise(const DenoiseRequest& req, std::string* err)
               ? req.step_head_of[std::min<std::size_t>(
                     (std::size_t)i, req.step_head_of.size() - 1)]
               : req.step_heads ? i : -1;
-      st.dense_attention    = i < req.sol_dense_steps || !sol_probe.empty();
+      // The step's index in the schedule (schedule_step0).
+      const int g = step0 + i;
+      st.dense_attention    = g < req.sol_dense_steps || !sol_probe.empty();
       if (!req.sol_tau_steps.empty()) {
         st.sol_routing = true;
         st.sol_tau = req.sol_tau_steps[std::min<std::size_t>(
-            (std::size_t)i, req.sol_tau_steps.size() - 1)];
+            (std::size_t)g, req.sol_tau_steps.size() - 1)];
         st.sol_exact =
             req.dit->config().sol.thresh == sol::Threshold::kExact;
       }
       if (!req.vdn_range_steps.empty()) {
         const std::size_t k = std::min<std::size_t>(
-            (std::size_t)i, req.vdn_range_steps.size() - 1);
+            (std::size_t)g, req.vdn_range_steps.size() - 1);
         st.vdn_radius = std::max(-1, req.vdn_range_steps[k]);
       }
-      st.sage_pv8_off       = i < pv8_from;
+      st.sage_pv8_off       = g < pv8_from;
       st.video_grid_h       = req.video_grid_h;
       st.video_grid_w       = req.video_grid_w;
       // One dial branch alone at M 1 everywhere is its own forward, in
@@ -1040,6 +1069,7 @@ denoise(const DenoiseRequest& req, std::string* err)
       }
     }
     const auto t_fwd1 = std::chrono::steady_clock::now();
+    forward_s += std::chrono::duration<double>(t_fwd1 - t_fwd0).count();
     const std::uint64_t gpu_f1 =
         prof && perf_flops::available()
             ? perf_flops::totals(perf_flops::kGpu).flops
@@ -1101,7 +1131,7 @@ denoise(const DenoiseRequest& req, std::string* err)
       }
       xrms = vel.empty() ? 0.0 : std::sqrt(xrms / (double)vel.size());
     }
-    if (have_aud && !refine) {
+    if (have_aud && !hold_audio) {
       // Only the generated tail is stepped, so both the velocity and the
       // state are read from `ncaud` on.
       std::vector<float>& vel = vel_a;
@@ -1202,6 +1232,9 @@ denoise(const DenoiseRequest& req, std::string* err)
                                       : StepUpdate::kEuler;
     req.report->video_sigmas = sv.sigmas();
     req.report->audio_sigmas = sa.sigmas();
+    req.report->forward_seconds = forward_s;
+    req.report->seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t_loop0).count();
   }
   // The one line that says whether the setting did anything. The ratio
   // is of FORWARDS, the dominant cost of a step, not of wall time.

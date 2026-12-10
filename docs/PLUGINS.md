@@ -1280,7 +1280,7 @@ source names. That is the same path Krea-2's built-in previews take.
 
 The registry is consulted **before** the built-in `flux2` / `flux3` /
 `krea2` / `qwen-image-edit` / `qwen-image-21` / `boogu-image` /
-`z-image` / `moss-image` / `fibo2` dispatch. The built-ins
+`z-image` / `moss-image` / `fibo2` / `ideogram46` dispatch. The built-ins
 are unchanged and unregistered: this adds a path, it does not reroute the
 existing ones.
 
@@ -1650,7 +1650,8 @@ again once that stage's last channel is gone, and let a peer's channel going
 fail an exchange still waiting for it.
 
 MiniMax H3 is the first family to run split (shares of dense or affine weights,
-or of ComfyUI's int8 ConvRot on the token tiers alone, its blocks in row bands,
+or of one-byte codes -- FP8, ComfyUI's int8 ConvRot -- read as stored on the
+token tiers and widened per GEMM elsewhere, its blocks in row bands,
 each band's exchanges under the next band's work; no VDN or TaoMate's streaming
 yet -- TaoMate's adapter as a LoRA, `taomate: off`, binds at the share (feature
 `"tensor-parallel-taomate-lora/1"`) -- and MotionCache off on a rank -- each of
@@ -1757,6 +1758,16 @@ bands (Fibo 2.0's injection running through each band, row by row), one
 without exchanges whole blocks -- state the floor alike to both ranks. A rank
 of either takes no runtime LoRA and no ANE tier.
 
+Ideogram 4.6 runs split the same way (feature
+`"tensor-parallel-ideogram46/1"`): its 34 single-stream blocks are
+sandwich-normed as Z-Image's, so TWO partials a block, banded under
+`min_band_rows`; the block's modulation (time alone) and the model-level
+linears run whole on every rank. A rank TAKES a runtime LoRA: each
+adapter is bound at the checkpoint's widths and cut as its projection is
+-- q / k / v's and the feed-forward's up projections' B by rows, the out
+and down projections' A by columns -- so the partials carry the adapter's
+share and the sums its whole. No ANE tier (the family has none).
+
 MAGI-2-preview runs split through generate-video's `tensor_parallel`
 (feature `"tensor-parallel-magi2/1"`): its preview DiT by its query heads
 and by EXPERTS -- a share's feed-forward rows count each MoE head's routed
@@ -1780,6 +1791,20 @@ checkpoint identity, 32 bytes of TpDType::kF32 (exact whether the
 transport copies or sums), and ranks of different checkpoints fail by
 name. Unsaid, no identity crosses and the exchanges are numbered as an
 older rank's.
+
+Vidu S3 runs split through vidu-s3-generate's `tensor_parallel` (feature
+`"tensor-parallel-vidu-s3/1"`): the backbone and the refiner both by
+their attention heads, the feed-forward rows following the heads (the
+share's `ffn` is refused: it is not read). Pro's backbone is stored for
+the release's own four ranks, so its share is whole quarters of its 32
+heads, each MoE expert holding its slices of those ranks, the router
+whole on every rank; Mini's backbone and the refiner cut at any head.
+Every partial sum is exchanged before the gated residual reads it, one
+channel a clip: the backbone's exchanges first, the refiner's after them
+on the same channel. Each rank runs the conditioning, the decode and the
+mark whole and emits the clip, so every rank must be given the same
+prompt, files and seed. `checkpoint_id: true` works as it does for
+MAGI-2.
 
 An image rank's EXCHANGE BUFFERS are its picture's, in all six families:
 made at the picture's first forward at its widest band, and freed -- after
@@ -2190,6 +2215,8 @@ for it before handing it a MOSS-Image rank) and
 `tensor_parallel` for Z-Image's and Fibo 2.0's DiTs: two partials a block --
 three in Fibo 2.0's injection blocks -- each completed before its sandwich
 post-norm, banded where the share carries `min_band_rows`) and
+`"tensor-parallel-ideogram46/1"` (the same for Ideogram 4.6's DiT, its
+runtime LoRA's factors cut with the weights) and
 `"tensor-parallel-ane/1"` (a MiniMax H3 rank takes the ANE tier --
 `ane_ffn`, `ane_qkv`, `ane_int8` beside `tensor_parallel` -- its feed-forward
 and qkv modules its share's widths, staged from its cut projections, each
@@ -2203,14 +2230,25 @@ block whole. A host states it alike to every rank, and only to a peer listing
 it) and
 `"tensor-parallel-pi-h3/1"` (a MiniMax H3 rank takes pi-H3: the adapter's
 whole-tensor overwrites of a block's out / fc1 / fc2 cut to the share, and a
-pruned DiT in ComfyUI's int8 ConvRot read as stored. A rank reads that file
-ONLY on the int8 tiers `token` and `token_plain`: on `accurate`, on `fast` or
-with int8 off it refuses it by name, where the unsplit model widens it per
-GEMM -- so a host splitting that file asks for a token tier on both ranks. Its
-columns are cut on the rotation's 256-column group edges, so a share's heads
-must start and end on an even head (128-wide heads) and its feed-forward rows
-on a multiple of 256; a share off those edges is refused by name. A host asks
-a peer for it before handing it a pi-H3 rank) and
+pruned DiT in ComfyUI's int8 ConvRot read as stored on the int8 tiers `token`
+and `token_plain`. A peer listing only this may refuse that file on
+`accurate`, on `fast`, with int8 off or under the ANE tier, where the unsplit
+model widens it per GEMM -- so a host splitting it with such a peer asks for a
+token tier on both ranks; a peer listing `"tensor-parallel-dwd-ultraframe/1"`
+cuts its codes on any tier, widened per GEMM off the token tiers. Its columns
+are cut on the rotation's 256-column group edges, so a share's heads must
+start and end on an even head (128-wide heads) and its feed-forward rows on a
+multiple of 256; a share off those edges is refused by name. A host asks a
+peer for it before handing it a pi-H3 rank) and
+`"tensor-parallel-dwd-ultraframe/1"` (a MiniMax H3 rank takes DWD UltraFrame,
+each of its graph's two `generate-video` stages a rank of one share: the
+adapter's overwrites in the pruned DiT's own names cut to the share, blocks
+46-49's int8 ConvRot held as their share of the codes on the token tiers and
+as bf16 elsewhere, and the int8 ConvRot base cut on any tier. Each of the two
+stages opens a channel of its own for every clip, and with several prompts
+the next prompt's draft denoises beside this prompt's refine, so a host gives
+the two stages their own transport `params`, as a split decode's are. A host
+asks a peer for it before handing it an UltraFrame rank) and
 `"tensor-parallel-train/1"` (train-lora's `tensor_parallel`: a MiniMax H3
 LoRA trained split, rank 0 handing the others its encoded dataset and
 settings, the adapter saved whole by rank 0) and `"data-parallel-train/1"`

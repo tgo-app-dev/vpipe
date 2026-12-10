@@ -329,6 +329,18 @@ class MiniMaxH3TextEncoder {
   connect(const metal_compute::SharedBuffer& taps, int n,
           std::string* err = nullptr) const;
 
+  // THE FLOP METER (perf-flops). The backbone counts nothing itself, so
+  // each encode's prefill is credited to the GPU at its DERIVED figure --
+  // prefill_flops() of its rows -- spread over the forward's wall time
+  // once it has run. This is the sum since load.
+  std::uint64_t flops_counted() const noexcept { return _flops; }
+  // A prefill of `n` rows through the first `layers` layers of a dense
+  // stack: q, k, v, o, gate|up and down at 2 n K N, the causal attention
+  // at 4 heads head_dim over its n (n + 1) / 2 pairs. The final norm,
+  // RoPE and the deepstack adds are elementwise and not counted.
+  static std::uint64_t prefill_flops(const MetalQwenModel::Config& lm,
+                                     int layers, int n);
+
  private:
   MiniMaxH3TextEncoder() = default;
 
@@ -353,6 +365,9 @@ class MiniMaxH3TextEncoder {
   metal_compute::SharedBuffer _in_mean, _in_std, _proj, _out_mean, _out_std,
       _sink;
   std::vector<float> _final_norm;
+  // See flops_counted(); credit_() adds to it.
+  std::uint64_t _flops = 0;
+  void credit_(int n, std::uint64_t t0_ns);
 };
 
 }  // namespace genai

@@ -574,6 +574,23 @@ VaeEncodeStage::planned_scratch_() const
     if (builtin_vae_family(resolve_vae_dir(root)) == "wan") {
       frames = (std::size_t)std::max(1, _frames);
     }
+    // The AutoencoderKL encoder's working set (FLUX.2's VAE and the plain
+    // one): read off its config.json, on the routes this box takes.
+    if (const std::string vdir = resolve_vae_dir(root);
+        builtin_vae_family(vdir) == "flux2") {
+      genai::MetalFlux2Vae::Config fc;
+      auto* mc = session() != nullptr && session()->services() != nullptr
+                     ? session()->services()->metal_compute()
+                     : nullptr;
+      if (genai::MetalFlux2Vae::read_config(vdir, &fc)) {
+        const bool nax = mc != nullptr && mc->supports_matrix_cores() &&
+                         std::getenv("VPIPE_VAE_NO_HWCONV") == nullptr;
+        working = genai::MetalFlux2Vae::encode_peak_bytes(
+            fc, resize ? _target_h : 1024, resize ? _target_w : 1024, nax,
+            nax && genai::accel::flag(&_accel,
+                                      genai::accel::kI8Gemm));
+      }
+    }
     // A registered encoder's own working set, where its family says.
     if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
             session(), root, resolve_vae_dir(root),
@@ -1631,12 +1648,15 @@ VaeEncodeStage::process(RuntimeContext& ctx)
   if (still && !(_target_w > 0 && _target_h > 0) && in_sb.is_object()) {
     FlexData sb = in_sb;                 // as_object() is a view: keep it
     auto so = sb.as_object();
-    if (so.contains(sideband::kCropBox)) {
+    // Likewise the size a reference was shrunk from (image-resample
+    // `shrink_to_grid`), which an edit made at this size returns to.
+    for (std::string_view k : {sideband::kCropBox, sideband::kResizeTo,
+                               sideband::kResizeFilter}) {
+      if (!so.contains(k)) { continue; }
       if (!out->sideband.is_object()) {
         out->sideband = FlexData::make_object();
       }
-      out->sideband.as_object().insert_or_assign(
-          sideband::kCropBox, so.at(sideband::kCropBox));
+      out->sideband.as_object().insert_or_assign(k, so.at(k));
     }
   }
   if (_unload_idle && !_batch) { unload_vae_(); }
@@ -1856,14 +1876,17 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
       (float)_pad_b / 255.0f * 2.0f - 1.0f,
     };
     const std::size_t n = (std::size_t)3 * H * W;
-    // The upload, the f16 latent and its f32 beat.
+    // The upload, the f16 latent and its f32 beat -- and the encoder's
+    // own working set, which at full resolution is three planes of 128
+    // channels (9.4 GB at 12 MP: the encode is not tiled).
     const int lpx = 8 * _flux2_vae->config().patch;
     revise_scratch_(
         n * 2 +
         (Pixels::in_place(3, 3, sH, sW, H, W)
              ? 0 : Pixels::float_bytes(false, 1, 3, 3, sH, sW, H, W)) +
         (std::size_t)_flux2_vae->config().dit_channels() * (H / lpx) *
-            (W / lpx) * 6);
+            (W / lpx) * 6 +
+        _flux2_vae->encode_peak_bytes(H, W));
     metal_compute::SharedBuffer imgbuf = mc->make_shared_buffer(n * 2);
     if (imgbuf.empty()) { return nullptr; }
     {

@@ -106,6 +106,16 @@ const ConfigKey kAttrs[] = {
           "passes 0.75 at mid-schedule, shift 3's), 1 on P-H3-Image. The "
           "scheduler stage's own shift is not read here",
    .def_real = 0.0},
+  {.key = "two_stage_mode", .type = ConfigType::String, .required = false,
+   .doc = "a TWO-STAGE adapter's mode (DWD UltraFrame): how many steps "
+          "its draft runs at the low size and where the refine of the "
+          "upscaled draft starts. `fast` (default) 2 + 1 steps, `cinema` "
+          "3 + 1, `draft` 1 + 1 -- the release's three. The same mode in "
+          "both stages' configs: the draft's generate-video (no "
+          "init_latent) runs the first part of the grid, the refine's "
+          "(init_latent wired) the rest. Unset: the adapter's own (fast). "
+          "Other adapters ignore it",
+   .def_str = ""},
   {.key = "linear_branch", .type = ConfigType::String, .required = false,
    .doc = "OPTIONAL VDN-H3 release root -- the directory holding its "
           "config.json and linear_branch/. Given one, every main block's "
@@ -348,6 +358,14 @@ MiniMaxH3ModelConfigStage::MiniMaxH3ModelConfigStage(
   _refine_shift  = attr_real("refine_shift");
   _schedule_shift = attr_real("schedule_shift");
   _linear_branch = attr_str("linear_branch");
+  _two_stage_mode = attr_str("two_stage_mode");
+  // The modes MetalMiniMaxH3Transformer::ultraframe_grid knows.
+  if (!_two_stage_mode.empty() && _two_stage_mode != "fast" &&
+      _two_stage_mode != "cinema" && _two_stage_mode != "draft") {
+    fail_config(fmt(
+        "MiniMaxH3ModelConfigStage('{}'): two_stage_mode must be fast, "
+        "cinema or draft (got '{}')", this->id(), _two_stage_mode));
+  }
   {
     const std::string t = attr_str("sigmas");
     std::string why;
@@ -486,6 +504,11 @@ MiniMaxH3ModelConfigStage::resolved_config() const
   if (_min_generation_area > 0) {
     o.insert_or_assign("min_generation_area",
                        FlexData::make_int(_min_generation_area));
+  }
+  // Emitted only when SET: absent is the adapter's own mode.
+  if (!_two_stage_mode.empty()) {
+    o.insert_or_assign("two_stage_mode",
+                       FlexData::make_string(_two_stage_mode));
   }
   // Emitted only when SET: absent is the model's own shift.
   if (_schedule_shift > 0.0) {

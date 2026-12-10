@@ -251,6 +251,16 @@ class MetalSageAttention {
   // with 311 as one without, and reads its sinks wrong, silently.
   // load_for_model(..., with_sinks) asks it for you.
   bool sinks_available() const noexcept { return _sink_kernels; }
+  // HEAD DIMS PAST 128, to 256: whether this host's library carries
+  // the prologue's quantizers for them (sage_quant_block_d256 /
+  // sage_quant_token_d256, optional contract entries). FALSE, prepare()
+  // and reserve() refuse such a head by name -- the 128 kernels' staging
+  // and registers stop there -- and the caller keeps it dense.
+  // VPIPE_SAGE_NO_D256=1 reads them as absent: an older host's answer.
+  bool d256_available() const noexcept { return _d256_kernels; }
+  // The widest head this object's prologue takes: 256 where
+  // d256_available(), else 128.
+  int max_head_dim() const noexcept { return _d256_kernels ? 256 : 128; }
 
   // Constant 311, for a caller building the flash function of an
   // attention with sinks (with 302 and 306) where sinks_available() said
@@ -326,8 +336,8 @@ class MetalSageAttention {
                        int d, int bq, int bk, bool pv8, bool exact,
                        std::string* err);
   // The geometry checks prepare() and reserve() share; "" when valid.
-  static std::string check_geometry_(int heads, int kv_heads, int q_tokens,
-                                     int k_tokens, int d, int bq, int bk);
+  std::string check_geometry_(int heads, int kv_heads, int q_tokens,
+                              int k_tokens, int d, int bq, int bk) const;
   // Every add to the process-wide residency set is owed a remove: the
   // set RETAINS what it holds and outlives every model, and most of
   // these buffers are windows into an arena the caller lent -- a
@@ -342,6 +352,9 @@ class MetalSageAttention {
   metal_compute::ComputeFunction _fn_sum, _fn_reduce, _fn_quant;
   // The int8 P*V's: Q per token, V's absmax over the sequence, V8 + 128.
   metal_compute::ComputeFunction _fn_qtok, _fn_vam, _fn_var, _fn_vq8;
+  // Head dims to 256 (d256_available()): the per-block and per-token
+  // quantizers, taken for a head past 128.
+  metal_compute::ComputeFunction _fn_quant256, _fn_qtok256;
 
   // [H, D] fp32 key mean, and the per-chunk partials it reduces from.
   metal_compute::SharedBuffer _km, _kmp;
@@ -364,6 +377,7 @@ class MetalSageAttention {
   bool _pv8 = false;         // the scratch's geometry has pv8's buffers
   bool _pv8_kernels = false; // the library carries pv8's four kernels
   bool _sink_kernels = false; // the flash kernel takes sinks (marker)
+  bool _d256_kernels = false; // the quantizers for heads to 256
   bool _reserve_pv8 = false; // build pv8's buffers from the first call
   bool _reserved = false;    // the scratch is a reserve()d capacity
   int  _builds = 0;          // scratch builds, see scratch_builds()

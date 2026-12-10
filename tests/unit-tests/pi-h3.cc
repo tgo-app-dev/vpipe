@@ -228,6 +228,40 @@ TEST(pi_h3, dwd_head_matches_reference)
     EXPECT_TRUE(rel < 1.25 * bar && rel1 < 2.0 * bar);
     EXPECT_TRUE(same);
     ++ran;
+    // THE INT8 TIERS vae-decode hands the head (its `i8_gemm` /
+    // `i8_gemm_tier`), each ENGAGED and held to a gross bar against the
+    // same truth. MEASURED on an M5 Ultra, DWD UltraFrame's head, x the
+    // bf16 distance: accurate 1.8x, fast 2.8x, token 3.2x, token_plain
+    // 10.1x -- the unrotated tier meets the DiT features' outlier
+    // channels (feature_expand reads them as handed over), as Z-Image's
+    // hidden states do. Matrix cores only; the first case alone.
+    if (ran != 1 || !mc->supports_matrix_cores()) { continue; }
+    for (int t = 0; t <= 3; ++t) {
+      MetalMiniMaxH3FastVae::Config tc = cfg;
+      tc.i8_tier = t;
+      std::string terr;
+      auto th = MetalMiniMaxH3FastVae::load(ws, mc, tc, &terr);
+      ASSERT_TRUE(th != nullptr);
+      if (!th) { std::printf("  load: %s\n", terr.c_str()); continue; }
+      const SharedBuffer to = th->decode_features(fb, 0, T, h2, w2, &terr);
+      ASSERT_TRUE(to.byte_size() == out.byte_size());
+      if (to.byte_size() != out.byte_size()) { continue; }
+      const auto* tg = static_cast<const std::uint16_t*>(to.contents());
+      double td = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        const double e = (double)f32_(tg[i]) - ref[i];
+        td += e * e;
+      }
+      const double trel = std::sqrt(td / std::max(s, 1e-30));
+      static const char* kNames[] = {"accurate", "fast", "token",
+                                     "token_plain"};
+      std::printf("[pi_h3]   i8 %s: tier %d engaged, %zu MB held, rel-L2 "
+                  "%.5f from fp32 (%.2fx the bf16 bar)\n", kNames[t],
+                  th->i8_tier(), th->weight_bytes() >> 20, trel,
+                  trel / bar);
+      EXPECT_TRUE(th->i8_tier() == t);
+      EXPECT_TRUE(trel < (t == 3 ? 15.0 : 4.5) * bar);
+    }
   }
   EXPECT_TRUE(ran == 2);
 }

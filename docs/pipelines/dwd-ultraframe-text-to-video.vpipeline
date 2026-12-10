@@ -1,0 +1,262 @@
+{
+  "id": "dwd-ultraframe-text-to-video",
+  "stages": [
+    {
+      "id": "model-select",
+      "type": "model-select",
+      "iports": [],
+      "config": {
+        "hf_dir": "MiniMaxAI/MiniMax-H3-Ref2VA"
+      }
+    },
+    {
+      "id": "minimax-h3-model-config",
+      "type": "minimax-h3-model-config",
+      "iports": [],
+      "config": {
+        "video_shift": 12.0,
+        "audio_shift": 6.0,
+        "audio_seconds": 0.0,
+        "lora": "Relic-Studios/DWD-UltraFrame",
+        "lora_scale": 1.0,
+        "two_stage_mode": "fast"
+      }
+    },
+    {
+      "id": "text-prompt",
+      "type": "text-prompt",
+      "iports": [],
+      "config": {
+        "text": "summary:\nMoody 35mm neo-noir close-up of a detective speaking in a rain-drenched alley.\n\ndetailed_description:\n[Shot 1] Cinematography inspired by Roger Deakins on ARRI Alexa 65 40mm anamorphic, fluid 24fps motion. Slow push-in on a rain-soaked detective in a dark wool fedora and wet trench coat under warm amber and cool cyan alley reflections. He looks into the lens and says calmly: <d>[English] Tell me the truth. Who sent you here tonight?</d>\n\noverall_soundscape:\nSteady rain hitting wet asphalt and fedora felt, subtle distant city hum.\n\nnon_diegetic_music:\nSparse low-register noir cello atmosphere."
+      }
+    },
+    {
+      "id": "video-ref-encoder",
+      "type": "video-ref-encoder",
+      "iports": [
+        {
+          "src": "text-prompt",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "references": [],
+        "frames": 124,
+        "unload_when_idle": "destroy"
+      }
+    },
+    {
+      "id": "draft",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "video-ref-encoder",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "video-ref-encoder",
+          "oport": 1
+        },
+        {
+          "src": "video-ref-encoder",
+          "oport": 2
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 768,
+        "height": 1344,
+        "frames": 124,
+        "fps": 24,
+        "seed": 1007,
+        "unload_when_idle": "always",
+        "dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+      }
+    },
+    {
+      "id": "latent-upscale",
+      "type": "latent-upscale",
+      "iports": [
+        {
+          "src": "draft",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "Alissonerdx/Minimax-H3-ComfyUI-lms-upscaler",
+        "width": 1440,
+        "height": 2560,
+        "frames": 124
+      }
+    },
+    {
+      "id": "refine",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "video-ref-encoder",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "video-ref-encoder",
+          "oport": 1
+        },
+        {
+          "src": "video-ref-encoder",
+          "oport": 2
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "latent-upscale",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "draft",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "width": 1440,
+        "height": 2560,
+        "frames": 124,
+        "fps": 24,
+        "seed": 1008,
+        "unload_when_idle": "always",
+        "dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+      }
+    },
+    {
+      "id": "vae-decode",
+      "type": "vae-decode",
+      "iports": [
+        {
+          "src": "refine",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "refine",
+          "oport": 1
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "fps": 24
+      }
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        },
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_url": "dwd-ultraframe-text-to-video.mp4",
+        "enable_video": true,
+        "enable_audio": true
+      }
+    }
+  ],
+  "subpipelines": []
+}

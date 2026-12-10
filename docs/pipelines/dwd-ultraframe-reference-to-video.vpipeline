@@ -1,0 +1,293 @@
+{
+  "id": "dwd-ultraframe-reference-to-video",
+  "stages": [
+    {
+      "id": "model-select",
+      "type": "model-select",
+      "iports": [],
+      "config": {
+        "hf_dir": "MiniMaxAI/MiniMax-H3-Ref2VA"
+      }
+    },
+    {
+      "id": "minimax-h3-model-config",
+      "type": "minimax-h3-model-config",
+      "iports": [],
+      "config": {
+        "video_shift": 12.0,
+        "audio_shift": 6.0,
+        "audio_seconds": 0.0,
+        "lora": "Relic-Studios/DWD-UltraFrame",
+        "lora_scale": 1.0,
+        "two_stage_mode": "fast"
+      }
+    },
+    {
+      "id": "text-prompt",
+      "type": "text-prompt",
+      "iports": [],
+      "config": {
+        "text": "subject_definitions:\nSubject A is the character in <Picture 1>. Subject B is the character in <Picture 2>. Setting is the neon environment in <Picture 3>.\n\nsummary:\nMulti-reference ensemble tracking shot preserving identity and environment across all 3 reference images.\n\ndetailed_description:\n[Shot 1] Live-action theatrical cinema on ARRI Alexa 65, fluid 24fps camera tracking shot. Subject A (<Picture 1>) and Subject B (<Picture 2>) walk rapidly through the neon rain street (<Picture 3>), glancing back over their shoulders as headlights sweep past.\n\noverall_soundscape:\nRaindrops on pavement, hurried footsteps in puddles, distant traffic hum.\n\nnon_diegetic_music:\nTense pulsing synth cinema underscore."
+      }
+    },
+    {
+      "id": "refs-draft",
+      "type": "video-ref-encoder",
+      "iports": [
+        {
+          "src": "text-prompt",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "references": [
+          "ref_character_1.png",
+          "ref_character_2.png",
+          "ref_environment.png"
+        ],
+        "frames": 124,
+        "unload_when_idle": "destroy",
+        "reference_image_short_edge": 0,
+        "reference_image_max_pixels": 1032192
+      }
+    },
+    {
+      "id": "refs-refine",
+      "type": "video-ref-encoder",
+      "iports": [
+        {
+          "src": "text-prompt",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "references": [
+          "ref_character_1.png",
+          "ref_character_2.png",
+          "ref_environment.png"
+        ],
+        "frames": 124,
+        "unload_when_idle": "destroy",
+        "reference_image_short_edge": 2048,
+        "reference_image_upscale": false
+      }
+    },
+    {
+      "id": "draft",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "refs-draft",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "refs-draft",
+          "oport": 1
+        },
+        {
+          "src": "refs-draft",
+          "oport": 2
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 768,
+        "height": 1344,
+        "frames": 124,
+        "fps": 24,
+        "seed": 4015,
+        "unload_when_idle": "always",
+        "dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+      }
+    },
+    {
+      "id": "latent-upscale",
+      "type": "latent-upscale",
+      "iports": [
+        {
+          "src": "draft",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "Alissonerdx/Minimax-H3-ComfyUI-lms-upscaler",
+        "width": 1440,
+        "height": 2560,
+        "frames": 124
+      }
+    },
+    {
+      "id": "refine",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "refs-refine",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "refs-refine",
+          "oport": 1
+        },
+        {
+          "src": "refs-refine",
+          "oport": 2
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "latent-upscale",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "draft",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "width": 1440,
+        "height": 2560,
+        "frames": 124,
+        "fps": 24,
+        "seed": 4016,
+        "unload_when_idle": "always",
+        "dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+      }
+    },
+    {
+      "id": "vae-decode",
+      "type": "vae-decode",
+      "iports": [
+        {
+          "src": "refine",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "refine",
+          "oport": 1
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "fps": 24
+      }
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        },
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_url": "dwd-ultraframe-reference-to-video.mp4",
+        "enable_video": true,
+        "enable_audio": true
+      }
+    }
+  ],
+  "subpipelines": []
+}

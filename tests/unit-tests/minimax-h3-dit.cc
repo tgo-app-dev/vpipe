@@ -967,7 +967,7 @@ TEST(minimax_h3_dit, every_route_counts_its_flops)
   ASSERT_TRUE(!vb.empty() && !ab.empty() && !tb.empty());
 
   struct Run {
-    std::uint64_t flushed = 0, gpu = 0;
+    std::uint64_t flushed = 0, gpu = 0, counted = 0;
     std::vector<float> out;
   };
   auto run = [&](const MetalMiniMaxH3Transformer::Config& c) {
@@ -994,6 +994,8 @@ TEST(minimax_h3_dit, every_route_counts_its_flops)
     // total can pass the flushed count while a handler is still due.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     r.gpu = pf::totals(pf::kGpu).flops - g0.flops;
+    // What a stage reads for its rate: the tally plus Sol's late credit.
+    r.counted = m->flops_counted();
     const std::size_t n = (std::size_t)n_video * c.video_patch_elems();
     r.out.resize(n);
     const auto* p = static_cast<const std::uint16_t*>(v.video.contents());
@@ -1012,6 +1014,7 @@ TEST(minimax_h3_dit, every_route_counts_its_flops)
 
   const Run dense = run(cfg);
   ASSERT_TRUE(dense.flushed > 0 && dense.gpu == dense.flushed);
+  EXPECT_TRUE(dense.counted == dense.flushed);
   std::printf("[minimax_h3_dit] %d rows, dense: %.4f TFLOP\n", L.seq_len,
               dense.flushed / 1e12);
 
@@ -1029,6 +1032,7 @@ TEST(minimax_h3_dit, every_route_counts_its_flops)
                 r.gpu / 1e12, e);
     EXPECT_TRUE(r.flushed == dense.flushed);
     EXPECT_TRUE(r.gpu == r.flushed);
+    EXPECT_TRUE(r.counted == r.gpu);
   };
   {
     MetalMiniMaxH3Transformer::Config c = cfg;
@@ -1061,6 +1065,8 @@ TEST(minimax_h3_dit, every_route_counts_its_flops)
                   routed > 0 ? 100.0 * (double)kept / (double)routed : 0.0);
       EXPECT_TRUE(r.flushed == dense.flushed - routed);
       EXPECT_TRUE(r.gpu > r.flushed && kept <= routed);
+      // flops_counted() carries finish()'s credit: the meter's figure.
+      EXPECT_TRUE(r.counted == r.gpu);
     }
   }
 }

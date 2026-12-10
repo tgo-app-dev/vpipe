@@ -25,6 +25,8 @@
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-scheduler.h"
+#include "generative-models/shared/fp8-expand.h"
+#include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/tensor-parallel.h"
 
 #include <algorithm>
@@ -846,6 +848,9 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
   // The adapter (diffusers names) and the patched DiT beside it.
   std::vector<T> ad;        // pi-H3's spelling
   std::vector<T> ad_lora;   // its LoRA, this model's names
+  // The whole adapter in this model's own spelling, F16 as `ad` holds it
+  // (DWD UltraFrame's): fc1 in the model's [gate; value] order.
+  std::vector<T> ad_own;
   std::map<std::string, T> patched = base;
   auto over = [&](const std::string& dname, const std::string& cname,
                   std::vector<std::int64_t> shape, float sd, bool swap) {
@@ -856,6 +861,10 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
     if (swap) {
       const std::size_t h = n / 2;
       std::rotate(v.begin(), v.begin() + (std::ptrdiff_t)h, v.end());
+    }
+    {
+      std::vector<float> o = v;
+      ad_own.push_back(f16(cname, shape, o));
     }
     // The patched file stores it as the base did: F32 or BF16.
     const std::string dt = base.at(cname).dtype;
@@ -892,6 +901,7 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
   {
     std::vector<float> v = rnd(H, 0.02f, 1.0f);
     ad.push_back(f16("norm_out.norm.weight", {H}, v));
+    ad_own.push_back(f16("final_layer.norm.weight", {H}, v));
     patched["final_layer.norm.weight"] =
         bf16_("final_layer.norm.weight", {H}, v);
   }
@@ -909,6 +919,8 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
     }
     ad_lora.push_back(bf16_(cmod + ".lora_A.weight", {RANK, k}, a));
     ad_lora.push_back(bf16_(cmod + ".lora_B.weight", {n, RANK}, b));
+    ad_own.push_back(f16(cmod + ".lora_A.weight", {RANK, k}, a));
+    ad_own.push_back(f16(cmod + ".lora_B.weight", {n, RANK}, b));
   };
   lora("transformer_blocks.0.attn.to_out.0", "blocks.0.attn.out_proj", H, A,
        false);
@@ -955,7 +967,9 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
   const fs::path fodd = tmp_("pi_h3_4step_odd.safetensors");
   const fs::path fdwd = tmp_("pi_h3_4step_dwd.safetensors");
   const fs::path f3 = tmp_("pi_h3_3step.safetensors");
-  const fs::path fcy = tmp_("pi_h3_4step_comfy.safetensors");
+  const fs::path fcy = tmp_("pi_h3_4step_mixed.safetensors");
+  const fs::path fcy2 = tmp_("pi_h3_4step_mixed_whole.safetensors");
+  const fs::path fcy3 = tmp_("pi_h3_4step_mixed_sets_only.safetensors");
   {
     std::vector<T> ts = ad;
     std::vector<float> v = rnd((std::size_t)A * H, 0.01f);
@@ -966,12 +980,89 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
     ts.push_back(f16("dwd_pixel_refiner.norm_out.weight", {16}, v));
     ASSERT_TRUE(write_st_(fdwd, ts, policy));
     ASSERT_TRUE(write_st_(f3, ad, policy));
-    // ComfyUI's spelling of the same (pi-H3's int8 ConvRot copies): the
-    // LoRA would bind and the overwrites be dropped -- refused instead.
-    std::vector<T> cy = ad_lora;
+    // The two spellings MIXED: diffusers' overwrites with this model's
+    // factors (one half would bind, the other be dropped), and whole
+    // tensors in both -- each refused.
+    std::vector<T> cy = ad;
+    cy.insert(cy.end(), ad_lora.begin(), ad_lora.end());
+    ASSERT_TRUE(write_st_(fcy, cy, policy));
+    cy = ad;
     v = rnd((std::size_t)D * 8, 0.1f);
     cy.push_back(f16("blocks.0.adaln_proj.linear.weight", {D, 8}, v));
-    ASSERT_TRUE(write_st_(fcy, cy, policy));
+    ASSERT_TRUE(write_st_(fcy2, cy, policy));
+    // And with no factors at all: an adapter of whole tensors alone binds
+    // before any factor is read, so only the spelling of its whole
+    // tensors can refuse it.
+    std::vector<T> sets_only;
+    for (const T& t : cy) {
+      if (t.name.find(".lora_") == std::string::npos &&
+          t.name.find(".alpha") == std::string::npos) {
+        sets_only.push_back(t);
+      }
+    }
+    ASSERT_TRUE(write_st_(fcy3, sets_only, policy));
+  }
+  // The same adapter in this model's own names (DWD UltraFrame's
+  // spelling), and that one with block 1's fc2 as ComfyUI's int8 a row
+  // (codes, a row's scale, its comfy_quant record) beside its twin, the
+  // int8 decoded to bf16 by the host -- what the bind must widen it to.
+  const fs::path fown = tmp_("pi_h3_4step_own.safetensors");
+  const fs::path fi8 = tmp_("pi_h3_4step_own_i8.safetensors");
+  const fs::path fi8t = tmp_("pi_h3_4step_own_i8_twin.safetensors");
+  ASSERT_TRUE(write_st_(fown, ad_own, policy));
+  {
+    std::vector<T> ts;
+    std::vector<double> w;
+    for (const T& t : ad_own) {
+      if (t.name != "blocks.1.mlp.fc2.weight") {
+        ts.push_back(t);
+        continue;
+      }
+      for (std::size_t i = 0; i < t.bytes.size() / 2; ++i) {
+        _Float16 h;
+        std::memcpy(&h, &t.bytes[i * 2], 2);
+        w.push_back((double)h);
+      }
+    }
+    ASSERT_TRUE(w.size() == (std::size_t)H * F);
+    T codes{"blocks.1.mlp.fc2.weight", "I8", {H, F},
+            std::vector<std::uint8_t>((std::size_t)H * F)};
+    T scale{"blocks.1.mlp.fc2.weight_scale", "F32", {H, 1},
+            std::vector<std::uint8_t>((std::size_t)H * 4)};
+    for (int r = 0; r < H; ++r) {
+      double m = 0.0;
+      for (int c = 0; c < F; ++c) {
+        m = std::max(m, std::abs(w[(std::size_t)r * F + c]));
+      }
+      const float sc = (float)(m / 127.0);
+      std::memcpy(&scale.bytes[(std::size_t)r * 4], &sc, 4);
+      for (int c = 0; c < F; ++c) {
+        const double q = std::round(w[(std::size_t)r * F + c] / sc);
+        const auto k = (std::int8_t)std::clamp(q, -127.0, 127.0);
+        std::memcpy(&codes.bytes[(std::size_t)r * F + c], &k, 1);
+      }
+    }
+    const std::string rec = "{\"format\": \"int8_tensorwise\"}";
+    T qrec{"blocks.1.mlp.fc2.comfy_quant", "U8",
+           {(std::int64_t)rec.size()},
+           std::vector<std::uint8_t>(rec.begin(), rec.end())};
+    std::vector<T> qi = ts;
+    qi.push_back(codes);
+    qi.push_back(scale);
+    qi.push_back(qrec);
+    ASSERT_TRUE(write_st_(fi8, qi, policy));
+    auto wq = MetalLlamaWeights::open(fi8.string());
+    ASSERT_TRUE(wq.has_value());
+    if (!wq) { return; }
+    T twin{"blocks.1.mlp.fc2.weight", "BF16", {H, F},
+           std::vector<std::uint8_t>((std::size_t)H * F * 2)};
+    std::string derr;
+    ASSERT_TRUE(fp8::decode_tensor_bf16(
+        *wq, "blocks.1.mlp.fc2.weight",
+        reinterpret_cast<std::uint16_t*>(twin.bytes.data()),
+        (std::size_t)H * F, &derr));
+    ts.push_back(twin);
+    ASSERT_TRUE(write_st_(fi8t, ts, policy));
   }
 
   H3::Config pc;
@@ -1070,6 +1161,12 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
   const Out dwd = run(fdit, {{fdwd.string(), 1.0f}}, false);
   const Out s3 = run(fdit, {{f3.string(), 1.0f}}, false);
   const Out cyo = run(fdit, {{fcy.string(), 1.0f}}, false);
+  const Out cyo2 = run(fdit, {{fcy2.string(), 1.0f}}, false);
+  const Out cyo3 = run(fdit, {{fcy3.string(), 1.0f}}, false);
+  const Out own = run(fdit, {{fown.string(), 1.0f}}, false);
+  const Out owns = run(fdit, {{fown.string(), 1.0f}}, true);
+  const Out oi8 = run(fdit, {{fi8.string(), 1.0f}}, false);
+  const Out oi8t = run(fdit, {{fi8t.string(), 1.0f}}, false);
   ASSERT_TRUE(b0.loaded && x1.loaded && q1.loaded && !b0.v.empty());
   const double moved = rel_(x1.v, b0.v);
   const double vs = rel_(x1.v, q1.v), vsa = rel_(x1.a, q1.a);
@@ -1366,13 +1463,38 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
     EXPECT_TRUE(ok15);
   }
   std::printf("[minimax_h3_pruned] refused: an unplaced tensor %s, a DWD "
-              "head with no modulation %s, a 3-step grid %s, ComfyUI's "
-              "spelling %s\n",
+              "head with no modulation %s, a 3-step grid %s, diffusers' "
+              "overwrites with this model's factors %s, whole tensors in "
+              "both spellings %s (with no factors %s)\n",
               odd.loaded ? "LOADED" : "refused",
               dwd.loaded ? "LOADED" : "refused",
               s3.loaded ? "LOADED" : "refused",
-              cyo.loaded ? "LOADED" : "refused");
-  EXPECT_TRUE(!odd.loaded && !dwd.loaded && !s3.loaded && !cyo.loaded);
+              cyo.loaded ? "LOADED" : "refused",
+              cyo2.loaded ? "LOADED" : "refused",
+              cyo3.loaded ? "LOADED" : "refused");
+  EXPECT_TRUE(!odd.loaded && !dwd.loaded && !s3.loaded && !cyo.loaded &&
+              !cyo2.loaded && !cyo3.loaded);
+  // This model's own spelling (DWD UltraFrame's) is the diffusers one's
+  // forward to the bit, resident and streamed, its contract the same; an
+  // int8 overwrite is its host-decoded twin's to the bit, and it moves
+  // the forward (the int8 rounding is not nothing).
+  const bool own_same = own.loaded && owns.loaded && own.v == x1.v &&
+                        own.a == x1.a && owns.v == x1.v &&
+                        own.modules == x1.modules &&
+                        own.sigmas == x1.sigmas && own.contract;
+  const bool i8_same = oi8.loaded && oi8t.loaded && oi8.v == oi8t.v &&
+                       oi8.a == oi8t.a;
+  const double i8_moved =
+      oi8.loaded && own.loaded ? rel_(oi8.v, own.v) : -1.0;
+  std::printf("[minimax_h3_pruned] own spelling %s the diffusers one (%d "
+              "modules, streamed %s); an int8 fc2 %s its decoded twin, "
+              "%.3e from the F16 one\n",
+              own_same ? "IS" : "is NOT", own.modules,
+              owns.v == x1.v ? "the same" : "DIFFERENT",
+              i8_same ? "IS" : "is NOT", i8_moved);
+  EXPECT_TRUE(own_same);
+  EXPECT_TRUE(i8_same);
+  EXPECT_TRUE(i8_moved > 0.0);
   // Booked as held: the overwrites, the AdaLN differences and the LoRA,
   // and the patch scratch once beside them.
   const auto fp = H3::lora_footprint(fad.string(), LAYERS, &pc);
@@ -1436,7 +1558,8 @@ TEST(minimax_h3_pruned, pi_flow_overwrites_are_the_patched_file)
   }
   EXPECT_TRUE(dno.loaded && dno.v.empty());
   for (const fs::path& f :
-       {fdit, fpat, fad, flo, fodd, fdwd, f3, fdz, fdr, fcy}) {
+       {fdit, fpat, fad, flo, fodd, fdwd, f3, fdz, fdr, fcy, fcy2, fcy3,
+        fown, fi8, fi8t}) {
     fs::remove(f);
   }
   fs::remove(dir);

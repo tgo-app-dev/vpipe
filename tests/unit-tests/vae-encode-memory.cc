@@ -413,3 +413,63 @@ TEST(vae_encode_memory, a_picture_is_read_where_it_lies)
   EXPECT_TRUE(old.booked == now.booked + px * 12);
   EXPECT_TRUE(now.heap_growth <= now.booked);
 }
+
+// THE AUTOENCODERKL ENCODER'S WORKING SET IS BOOKED: FLUX.2's VAE and
+// the plain one (Z-Image's, Boogu's, Ideogram 4.6's). The launch books
+// a 1024^2 picture's encode off the VAE's config.json; a beat revises to
+// its own: the upload, the latent and its beat, and encode_peak_bytes --
+// which flux2_smoke.an_encode_allocates_what_it_books holds to the
+// device. VPIPE_IDEOGRAM46_TEST_MODEL_PATH and / or
+// VPIPE_Z_IMAGE_TEST_MODEL_PATH (a root holding vae/).
+TEST(vae_encode_memory, an_autoencoderkl_encode_books_its_working_set)
+{
+  std::vector<std::string> roots;
+  for (const char* env : {"VPIPE_IDEOGRAM46_TEST_MODEL_PATH",
+                          "VPIPE_Z_IMAGE_TEST_MODEL_PATH"}) {
+    const char* r = std::getenv(env);
+    if (r != nullptr && *r != '\0') { roots.emplace_back(r); }
+  }
+  if (roots.empty()) {
+    std::printf("[vae_encode_memory] SKIP: no AutoencoderKL root\n");
+    return;
+  }
+  for (const std::string& root : roots) {
+    genai::MetalFlux2Vae::Config fc;
+    ASSERT_TRUE(
+        genai::MetalFlux2Vae::read_config(root + "/vae", &fc));
+    std::size_t planned = 0;
+    bool nax = false;
+    {
+      Session sess;
+      nax = sess.metal_compute() != nullptr &&
+            sess.metal_compute()->supports_matrix_cores() &&
+            std::getenv("VPIPE_VAE_NO_HWCONV") == nullptr;
+      FlexData cfg = FlexData::make_object();
+      cfg.as_object().insert_or_assign("hf_dir",
+                                       FlexData::make_string(root));
+      VaeEncodeStage st(&sess, "venc", std::vector<InEdge>{}, cfg);
+      planned = st.declare_memory().scratch;
+    }
+    constexpr std::size_t kSide = 1024;
+    const std::size_t want_plan =
+        kSide * kSide * 8 + kSide * kSide * 3 / 2 +
+        genai::MetalFlux2Vae::encode_peak_bytes(fc, (int)kSide, (int)kSide,
+                                                nax, false);
+    constexpr int H = 768, W = 1024;
+    const Run r = encode_(root, picture_(1, 3, H, W, false), false,
+                          FlexData::make_object(),
+                          picture_(1, 3, 64, 64, false));
+    const int px = 8 * fc.patch;
+    const std::size_t want =
+        (std::size_t)3 * H * W * 2 +
+        (std::size_t)fc.dit_channels() * (H / px) * (W / px) * 6 +
+        genai::MetalFlux2Vae::encode_peak_bytes(fc, H, W, nax, false);
+    std::printf("[vae_encode_memory] %s: launch books %.1f MB (want "
+                "%.1f), a %dx%d beat %.1f MB (want %.1f)\n",
+                root.c_str(), planned / 1048576.0, want_plan / 1048576.0,
+                W, H, r.booked / 1048576.0, want / 1048576.0);
+    EXPECT_TRUE(!r.latent.empty());
+    EXPECT_TRUE(planned == want_plan);
+    EXPECT_TRUE(r.booked == want);
+  }
+}

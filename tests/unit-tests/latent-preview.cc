@@ -22,6 +22,7 @@
 #include "pipeline/stage-spec.h"
 #include "pipeline/typed-stage.h"
 #include "stages/audio-video/preview-stage.h"
+#include "stages/audio-video/vidu-s3-generate-stage.h"
 #include "stages/generate-image-stage.h"
 #include "stages/generate-video-stage.h"
 #include "stages/flux2-model-config-stage.h"
@@ -220,6 +221,9 @@ public:
   // which makes the beat [3, H, W]) and the family's temporal rule.
   double fps = 24.0;
   int video_frames = 22;
+  // What the real decode makes of THIS latent, given with each submit
+  // (a clip previewed as it grows); 0, the scope's `video_frames`.
+  int job_frames = 0;
   genai::MetalTaeDecoder::Trim trim = genai::MetalTaeDecoder::Trim::kH3Chunks;
   bool began = false;
   int began_count = 0;
@@ -244,7 +248,9 @@ public:
         if (!began) { break; }
         ++began_count;
         for (int s = 1; s <= steps; ++s) {
-          if (pv.due(s, steps)) { pv.submit(latent, C, T, h, w, s, steps); }
+          if (pv.due(s, steps)) {
+            pv.submit(latent, C, T, h, w, s, steps, 0, job_frames);
+          }
         }
         // Inside the scope the decoder is necessarily still there; the
         // question this pins is what is left once it closes.
@@ -613,6 +619,141 @@ TEST(latent_preview, generate_image_exposes_a_push_style_preview_port)
   EXPECT_TRUE(gi.oport_policy(2).mode == OverrunPolicy::DropOldest);
   EXPECT_TRUE(gi.oport_policy(0).mode == OverrunPolicy::Backpressure);
   EXPECT_TRUE(gi.oport_policy(1).mode == OverrunPolicy::Backpressure);
+}
+
+// vidu-s3-generate's preview port: appended at index 2 (the frames and
+// the soundtrack keep theirs), on its own clock, DropOldest, tagged for the
+// preview stage's frames port; the shared keys read from its own config
+// (it has no model-config source), a bad cadence refused. No model.
+TEST(latent_preview, vidu_s3_generate_exposes_a_push_style_preview_port)
+{
+  Session sess;
+  using KV =
+      std::initializer_list<std::pair<std::string_view, FlexData>>;
+  auto make = [&sess](KV kv) {
+    FlexData c = FlexData::make_object();
+    auto o = c.as_object();
+    o.insert_or_assign("hf_dir", FlexData::make_string("GensPI/x"));
+    for (const auto& [k, v] : kv) {
+      o.insert_or_assign(std::string(k), v);
+    }
+    return std::make_unique<ViduS3GenerateStage>(
+        &sess, "v", std::vector<InEdge>{}, c);
+  };
+  auto vs = make({});
+  const auto& spec = vs->spec();
+  ASSERT_TRUE(spec.oports.size() == 3);
+  if (spec.oports.size() != 3) { return; }
+  EXPECT_TRUE(spec.oports[0].name == "frames");
+  EXPECT_TRUE(spec.oports[1].name == "audio");
+  EXPECT_TRUE(spec.oports[2].name == "preview");
+  EXPECT_TRUE(spec.oports[2].clock_group != spec.oports[0].clock_group);
+  EXPECT_TRUE(spec.oports[2].clock_group != spec.oports[1].clock_group);
+  PreviewStage pv(&sess, "pv", {}, FlexData::make_object());
+  EXPECT_TRUE(port_tags_compatible(spec.oports[2].tags,
+                                   pv.spec().iports[0].tags));
+  EXPECT_TRUE(vs->oport_policy(2).mode == OverrunPolicy::DropOldest);
+  EXPECT_TRUE(vs->oport_policy(2).capacity >= 1 &&
+              vs->oport_policy(2).capacity <= 4);
+  EXPECT_TRUE(vs->oport_policy(0).mode == OverrunPolicy::Backpressure);
+  EXPECT_TRUE(vs->oport_policy(1).mode == OverrunPolicy::Backpressure);
+
+  using F = FlexData;
+  auto with = make({{latent_preview::kVaeKey,
+                     F::make_string("madebyollin/taew2_2")},
+                    {latent_preview::kEveryKey, F::make_int(2)},
+                    {latent_preview::kMaxEdgeKey, F::make_int(384)},
+                    {latent_preview::kFramesKey, F::make_int(9)}});
+  EXPECT_TRUE(with->config_error().empty());
+  const LatentPreviewSpec p =
+      LatentPreviewSpec::from_model_config(with->config());
+  EXPECT_TRUE(p.enabled());
+  EXPECT_TRUE(p.vae == "madebyollin/taew2_2");
+  EXPECT_TRUE(p.every == 2);
+  EXPECT_TRUE(p.max_edge == 384);
+  EXPECT_TRUE(p.max_frames == 9);
+  EXPECT_FALSE(
+      LatentPreviewSpec::from_model_config(vs->config()).enabled());
+  for (const std::string_view k : {latent_preview::kEveryKey,
+                                    latent_preview::kMaxEdgeKey,
+                                    latent_preview::kFramesKey}) {
+    const std::string e = make({{k, F::make_int(-1)}})->config_error();
+    std::printf("[latent-preview] vidu %.*s -1: %s\n", (int)k.size(),
+                k.data(), e.c_str());
+    EXPECT_TRUE(e.find(k) != std::string::npos);
+  }
+  // The stage's own pace: a cap and `playback` taken, nonsense refused.
+  EXPECT_TRUE(make({{"preview_limit", F::make_int(20)},
+                    {"preview_pace", F::make_string("playback")}})
+                  ->config_error().empty());
+  EXPECT_FALSE(
+      make({{"preview_limit", F::make_int(-1)}})->config_error().empty());
+  EXPECT_FALSE(make({{"preview_pace", F::make_string("often")}})
+                   ->config_error().empty());
+}
+
+// THE RATE A PREVIEW IS STAMPED WITH. A 2D TAE (one frame a latent frame)
+// is slowed to last the clip; a video TAE making what the VAE makes plays
+// at the clip's rate -- and a clip previewed AS IT GROWS (Vidu: the frames
+// so far, inside a scope that names the whole clip) is judged by its own
+// frames, not the whole clip's: 13 of 241 stamped 1.3 fps before.
+TEST(latent_preview, a_growing_preview_plays_at_the_clips_rate)
+{
+  EXPECT_TRUE(latent_preview_fps(24.0, 13, 13) == 24.0);
+  EXPECT_TRUE(std::fabs(latent_preview_fps(24.0, 4, 13) -
+                        24.0 * 4 / 13) < 1e-12);
+  EXPECT_TRUE(std::fabs(latent_preview_fps(24.0, 13, 241) -
+                        24.0 * 13 / 241) < 1e-12);     // the scope's rule
+  EXPECT_TRUE(latent_preview_fps(24.0, 0, 13) == 24.0);
+  EXPECT_TRUE(latent_preview_fps(24.0, 13, 0) == 24.0);
+
+  // Through the previewer, with taew2_2 (VPIPE_TAEW2_2: its
+  // .safetensors): a 4-latent prefix (13 frames) of a 241-frame clip's
+  // scope, given its own frames, is stamped 24 fps; not given them, the
+  // scope's whole clip slows it.
+  const char* tae = std::getenv("VPIPE_TAEW2_2");
+  if (tae == nullptr || *tae == '\0') {
+    std::printf("[latent-preview] VPIPE_TAEW2_2 unset: the previewer's "
+                "stamp skipped\n");
+    return;
+  }
+  for (const int given : {13, 0}) {
+    Session sess;
+    auto pl = std::make_unique<Pipeline>("p", &sess);
+    auto prod_u = std::make_unique<PreviewProducer>(
+        &sess, "prod", std::vector<InEdge>{}, FlexData::make_object());
+    prod_u->spec_.vae = tae;
+    prod_u->spec_.every = 1;
+    prod_u->spec_.max_edge = 0;
+    prod_u->C = 48; prod_u->T = 4; prod_u->h = 6; prod_u->w = 8;
+    prod_u->latent.assign((std::size_t)48 * 4 * 6 * 8, 0.0f);
+    prod_u->steps = 1;
+    prod_u->video_frames = 241;
+    prod_u->job_frames = given;
+    prod_u->trim = genai::MetalTaeDecoder::Trim::kLeading;
+    prod_u->allocate_oports(1);
+    prod_u->set_oport_policy(0, {2, OverrunPolicy::DropOldest});
+    auto* prod =
+        static_cast<PreviewProducer*>(pl->insert_stage(std::move(prod_u)));
+    auto sink_u = std::make_unique<ClipSink>(
+        &sess, "sink", std::vector<InEdge>{{prod, 0}},
+        FlexData::make_object());
+    auto* sink = static_cast<ClipSink*>(pl->insert_stage(std::move(sink_u)));
+    PipelineRuntime rt(pl.get(), &sess);
+    ASSERT_TRUE(rt.launch());
+    rt.wait_idle();
+    rt.stop();
+    std::printf("[latent-preview] taew2_2, 4 latents given %d frames: "
+                "%d beat(s), shape [%lld, ...], %.3f fps\n", given,
+                sink->beats,
+                sink->shape.empty() ? -1LL : (long long)sink->shape[0],
+                sink->fps);
+    EXPECT_TRUE(prod->began && sink->beats >= 1);
+    EXPECT_TRUE(!sink->shape.empty() && sink->shape[0] == 13);
+    EXPECT_TRUE(std::fabs(sink->fps - (given > 0 ? 24.0
+                                                 : 24.0 * 13 / 241)) <
+                1e-9);
+  }
 }
 
 // Krea-2's source carries the keys, and only when a preview VAE is named.

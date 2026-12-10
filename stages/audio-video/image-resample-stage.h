@@ -86,6 +86,22 @@ public:
                    int x0 = 0, y0 = 0; };
   GridFit grid_fit(int in_w, int in_h) const noexcept;
 
+  // What shrink_to_grid makes of an in_w x in_h source (Ideogram 4.6's
+  // reference rule).
+  std::pair<int, int> shrink_fit(int in_w, int in_h) const noexcept;
+
+  // What shrink_to_grid holds for one ch x in_h x in_w beat of `esz`
+  // bytes an element beside the beat it reads: the picture it writes;
+  // Pillow's horizontal pass and its taps (`pil`: bicubic on 8 bits),
+  // else the resampler's staging, widening and output; and a copy of
+  // the beat where it is not contiguous. Booked as image-resample:<id>
+  // (shrink_to_grid only), revised before each beat is built.
+  std::size_t shrink_bytes(int ch, int in_w, int in_h, std::size_t esz,
+                           bool pil, bool contiguous) const noexcept;
+
+  std::vector<ResourceClaim> declare_resources() const override;
+  StageMemory declare_memory() const override;
+
   // What crop_to_area makes of an in_w x in_h source: {0, 0} when no
   // size on the grid lies within 10% of the area.
   std::pair<int, int> area_fit(int in_w, int in_h) const noexcept;
@@ -100,7 +116,7 @@ private:
   int          _out_w{}, _out_h{};  // 0 on either axis = infer from AR
   int          _mode{};            // 0 pad, 1 crop, 2 stretch, 3 manual,
                                    // 4 pad_to_grid, 5 crop_to_grid,
-                                   // 6 crop_to_area
+                                   // 6 crop_to_area, 7 shrink_to_grid
   double       _megapixels{1.0};   // crop_to_area's area / 1024^2
   int          _grid{16};          // the grid fits' side multiple
   std::int64_t _max_pixels{};      // their pixel cap
@@ -116,6 +132,13 @@ private:
   // re-allocated when a frame needs more bytes than it holds.
   std::unique_ptr<ExternalStorageHandle> _src_stage;
   std::size_t _stage_bytes = 0;
+
+  // shrink_to_grid's booking, as last stated (0: the launch figure).
+  std::size_t _scratch_stated = 0;
+  std::string scratch_label_() const;
+  // A launch's figure: a 3-channel 8-bit picture at the cap.
+  std::size_t planned_scratch_() const noexcept;
+  void revise_scratch_(std::size_t bytes);
 
   // The geometry the resamplers run: a grid fit resamples to its `fit`
   // size exactly, which is a stretch to a size of the same aspect; an

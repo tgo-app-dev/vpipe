@@ -782,6 +782,23 @@ scratch_claims(std::string label, std::size_t bytes, std::string_view phase)
                         std::string(phase)}};
 }
 
+bool
+scratch_key_parts(std::string_view key, std::string* label,
+                  std::size_t* bytes)
+{
+  const std::size_t bar = key.rfind('|');
+  if (bar == std::string_view::npos) { return false; }
+  std::size_t b = 0;
+  try {
+    b = (std::size_t)std::stoull(std::string(key.substr(bar + 1)));
+  } catch (const std::exception&) {
+    b = 0;
+  }
+  if (label != nullptr) { *label = std::string(key.substr(0, bar)); }
+  if (bytes != nullptr) { *bytes = b; }
+  return true;
+}
+
 namespace {
 
 // One CoreML claim as the plan recorded it, and what it was granted.
@@ -1901,8 +1918,9 @@ public:
     // offering a range.
     auto* mgr = manager(session);
     if (mgr == nullptr) { return; }
-    const std::size_t bar = key.rfind('|');
-    if (bar == std::string::npos) {
+    std::string label;
+    std::size_t bytes = 0;
+    if (!scratch_key_parts(key, &label, &bytes)) {
       if (session != nullptr) {
         session->warn(fmt(
             "resource-plan: scratch claim '{}' is not '<label>|<bytes>'; "
@@ -1910,18 +1928,12 @@ public:
       }
       return;
     }
-    std::size_t bytes = 0;
-    try {
-      bytes = (std::size_t)std::stoull(key.substr(bar + 1));
-    } catch (const std::exception&) {
-      bytes = 0;
-    }
     if (bytes == 0) { return; }
-    mgr->declare_scratch(key.substr(0, bar), bytes, phase, last_phase);
+    mgr->declare_scratch(label, bytes, phase, last_phase);
     // VPIPE_PLAN_LOG: every arena as the plan received it.
     if (session != nullptr && std::getenv("VPIPE_PLAN_LOG") != nullptr) {
       session->info(fmt("resource-plan: arena '{}' {} MB in {}{}",
-                        key.substr(0, bar), bytes >> 20,
+                        label, bytes >> 20,
                         phase.empty() ? std::string("every phase") : phase,
                         last_phase.empty() || last_phase == phase
                             ? std::string()

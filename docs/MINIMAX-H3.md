@@ -81,6 +81,13 @@ arrives in **8–16 steps** instead of 30+.
     - [What the adapter changes](#what-the-adapter-changes)
     - [DWD: frames straight from the transformer](#dwd-frames-straight-from-the-transformer)
     - [What two and four steps cost](#what-two-and-four-steps-cost)
+  - [A draft, then 2K, no VAE decoder — DWD UltraFrame](#a-draft-then-2k-no-vae-decoder--dwd-ultraframe)
+    - [Get the adapter, its base and the upscaler](#get-the-adapter-its-base-and-the-upscaler)
+    - [The three modes](#the-three-modes)
+    - [What the adapter carries](#what-the-adapter-carries)
+    - [Sparse attention](#sparse-attention)
+    - [On an M5: the int8 tiers, Sage and Sol](#on-an-m5-the-int8-tiers-sage-and-sol)
+    - [Where vpipe differs from UltraFrame's release](#where-vpipe-differs-from-ultraframes-release)
   - [Steering with dials — ComfyUI-Dials' files](#steering-with-dials--comfyui-dials-files)
   - [Three steps, streamed — TaoMate-H3](#three-steps-streamed--taomate-h3)
   - [A draft at 2K — Open-H3-Regenerate-2K](#a-draft-at-2k--open-h3-regenerate-2k)
@@ -2918,12 +2925,12 @@ Three changes to the architecture, each stated by the file:
   it as an adapter's factors are cut: q|k|v's and fc1's ups by the share's
   rows (q|k|v's bands then the share's heads wide), the out projection's and
   fc2's downs by its columns, each then a partial sum the block's exchanges
-  complete. The int8 ConvRot projections are read as stored, as a pruned
-  DiT's are under
-  [pi-H3](#two-or-four-steps-no-vae-decoder--pi-h3): ONLY on the `token`
-  and `token_plain` tiers, a share's heads on even heads and its
-  feed-forward rows on multiples of 256. On Flash's two times or pi-H3's
-  stock curve alike.
+  complete. The int8 ConvRot projections are cut as a pruned DiT's are
+  under [pi-H3](#two-or-four-steps-no-vae-decoder--pi-h3): read as stored
+  on the `token` and `token_plain` tiers, widened per GEMM on the others
+  and under the ANE's, a share's heads on even heads and its feed-forward
+  rows on multiples of 256. On Flash's two times or pi-H3's stock curve
+  alike.
 
 **pi-H3 on Flash.** pi-H3's adapters were trained on the PRUNED form's time
 modulation, which Flash does not have. Name the stock pruned DiT as
@@ -3336,6 +3343,264 @@ SSD, the README's fox prompt at 640 × 352 × 73, whole graph: the 4-step
 adapter **195 s** (about 70 s a step), the 4-step DWD adapter **163 s** —
 the same shot, 25.6 dB apart. On an M5, `i8_gemm` with `i8_gemm_tier: token`
 runs the pruned file's int8 ConvRot codes as stored.
+
+### A draft, then 2K, no VAE decoder — DWD UltraFrame
+
+[DWD UltraFrame](https://huggingface.co/Relic-Studios/DWD-UltraFrame)
+(Relic Studios, **AGPL-3.0**) is a few-step adapter for the **Ref2VA**
+transformer -- text, references, a first frame, first and last -- that
+samples a clip in **two stages**: a draft at a low size on the first steps
+of its grid, the draft's latent enlarged by a latent upscaler, then a refine
+of the enlarged draft on the rest of the grid, its soundtrack carried along
+and denoised again. Like pi-H3's DWD adapters it carries a **pixel head**, so
+the refine's last step decodes straight to frames and the clip never loads
+the VAE decoder. The release's own recipe is 768 × 1344 → 1440 × 2560
+(portrait 2K), 124 frames at 24 fps.
+
+| record | what |
+|---|---|
+| `Relic-Studios/DWD-UltraFrame` | the adapter (2.7 GB): LoRA, overwrites and the pixel head |
+| `Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot` | its base, the pruned Ref2VA DiT in int8 ConvRot (21 GB) |
+| `Comfy-Org/MiniMax-H3-Ref2VA-pruned-bf16` | the same base in bf16 (40 GB) |
+| `Alissonerdx/Minimax-H3-ComfyUI-lms-upscaler` | the LMS latent upscaler the release runs between its stages (0.7 GB) |
+
+The adapter is trained on the **pruned** Ref2VA DiT (see
+[Pruned files](#pruned-files)), named in each `generate-video`'s `dit_dir`;
+the text encoder and the VAEs come from `MiniMaxAI/MiniMax-H3-Ref2VA` as
+usual. The LMS upscaler is Open-H3-Regenerate-2K's network (the same
+tensors, stored F16) trained on the same twice-normalized latent, so
+`latent-upscale` reads it at its default `normalization: release`.
+
+#### Get the adapter, its base and the upscaler
+
+```sh
+vpipe --launch docs/pipelines/prepare-dwd-ultraframe.vpipeline
+```
+
+fetches the pruned int8 base, the adapter and the upscaler. Four graphs, at
+the release's sizes, prompts and seeds (its workflows 01-04):
+
+- [`dwd-ultraframe-text-to-video.vpipeline`](pipelines/dwd-ultraframe-text-to-video.vpipeline)
+  — a prompt (prompt-only Ref2VA, `references: []`).
+- [`dwd-ultraframe-reference-to-video.vpipeline`](pipelines/dwd-ultraframe-reference-to-video.vpipeline)
+  — a prompt and three pictures (`ref_character_1.png`,
+  `ref_character_2.png`, `ref_environment.png` beside it).
+- [`dwd-ultraframe-first-frame-to-video.vpipeline`](pipelines/dwd-ultraframe-first-frame-to-video.vpipeline)
+  — a prompt and `start_frame.png`.
+- [`dwd-ultraframe-first-last-to-video.vpipeline`](pipelines/dwd-ultraframe-first-last-to-video.vpipeline)
+  — a prompt, `start_frame.png` and `end_frame.png`.
+
+Each is one chain of two `generate-video` stages over the same model config:
+
+```
+draft generate-video (768 x 1344)
+   latent  -> latent-upscale (LMS, 1440 x 2560)
+                -> refine generate-video   init_latent        (iport 11)
+   audio_latent ------------------------>  init_audio_latent  (iport 14)
+refine: latent -> vae-decode (the pixel head)
+        audio_latent -> audio-vae-decode
+```
+
+On the model config:
+
+```json
+"lora": "Relic-Studios/DWD-UltraFrame",
+"lora_scale": 1.0,
+"two_stage_mode": "fast"
+```
+
+and on both `generate-video` stages:
+
+```json
+"dit_dir": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot"
+```
+
+**The draft and the refine are the same stage type, told apart by
+`init_latent`**: unwired, a `generate-video` under this adapter runs the
+draft's part of the grid and writes nothing to decode (its latent goes to the
+upscaler, its soundtrack to the refine); wired, it re-noises the upscaled
+draft to the refine's first sigma and runs the rest, keyframes kept (encode
+them at the refine's size: the keyframe graphs have a `vae-encode` and a
+conditioner per stage, as the release has a node per stage) and the
+soundtrack from `init_audio_latent` re-noised and denoised again. With
+`init_audio_latent` unwired the refine holds an encoded silence and writes
+no soundtrack, as any other refine. The reference graph encodes its pictures
+twice too: the draft's scaled down to the draft's area (the release's
+`match`: `reference_image_short_edge: 0`, `reference_image_max_pixels`
+768 × 1344), the refine's to a 2048 short edge, scaled DOWN only (the
+release's `max`: `reference_image_upscale: false`). A picture under 2048 is
+kept at its size. Scaling it up, as the released diffusers pipeline does,
+would make a 1024² picture four times its rows in a sequence of ~170k.
+
+#### The three modes
+
+`two_stage_mode` is the release's mode selector; the step counts and the
+grid follow from it, so `generate-video`'s `steps` is not read. The grid is
+pi-Flow's (`max_raw_t`, `final_step_size_scale` per mode, `min_raw_t` 0)
+shifted 12 for the video and 6 for the audio; the release's `shift` 12 / 6
+are the adapter's defaults, so the model config's `video_shift` /
+`audio_shift` need not be set. Euler throughout (one evaluation a step).
+
+| mode | steps | draft video sigmas | refine video sigmas | draft audio | refine audio |
+|---|---|---|---|---|---|
+| `fast` (default) | 2 + 1 | 0.99654, 0.94043 | 0.71980 | 0.99310, 0.88757 | 0.56226 |
+| `cinema` | 3 + 1 | 0.99654, 0.96560, 0.90449 | 0.72701 | 0.99310, 0.93349, 0.82563 | 0.57110 |
+| `draft` | 1 + 1 | 0.99377 | 0.89953 | 0.98761 | 0.81741 |
+
+Each stage ends at 0. The draft's last step jumps to the clean latent; the
+refine re-noises it to its own first sigma with fresh noise.
+
+```
+MetalMiniMaxH3Transformer: '.../DWD_Ultraframe.safetensors' states a
+sampling contract (DWD UltraFrame): 3 steps on its own grid in TWO stages
+(2 at the draft's size, the rest refining it upscaled), Euler, shifts 12/6
+```
+
+#### What the adapter carries
+
+The file is in the pruned DiT's OWN tensor names (ComfyUI's), not the
+diffusers spelling pi-H3 uses: rank-64 LoRA factors on 46 blocks' out and
+feed-forward projections, and whole-tensor overwrites -- every block's pruned
+AdaLN, blocks 46-49's projections (stored in ComfyUI's int8 ConvRot: run as
+stored on the `token` / `token_plain` int8 tiers, as the base's own blocks
+are, else widened to bf16 when bound), the output AdaLN, norm and heads --
+plus the DWD pixel head. As
+with pi-H3, the overwrites apply whole while `lora_scale` is not 0 and the
+LoRA at the strength; keep it at **1.0**. A file mixing this spelling with the
+diffusers one is refused by name, as is a LoRA factor stored as int8 or NVFP4
+codes.
+
+#### Sparse attention
+
+The release's loader switches on ComfyUI's block-sparse attention (sol-attn)
+by default -- its "Fast Sparse" preset: blocks 0 and 1 dense, tau 1.0, every
+step, from 12,288 tokens -- and offers "Realism Dense10" (blocks 0-3 and
+44-49 dense, tau 0.70, sparse only from ComfyUI's 25% of the schedule,
+which leaves the draft's first step dense) and "Full Dense". The graphs
+here run **dense**, the third. vpipe's own Sol-Attn is the nearest
+equivalent of the first, set on each `generate-video`:
+
+```json
+"sol_attn": true,
+"sol_tau": 1.0,
+"sol_dense_layers": 2
+```
+
+It is not the same kernel: ComfyUI's comes from comfy_kitchen, which was not
+compared, so the same tau is not known to keep the same blocks. Judge it by
+eye. The step keys count the two stages as ONE schedule: `sol_dense_steps:
+1` set on both stages leaves the draft's first step dense and routes its
+second and the refine's step, which is "Realism Dense10"'s step rule
+(`sol_tau_steps` and Sage's `sage_pv8_from_step` count the same way). Its
+dense blocks 44-49 have no equivalent: `sol_dense_layers` keeps the first
+blocks only.
+
+#### On an M5: the int8 tiers, Sage and Sol
+
+The base is ComfyUI's int8 ConvRot file, and the `token` int8 tier runs its
+codes as stored -- the base's own projections and the adapter's int8
+overwrites of blocks 46-49 alike -- so it is the tier to pick on an M5 (the
+`fast` tier converts nothing of a quantized file and is the `accurate`
+route here). Set on BOTH `generate-video` stages:
+
+```json
+"i8_gemm": true,
+"i8_gemm_tier": "token",
+"sage_attn": true,
+"sage_pv8": true,
+"sol_attn": true,
+"sol_tau": 1.0
+```
+
+and `"i8_gemm": true, "i8_gemm_tier": "token"` on `latent-upscale` and
+`vae-decode` (the pixel head). MEASURED on an M5 Ultra, the text-to-video
+graph at the release's size (768x1344 draft, 1440x2560 x 124 refine), plain
+/ with all of the above: draft (2 steps, 37,864 rows) 83 / 28 s, upscale
+16.9 / 8.5 s, refine (1 step, 133,768 rows) 417 / 80 s, pixel head 8 / 5 s;
+the whole graph **8 m 55 s / 2 m 11 s**. Both clips are clean and the same
+shot, about 19.5 dB apart -- at three steps any change of arithmetic moves
+the composition, so judge by eye.
+
+Every stage logs the rate it reached: the seconds, the FLOPs its model
+counted (each GEMM at 2 M N K and each attention at its pairs, int8 GEMMs at
+the same count as bf16 ones, Sol's attention at the share it kept), and that
+count over the seconds. The two generating stages also print what the
+achieved-FLOP/s meter (`GET /api/profiler/flops`, `vpipe.perf_flops()`) was
+credited over the denoise; it equals the count. The same graph on the M5
+Ultra, plain / accelerated, seconds · TFLOP · TFLOP/s:
+
+| stage | plain | accelerated |
+|---|---|---|
+| conditioner (154 tokens, the 32B streamed) | 7.9 · 7.5 · 1.0 | 7.9 · 7.5 · 0.9 |
+| draft (2 forwards) | 81.5 · 7,059 · 86.6 | 26.1 · 3,904 · 149.4 |
+| latent upscale | 16.9 · 342.5 · 20.2 | 8.5 · 342.5 · 40.3 |
+| refine (1 forward) | 418.1 · 30,860 · 73.8 | 78.9 · 10,979 · 139.1 |
+| pixel head | 6.9 · 632 · 91.5 | 4.2 · 632 · 151.7 |
+| audio decode | 0.10 · 0.50 · 5.1 | 0.10 · 0.50 · 5.2 |
+| whole graph | 539 s | 132 s |
+
+The accelerated stages count fewer FLOPs because Sol-Attn computes only the
+attention blocks it keeps: per the dense count, the draft does the plain
+draft's work at 270 TFLOP/s and the refine at 391. The conditioner's rate is
+the drive's: its 50 layers stream from disk for a 154-token prompt, which
+is too little arithmetic to hide the reads behind.
+
+#### Split across two Macs
+
+UltraFrame runs with its DiT split between two Macs (`tensor_parallel`;
+feature `tensor-parallel-dwd-ultraframe/1`). Set it on BOTH `generate-video`
+stages, each Mac the same share in both, since the draft and the refine hold
+the same DiT. Each Mac runs the whole request through its own loop, so both
+run the same graph: the same prompts, seeds, sizes, mode and tiers. On a
+rank:
+
+- **The base** is its share of the int8 ConvRot codes: read as stored on the
+  `token` tiers, widened per GEMM on the others and under the ANE's. The
+  codes rotate in groups of 256 columns, so a share's heads must start and
+  end on an even head and its feed-forward rows on a multiple of 256. The
+  even split does.
+- **The adapter's** LoRA factors and its overwrites of blocks 46-49's
+  projections are cut as the weights they replace. On the `token` tiers
+  those int8 overwrites are held as their share of the codes and run as the
+  whole model runs them; elsewhere they are a bf16 share. The AdaLN, the
+  final layer and the heads are whole on every rank.
+- **Everything else runs whole on every rank** and every rank emits the
+  clip: the conditioner, the reference encoder, the latent upscaler between
+  the stages, and the pixel head (`vae-decode` decodes the refine's features
+  whole, and says so if it is given `tensor_parallel`).
+- **Two channels.** Each `generate-video` stage opens a channel of its own
+  for every clip. With several prompts, the next prompt's draft denoises
+  beside this prompt's refine, so each Mac holds two channels at once. Give
+  the two stages their own transport `params` (a port each), as a split
+  decode's are: a transport tells channels apart by those, not by the order
+  they open.
+
+MEASURED (`dwd_ultraframe.a_split_stack_is_the_unsplit_one`, two of the
+release's blocks, 2,092 rows; the draft, then the refine with its
+soundtrack stepped and the pixel head's features asked): the two ranks'
+latents, soundtracks and features are identical to the bit. Against the
+unsplit model the split reads 1.8e-3 (features 4.4e-3), where splitting
+the base alone costs 6.7e-3, on an M4 Pro and a base M6. On the M6's
+`token` tier it reads 4.6e-3 (the base alone 1.1e-2), every overwrite runs
+as codes on both ranks, and a rank holds 149 MB of the adapter against
+284 MB as bf16. With `ane_ffn` and `ane_qkv` (half the rows pinned) every
+rank runs its feed-forward band on the Neural Engine and the ranks still
+agree to the bit (1.9e-3 from unsplit). Each rank holds what the plan
+books for its share. Not yet run across two Macs.
+
+#### Where vpipe differs from UltraFrame's release
+
+- **Noise.** vpipe draws H3's noise from its own generator, not torch's at
+  the seed, so the release's seeds (1007 / 1008 and so on, kept in the
+  graphs) make other samples than its example clips.
+- **Not ported:** the video-extend workflow (07: a clip continued from a
+  stage-one latent with no VAE encode), the release's DeSeam3D refiner (a
+  separate download, not in this repository's records), its RTX 3090 and
+  photoreal presets (06's "Realism Dense10" is the sparse-attention preset
+  above).
+- **First frame.** ComfyUI stretches a first frame to the canvas and
+  centre-crops a last one; the graphs crop both (`fit: crop`), as the
+  release's workflows already hand both nodes pictures of the canvas's size.
 
 ### Steering with dials — ComfyUI-Dials' files
 

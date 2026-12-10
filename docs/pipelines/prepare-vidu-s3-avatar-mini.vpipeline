@@ -1,0 +1,59 @@
+{
+  "id": "prepare-vidu-s3-avatar-mini",
+  "stages": [
+    {
+      "id": "fetch-vidu-s3-avatar-mini",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "GensPI/Vidu-S3",
+        "model_variant": "GensPI/Vidu-S3-avatar-mini",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-wan22-vae",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Wan-AI/Wan2.2-TI2V-5B",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-wav2vec2",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "facebook/wav2vec2-base-960h",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-t5gemma",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "google/t5gemma-9b-9b-prefixlm-it",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

@@ -334,6 +334,7 @@ sweep_table_(size_t* n)
     {"flux2-model-config", "{}", false, nullptr},
     {"flux3-model-config", "{}", false, nullptr},
     {"fibo2-model-config", "{}", false, nullptr},
+    {"ideogram46-model-config", "{}", false, nullptr},
     {"krea2-model-config", "{}", false, nullptr},
     {"boogu-image-model-config", "{}", false, nullptr},
       {"qwen-image-21-model-config", "{}", false, nullptr},

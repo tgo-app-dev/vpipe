@@ -62,7 +62,7 @@ resolve_canvas_within(int height, int width, int multiple,
 bool
 resolve_reference_image_size(int height, int width, int short_edge,
                              int multiple, std::int64_t max_pixels,
-                             int* out_h, int* out_w)
+                             int* out_h, int* out_w, bool upscale)
 {
   if (short_edge == 0) {
     return resolve_canvas_within(height, width, multiple, max_pixels, out_h,
@@ -78,7 +78,8 @@ resolve_reference_image_size(int height, int width, int short_edge,
   // `multiple`. `max_pixels` is 0 for the released checkpoint -- an image
   // reference has no area cap there, so a large one stays large and a
   // small one is scaled up.
-  const double scale = (double)short_edge / (double)std::min(height, width);
+  double scale = (double)short_edge / (double)std::min(height, width);
+  if (!upscale) { scale = std::min(1.0, scale); }
   double h = (double)height * scale, w = (double)width * scale;
   const double area = h * w;
   if (max_pixels > 0 && area > (double)max_pixels) {
@@ -231,7 +232,7 @@ normalize_image_reference(const std::uint8_t* rgb, int height, int width,
                           int short_edge, int multiple,
                           std::int64_t max_pixels,
                           std::vector<std::uint8_t>* out, int* out_h,
-                          int* out_w, std::string* err)
+                          int* out_w, std::string* err, bool upscale)
 {
   auto fail = [&](std::string m) {
     if (err != nullptr) { *err = std::move(m); }
@@ -243,7 +244,7 @@ normalize_image_reference(const std::uint8_t* rgb, int height, int width,
   }
   int th = 0, tw = 0;
   if (!resolve_reference_image_size(height, width, short_edge, multiple,
-                                    max_pixels, &th, &tw)) {
+                                    max_pixels, &th, &tw, upscale)) {
     return fail("a reference image must be within 1:4 and 4:1 and have a "
                 "positive size");
   }

@@ -8,9 +8,12 @@
 #include "common/job.h"
 #include "common/size-about-area.h"
 #include "common/vpipe-format.h"
+#include "generative-models/generative-model-manager.h"
+#include "generative-models/pil-resize.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 #include "pipeline/runtime-context.h"
+#include "stages/model-memory.h"
 
 #include <algorithm>
 #include <cmath>
@@ -70,6 +73,7 @@ ImageResampleStage::ImageResampleStage(const SessionContextIntf* session,
   else if (fit == "pad_to_grid")  { _mode = 4; }
   else if (fit == "crop_to_grid") { _mode = 5; }
   else if (fit == "crop_to_area") { _mode = 6; }
+  else if (fit == "shrink_to_grid") { _mode = 7; }
   else                            { _mode = 0; }   // pad (default)
 
   const string alg = attr_str("algorithm");
@@ -128,7 +132,8 @@ namespace {
 // the authority on what is accepted.
 constexpr SpecExtra kFitChoices[] = {
   {spec_key::kChoices,
-   "pad,crop,stretch,manual,pad_to_grid,crop_to_grid,crop_to_area"},
+   "pad,crop,stretch,manual,pad_to_grid,crop_to_grid,crop_to_area,"
+   "shrink_to_grid"},
 };
 constexpr SpecExtra kAlgorithmChoices[] = {
   {spec_key::kChoices, "lanczos,bilinear,bicubic"},
@@ -157,11 +162,18 @@ constexpr ConfigKey kAttrs[] = {
           "references) | crop_to_area (the size on `grid` within 10% of "
           "`megapixels` whose aspect crops least from the picture's, "
           "covered and centre-cropped, up or down -- Fibo 2.0's trained "
-          "sizes, Bria's get_image_size)",
+          "sizes, Bria's get_image_size) | shrink_to_grid (scaled down, "
+          "never up, to at most max_pixels, each side then FLOORED to "
+          "`grid` (at least one cell) and the picture stretched to it -- "
+          "Ideogram 4.6's reference rule, grid 32 and max_pixels 16777216, "
+          "with algorithm bicubic run as Pillow's on an 8-bit picture; the "
+          "size it came in at rides on as `resize_to`, so an edit made at "
+          "this size goes back to it)",
    .def_str = "pad", .extra = kFitChoices},
   {.key = "grid", .type = ConfigType::Int,
-   .doc = "pad_to_grid / crop_to_grid / crop_to_area: the multiple every "
-          "output side lands on (16: a FLUX VAE latent cell)",
+   .doc = "pad_to_grid / crop_to_grid / crop_to_area / shrink_to_grid: "
+          "the multiple every output side lands on (16: a FLUX VAE latent "
+          "cell)",
    .def_int = 16},
   {.key = "megapixels", .type = ConfigType::Real,
    .doc = "crop_to_area: the area the size is chosen about, in units of "
@@ -169,10 +181,10 @@ constexpr ConfigKey kAttrs[] = {
           "offers 4 (1:1 2048 x 2048, 16:9 2816 x 1584)",
    .def_real = 1.0},
   {.key = "max_pixels", .type = ConfigType::Int,
-   .doc = "pad_to_grid / crop_to_grid: the most pixels the output may "
-          "have (pad_to_grid counts the padded canvas). FLUX.3 uses "
-          "4194304 (4 MiB) for a single reference and 1048576 (1 MiB) for "
-          "each of several",
+   .doc = "pad_to_grid / crop_to_grid / shrink_to_grid: the most pixels "
+          "the output may have (pad_to_grid counts the padded canvas). "
+          "FLUX.3 uses 4194304 (4 MiB) for a single reference and 1048576 "
+          "(1 MiB) for each of several; Ideogram 4.6 16777216",
    .def_int = 4194304},
   {.key = "min_side", .type = ConfigType::Int,
    .doc = "pad_to_grid: the shortest side the canvas may have; a smaller "
@@ -234,7 +246,9 @@ const StageSpec kSpec = {
                "crop_to_grid, to the source's own aspect on a side grid "
                "(FLUX.3's reference rules), or with crop_to_area to the "
                "size about an area its aspect crops least to (Fibo 2.0's "
-               "trained sizes). Resamples with Lanczos-3 by "
+               "trained sizes), or with shrink_to_grid down only, each side "
+               "floored to the grid (Ideogram 4.6's reference rule). "
+               "Resamples with Lanczos-3 by "
                "default; 'bilinear' is cheaper and 'bicubic' matches PIL. "
                "f16 and f32 frames, RGB or RGBA, resample on the GPU with "
                "every filter; u8 RGB with bilinear or lanczos; the rest on "
@@ -257,6 +271,8 @@ Job
 ImageResampleStage::initialize(RuntimeContext&)
 {
   _mc = session() ? session()->services()->metal_compute() : nullptr;
+  // A launch books its own figure: the last run's is not this one's.
+  _scratch_stated = 0;
   const string ws = _out_w > 0 ? std::to_string(_out_w) : string("auto");
   const string hs = _out_h > 0 ? std::to_string(_out_h) : string("auto");
   // Name the FILTER and where it runs. "metal ok" alone reported the
@@ -472,6 +488,70 @@ ImageResampleStage::process(RuntimeContext& ctx)
     co_return;
   }
 
+  if (_mode == 7) {
+    const auto [sw, sh] = shrink_fit(in_w, in_h);
+    const bool pil = _alg == 2 && tin->dtype == TensorBeat::DType::U8;
+    // What this beat holds, stated before it is built.
+    revise_scratch_(shrink_bytes(CH, in_w, in_h, tin->element_byte_size(),
+                                 pil, tin->is_contiguous()));
+    // The picture read where it lies: a contiguous beat is not copied
+    // to be read (a strided one is, once).
+    const std::size_t esz = tin->element_byte_size();
+    const std::size_t nin = static_cast<std::size_t>(CH) * in_h * in_w;
+    AlignedVector<std::uint8_t> hold;
+    const std::uint8_t* src = nullptr;
+    if (tin->is_contiguous() && tin->byte_size() >= nin * esz) {
+      src = tin->bytes_();
+    } else {
+      hold = tin->materialize_contiguous();
+      src = hold.data();
+    }
+    std::unique_ptr<TensorBeatPayload> out;
+    if (sw == in_w && sh == in_h) {
+      out = std::make_unique<TensorBeatPayload>();
+      out->dtype = tin->dtype;
+      out->shape = tin->shape;
+      out->sideband = tin->sideband;
+      out->resize_contiguous(nin);
+      std::memcpy(out->bytes_(), src, nin * esz);
+    } else if (pil) {
+      // Pillow's BICUBIC on the 8-bit picture, byte for byte: what the
+      // reference's Image.resize returns.
+      out = std::make_unique<TensorBeatPayload>();
+      out->dtype = tin->dtype;
+      out->shape = {CH, sh, sw};
+      out->sideband = tin->sideband;
+      out->resize_contiguous(static_cast<size_t>(CH) * sh * sw);
+      genai::pil_resize_bicubic_u8(src, CH, in_h, in_w, out->bytes_(), sh,
+                                   sw);
+    } else {
+      out = resample_(*tin, sw, sh);
+    }
+    if (!out) { co_return; }
+    if (!out->sideband.is_object()) {
+      out->sideband = FlexData::make_object();
+    }
+    auto so = out->sideband.as_object();
+    so.erase(sideband::kCropBox);
+    so.erase(sideband::kResizeTo);
+    so.erase(sideband::kResizeFilter);
+    if (sw != in_w || sh != in_h) {
+      FlexData to = FlexData::make_array();
+      to.as_array().push_back(FlexData::make_int(in_w));
+      to.as_array().push_back(FlexData::make_int(in_h));
+      so.insert(sideband::kResizeTo, std::move(to));
+      so.insert(sideband::kResizeFilter,
+                FlexData::make_string(_alg == 2   ? "bicubic"
+                                      : _alg == 0 ? "bilinear"
+                                                  : "lanczos"));
+    }
+    session()->log_debug(fmt(
+        "ImageResampleStage('{}'): {}x{} -> {}x{} (shrink_to_grid)",
+        this->id(), in_w, in_h, sw, sh));
+    co_await ctx.write(0, std::move(out));
+    co_return;
+  }
+
   if (_mode < 4) {
     // Resolve the output size against this frame: an axis left at 0 is
     // inferred from the other so the source aspect ratio is preserved.
@@ -580,6 +660,109 @@ ImageResampleStage::process(RuntimeContext& ctx)
       "({}, {})", this->id(), in_w, in_h, g.fit_w, g.fit_h, g.out_w,
       g.out_h, g.x0, g.y0));
   co_await ctx.write(0, std::move(out));
+}
+
+std::pair<int, int>
+ImageResampleStage::shrink_fit(int in_w, int in_h) const noexcept
+{
+  if (in_w <= 0 || in_h <= 0 || _grid <= 0 || _max_pixels <= 0) {
+    return {0, 0};
+  }
+  // ideogram4.6's _snap_reference_size: scale = min(1, sqrt(cap / area)),
+  // max(grid, int(side * scale) // grid * grid). int() truncates; the
+  // sides are positive.
+  const double scale = std::min(
+      1.0, std::sqrt(static_cast<double>(_max_pixels) /
+                     (static_cast<double>(in_w) * in_h)));
+  const int w = std::max(_grid, static_cast<int>(in_w * scale) / _grid *
+                                    _grid);
+  const int h = std::max(_grid, static_cast<int>(in_h * scale) / _grid *
+                                    _grid);
+  return {w, h};
+}
+
+std::size_t
+ImageResampleStage::shrink_bytes(int ch, int in_w, int in_h,
+                                 std::size_t esz, bool pil,
+                                 bool contiguous) const noexcept
+{
+  const auto [sw, sh] = shrink_fit(in_w, in_h);
+  if (sw <= 0 || sh <= 0 || ch <= 0) { return 0; }
+  const std::size_t nin = static_cast<std::size_t>(ch) * in_w * in_h;
+  const std::size_t nout = static_cast<std::size_t>(ch) * sw * sh;
+  // The beat it writes, and 64 KB for the small things beside it -- the
+  // payload and its sideband, the passes' threads (MEASURED ~40 KB).
+  std::size_t b = nout * esz + (std::size_t{64} << 10);
+  if (!contiguous) { b += nin * esz; }         // the copy it reads
+  if (sw == in_w && sh == in_h) { return b; }
+  if (pil) {
+    // pil_resize_u8: the horizontal pass, [ch][in_h][sw] (none at the
+    // same width), and each pass's taps -- ksize int32 a sample of its
+    // output, its first input and count.
+    auto taps = [](int in, int out) -> std::size_t {
+      const double f = std::max(1.0, static_cast<double>(in) / out);
+      const std::size_t k =
+          static_cast<std::size_t>(std::ceil(2.0 * f)) * 2 + 1;
+      return static_cast<std::size_t>(out) * (k * 4 + 8) +
+             static_cast<std::size_t>(k) * 8;
+    };
+    if (sw != in_w) {
+      b += static_cast<std::size_t>(ch) * in_h * sw + taps(in_w, sw);
+    }
+    if (sh != in_h) { b += taps(in_h, sh); }
+    return b;
+  }
+  // resample_: the staging copy a GPU reads, an f16 picture widened for
+  // the CPU path, and that path's f32 output.
+  return b + nin * esz + nin * 4 + nout * 4;
+}
+
+std::string
+ImageResampleStage::scratch_label_() const
+{
+  return fmt("image-resample:{}", this->id())();
+}
+
+std::size_t
+ImageResampleStage::planned_scratch_() const noexcept
+{
+  if (_mode != 7 || _max_pixels <= 0) { return 0; }
+  // A 3-channel 8-bit picture at the cap, its output and Pillow's
+  // horizontal pass: an input past the cap is revised to at its beat.
+  return static_cast<std::size_t>(_max_pixels) * 3 * 2;
+}
+
+std::vector<ResourceClaim>
+ImageResampleStage::declare_resources() const
+{
+  const std::size_t b = planned_scratch_();
+  if (b == 0) { return {}; }
+  return model_memory::scratch_claims(scratch_label_(), b,
+                                      std::string_view());
+}
+
+StageMemory
+ImageResampleStage::declare_memory() const
+{
+  StageMemory m;
+  m.scratch = _scratch_stated > 0 ? _scratch_stated : planned_scratch_();
+  return m;
+}
+
+void
+ImageResampleStage::revise_scratch_(std::size_t bytes)
+{
+  if (bytes == 0 || bytes == _scratch_stated || session() == nullptr ||
+      session()->services() == nullptr) {
+    return;
+  }
+  _scratch_stated = bytes;
+  if (auto* mgr = session()->services()->generative_model_manager()) {
+    mgr->revise_scratch(scratch_label_(), bytes);
+  }
+  StageMemory m = declare_memory();
+  m.scratch = bytes;
+  revise_memory(m);
 }
 
 std::pair<int, int>

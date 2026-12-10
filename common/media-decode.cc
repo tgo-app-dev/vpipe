@@ -416,11 +416,16 @@ decode_audio_impl_(const FFmpegLibraries*  libs,
     set_err_(error, "FFmpeg libraries unavailable");
     return nullopt;
   }
-  if (out_channels != 1 && out_channels != 2) {
-    set_err_(error, "channels must be 1 (mono) or 2 (stereo)");
+  // 0 for either: the source's own (its rate, its channels and layout)
+  // -- a sample format conversion alone, for a caller that resamples or
+  // mixes by its own rule.
+  if (out_channels != 0 && out_channels != 1 && out_channels != 2) {
+    set_err_(error, "channels must be 0 (the source's), 1 (mono) or 2 "
+                    "(stereo)");
     return nullopt;
   }
-  if (target_sample_rate < 1000 || target_sample_rate > 384000) {
+  if (target_sample_rate != 0 &&
+      (target_sample_rate < 1000 || target_sample_rate > 384000)) {
     set_err_(error, "target_sample_rate outside [1000, 384000]");
     return nullopt;
   }
@@ -437,6 +442,24 @@ decode_audio_impl_(const FFmpegLibraries*  libs,
   if (!cctx) {
     return nullopt;
   }
+  if (target_sample_rate == 0) {
+    target_sample_rate = cctx->sample_rate;
+    if (target_sample_rate < 1000 || target_sample_rate > 384000) {
+      set_err_(error, "the source's sample rate " +
+                          to_string(target_sample_rate) +
+                          " is outside [1000, 384000]");
+      return nullopt;
+    }
+  }
+  if (out_channels == 0) {
+    out_channels = cctx->ch_layout.nb_channels;
+    if (out_channels < 1 || out_channels > 64) {
+      set_err_(error, "the source states no channel count");
+      return nullopt;
+    }
+  }
+  const bool own_layout = out_channels == cctx->ch_layout.nb_channels &&
+                          out_channels > 2;
   PktPtr pkt(libs->avcodec().api.packet_alloc(), PktDeleter{libs});
   FramePtr frame(libs->avutil().api.frame_alloc(), FrameDeleter{libs});
   if (!pkt || !frame) {
@@ -473,7 +496,13 @@ decode_audio_impl_(const FFmpegLibraries*  libs,
     // decoded.
     AVChannelLayout in_layout =
         ffmpeg_channel_layout(f->ch_layout.nb_channels, &f->ch_layout);
-    AVChannelLayout out_layout = ffmpeg_channel_layout(out_channels);
+    // The source's own channels past two keep their layout (passed
+    // through, nothing mixed); a count that changed mid-stream is mixed
+    // by swresample's default as any other.
+    AVChannelLayout out_layout =
+        own_layout && f->ch_layout.nb_channels == out_channels
+            ? ffmpeg_channel_layout(out_channels, &f->ch_layout)
+            : ffmpeg_channel_layout(out_channels);
     // What swr was handed, and why it refused in FFmpeg's own words.
     FfmpegLogCapture said;
     auto refused = [&](const char* call, int code) {

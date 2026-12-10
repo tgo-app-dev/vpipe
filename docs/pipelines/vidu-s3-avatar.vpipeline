@@ -1,0 +1,55 @@
+{
+  "id": "vidu-s3-avatar",
+  "stages": [
+    {
+      "id": "vidu-s3",
+      "type": "vidu-s3-generate",
+      "iports": [],
+      "config": {
+        "hf_dir": "GensPI/Vidu-S3-avatar-pro",
+        "image": "portrait.png",
+        "audio": "speech.wav",
+        "prompt": "She speaks warmly to the camera, smiling, with natural head movement and gestures.",
+        "duration": 5.0,
+        "resolution": "512",
+        "seed": 42
+      }
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "vidu-s3",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        },
+        {
+          "src": "vidu-s3",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "output_url": "vidu-s3-avatar.mp4",
+        "enable_video": true,
+        "enable_audio": true,
+        "video_bitrate": 16000000,
+        "audio_bitrate": 192000,
+        "muxer_options": {
+          "movflags": "+faststart"
+        }
+      }
+    }
+  ],
+  "subpipelines": []
+}

@@ -78,6 +78,17 @@ class MetalFlux2Vae {
     // config.json still states. Not read from config.json (load() keeps
     // the caller's).
     bool apply_shift     = true;
+    // Whether bn.running_mean / running_var are stored in TOKEN order --
+    // (ph, pw, c), c fastest, the order a DiT token's features take --
+    // rather than the patchified channel order c * 4 + ph * 2 + pw that
+    // FLUX.2's pipeline whitens in. Ideogram 4.6's VAE stores them so
+    // (its pipeline views them [patch, patch, channels]); load() permutes
+    // them into the channel order every caller here uses. Not read from
+    // config.json: load() also sets it where the checkpoint's root says
+    // so (bn_in_token_order).
+    bool bn_token_order  = false;
+    // BatchNorm's eps (config.json `batch_norm_eps`).
+    float bn_eps         = 1e-4f;
     // Channels the DiT sees = prod(patch)*latent_channels.
     int dit_channels() const { return patch * patch * latent_channels; }
   };
@@ -91,9 +102,29 @@ class MetalFlux2Vae {
   load(const std::string& model_dir, metal_compute::MetalCompute* mc,
        const Config& cfg, bool with_encoder = false);
 
+  // Whether the VAE in `vae_dir` keeps its BatchNorm statistics in token
+  // order: its root's model_index.json names an Ideogram 4.6 pipeline.
+  static bool bn_in_token_order(const std::string& vae_dir);
+  // The statistic channel `cc` of the patchified latent (cc = lc * P2 +
+  // ph * patch + pw) is read from: itself, or in a token-order file
+  // (ph * patch + pw) * latent_channels + lc.
+  static int
+  bn_source(int cc, const Config& cfg) noexcept
+  {
+    const int p2 = cfg.patch * cfg.patch;
+    return cfg.bn_token_order ? (cc % p2) * cfg.latent_channels + cc / p2
+                              : cc;
+  }
+
   static std::unique_ptr<MetalFlux2Vae>
   load(std::shared_ptr<WeightSet> ws, metal_compute::MetalCompute* mc,
        const Config& cfg, bool with_encoder = false);
+
+  // The widths and wrappers `vae_dir`'s config.json states, over the
+  // fields of *cfg (an absent key keeps them). What load() reads, so a
+  // plan can size the model before it loads. False when the directory
+  // holds no config.json.
+  static bool read_config(const std::string& vae_dir, Config* cfg);
 
   // Materialise the encoder half now, if it is not already loaded. The
   // point of deferring it: a graph that never receives a reference image
@@ -110,6 +141,18 @@ class MetalFlux2Vae {
          std::string* err = nullptr);
 
   std::size_t decode_peak_bytes(int h16, int w16) const noexcept;
+
+  // What encode() allocates at an H x W picture beside the picture it is
+  // handed and the latent it returns: the conv band, and at full
+  // resolution the picture's channel-last copy with three planes of
+  // block_out[0] channels (a resnet's input, its normed and its conv
+  // outputs) -- 9.3 GB at 12 MP, where the encoder is not tiled -- and
+  // the int8 route's copy where it takes the encode. The static form
+  // sizes a VAE not loaded yet: `hw_conv` the hardware convolution
+  // (matrix cores), `i8` the int8 route on the encode.
+  std::size_t encode_peak_bytes(int H, int W) const noexcept;
+  static std::size_t encode_peak_bytes(const Config& c, int H, int W,
+                                       bool hw_conv, bool i8) noexcept;
 
   // Encode an RGB image [3, H, W] (channel-first, in [-1,1]) into the DiT-facing
   // latent [dit_channels, H/(8*patch), W/(8*patch)] (patchified + whitened

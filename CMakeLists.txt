@@ -289,7 +289,8 @@ if(VPIPE_SOURCES)
         # AVFoundation, CoreMedia, VideoToolbox, ImageIO, CoreGraphics:
         # the Apple-native media path (apple-silicon/media) -- ProRes,
         # HEVC Main10/HDR, OpenEXR and 16-bit stills; CoreImage and
-        # UniformTypeIdentifiers: camera RAW, developed.
+        # UniformTypeIdentifiers: camera RAW, developed. CoreText: a
+        # caption drawn into frames (Vidu-S3's watermark).
         target_link_libraries(vpipe_link INTERFACE
             "-framework Accelerate"
             "-framework AVFoundation"
@@ -297,6 +298,7 @@ if(VPIPE_SOURCES)
             "-framework CoreImage"
             "-framework CoreMedia"
             "-framework CoreML"
+            "-framework CoreText"
             "-framework CoreVideo"
             "-framework Foundation"
             "-framework ImageIO"

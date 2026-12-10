@@ -27,6 +27,10 @@ constexpr int kNaxBK = 32;
 // threadgroup array -- which is not a crash, it is a wrong answer.
 constexpr int kMaxBlock = 64;
 constexpr int kMaxD     = 128;
+// ...and the bound of their HEAD-DIM-256 twins (sage_quant_block_d256
+// reads its source twice rather than staging it; sage_quant_token_d256
+// holds 32 channels a thread over eight threads a row).
+constexpr int kMaxD256  = 256;
 
 // Page-aligned carving, for the reason MetalSolAttention's is: a
 // private allocation is page-rounded, so each buffer used to have slack
@@ -94,6 +98,15 @@ MetalSageAttention::load(MetalCompute* mc, bool bf16, std::string* err)
   const char* ns = std::getenv("VPIPE_SAGE_NO_SINKS");
   s->_sink_kernels = s->_lib.function("sage_sinks_marker").valid() &&
                      !(ns != nullptr && ns[0] != '\0' && ns[0] != '0');
+  // OPTIONAL too: heads past 128. Without them a head that wide is
+  // refused by name (check_geometry_) and its caller stays dense.
+  // VPIPE_SAGE_NO_D256=1 reads them as absent.
+  const char* n256 = std::getenv("VPIPE_SAGE_NO_D256");
+  s->_fn_quant256 = s->_lib.function("sage_quant_block_d256");
+  s->_fn_qtok256  = s->_lib.function("sage_quant_token_d256");
+  s->_d256_kernels = s->_fn_quant256.valid() && s->_fn_qtok256.valid() &&
+                     !(n256 != nullptr && n256[0] != '\0' &&
+                       n256[0] != '0');
   return s;
 }
 
@@ -302,7 +315,8 @@ MetalSageAttention::resident_bytes() const
 
 std::string
 MetalSageAttention::check_geometry_(int heads, int kv_heads, int q_tokens,
-                                    int k_tokens, int d, int bq, int bk)
+                                    int k_tokens, int d, int bq,
+                                    int bk) const
 {
   if (heads <= 0 || kv_heads <= 0 || q_tokens <= 0 || k_tokens <= 0 ||
       d <= 0) {
@@ -319,8 +333,14 @@ MetalSageAttention::check_geometry_(int heads, int kv_heads, int q_tokens,
   // sizes inside sage_quant_block, so exceeding one writes past a
   // threadgroup allocation -- which produces a plausible wrong answer
   // rather than a fault, and would be found downstream as a bad frame.
-  if (d > kMaxD) {
-    return fmt("sage_attn: head_dim {} exceeds {}", d, kMaxD)();
+  // Past 128 the head-dim-256 twins take it, where this host has them.
+  const int dmax = _d256_kernels ? kMaxD256 : kMaxD;
+  if (d > dmax) {
+    if (d <= kMaxD256) {
+      return fmt("sage_attn: head_dim {} exceeds {} (this host's library "
+                 "predates the head-dim-256 quantizers)", d, dmax)();
+    }
+    return fmt("sage_attn: head_dim {} exceeds {}", d, dmax)();
   }
   if (bq > kMaxBlock || bk > kMaxBlock || bq <= 0 || bk <= 0) {
     return fmt("sage_attn: block ({}, {}) outside 1..{}", bq, bk,
@@ -507,7 +527,7 @@ MetalSageAttention::prepare_keys(ComputeEncoder& e, const Operand& k,
     e.set_constant(4, chunks);
     e.dispatch({D, KH, 1}, {D, 1, 1});
   }
-  e.set_function(_fn_quant);
+  e.set_function(d > kMaxD ? _fn_quant256 : _fn_quant);
   e.set_buffer(0, *k.buf);
   e.set_buffer(1, _km);
   e.set_buffer(2, _k8);
@@ -595,7 +615,7 @@ MetalSageAttention::prepare_queries(ComputeEncoder& e, const Operand& q,
   }
   const unsigned H = (unsigned)_heads;
   if (_keys_pv8) {
-    e.set_function(_fn_qtok);
+    e.set_function(_d > kMaxD ? _fn_qtok256 : _fn_qtok);
     e.set_buffer(0, *q.buf);
     e.set_buffer(1, _q8);
     e.set_buffer(2, _qs);
@@ -606,9 +626,12 @@ MetalSageAttention::prepare_queries(ComputeEncoder& e, const Operand& q,
     e.set_constant(7, q.head);
     e.set_buffer(8, _km);
     e.set_constant(9, 0);
-    e.dispatch({256u, H, (unsigned)((q_tokens + 63) / 64)}, {256, 1, 1});
+    e.dispatch({256u, H,
+                (unsigned)(_d > kMaxD ? (q_tokens + 31) / 32
+                                      : (q_tokens + 63) / 64)},
+               {256, 1, 1});
   } else {
-    e.set_function(_fn_quant);
+    e.set_function(_d > kMaxD ? _fn_quant256 : _fn_quant);
     e.set_buffer(0, *q.buf);
     e.set_buffer(1, _km);
     e.set_buffer(2, _q8);
@@ -698,7 +721,7 @@ MetalSageAttention::prepare(ComputeEncoder& e, const Operand& q,
   //    TOKEN (its kernel reads constant 310's layout). See
   //    sage-attention.h for why only the key side carries a mean.
   if (pv8) {
-    e.set_function(_fn_qtok);
+    e.set_function(d > kMaxD ? _fn_qtok256 : _fn_qtok);
     e.set_buffer(0, *q.buf);
     e.set_buffer(1, _q8);
     e.set_buffer(2, _qs);
@@ -709,9 +732,12 @@ MetalSageAttention::prepare(ComputeEncoder& e, const Operand& q,
     e.set_constant(7, q.head);
     e.set_buffer(8, _km);
     e.set_constant(9, 0);
-    e.dispatch({256u, H, (unsigned)((q_tokens + 63) / 64)}, {256, 1, 1});
+    e.dispatch({256u, H,
+                (unsigned)(d > kMaxD ? (q_tokens + 31) / 32
+                                      : (q_tokens + 63) / 64)},
+               {256, 1, 1});
   } else {
-  e.set_function(_fn_quant);
+  e.set_function(d > kMaxD ? _fn_quant256 : _fn_quant);
   e.set_buffer(0, *q.buf);
   e.set_buffer(1, _km);
   e.set_buffer(2, _q8);
@@ -727,7 +753,7 @@ MetalSageAttention::prepare(ComputeEncoder& e, const Operand& q,
   }
 
   // 3. K, smoothed, at the KEY block.
-  e.set_function(_fn_quant);
+  e.set_function(d > kMaxD ? _fn_quant256 : _fn_quant);
   e.set_buffer(0, *k.buf);
   e.set_buffer(1, _km);
   e.set_buffer(2, _k8);

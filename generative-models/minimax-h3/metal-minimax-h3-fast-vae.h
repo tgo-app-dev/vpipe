@@ -369,9 +369,12 @@ class MetalMiniMaxH3FastVae {
   metal_compute::ComputeFunction _fn_gemm, _fn_mma, _fn_mma_wide,
       _fn_bias_add, _fn_swiglu, _fn_embed, _fn_norm, _fn_gated, _fn_post,
       _fn_copy, _fn_unpatch, _fn_expand, _fn_unpatch1;
+  // The matmul2d tiles with the bias in their epilogue (one rounding).
+  metal_compute::ComputeFunction _fn_mma_b, _fn_mma_wide_b;
   // The flash kernel per (align_Q, align_K).
   metal_compute::ComputeFunction _fn_attn[2][2];
   bool _use_mma2 = false;
+  bool _mma_bias = false;
   bool _attn_nax = false;
   int  _mma_min_m = 64;
 

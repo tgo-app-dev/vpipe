@@ -238,6 +238,102 @@ MetalFlux2Vae::load_attn_(WeightSet& wts, const std::string& pre,
   return a;
 }
 
+bool
+MetalFlux2Vae::bn_in_token_order(const std::string& vae_dir)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path d(vae_dir);
+  if (!fs::is_directory(d, ec)) { d = d.parent_path(); }
+  std::ifstream in(d.parent_path() / "model_index.json");
+  if (!in) { return false; }
+  try {
+    FlexData fd = FlexData::from_json(in);
+    if (!fd.is_object()) { return false; }
+    auto o = fd.as_object();
+    if (!o.contains("_class_name")) { return false; }
+    const std::string cls(o.at("_class_name").as_string(""));
+    return cls.rfind("Ideogram46", 0) == 0;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool
+MetalFlux2Vae::read_config(const std::string& vae_dir, Config* cfg)
+{
+  if (cfg == nullptr) { return false; }
+  namespace fs = std::filesystem;
+  std::ifstream in(fs::path(vae_dir) / "config.json");
+  if (!in) { return false; }
+  FlexData fd = FlexData::from_json(in);
+  if (fd.is_object()) {
+    auto o = fd.as_object();
+    auto geti = [&](const char* k, int cur) -> int {
+      return o.contains(k) ? (int)o.at(k).as_int(cur) : cur;
+    };
+    cfg->in_channels     = geti("in_channels", cfg->in_channels);
+    cfg->latent_channels = geti("latent_channels", cfg->latent_channels);
+    cfg->norm_groups     = geti("norm_num_groups", cfg->norm_groups);
+    cfg->layers_per_block =
+        geti("layers_per_block", cfg->layers_per_block);
+    if (o.contains("block_out_channels")) {
+      FlexData bo = o.at("block_out_channels");
+      if (bo.is_array()) {
+        auto av = bo.as_array();
+        for (int i = 0; i < 4 && i < (int)av.size(); ++i) {
+          cfg->block_out[i] = (int)av[i].as_int(cfg->block_out[i]);
+        }
+      }
+    }
+    for (int i = 0; i < 4; ++i) {
+      cfg->dec_block_out[i] = cfg->block_out[i];
+    }
+    if (o.contains("decoder_block_out_channels")) {
+      FlexData bo = o.at("decoder_block_out_channels");
+      if (bo.is_array()) {
+        auto av = bo.as_array();
+        for (int i = 0; i < 4 && i < (int)av.size(); ++i) {
+          cfg->dec_block_out[i] =
+              (int)av[i].as_int(cfg->dec_block_out[i]);
+        }
+      }
+    }
+    if (o.contains("patch_size")) {
+      FlexData ps = o.at("patch_size");
+      if (ps.is_array() && ps.as_array().size() > 0) {
+        cfg->patch = (int)ps.as_array()[0].as_int(cfg->patch);
+      } else if (ps.is_int()) {
+        cfg->patch = (int)ps.as_int(cfg->patch);
+      }
+    } else {
+      // A plain diffusers AutoencoderKL (the FLUX.1 VAE Boogu uses) has no
+      // patch_size at all: the latent IS [latent_channels, H/8, W/8].
+      cfg->patch = 1;
+    }
+    // The 1x1 moment convs are optional on the plain AutoencoderKL.
+    if (o.contains("use_quant_conv")) {
+      cfg->use_quant_conv = o.at("use_quant_conv").as_bool(true);
+    }
+    if (o.contains("use_post_quant_conv")) {
+      cfg->use_post_quant_conv =
+          o.at("use_post_quant_conv").as_bool(true);
+    }
+    // Scalar whitening (plain AutoencoderKL); the FLUX.2 VAE carries a
+    // BatchNorm instead and leaves these absent.
+    if (o.contains("scaling_factor")) {
+      cfg->scaling_factor = (float)o.at("scaling_factor").as_real(0.0);
+    }
+    if (o.contains("shift_factor")) {
+      cfg->shift_factor = (float)o.at("shift_factor").as_real(0.0);
+    }
+    if (o.contains("batch_norm_eps")) {
+      cfg->bn_eps = (float)o.at("batch_norm_eps").as_real(cfg->bn_eps);
+    }
+  }
+  return true;
+}
+
 std::unique_ptr<MetalFlux2Vae>
 MetalFlux2Vae::load(const std::string& model_dir, MetalCompute* mc,
                     const Config& cfg_in, bool with_encoder)
@@ -261,68 +357,9 @@ MetalFlux2Vae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
   // (the FLUX.2 family shares one VAE, so klein-4B and klein-9B match, but read
   // the config anyway to stay robust). Absent keys keep the Config default.
   Config cfg = cfg_in;
-  {
-    namespace fs = std::filesystem;
-    std::ifstream in(fs::path(model_dir) / "config.json");
-    if (in) {
-      FlexData fd = FlexData::from_json(in);
-      if (fd.is_object()) {
-        auto o = fd.as_object();
-        auto geti = [&](const char* k, int cur) -> int {
-          return o.contains(k) ? (int)o.at(k).as_int(cur) : cur;
-        };
-        cfg.in_channels     = geti("in_channels", cfg.in_channels);
-        cfg.latent_channels = geti("latent_channels", cfg.latent_channels);
-        cfg.norm_groups     = geti("norm_num_groups", cfg.norm_groups);
-        cfg.layers_per_block = geti("layers_per_block", cfg.layers_per_block);
-        if (o.contains("block_out_channels")) {
-          FlexData bo = o.at("block_out_channels");
-          if (bo.is_array()) {
-            auto av = bo.as_array();
-            for (int i = 0; i < 4 && i < (int)av.size(); ++i) {
-              cfg.block_out[i] = (int)av[i].as_int(cfg.block_out[i]);
-            }
-          }
-        }
-        for (int i = 0; i < 4; ++i) { cfg.dec_block_out[i] = cfg.block_out[i]; }
-        if (o.contains("decoder_block_out_channels")) {
-          FlexData bo = o.at("decoder_block_out_channels");
-          if (bo.is_array()) {
-            auto av = bo.as_array();
-            for (int i = 0; i < 4 && i < (int)av.size(); ++i) {
-              cfg.dec_block_out[i] = (int)av[i].as_int(cfg.dec_block_out[i]);
-            }
-          }
-        }
-        if (o.contains("patch_size")) {
-          FlexData ps = o.at("patch_size");
-          if (ps.is_array() && ps.as_array().size() > 0) {
-            cfg.patch = (int)ps.as_array()[0].as_int(cfg.patch);
-          } else if (ps.is_int()) {
-            cfg.patch = (int)ps.as_int(cfg.patch);
-          }
-        } else {
-          // A plain diffusers AutoencoderKL (the FLUX.1 VAE Boogu uses) has no
-          // patch_size at all: the latent IS [latent_channels, H/8, W/8].
-          cfg.patch = 1;
-        }
-        // The 1x1 moment convs are optional on the plain AutoencoderKL.
-        if (o.contains("use_quant_conv")) {
-          cfg.use_quant_conv = o.at("use_quant_conv").as_bool(true);
-        }
-        if (o.contains("use_post_quant_conv")) {
-          cfg.use_post_quant_conv = o.at("use_post_quant_conv").as_bool(true);
-        }
-        // Scalar whitening (plain AutoencoderKL); the FLUX.2 VAE carries a
-        // BatchNorm instead and leaves these absent.
-        if (o.contains("scaling_factor")) {
-          cfg.scaling_factor = (float)o.at("scaling_factor").as_real(0.0);
-        }
-        if (o.contains("shift_factor")) {
-          cfg.shift_factor = (float)o.at("shift_factor").as_real(0.0);
-        }
-      }
-    }
+  read_config(model_dir, &cfg);
+  if (!cfg.bn_token_order && bn_in_token_order(model_dir)) {
+    cfg.bn_token_order = true;
   }
   m->_cfg = cfg;
 
@@ -566,11 +603,12 @@ MetalFlux2Vae::load(std::shared_ptr<WeightSet> ws_in, MetalCompute* mc,
     m->_bn_a.assign((std::size_t)C, 1.0f);
     m->_bn_b.assign((std::size_t)C, 0.0f);
     if ((int)mean.size() == C && (int)var.size() == C) {
-      const float eps = 1e-4f;                   // batch_norm_eps
+      const float eps = cfg.bn_eps;
       for (int c = 0; c < C; ++c) {
-        const float a = 1.0f / std::sqrt(var[(std::size_t)c] + eps);
+        const int src = bn_source(c, cfg);
+        const float a = 1.0f / std::sqrt(var[(std::size_t)src] + eps);
         m->_bn_a[(std::size_t)c] = a;
-        m->_bn_b[(std::size_t)c] = -mean[(std::size_t)c] * a;
+        m->_bn_b[(std::size_t)c] = -mean[(std::size_t)src] * a;
       }
     } else if (cfg.scaling_factor != 0.0f) {
       // Plain AutoencoderKL: the SCALAR whitening z = (x - shift) * scale folds
@@ -1682,6 +1720,92 @@ MetalFlux2Vae::decode_peak_bytes(int h16, int w16) const noexcept
   if (split) { return top * 7 + decode_band_bytes_(h16, w16); }
   const std::size_t im2col = Hout * Wout * 9 * base * 2;
   return im2col * 2 + decode_band_bytes_(h16, w16);
+}
+
+// THE ENCODER'S WORKING SET, walked as encode() allocates it. The band
+// scratch first: encode() makes it unconditionally, at the cap below,
+// which the live headroom and the GEMM's row limit only lower. Then each
+// down stage in a command buffer of its own -- the pool cleared at its
+// end, the stage's output CARRIED into the next in the slot it took (a
+// plane of the stage before at most). Within a stage the pool reuses
+// first-fit, which holds a plain resnet to three planes (its input, the
+// norm and the conv, every later plane in a slot an earlier one let go)
+// and a widening one to four (the narrow norm beside three wide planes).
+// Full resolution adds the picture's channel-last copy. The mid block
+// holds its input, the norm and q, k, v. The int8 route adds its copy of
+// a conv's input (a byte a value) and the folded weight.
+std::size_t
+MetalFlux2Vae::encode_peak_bytes(const Config& c, int H, int W,
+                                 bool hw_conv, bool i8) noexcept
+{
+  if (H <= 0 || W <= 0) { return 0; }
+  const std::size_t hw = (std::size_t)H * W;
+  const std::size_t big_cin =
+      hw_conv ? (std::size_t)c.dec_block_out[0]
+              : (std::size_t)std::max(c.dec_block_out[0],
+                                      c.dec_block_out[1]);
+  std::size_t band_el =
+      std::min(hw * 9 * big_cin,
+               std::max((std::size_t)W * 9 * big_cin * 8,
+                        kDecodeBandMax / 2));
+  if (const char* e = std::getenv("VPIPE_FLUX2_VAE_BAND_ROWS")) {
+    const long r = std::atol(e);
+    if (r > 0) { band_el = (std::size_t)r * 9 * big_cin; }
+  }
+  const bool pool = std::getenv("VPIPE_FLUX2_NO_VAE_POOL") == nullptr;
+  const bool split = std::getenv("VPIPE_FLUX2_NO_VAE_SPLIT") == nullptr;
+  const std::size_t in_ch = (std::size_t)std::max(c.in_channels, 3);
+  const std::size_t lpb = (std::size_t)std::max(c.layers_per_block, 1);
+  std::size_t peak = 0, sum = 0, carry = 0;
+  std::size_t n = hw;
+  std::size_t cin = (std::size_t)c.block_out[0];
+  int h = H, w = W;
+  for (int l = 0; l < 4; ++l) {
+    const std::size_t cout = (std::size_t)c.block_out[l];
+    std::size_t el = 0;                      // f16 elements
+    if (pool) {
+      el = l == 0      ? n * (in_ch + 3 * cout)
+         : cin != cout ? n * (cin + 3 * cout)
+                       : n * 3 * cout;
+    } else {
+      el = n * (cin + 6 * lpb * cout) + n / 4 * cout +
+           (l == 0 ? n * in_ch : 0);
+    }
+    std::size_t bytes = (el + (split ? carry : 0)) * 2;
+    if (i8) {
+      const std::size_t k = std::max(cin, cout);
+      bytes += n * k + 9 * k * cout + 4 * (k + cout) * 2 + 4 * 16384;
+    }
+    peak = std::max(peak, bytes);
+    sum += bytes;
+    carry = n * std::max(cin, cout);
+    cin = cout;
+    if (l < 3) {
+      h /= 2; w /= 2;
+      n = (std::size_t)h * w;
+    }
+  }
+  // The mid block: the carried input, the norm, q, k, v; then the
+  // output's norm and the 2L moments.
+  const std::size_t L2 = (std::size_t)2 * c.latent_channels;
+  const std::size_t mid = (n * cin * 6 + n * L2 * 2) * 2;
+  peak = std::max(peak, mid);
+  sum += mid;
+  return band_el * 2 + (split ? peak : sum);
+}
+
+std::size_t
+MetalFlux2Vae::encode_peak_bytes(int H, int W) const noexcept
+{
+  std::size_t n =
+      encode_peak_bytes(_cfg, H, W, _use_hwconv, _i8_conv && _i8_encode);
+  // A materialized mid attention keeps V transposed and a block of
+  // scores (encode_mid_attn_'s bound) at the bottom level.
+  if (_attn_pick == MidAttn::kMat) {
+    const std::size_t hw = (std::size_t)(H / 8) * (W / 8);
+    n += hw * (std::size_t)_cfg.block_out[3] * 2 + kMatAttnScoreBytes;
+  }
+  return n;
 }
 
 int

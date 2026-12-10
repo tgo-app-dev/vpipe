@@ -1,0 +1,42 @@
+{
+  "id": "prepare-dwd-ultraframe",
+  "stages": [
+    {
+      "id": "fetch-base",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "Comfy-Org/MiniMax-H3",
+        "model_variant": "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-ultraframe",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "Relic-Studios/DWD-UltraFrame",
+        "model_variant": "Relic-Studios/DWD-UltraFrame",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-upscaler",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "Alissonerdx/Minimax-H3-ComfyUI",
+        "model_variant": "Alissonerdx/Minimax-H3-ComfyUI-lms-upscaler",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

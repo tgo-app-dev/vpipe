@@ -519,6 +519,17 @@ MetalMiniMaxH3Transformer::GenerationParams::from_flex(const FlexData& fd,
   if (o.contains("refine_shift")) {
     p.refine_shift = o.at("refine_shift").as_real(p.refine_shift);
   }
+  if (o.contains("two_stage_mode")) {
+    const std::string m(o.at("two_stage_mode").as_string(""));
+    std::vector<double> raw;
+    int split = 0;
+    if (m.empty() || ultraframe_grid(m, &raw, &split)) {
+      p.two_stage_mode = m;
+    } else if (err != nullptr) {
+      *err = fmt("two_stage_mode '{}' is not fast, cinema or draft; the "
+                 "adapter's own runs", m)();
+    }
+  }
   // The video's sigmas as run -- and the audio's, when given apart: an
   // array of numbers, or the string a graph writes. A list that is not a
   // schedule is said and dropped -- the model's own grid runs (or, the
@@ -4107,7 +4118,7 @@ MetalMiniMaxH3Transformer::set_block_(int L, const Block& b,
       continue;
     }
     const LoraSlot::SetBlock& sb = sl.set_blocks[(std::size_t)L];
-    if (sb.out.w.empty() && sb.fc1.w.empty() && sb.fc2.w.empty()) {
+    if (sb.out.empty() && sb.fc1.empty() && sb.fc2.empty()) {
       continue;
     }
     if (!any) {
@@ -4117,9 +4128,9 @@ MetalMiniMaxH3Transformer::set_block_(int L, const Block& b,
       lin(b.qkv, tmp.qkv); lin(b.out, tmp.out); lin(b.fc1, tmp.fc1);
       lin(b.fc2, tmp.fc2); lin(b.adaln, tmp.adaln);
     }
-    if (!sb.out.w.empty()) { tmp.out = Linear{}; lin(sb.out, tmp.out); }
-    if (!sb.fc1.w.empty()) { tmp.fc1 = Linear{}; lin(sb.fc1, tmp.fc1); }
-    if (!sb.fc2.w.empty()) { tmp.fc2 = Linear{}; lin(sb.fc2, tmp.fc2); }
+    if (!sb.out.empty()) { tmp.out = Linear{}; lin(sb.out, tmp.out); }
+    if (!sb.fc1.empty()) { tmp.fc1 = Linear{}; lin(sb.fc1, tmp.fc1); }
+    if (!sb.fc2.empty()) { tmp.fc2 = Linear{}; lin(sb.fc2, tmp.fc2); }
   }
   return any ? tmp : b;
 }
@@ -4273,8 +4284,12 @@ MetalMiniMaxH3Transformer::lora_bytes() const
       n += (h->a.size() + h->b.size()) * sizeof(float);
     }
     // Its whole-tensor overwrites (bind_sets_): bf16 projections and
-    // heads, the AdaLN's f32 differences, DWD's modulation on the host.
-    auto lb = [](const Linear& l) { return l.w.byte_size() + l.b.byte_size(); };
+    // heads -- or a projection's int8 ConvRot codes and row scales, as
+    // stored -- the AdaLN's f32 differences, DWD's modulation on the host.
+    auto lb = [](const Linear& l) {
+      return l.w.byte_size() + l.b.byte_size() + l.codes.byte_size() +
+             l.cscales.byte_size();
+    };
     for (const LoraSlot::SetBlock& sb : sl.set_blocks) {
       n += lb(sb.out) + lb(sb.fc1) + lb(sb.fc2);
     }
@@ -4325,11 +4340,69 @@ adapter_main_block_(const std::string& n, std::size_t* end)
 MetalMiniMaxH3Transformer::LoraFootprint
 MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
                                           int n_layers, const Config* pruned,
-                                          const TpShare* tp)
+                                          const TpShare* tp, MetalCompute* mc)
 {
   LoraFootprint fp;
   auto wts = MetalLlamaWeights::open_model(path);
   if (!wts.has_value()) { return fp; }
+  // The int8 context the DiT will run (bind_sets_' convrot_native asks
+  // the same of it), where the caller names the GPU.
+  std::unique_ptr<I8GemmContext> i8;
+  if (mc != nullptr && pruned != nullptr && pruned->i8_gemm) {
+    i8 = h3_i8_context_(mc, *pruned);
+    if (i8 != nullptr && !h3_i8_layout_(i8.get(), *pruned)) { i8.reset(); }
+  }
+  fp8::Layout own_f8;
+  bool own_f8_read = false;
+  // What a projection overwrite [N, K] is held as: its int8 ConvRot
+  // codes and f32 row scales where the token tier runs it as stored,
+  // else the bf16 it is widened to. A RANK holds its share of either
+  // (bind_sets_): fc1's rows -- codes and their scales -- or the out
+  // projection's and fc2's columns, every row's scale kept; codes cut
+  // off a rotation group's edge are held as the bf16 cut.
+  const bool rank = tp != nullptr && tp->active();
+  auto share = [&](std::size_t b, TpCut cut) {
+    if (!rank) { return b; }
+    return cut == TpCut::kOut
+               ? b * (std::size_t)tp->heads() / (std::size_t)tp->n_heads
+               : b * (std::size_t)tp->ffn() / (std::size_t)tp->n_ffn;
+  };
+  auto set_bytes = [&](const std::string& nm, std::size_t n, TpCut cut) {
+    const auto* ti = wts->info(nm);
+    const char* off = std::getenv("VPIPE_H3_CONVROT_NATIVE");
+    if (i8 == nullptr || ti == nullptr || ti->shape.size() != 2 ||
+        !i8->convrot_available() || (off != nullptr && std::atoi(off) == 0)) {
+      return share(n * 2, cut);
+    }
+    const int N = (int)ti->shape[0], K = (int)ti->shape[1];
+    if (N < 16 || N % 4 != 0 || K % 256 != 0 ||
+        i8->fast_group(K) != I8GemmContext::kTokenGroup) {
+      return share(n * 2, cut);
+    }
+    if (!own_f8_read) {
+      own_f8_read = true;
+      std::string ferr;
+      if (!fp8::scan(*wts, &own_f8, &ferr, /*int8=*/true)) {
+        own_f8 = fp8::Layout{};
+      }
+    }
+    const fp8::Weight* fw = own_f8.find(nm);
+    if (fw == nullptr || fw->format != fp8::Format::kI8 ||
+        fw->rot_group != 256) {
+      return share(n * 2, cut);
+    }
+    const std::size_t rs = (std::size_t)N * 4;
+    if (!rank) { return n + rs; }
+    const int HD = pruned->head_dim;
+    const int k0 = cut == TpCut::kOut   ? tp->head0 * HD
+                   : cut == TpCut::kFc2 ? tp->ffn0 : 0;
+    const int k1 = cut == TpCut::kOut   ? tp->head1 * HD
+                   : cut == TpCut::kFc2 ? tp->ffn1 : 0;
+    if (k1 > 0 && (k0 % fw->rot_group != 0 || k1 % fw->rot_group != 0)) {
+      return share(n * 2, cut);
+    }
+    return cut == TpCut::kFc1 ? share(n + rs, cut) : share(n, cut) + rs;
+  };
   // A block the adapter names that this DiT does not run: past its count,
   // or -- HyperFlow H3 Flash (Config::flash) -- one the release had and
   // Flash dropped. An adapter names blocks by the RELEASE's index, which
@@ -4532,12 +4605,17 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
     };
     std::size_t n = 1;
     for (auto d : ti->shape) { n *= (std::size_t)d; }
+    // Both spellings bind_sets_ reads: the diffusers one and this
+    // model's own (DWD UltraFrame's; an int8 projection widened to bf16,
+    // its scale and record ComfyUI's bookkeeping, held as nothing).
     std::size_t end = 0;
-    const int L = nm.compare(0, 19, "transformer_blocks.") == 0
+    const int L = nm.compare(0, 19, "transformer_blocks.") == 0 ||
+                          nm.compare(0, 7, "blocks.") == 0
                       ? adapter_main_block_(nm, &end) : -1;
     if (not_run(L)) { continue; }
     if ((L >= 0 && ends(".adaln_proj.linear.weight")) ||
-        nm == "norm_out.linear.weight") {
+        nm == "norm_out.linear.weight" ||
+        nm == "final_layer.adaln_proj.linear.weight") {
       if (!ti->shape.empty()) {
         fp.whole += (std::size_t)ti->shape[0] * 9 * 4;
       }
@@ -4551,20 +4629,33 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
       fp.whole += n * 4;
     } else if (L >= 0 && (ends(".attn.to_out.0.weight") ||
                           ends(".ff.net.0.proj.weight") ||
-                          ends(".ff.net.2.weight"))) {
+                          ends(".ff.net.2.weight") ||
+                          ends(".attn.out_proj.weight") ||
+                          ends(".mlp.fc1.weight") ||
+                          ends(".mlp.fc2.weight"))) {
       // A RANK holds its cut of a block's projection overwrite
-      // (tp_cut_lora_): the out projection's columns over its heads, fc1's
-      // rows and fc2's columns over its feed-forward rows.
-      std::size_t b = n * 2;
-      if (tp != nullptr && tp->active()) {
-        b = ends(".attn.to_out.0.weight")
-                ? b * (std::size_t)tp->heads() / (std::size_t)tp->n_heads
-                : b * (std::size_t)tp->ffn() / (std::size_t)tp->n_ffn;
-      }
-      fp.whole += b;
+      // (tp_cut_lora_, or as bind_sets_ read its int8 codes): the out
+      // projection's columns over its heads, fc1's rows and fc2's
+      // columns over its feed-forward rows.
+      const TpCut cut =
+          ends(".attn.to_out.0.weight") || ends(".attn.out_proj.weight")
+              ? TpCut::kOut
+          : ends(".ff.net.0.proj.weight") || ends(".mlp.fc1.weight")
+              ? TpCut::kFc1
+              : TpCut::kFc2;
+      fp.whole += ends(".attn.to_out.0.weight") ||
+                          ends(".ff.net.0.proj.weight") ||
+                          ends(".ff.net.2.weight")
+                      ? share(n * 2, cut)
+                      : set_bytes(nm, n, cut);
     } else if (nm == "norm_out.norm.weight" || nm == "proj_out.weight" ||
                nm == "proj_out.bias" || nm == "audio_proj_out.weight" ||
-               nm == "audio_proj_out.bias") {
+               nm == "audio_proj_out.bias" ||
+               nm == "final_layer.norm.weight" ||
+               nm == "final_layer.video_out.weight" ||
+               nm == "final_layer.video_out.bias" ||
+               nm == "final_layer.audio_out.weight" ||
+               nm == "final_layer.audio_out.bias") {
       fp.whole += n * 2;
     }
   }
@@ -5900,12 +5991,30 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
 // adapter is refused there. `dwd_*` is the pixel head (DWD): its
 // pixel refiner is vae-decode's to run; `dwd_norm_out` is the DiT's,
 // the modulation of the features it hands that head.
+//
+// THIS MODEL'S OWN NAMES too -- ComfyUI's, the pruned checkpoint's:
+// DWD UltraFrame (Relic-Studios) ships its overwrites so, and ComfyUI's
+// loader (its dwd_runtime/adapter_patch.py, read as data) keeps a name
+// the checkpoint has as it is:
+//
+//   blocks.N.adaln_proj.linear.weight / .bias, blocks.N.attn.out_proj,
+//   blocks.N.mlp.fc1 (the model's [gate; value] -- NOT swapped),
+//   blocks.N.mlp.fc2, final_layer.adaln_proj.linear.*,
+//   final_layer.norm.weight, final_layer.video_out / audio_out.*
+//
+// and a projection may be ComfyUI's int8 (`int8_tensorwise`, ConvRot or
+// not: codes, a row's scale, a comfy_quant record), widened once to
+// bf16 exactly as the base's own decode reads it -- ComfyUI's loader
+// dequantizes such a layer before it patches. Its scale and record are
+// bookkeeping, not tensors of their own. One file takes ONE spelling:
+// `*diffusers` says which (bind_lora_ binds the factors by it).
 bool
 MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
                                       LoraSlot& slot, bool* took,
-                                      std::string* err)
+                                      bool* diffusers, std::string* err)
 {
   *took = false;
+  *diffusers = false;
   auto fail = [&](std::string m) {
     if (err != nullptr) { *err = "minimax-h3 lora: '" + path + "': " + m; }
     return false;
@@ -5932,35 +6041,63 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
     kNone, kAdalnW, kAdalnB, kOut, kFc1, kFc2, kFinW, kFinB, kNorm,
     kVoutW, kVoutB, kAoutW, kAoutB, kDwdNormW, kDwdNormB, kDwd
   };
-  auto kind_of = [&](const std::string& nm, int* L) -> Kind {
+  // The spelling a name is in: 1 diffusers', 2 this model's own, 0 a
+  // name either spells alike (dwd_*).
+  auto kind_of = [&](const std::string& nm, int* L, int* sp) -> Kind {
     *L = -1;
+    *sp = 0;
     if (nm.compare(0, 4, "dwd_") == 0) {
       if (nm == "dwd_norm_out.linear.weight") { return Kind::kDwdNormW; }
       if (nm == "dwd_norm_out.linear.bias") { return Kind::kDwdNormB; }
       return Kind::kDwd;
     }
-    if (nm == "norm_out.linear.weight") { return Kind::kFinW; }
-    if (nm == "norm_out.linear.bias") { return Kind::kFinB; }
-    if (nm == "norm_out.norm.weight") { return Kind::kNorm; }
-    if (nm == "proj_out.weight") { return Kind::kVoutW; }
-    if (nm == "proj_out.bias") { return Kind::kVoutB; }
-    if (nm == "audio_proj_out.weight") { return Kind::kAoutW; }
-    if (nm == "audio_proj_out.bias") { return Kind::kAoutB; }
-    const std::string pre = "transformer_blocks.";
-    if (nm.compare(0, pre.size(), pre) != 0) { return Kind::kNone; }
-    const std::size_t dot = nm.find('.', pre.size());
-    if (dot == std::string::npos ||
-        nm.find_first_not_of("0123456789", pre.size()) != dot ||
-        dot == pre.size()) {
+    static const std::pair<const char*, Kind> kTop[] = {
+        {"norm_out.linear.weight", Kind::kFinW},
+        {"norm_out.linear.bias", Kind::kFinB},
+        {"norm_out.norm.weight", Kind::kNorm},
+        {"proj_out.weight", Kind::kVoutW},
+        {"proj_out.bias", Kind::kVoutB},
+        {"audio_proj_out.weight", Kind::kAoutW},
+        {"audio_proj_out.bias", Kind::kAoutB}};
+    static const std::pair<const char*, Kind> kTopOwn[] = {
+        {"final_layer.adaln_proj.linear.weight", Kind::kFinW},
+        {"final_layer.adaln_proj.linear.bias", Kind::kFinB},
+        {"final_layer.norm.weight", Kind::kNorm},
+        {"final_layer.video_out.weight", Kind::kVoutW},
+        {"final_layer.video_out.bias", Kind::kVoutB},
+        {"final_layer.audio_out.weight", Kind::kAoutW},
+        {"final_layer.audio_out.bias", Kind::kAoutB}};
+    for (const auto& [n, k] : kTop) {
+      if (nm == n) { *sp = 1; return k; }
+    }
+    for (const auto& [n, k] : kTopOwn) {
+      if (nm == n) { *sp = 2; return k; }
+    }
+    for (int own = 0; own < 2; ++own) {
+      const std::string pre = own ? "blocks." : "transformer_blocks.";
+      if (nm.compare(0, pre.size(), pre) != 0) { continue; }
+      const std::size_t dot = nm.find('.', pre.size());
+      if (dot == std::string::npos ||
+          nm.find_first_not_of("0123456789", pre.size()) != dot ||
+          dot == pre.size()) {
+        return Kind::kNone;
+      }
+      *L = std::atoi(nm.c_str() + pre.size());
+      *sp = own ? 2 : 1;
+      const std::string rest = nm.substr(dot + 1);
+      if (rest == "adaln_proj.linear.weight") { return Kind::kAdalnW; }
+      if (rest == "adaln_proj.linear.bias") { return Kind::kAdalnB; }
+      if (rest == (own ? "attn.out_proj.weight" : "attn.to_out.0.weight")) {
+        return Kind::kOut;
+      }
+      if (rest == (own ? "mlp.fc1.weight" : "ff.net.0.proj.weight")) {
+        return Kind::kFc1;
+      }
+      if (rest == (own ? "mlp.fc2.weight" : "ff.net.2.weight")) {
+        return Kind::kFc2;
+      }
       return Kind::kNone;
     }
-    *L = std::atoi(nm.c_str() + pre.size());
-    const std::string rest = nm.substr(dot + 1);
-    if (rest == "adaln_proj.linear.weight") { return Kind::kAdalnW; }
-    if (rest == "adaln_proj.linear.bias") { return Kind::kAdalnB; }
-    if (rest == "attn.to_out.0.weight") { return Kind::kOut; }
-    if (rest == "ff.net.0.proj.weight") { return Kind::kFc1; }
-    if (rest == "ff.net.2.weight") { return Kind::kFc2; }
     return Kind::kNone;
   };
   // The file's overwrites, and anything else of the model's it carries
@@ -5969,26 +6106,37 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
   std::vector<std::pair<std::string, Kind>> sets;
   std::vector<int> layer;
   std::vector<std::string> unplaced;
+  int spell = 0;   // 1 diffusers', 2 this model's; 3 both
   for (const std::string& nm : wts->tensor_names()) {
     if (factor(nm)) { continue; }
-    int L = -1;
-    const Kind k = kind_of(nm, &L);
+    int L = -1, sp = 0;
+    const Kind k = kind_of(nm, &L, &sp);
+    // An int8 layer's scale and comfy_quant record: its weight's own
+    // bookkeeping, read with it (to_bf16_ -> fp8::decode_tensor_bf16).
+    if (k == Kind::kNone && fp8::is_aux_name(nm)) { continue; }
     if (k == Kind::kNone) {
       unplaced.push_back(nm);
       continue;
     }
+    spell |= sp;
     sets.emplace_back(nm, k);
     layer.push_back(L);
   }
-  // A pi-Flow adapter's whole tensors in another spelling (pi-H3's int8
-  // ConvRot copies, ComfyUI's names): bound as a LoRA alone it would run
-  // without the weights its distillation replaced. Refused by name.
+  if (spell == 3) {
+    return fail("its whole tensors mix the diffusers spelling "
+                "(transformer_blocks.N.ff.net.0.proj, ...) with this "
+                "model's own (blocks.N.mlp.fc1, ...); one file takes one");
+  }
+  *diffusers = spell == 1;
+  // A pi-Flow adapter's whole tensors in a spelling neither of the two
+  // above: bound as a LoRA alone it would run without the weights its
+  // distillation replaced. Refused by name.
   if (sets.empty() && !unplaced.empty() &&
       wts->metadata().count("policy_config") > 0) {
-    return fail(fmt("a pi-Flow adapter whose {} whole tensors are not in the "
-                    "diffusers spelling this reads (first: {}) -- pi-H3's "
-                    "int8 ConvRot copies are ComfyUI's; use the "
-                    "full-precision adapter (pi_h3_<N>step[_dwd]_adapter/)",
+    return fail(fmt("a pi-Flow adapter whose {} whole tensors are in no "
+                    "spelling this reads (first: {}) -- the diffusers one "
+                    "(transformer_blocks.N.ff.net.0.proj, norm_out, ...) or "
+                    "this model's own (blocks.N.mlp.fc1, final_layer, ...)",
                     unplaced.size(), unplaced.front())());
   }
   if (sets.empty()) { return true; }
@@ -6028,6 +6176,69 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
   // derived entry of the adapter's own set, which the slot keeps.
   auto held = [&](const std::string& nm) {
     return weight_(ws, nm, Retain::Cached);
+  };
+  // A block projection's overwrite stored as ComfyUI's int8 CONVROT (DWD
+  // UltraFrame's blocks 46-49) on a token tier that runs such codes as
+  // stored (i8_linear_'s rule, the base's own blocks): held AS those
+  // codes and their row scales -- half the widened bf16 -- and run by the
+  // route the base's blocks take, not the accurate tier's per-call
+  // requantization of a bf16 copy. Empty where it is not one, or the DiT
+  // runs another tier. A RANK holds its share of the codes, cut as
+  // tp_linear_ cuts the base's own -- fc1's rows, the out projection's
+  // and fc2's columns on the rotation's group edges, each row's scale
+  // with its row -- read uncached; off a group's edge it keeps the bf16
+  // (tp_cut_lora_ cuts it).
+  fp8::Layout own_f8;
+  bool own_f8_read = false;
+  auto convrot_native = [&](const std::string& nm, int N, int K,
+                            TpCut cut) -> Linear {
+    const char* off = std::getenv("VPIPE_H3_CONVROT_NATIVE");
+    if (!_i8_layout || !_i8 || *diffusers ||
+        !_i8->convrot_available() ||
+        (off != nullptr && std::atoi(off) == 0) || N < 16 ||
+        N % 4 != 0 || K % 256 != 0 ||
+        _i8->fast_group(K) != I8GemmContext::kTokenGroup) {
+      return Linear{};
+    }
+    if (!own_f8_read) {
+      own_f8_read = true;
+      std::string ferr;
+      if (!fp8::scan(src, &own_f8, &ferr, /*int8=*/true)) {
+        own_f8 = fp8::Layout{};
+      }
+    }
+    const fp8::Weight* fw = own_f8.find(nm);
+    if (fw == nullptr || fw->format != fp8::Format::kI8 ||
+        fw->rot_group != 256) {
+      return Linear{};
+    }
+    Linear l;
+    l.gc = I8GemmContext::kTokenGroup;
+    l.n = N;
+    l.k = K;
+    l.cr = fw->rot_group;
+    if (!c.tp.active()) {
+      l.codes = ws.tensor(nm, _mc, WeightSet::Residency::Copied);
+      l.cscales = convrot_row_scales_(src, *fw, N);
+      if (l.codes.empty() || l.cscales.empty()) { return Linear{}; }
+      return l;
+    }
+    const TpPart p = tp_part_(cut);
+    if (p.N != N ||
+        (p.k1 > 0 && (p.k0 % l.cr != 0 || p.k1 % l.cr != 0))) {
+      return Linear{};
+    }
+    const SharedBuffer whole =
+        ws.read(nm, _mc, WeightSet::Residency::Copied);
+    const SharedBuffer rs = convrot_row_scales_(src, *fw, N);
+    l.codes = tp_cut_(_mc, whole, N, p.rows, (std::size_t)p.k0,
+                      (std::size_t)p.k1);
+    l.cscales = tp_cut_(_mc, rs, N, p.rows, 0, 0);
+    if (l.codes.empty() || l.cscales.empty()) { return Linear{}; }
+    l.n = 0;
+    for (const auto& [a, b] : p.rows) { l.n += b - a; }
+    l.k = p.k1 > 0 ? p.k1 - p.k0 : K;
+    return l;
   };
   slot.set_blocks.clear();
   slot.pset.clear();
@@ -6119,11 +6330,23 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
         LoraSlot::SetBlock& sb = slot.set_blocks[(std::size_t)L];
         Linear& dst = k == Kind::kOut ? sb.out
                       : k == Kind::kFc1 ? sb.fc1 : sb.fc2;
-        // A RANK keeps its cut alone (tp_cut_lora_): read UNCACHED, or the
-        // slot's set would hold the whole tensor beside the cut for the
-        // slot's life.
+        // A RANK keeps its cut alone, made as each overwrite is read: read
+        // UNCACHED, or the slot's set would hold the whole tensor beside
+        // the cut for the slot's life; and cut HERE, one tensor at a time,
+        // or every overwrite would sit whole in bf16 until the bind ended
+        // (2,058 MiB of DWD UltraFrame's twelve, a half share booking
+        // 1,029).
         const bool rank = c.tp.active();
-        if (k == Kind::kFc1) {
+        const TpCut tc = k == Kind::kOut   ? TpCut::kOut
+                         : k == Kind::kFc1 ? TpCut::kFc1
+                                           : TpCut::kFc2;
+        auto rank_cut = [&](const SharedBuffer& whole) -> SharedBuffer {
+          if (whole.empty()) { return {}; }
+          const TpPart p = tp_part_(tc);
+          return tp_cut_(_mc, whole, p.N, p.rows, (std::size_t)p.k0 * 2,
+                         (std::size_t)p.k1 * 2);
+        };
+        if (k == Kind::kFc1 && *diffusers) {
           // Diffusers' SwiGLU is [value; gate], fc1 here [gate; value]:
           // the halves swapped once, in the entry the slot keeps.
           const std::size_t half = (std::size_t)F * (std::size_t)H;
@@ -6135,13 +6358,20 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
             std::swap_ranges(p, p + half, p + half);
             return b;
           };
-          dst.w = rank ? swapped()
+          dst.w = rank ? rank_cut(swapped())
                        : ws.derived(std::string(kKey) + "set-fc1-swap/" + nm,
                                     swapped);
+        } else if (Linear nat = convrot_native(nm, (int)want[0],
+                                               (int)want[1], tc);
+                   !nat.empty()) {
+          dst = std::move(nat);
         } else {
-          dst.w = rank ? to_bf16_(src, _mc, nm) : held(nm);
+          dst.w = rank ? rank_cut(to_bf16_(src, _mc, nm)) : held(nm);
         }
-        if (dst.w.empty()) { return fail(fmt("{} cannot be read", nm)()); }
+        if (dst.empty()) {
+          return fail(fmt("{} cannot be read{}", nm,
+                          rank ? " or cut for the rank" : "")());
+        }
         ++n_sets;
         break;
       }
@@ -6208,12 +6438,17 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
   slot.sets = n_sets;
   *took = n_sets > 0 || slot.dwd;
   if (*took && _mc->session() != nullptr) {
-    int blocks = 0, ada = 0;
+    std::string top;
+    int blocks = 0, ada = 0, native = 0;
     for (const LoraSlot::SetBlock& sb : slot.set_blocks) {
-      blocks += !sb.out.w.empty() || !sb.fc1.w.empty() || !sb.fc2.w.empty();
+      blocks += !sb.out.empty() || !sb.fc1.empty() || !sb.fc2.empty();
+      native += (sb.out.cr > 0) + (sb.fc1.cr > 0) + (sb.fc2.cr > 0);
+    }
+    if (native > 0) {
+      top += fmt(" ({} of their projections as the file's int8 ConvRot "
+                 "codes, run as stored)", native)();
     }
     for (const SharedBuffer& b : slot.pset) { ada += !b.empty(); }
-    std::string top;
     if (!slot.pset_final.empty()) { top += ", the output AdaLN"; }
     if (!slot.set_final_norm.empty()) { top += ", the output norm"; }
     if (!slot.set_video_out.w.empty() || !slot.set_audio_out.w.empty()) {
@@ -6263,22 +6498,19 @@ MetalMiniMaxH3Transformer::bind_lora_(const LoraSpec& spec, LoraSlot& slot,
   // refuses the adapter with its path before anything is bound.
   {
     std::string cerr;
-    if (sampling_contract_of(spec.path, &slot.contract, &cerr)) {
-      slot.has_contract = true;
-    } else if (!cerr.empty()) {
-      if (err != nullptr) { *err = "minimax-h3 lora: " + cerr; }
-      return false;
-    } else if (pi_flow_contract_of(spec.path, &slot.contract, &cerr)) {
-      // A pi-Flow adapter's, stated by its header and its name.
+    if (contract_of(spec.path, &slot.contract, &cerr)) {
       slot.has_contract = true;
     } else if (!cerr.empty()) {
       if (err != nullptr) { *err = "minimax-h3 lora: " + cerr; }
       return false;
     }
   }
-  // Whole-tensor overwrites (pi-H3's), beside whatever factors follow.
-  bool set_took = false;
-  if (!bind_sets_(spec.path, slot, &set_took, err)) { return false; }
+  // Whole-tensor overwrites (pi-H3's, DWD UltraFrame's), beside
+  // whatever factors follow -- in the spelling the overwrites took.
+  bool set_took = false, set_diffusers = false;
+  if (!bind_sets_(spec.path, slot, &set_took, &set_diffusers, err)) {
+    return false;
+  }
   if (set_took && !lora::Adapter::file_touches(spec.path, ".lora_")) {
     slot.blocks.resize((std::size_t)_cfg.n_layers);
     slot.refiner.resize((std::size_t)_cfg.n_refiner);
@@ -6391,8 +6623,10 @@ MetalMiniMaxH3Transformer::bind_lora_(const LoraSpec& spec, LoraSlot& slot,
   const bool vdn_hybrid = ad->has("transformer_blocks.0.attn.orig.to_q");
   // pi-H3 adapts the out projection and the feed-forward alone (no
   // q / k / v) and leaves its last four blocks to its overwrites, so it
-  // is told by any of its modules on any block.
-  bool diffusers_names = vdn_hybrid || set_took;
+  // is told by any of its modules on any block -- or by its overwrites'
+  // spelling (DWD UltraFrame's are this model's own, and so are its
+  // factors: `blocks.N.mlp.fc1` in the model's [gate; value] order).
+  bool diffusers_names = vdn_hybrid || (set_took && set_diffusers);
   for (int i = 0; i < _cfg.n_layers && !diffusers_names; ++i) {
     const std::string b =
         "transformer_blocks." + std::to_string(_cfg.src_layer(i)) + ".";
@@ -6401,6 +6635,27 @@ MetalMiniMaxH3Transformer::bind_lora_(const LoraSpec& spec, LoraSlot& slot,
                       ad->has(b + "ff.net.0.proj") ||
                       ad->has(b + "ff.net.2");
     if (i >= 3) { break; }
+  }
+  // Overwrites in one spelling and factors in the other: one half would
+  // bind and the other be dropped -- a model the distillation never saw.
+  if (set_took) {
+    bool own_factors = false;
+    for (int i = 0; i < _cfg.n_layers && !own_factors && i < 4; ++i) {
+      const std::string b =
+          "blocks." + std::to_string(_cfg.src_layer(i)) + ".";
+      own_factors = ad->has(b + "attn.out_proj") || ad->has(b + "mlp.fc1") ||
+                    ad->has(b + "mlp.fc2") || ad->has(b + "attn.qkv_proj");
+    }
+    if (set_diffusers ? own_factors : diffusers_names) {
+      if (err != nullptr) {
+        *err = fmt("minimax-h3 lora: '{}': its whole tensors are in {} "
+                   "spelling and its LoRA factors in {}; one file takes "
+                   "one", spec.path,
+                   set_diffusers ? "the diffusers" : "this model's own",
+                   set_diffusers ? "this model's own" : "the diffusers")();
+      }
+      return false;
+    }
   }
   // Flash with no `hyperflow` metadata naming what it left out: its
   // blocks are bound by the KEPT index, which past a dropped block is
@@ -6740,30 +6995,9 @@ MetalMiniMaxH3Transformer::tp_cut_lora_(LoraSlot& slot, std::string* err)
   if (!blocks(slot.blocks, "block") || !blocks(slot.refiner, "refiner")) {
     return false;
   }
-  // pi-H3's whole-tensor overwrites of a block's projections (bind_sets_:
-  // dense bf16 in the trunk's layout, fc1 already [gate; value]) cut as
-  // the weights they stand in for: the rank's rows of fc1, its columns of
-  // the out projection and fc2.
-  for (std::size_t L = 0; L < slot.set_blocks.size(); ++L) {
-    LoraSlot::SetBlock& sb = slot.set_blocks[L];
-    for (auto [lin, c, what] :
-         {std::tuple{&sb.out, TpCut::kOut, "out"},
-          std::tuple{&sb.fc1, TpCut::kFc1, "fc1"},
-          std::tuple{&sb.fc2, TpCut::kFc2, "fc2"}}) {
-      if (lin->w.empty()) { continue; }
-      const TpPart p = tp_part_(c);
-      SharedBuffer w = tp_cut_(_mc, lin->w, p.N, p.rows,
-                               (std::size_t)p.k0 * 2, (std::size_t)p.k1 * 2);
-      if (w.empty()) {
-        if (err != nullptr) {
-          *err = fmt("minimax-h3 lora: block {}'s {} overwrite could not be "
-                     "cut for the rank", L, what)();
-        }
-        return false;
-      }
-      lin->w = std::move(w);
-    }
-  }
+  // pi-H3's and DWD UltraFrame's whole-tensor overwrites of a block's
+  // projections are cut as bind_sets_ reads them (the rank's rows of fc1,
+  // its columns of the out projection and fc2), one at a time.
   return true;
 }
 
@@ -7139,6 +7373,180 @@ MetalMiniMaxH3Transformer::pi_flow_contract_of(const std::string& file,
   c.shift_f32 = true;
   if (out != nullptr) { *out = std::move(c); }
   return true;
+}
+
+bool
+MetalMiniMaxH3Transformer::ultraframe_grid(std::string_view mode,
+                                           std::vector<double>* raw,
+                                           int* split)
+{
+#pragma clang fp contract(off)   // each op rounded, but the fma below
+  // nodes.py MODE_PRESETS: steps, split_step, max_raw_t,
+  // final_step_size_scale; min_raw_t 0 in all three.
+  struct Mode {
+    const char* name;
+    int steps, split;
+    double max_t, fss;
+  };
+  static const Mode kModes[] = {
+      {"fast", 3, 2, 0.96, 0.45},
+      {"cinema", 4, 3, 0.96, 0.70},
+      {"draft", 2, 1, 0.93, 0.85},
+  };
+  const Mode* m = nullptr;
+  for (const Mode& k : kModes) {
+    if (mode == k.name) { m = &k; }
+  }
+  if (m == nullptr) { return false; }
+  // _compute_piflow_sigmas: torch.linspace(max, (max - min) fss / (N - 1
+  // + fss) + min, N) -- Python-double ends, the tensor float32: ATen
+  // casts both ends, steps (end - start) / (N - 1) in float, and its
+  // arm64 scalar kernel writes each node as ONE fused multiply-add, the
+  // first half up from the start and the rest down from the end (the
+  // rule moss_image's grid was MEASURED against torch on).
+  const double stop_d = (m->max_t - 0.0) * m->fss /
+                            ((double)(m->steps - 1) + m->fss) + 0.0;
+  const float start = (float)m->max_t;
+  const float stop = (float)stop_d;
+  const int n = m->steps;
+  const float step = (stop - start) / (float)(n - 1);
+  const int halfway = n / 2;
+  if (raw != nullptr) {
+    raw->clear();
+    for (int i = 0; i < n; ++i) {
+      const float t = i < halfway
+                          ? std::fma(step, (float)i, start)
+                          : std::fma(-step, (float)(n - i - 1), stop);
+      raw->push_back((double)t);
+    }
+    raw->push_back(0.0);
+  }
+  if (split != nullptr) { *split = m->split; }
+  return true;
+}
+
+std::vector<double>
+MetalMiniMaxH3Transformer::two_stage_sigmas(const SamplingContract& c,
+                                            std::string_view mode,
+                                            int stage, double video_shift)
+{
+#pragma clang fp contract(off)
+  std::vector<double> raw = c.sigmas;
+  int split = c.split;
+  if (!mode.empty() && !ultraframe_grid(mode, &raw, &split)) { return {}; }
+  if (split <= 0 || split + 1 >= (int)raw.size() ||
+      (stage != 1 && stage != 2) || !(video_shift > 0.0)) {
+    return {};
+  }
+  // ComfyUI's percent_to_sigma(1 - t) on the float32 node read back as
+  // a Python float -- time_snr_shift(shift, t), shift t / (1 + (shift -
+  // 1) t) in double -- then torch.tensor(..., float32). 1 - (1 - t) is
+  // t exactly for every node here (each a float32 above 2^-30).
+  std::vector<double> full;
+  for (double t : raw) {
+    if (t <= 0.0) {
+      full.push_back(0.0);
+      continue;
+    }
+    full.push_back(
+        (double)(float)(video_shift * t / (1.0 + (video_shift - 1.0) * t)));
+  }
+  // ComfyUI's SplitSigmas(sigmas, split): [:split + 1] and [split:]. The
+  // draft's last sigma is where its denoised output is read, so its last
+  // step runs to 0 here: one step lands on that estimate.
+  std::vector<double> out;
+  if (stage == 1) {
+    out.assign(full.begin(), full.begin() + split);
+    out.push_back(0.0);
+  } else {
+    out.assign(full.begin() + split, full.end());
+  }
+  return out;
+}
+
+int
+MetalMiniMaxH3Transformer::contract_clip_steps(const SamplingContract& c)
+{
+  if (c.split <= 0) { return std::max(0, (int)c.sigmas.size() - 1); }
+  int most = 0;
+  for (const char* m : {"fast", "cinema", "draft"}) {
+    std::vector<double> raw;
+    int split = 0;
+    if (!ultraframe_grid(m, &raw, &split)) { continue; }
+    const int steps = (int)raw.size() - 1;
+    most = std::max({most, split, steps - split});
+  }
+  return most;
+}
+
+bool
+MetalMiniMaxH3Transformer::ultraframe_contract_of(const std::string& file,
+                                                  SamplingContract* out,
+                                                  std::string* err)
+{
+  if (err != nullptr) { err->clear(); }
+  const FlexData md = safetensors_metadata_(file);
+  if (!md.is_object()) { return false; }
+  const auto mo = md.as_object();
+  if (!mo.contains("pih3_perfected")) { return false; }
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = "'" + file + "': " + m; }
+    return false;
+  };
+  // Its pi-Flow policy, both modalities DX on a grid, as pi-H3's: one
+  // evaluation a step, an Euler step.
+  if (mo.contains("policy_config")) {
+    const FlexData pc = FlexData::from_json(
+        std::string(mo.at("policy_config").as_string("")));
+    if (!pc.is_object()) {
+      return fail("`policy_config` is not an object");
+    }
+    const auto po = pc.as_object();
+    for (const char* m : {"image", "audio"}) {
+      if (!po.contains(m)) { continue; }
+      const FlexData p = po.at(m);
+      std::string type, mode;
+      if (p.is_object()) {
+        const auto pm = p.as_object();   // a view: `p` owns it
+        if (pm.contains("type")) { type = pm.at("type").as_string(""); }
+        if (pm.contains("mode")) { mode = pm.at("mode").as_string(""); }
+      }
+      if (type != "DX" || (!mode.empty() && mode != "grid")) {
+        return fail(fmt("its {} policy is '{}' ({}); this sampler runs "
+                        "pi-Flow's DX policy on a grid", m, type, mode)());
+      }
+    }
+  }
+  SamplingContract c;
+  c.release = "DWD UltraFrame";
+  c.task = "ref2va";
+  c.trunk = "transformer_ref";
+  if (!ultraframe_grid("fast", &c.sigmas, &c.split)) {
+    return fail("no grid");
+  }
+  c.video_shift = 12.0;
+  c.audio_shift = 6.0;
+  c.shift_f32 = false;
+  if (out != nullptr) { *out = std::move(c); }
+  return true;
+}
+
+bool
+MetalMiniMaxH3Transformer::contract_of(const std::string& file,
+                                       SamplingContract* out,
+                                       std::string* err)
+{
+  std::string why;
+  // A manifest beside the file first (Pika H3 Flex); then DWD
+  // UltraFrame's header, before pi-H3's: its header carries a pi-Flow
+  // policy too, and no step count in its name.
+  if (sampling_contract_of(file, out, &why)) { return true; }
+  if (why.empty() && ultraframe_contract_of(file, out, &why)) {
+    return true;
+  }
+  if (why.empty() && pi_flow_contract_of(file, out, &why)) { return true; }
+  if (err != nullptr) { *err = why; }
+  return false;
 }
 
 const MetalMiniMaxH3Transformer::SamplingContract*
@@ -8002,19 +8410,26 @@ MetalMiniMaxH3Transformer::load(std::shared_ptr<WeightSet> ws_in,
       const int fg = m->_i8->fast_group(cfg.hidden);
       // ComfyUI ConvRot-256 codes the token tier runs as stored (the
       // test i8_linear_ makes per projection).
-      std::size_t n_cr = 0;
-      if (fg == I8GemmContext::kTokenGroup && m->_i8->convrot_available() &&
+      // Every OTHER quantized file's block projection (FP8, NVFP4, int8 on
+      // the fast tier) is not converted into the layout: it is widened per
+      // GEMM and takes the ACCURATE route, so on a ComfyUI int8 file the
+      // fast tier is the accurate one (i8_linear_).
+      std::size_t n_cr = 0, n_f8 = 0;
+      const bool cr_on =
+          fg == I8GemmContext::kTokenGroup && m->_i8->convrot_available() &&
           !(std::getenv("VPIPE_H3_CONVROT_NATIVE") != nullptr &&
-            std::atoi(std::getenv("VPIPE_H3_CONVROT_NATIVE")) == 0)) {
-        for (const auto& [n, fw] : m->_f8.weights) {
-          n_cr += n.compare(0, 7, "blocks.") == 0 && fw.rot_group == 256 &&
-                  (fw.format == fp8::Format::kI8 ||
-                   fw.format == fp8::Format::kW4A8);
-        }
+            std::atoi(std::getenv("VPIPE_H3_CONVROT_NATIVE")) == 0);
+      for (const auto& [n, fw] : m->_f8.weights) {
+        if (n.compare(0, 7, "blocks.") != 0) { continue; }
+        const bool cr = cr_on && fw.rot_group == 256 &&
+                        (fw.format == fp8::Format::kI8 ||
+                         fw.format == fp8::Format::kW4A8);
+        n_cr += cr;
+        n_f8 += !cr;
       }
       mc->session()->info(fmt(
           "MetalMiniMaxH3Transformer: the main blocks' projections take the "
-          "{} int8 tier ({}){}",
+          "{} int8 tier ({}){}{}",
           fg == I8GemmContext::kTokenGroup ? "TOKEN" : "FAST",
           fg != I8GemmContext::kTokenGroup
               ? fmt("rotated, group {}", fg)()
@@ -8025,6 +8440,14 @@ MetalMiniMaxH3Transformer::load(std::shared_ptr<WeightSet> ws_in,
             "codes as stored; " + m->_i8->token_kernel() + " GEMM",
           n_cr > 0 ? fmt("; {} ComfyUI ConvRot projection(s) run their "
                          "codes as stored", n_cr)()
+                   : std::string(),
+          n_f8 > 0 ? fmt("; {} of the file's quantized projection(s) are "
+                         "NOT in the layout -- widened per GEMM, they run "
+                         "the ACCURATE route{}", n_f8,
+                         fg != I8GemmContext::kTokenGroup
+                             ? " (the token tier runs a ComfyUI int8 "
+                               "ConvRot file's codes as stored)"
+                             : "")()
                    : std::string()));
     }
     // Deep-K split for the FF down projection. bf16 libraries: the fold
@@ -8510,9 +8933,13 @@ MetalMiniMaxH3Transformer::load(std::shared_ptr<WeightSet> ws_in,
       if (mc->session() != nullptr) {
         mc->session()->info(fmt(
             "MetalMiniMaxH3Transformer: '{}' states a sampling contract "
-            "({}): {} steps on its own grid, {}, shifts {:.4g}/{:.4g}{}",
+            "({}): {} steps on its own grid{}, {}, shifts {:.4g}/{:.4g}{}",
             sp.path, sc.release.empty() ? "unnamed" : sc.release,
             (int)sc.sigmas.size() - 1,
+            sc.split > 0
+                ? fmt(" in TWO stages ({} at the draft's size, the rest "
+                      "refining it upscaled)", sc.split)()
+                : std::string(),
             sc.renoise ? "fresh noise each step" : "Euler",
             sc.video_shift, sc.audio_shift,
             sc.bf16_conditioning ? ", keyframes rounded to bf16" : ""));
@@ -9002,6 +9429,9 @@ MetalMiniMaxH3Transformer::gemm_mma_(ComputeEncoder& enc, const SharedBuffer& x,
       }
       enc.dispatch({(unsigned)(((N + FRN - 1) / FRN) * 256),
                     (unsigned)((M + 127) / 128), 1}, {256, 1, 1});
+      // The adapter's second GEMM, run inside this tile: counted as
+      // lora_gemm_b_ counts it, which the caller now skips.
+      _flops.gemm(M, N, lora->b_rank());
       *lora_folded = true;
       return true;
     }
@@ -16299,8 +16729,9 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // Every routed layer has run, so Sol's count is this forward's whole.
   // (The log at the next forward's start reads the same count.)
   if (_sol) {
-    _sol_flops.finish(_sol->exact_blocks() +
-                      (_sol_tail ? _sol_tail->exact_blocks() : 0));
+    const long long kept =
+        _sol->exact_blocks() + (_sol_tail ? _sol_tail->exact_blocks() : 0);
+    _sol_late += _sol_flops.finish(kept);
   }
   // An FP8 weight that could not be widened left its projection
   // unwritten: the forward ran and its output is not the model's.

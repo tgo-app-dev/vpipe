@@ -1310,16 +1310,17 @@ TEST(model_catalog, several_models_can_share_one_repo) {
   // MiniMaxAI's repo publishes a third: its text encoder alone, which
   // MiniMax-H3-Image conditions on -- and the partitions in pieces, each
   // one's DiT and the VAEs they share (three more), and the tokenizer
-  // and processor alone (one more). Comfy-Org's two
+  // and processor alone (one more). Comfy-Org's four
   // more: the PRUNED FL2VA DiT (int8 ConvRot and bf16) pi-H3's adapters
-  // run on -- DiTs hanging off the FL2VA partition, which is why a
-  // partition is selected by its exact handle
+  // run on, and the pruned Ref2VA DiT (both) DWD UltraFrame runs on --
+  // DiTs hanging off the partitions, which is why a partition is
+  // selected by its exact handle
   // (minimax_h3_partitions_resolve_from_their_variant).
   for (const char* repo : {"Comfy-Org/MiniMax-H3", "MiniMaxAI/MiniMax-H3"}) {
     const auto h3 = catalog_all_by_path(repo);
     EXPECT_TRUE(h3.size() == (std::string(repo) == "MiniMaxAI/MiniMax-H3"
                                   ? 7u
-                                  : 4u));
+                                  : 6u));
     bool fl = false, ref = false;
     std::vector<std::string> keys;
     for (const auto* e : h3) {
@@ -1346,8 +1347,11 @@ TEST(model_catalog, several_models_can_share_one_repo) {
     }
     return false;
   };
+  // A pruned DiT's model_type is the DiT's, not the partition's: its
+  // name says which partition it was pruned from.
   for (const auto* e : h3) {
-    const bool is_ref = e->model_type == "minimax-h3-ref2va";
+    const bool is_ref = e->model_type == "minimax-h3-ref2va" ||
+                        e->name.find("Ref2VA") != std::string::npos;
     EXPECT_TRUE(pins(e, is_ref ? "ref2va" : "fl2va"));
     EXPECT_FALSE(pins(e, is_ref ? "fl2va" : "ref2va"));
   }
@@ -1682,12 +1686,24 @@ TEST(model_catalog, minimax_h3_partitions_resolve_from_their_variant)
   if (pi8 == nullptr || pbf == nullptr) { return; }
   EXPECT_TRUE(pi8->name == i8 && pbf->name == bf);
   EXPECT_TRUE(pi8->model_type == "minimax-h3-dit");
+  // And the Ref2VA pair (DWD UltraFrame's base) the same way.
+  const std::string ri8 = "Comfy-Org/MiniMax-H3-Ref2VA-pruned-int8-convrot";
+  const std::string rbf = "Comfy-Org/MiniMax-H3-Ref2VA-pruned-bf16";
+  const ModelCatalogEntry* qi8 = catalog_pick_variant(comfy, ri8);
+  const ModelCatalogEntry* qbf = catalog_pick_variant(comfy, rbf);
+  ASSERT_TRUE(qi8 != nullptr && qbf != nullptr);
+  if (qi8 == nullptr || qbf == nullptr) { return; }
+  EXPECT_TRUE(qi8->name == ri8 && qbf->name == rbf);
+  EXPECT_TRUE(qi8->model_type == "minimax-h3-dit" &&
+              qbf->model_type == "minimax-h3-dit");
   std::vector<const ModelCatalogEntry*> hits;
   EXPECT_TRUE(catalog_pick_variant(comfy, "pruned", &hits) == nullptr);
-  EXPECT_TRUE(hits.size() == 2);
+  EXPECT_TRUE(hits.size() == 4);
   // A substring of the handle is not the handle: the three FL2VA entries
-  // all contain it, so it is refused.
+  // all contain it, so it is refused -- and the three Ref2VA ones "ref2v".
   EXPECT_TRUE(catalog_pick_variant(comfy, "fl2v", &hits) == nullptr);
+  EXPECT_TRUE(hits.size() == 3);
+  EXPECT_TRUE(catalog_pick_variant(comfy, "ref2v", &hits) == nullptr);
   EXPECT_TRUE(hits.size() == 3);
 }
 
@@ -2027,4 +2043,96 @@ TEST(model_catalog, a_shared_repos_component_registers_under_its_own_key)
   EXPECT_TRUE(std::any_of(mm.begin(), mm.end(), [](const auto* e) {
     return e->name == "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF-mmproj";
   }));
+}
+
+// Vidu S3: one repository, two tasks in two variants (Pro, Mini), each
+// record registering its TASK FOLDER (the vidu-s3-generate stage reads
+// the shared components from its parent) and fetching only that task's
+// backbone and refiner -- a Mini the same refiner as its Pro; the
+// components the release fetches from other repos are supplements.
+TEST(model_catalog, vidu_s3_tasks_register_their_folders)
+{
+  const auto cands = catalog_all_by_path("GensPI/Vidu-S3");
+  const auto* av = catalog_by_name("GensPI/Vidu-S3-avatar-pro");
+  const auto* ed = catalog_by_name("GensPI/Vidu-S3-editing-pro");
+  const auto* am = catalog_by_name("GensPI/Vidu-S3-avatar-mini");
+  const auto* em = catalog_by_name("GensPI/Vidu-S3-editing-mini");
+  ASSERT_TRUE(av != nullptr && ed != nullptr && am != nullptr &&
+              em != nullptr);
+  if (av == nullptr || ed == nullptr || am == nullptr || em == nullptr) {
+    return;
+  }
+  EXPECT_TRUE(cands.size() == 4);
+  for (const auto* e : {av, ed, am, em}) {
+    EXPECT_TRUE(e->model_type == "vidu-s3");
+    EXPECT_TRUE(e->parent_model_type.empty());
+    FlexData x = e->extra;
+    EXPECT_TRUE(x.is_object() &&
+                x.as_object().contains(catalog_extra::kLocalSubdir));
+  }
+  auto sub = [](const ModelCatalogEntry* e) {
+    FlexData x = e->extra;
+    return std::string(
+        x.as_object().at(catalog_extra::kLocalSubdir).as_string(""));
+  };
+  EXPECT_TRUE(sub(av) == "avatar-pro" && sub(ed) == "editing-pro");
+  EXPECT_TRUE(sub(am) == "avatar-mini" && sub(em) == "editing-mini");
+  auto has = [](const ModelCatalogEntry* e, const std::string& pre) {
+    int n = 0;
+    for (const std::string& f : e->files) { n += f.starts_with(pre); }
+    return n;
+  };
+  EXPECT_TRUE(has(av, "avatar-pro/backbone/quantized/model-") == 12);
+  EXPECT_TRUE(has(av, "refiner/avatar/quantized/model-") == 3);
+  EXPECT_TRUE(has(av, "audio_vae/") > 0 && has(av, "lightvae/") > 0);
+  EXPECT_TRUE(has(av, "editing-pro/") == 0 && has(av, "refiner/editing") == 0);
+  EXPECT_TRUE(has(ed, "editing-pro/backbone/quantized/model-") == 12);
+  EXPECT_TRUE(has(ed, "refiner/editing/quantized/model-") == 2);
+  EXPECT_TRUE(has(ed, "audio_vae/") == 0 && has(ed, "lightvae/") > 0);
+  EXPECT_TRUE(has(ed, "avatar-pro/") == 0 && has(ed, "refiner/avatar") == 0);
+  EXPECT_TRUE(has(am, "avatar-mini/backbone/quantized/model-") == 4);
+  EXPECT_TRUE(has(am, "refiner/avatar/quantized/model-") == 3);
+  EXPECT_TRUE(has(am, "audio_vae/") > 0 && has(am, "lightvae/") > 0);
+  EXPECT_TRUE(has(am, "avatar-pro/") == 0 && has(am, "editing-") == 0);
+  EXPECT_TRUE(has(em, "editing-mini/backbone/quantized/model-") == 3);
+  EXPECT_TRUE(has(em, "refiner/editing/quantized/model-") == 2);
+  EXPECT_TRUE(has(em, "audio_vae/") == 0 && has(em, "lightvae/") > 0);
+  EXPECT_TRUE(has(em, "editing-pro/") == 0 && has(em, "avatar-") == 0);
+  // A Mini fetches its Pro sibling's refiner, file for file.
+  auto files_of = [](const ModelCatalogEntry* e, const std::string& pre) {
+    std::vector<std::string> v;
+    for (const std::string& f : e->files) {
+      if (f.starts_with(pre)) { v.push_back(f); }
+    }
+    return v;
+  };
+  EXPECT_TRUE(files_of(am, "refiner/") == files_of(av, "refiner/"));
+  EXPECT_TRUE(files_of(em, "refiner/") == files_of(ed, "refiner/"));
+  for (const auto* e : {av, ed, am, em}) {
+    int idx = 0;   // the root's and the task's
+    for (const std::string& f : e->files) {
+      idx += f.ends_with("model_index.json");
+    }
+    EXPECT_TRUE(idx == 2);
+    EXPECT_TRUE(has(e, "LICENSE") >= 1);
+  }
+  EXPECT_TRUE(catalog_pick_variant(cands, "avatar") == av);
+  EXPECT_TRUE(catalog_pick_variant(cands, "editing-pro") == ed);
+  EXPECT_TRUE(catalog_pick_variant(cands, "GensPI/Vidu-S3-editing-pro") ==
+              ed);
+  EXPECT_TRUE(catalog_pick_variant(cands, "avatar-mini") == am);
+  EXPECT_TRUE(catalog_pick_variant(cands, "editing-mini") == em);
+  EXPECT_TRUE(catalog_pick_variant(cands, "GensPI/Vidu-S3-avatar-mini") ==
+              am);
+  EXPECT_TRUE(catalog_pick_variant(cands, "vidu-s3") == nullptr);
+  // The shared components, each a supplement of the family.
+  for (const char* p : {"Wan-AI/Wan2.2-TI2V-5B", "facebook/wav2vec2-base-960h",
+                        "google/t5gemma-9b-9b-prefixlm-it"}) {
+    const auto* e = catalog_by_path(p);
+    EXPECT_TRUE(e != nullptr && e->parent_model_type == "vidu-s3");
+  }
+  const auto* wan = catalog_by_path("Wan-AI/Wan2.2-TI2V-5B");
+  EXPECT_TRUE(wan != nullptr && has(wan, "Wan2.2_VAE.pth") == 1 &&
+              has(wan, "diffusion_pytorch_model") == 0 &&
+              has(wan, "models_t5") == 0);
 }

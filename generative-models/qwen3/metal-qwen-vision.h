@@ -16,6 +16,7 @@
 #include "apple-silicon/metal-compute/compute-library.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -202,6 +203,16 @@ public:
   // is invisible to the profiler. Mirrors MetalGemma4VisionEncoder.
   void set_session(const SessionContextIntf* s) { _session = s; }
 
+  // THE FLOP METER (perf-flops): what the encodes counted -- every
+  // projection at 2 M N K, each temporal cell's attention over its
+  // patches' pairs -- and flushed, credited to the GPU as each retires.
+  // Each encode keeps a tally of its own (a tower shared by stages may
+  // encode on two threads at once); this is their sum.
+  std::uint64_t flops_counted() const noexcept
+  {
+    return _flops_counted.load(std::memory_order_relaxed);
+  }
+
 private:
   MetalQwenVisionEncoder() = default;
 
@@ -282,6 +293,7 @@ private:
   // is either an alias of a buffer the set owns or a view into its mmap.
   // Null on the GGUF-mmproj path, which owns its tensors outright.
   std::shared_ptr<WeightSet> _ws;
+  std::atomic<std::uint64_t> _flops_counted{0};   // see flops_counted()
 };
 
 }  // namespace vpipe::genai

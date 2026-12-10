@@ -1587,21 +1587,27 @@ private:
     }
     if (!has_int && !has_frac) fail("invalid number");
 
+    // An integer no 64-bit kind holds (Python's json writes them:
+    // Hugging Face's tokenizer_config.json carries model_max_length
+    // 1000000000000000019884624838656) reads as the nearest Real, as
+    // Python reads it as a float and most JSON libraries do.
+    constexpr uint64_t kMaxNeg
+      = static_cast<uint64_t>(numeric_limits<int64_t>::max()) + 1ULL;
+    bool wide = false;
     if (!has_dot && !has_exp) {
+      uint64_t mag = 0;
+      auto res = std::from_chars(num.data(), num.data() + num.size(), mag);
+      wide = res.ec == errc::result_out_of_range || (neg && mag > kMaxNeg);
+    }
+    if (!has_dot && !has_exp && !wide) {
       // Integer
       uint64_t mag = 0;
       auto res = std::from_chars(num.data(), num.data() + num.size(), mag);
-      if (res.ec == errc::result_out_of_range) {
-        fail("integer literal exceeds 64-bit range");
-      }
       if (res.ec != errc{} || res.ptr != num.data() + num.size()) {
         fail("invalid integer literal");
       }
       auto p = make_unique<FlexData::Impl>();
       if (neg) {
-        constexpr uint64_t kMaxNeg
-          = static_cast<uint64_t>(numeric_limits<int64_t>::max()) + 1ULL;
-        if (mag > kMaxNeg) fail("negative integer exceeds int64 range");
         int64_t v = (mag == kMaxNeg) ? numeric_limits<int64_t>::min() :
                                        -static_cast<int64_t>(mag);
         p->kind = FlexKind::Int;

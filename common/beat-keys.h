@@ -181,6 +181,10 @@ inline constexpr std::string_view kCropBox = "crop_box";
 // returns it at the size asked for. generate-video sets it on the
 // latent; vae-decode resizes. Absent: as decoded.
 inline constexpr std::string_view kResizeTo = "resize_to";
+// The filter kResizeTo is done with (String): "lanczos" (absent) or
+// "bicubic" (Pillow's BICUBIC on the 8-bit pixels: Ideogram 4.6 returns
+// an edit at its reference's size that way).
+inline constexpr std::string_view kResizeFilter = "resize_filter";
 // DWD (decoding without a decoder): the beat is not a latent but a DiT's
 // last-step FEATURES, bf16 [rows, hidden], for a pixel head to decode.
 // `dwd_head` the file the head is in (String: an adapter's, its

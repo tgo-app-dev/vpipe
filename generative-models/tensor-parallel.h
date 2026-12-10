@@ -224,6 +224,10 @@ public:
   // are the decode stage's own -- so a transport pairs a rank's channel
   // with the peer's of the same kind, by that key or by params a host
   // gives each stage apart (a port each), never by the order they open.
+  // Two DiT stages of one graph do the same -- a two-stage sampler's
+  // draft and refine (DWD UltraFrame), the next prompt's draft beside
+  // this prompt's refine -- and neither's share carries the key, so only
+  // their params tell them apart.
   virtual std::shared_ptr<TpChannel> open(const FlexData& params,
                                           const TpShare&  share,
                                           std::string*    err) = 0;

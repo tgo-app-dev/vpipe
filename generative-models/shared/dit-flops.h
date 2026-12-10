@@ -172,20 +172,24 @@ class SolFlops {
     return (std::uint64_t)((double)dense * _ratio);
   }
   // After the forward's final wait, with the GPU counter complete:
-  // `kept` is MetalSolAttention::exact_blocks().
-  void finish(long long kept) noexcept
+  // `kept` is MetalSolAttention::exact_blocks(). Returns what it credited
+  // the meter itself (the first forward's routed attention, which
+  // routed() could not count yet; 0 after), for a caller whose own count
+  // must equal the meter's.
+  std::uint64_t finish(long long kept) noexcept
   {
-    if (_blocks <= 0) { return; }
+    if (_blocks <= 0) { return 0; }
     const double r =
         std::clamp((double)kept / (double)_blocks, 0.0, 1.0);
+    std::uint64_t late = 0;
     if (_ratio < 0.0 && _dense > 0 && perf_flops::available()) {
-      perf_flops::credit(perf_flops::kGpu,
-                         (std::uint64_t)((double)_dense * r), _t0,
-                         perf_flops::now_ns());
+      late = (std::uint64_t)((double)_dense * r);
+      perf_flops::credit(perf_flops::kGpu, late, _t0, perf_flops::now_ns());
     }
     _ratio  = r;
     _blocks = 0;
     _dense  = 0;
+    return late;
   }
   // The ratio routed attention is counted at; < 0 before any forward
   // has finished.

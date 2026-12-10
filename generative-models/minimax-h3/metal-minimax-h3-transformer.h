@@ -416,6 +416,11 @@ class MetalMiniMaxH3Transformer {
     // (alone, they set the step count as `sigmas` do). Empty: the audio
     // follows the video as before.
     std::vector<double> audio_sigmas;
+    // A TWO-STAGE adapter's mode (`two_stage_mode`: fast | cinema |
+    // draft; DWD UltraFrame): how its grid is split between the draft
+    // and the refine of the upscaled draft (ultraframe_grid). Empty: the
+    // adapter's own.
+    std::string two_stage_mode;
     // MiniMax-H3-Image only: the smallest area a picture is GENERATED
     // at (`min_generation_area`), 0 the model's own (minimax-h3-image.h).
     std::int64_t min_generation_area = 0;
@@ -660,10 +665,18 @@ class MetalMiniMaxH3Transformer {
   // which streams them as any H3 does (its streamed set of cut factors).
   // `pruned` is the DiT's Config, pruned or not: a Flash one's blocks
   // are counted by the release's index, the dropped left out.
+  // `mc`: the GPU the DiT will run on, with `pruned`'s int8 settings
+  // (i8_gemm, i8_tier, ane_ffn) the load's. A block projection's
+  // overwrite stored as int8 ConvRot is then booked as the token tiers
+  // hold it -- its codes and row scales, as stored -- where the int8
+  // context there runs it so (bind_sets_); else, and with no GPU, at
+  // the bf16 it is widened to.
   static LoraFootprint lora_footprint(const std::string& path,
                                       int n_layers = 0,
                                       const Config* pruned = nullptr,
-                                      const TpShare* tp = nullptr);
+                                      const TpShare* tp = nullptr,
+                                      metal_compute::MetalCompute* mc =
+                                          nullptr);
   // Whether an adapter FILE moves a pruned DiT's timestep embedding (it
   // adapts the timestep MLP, or is a flow map), so the forward needs the
   // off-curve tables bake_adaln builds (off_curve_bytes).
@@ -779,6 +792,13 @@ class MetalMiniMaxH3Transformer {
     // rather than in double: a pi-Flow adapter's (pi_flow_contract_of),
     // whose `sigmas` are float32 values.
     bool   shift_f32 = false;
+    // A TWO-STAGE contract (DWD UltraFrame's): its first `split` steps
+    // make a draft at a low size, run to the draft's clean estimate (the
+    // last of them stepped to 0, ComfyUI's denoised output); the draft's
+    // latent is upscaled, and the rest of the grid is a refine of it
+    // (generate-video's init latent), its soundtrack carried. `sigmas`
+    // is then the WHOLE grid. 0: one stage.
+    int    split = 0;
     int    slot = -1;                  // which adapter slot states it
   };
   // A pi-Flow adapter's contract (pi-H3, Lakonik/pi-H3), which no
@@ -797,6 +817,35 @@ class MetalMiniMaxH3Transformer {
   // no grid for, a policy other than DX).
   static bool pi_flow_contract_of(const std::string& adapter_file,
                                   SamplingContract* out, std::string* err);
+  // DWD UltraFrame's contract (Relic-Studios/DWD-UltraFrame), which
+  // no manifest states either: told by its header's `pih3_perfected`
+  // beside a DX `policy_config`. Trained on the Ref2VA DiT, shifts 12 /
+  // 6, Euler, TWO STAGES (`split`): ultraframe_grid's `fast` mode, the
+  // release's default. False with `err` empty for another file.
+  static bool ultraframe_contract_of(const std::string& adapter_file,
+                                     SamplingContract* out,
+                                     std::string* err);
+  // UltraFrame's raw grid for a mode (its ComfyUI node's MODE_PRESETS),
+  // terminal 0 included, and where the second stage starts: `fast` 2 +
+  // 1 steps (max_raw_t 0.96, final_step_size_scale 0.45), `cinema` 3 +
+  // 1 (0.96, 0.70), `draft` 1 + 1 (0.93, 0.85) -- torch.linspace(max,
+  // max fss / (N - 1 + fss), N) in float32 as ATen computes it on
+  // arm64. False for another mode.
+  static bool ultraframe_grid(std::string_view mode,
+                              std::vector<double>* raw, int* split);
+  // A two-stage contract's VIDEO sigmas as run for `mode` (empty: the
+  // contract's own grid), shifted in double at `video_shift`: the
+  // draft's (`stage` 1: its first `split` sigmas, then 0) or the
+  // refine's (`stage` 2: from sigma `split` to 0). Empty when the mode
+  // or the stage is not one.
+  static std::vector<double> two_stage_sigmas(const SamplingContract& c,
+                                              std::string_view mode,
+                                              int stage,
+                                              double video_shift);
+  // The most steps ONE clip of a contract runs: its grid's, or for a
+  // two-stage contract the longer stage of any mode (cinema's 3-step
+  // draft) -- what a plan bounds the AdaLN bake by.
+  static int contract_clip_steps(const SamplingContract& c);
   // The release's raw pi-Flow grid for `steps` (2 or 4), float32 values,
   // terminal 0 included; empty for another count. `release` "1.0" or
   // "1.5"; another is 1.0's.
@@ -829,6 +878,12 @@ class MetalMiniMaxH3Transformer {
   // sampler the release warns against.
   static bool sampling_contract_of(const std::string& adapter_file,
                                    SamplingContract* out, std::string* err);
+  // Whichever contract an adapter file states, in the order a bind reads
+  // them: a manifest (sampling_contract_of), DWD UltraFrame's header
+  // (ultraframe_contract_of), a pi-Flow header (pi_flow_contract_of).
+  // False with `err` empty for a file that states none.
+  static bool contract_of(const std::string& adapter_file,
+                          SamplingContract* out, std::string* err);
   // The partition a contract's `trunk` names ("fl2va" / "ref2va"), or
   // empty for a trunk this model does not know.
   static std::string contract_partition(const SamplingContract& c);
@@ -1287,6 +1342,14 @@ class MetalMiniMaxH3Transformer {
   // What the forwards have encoded for perf-flops, credited to the GPU
   // as each block retires (generative-models/shared/dit-flops.h).
   const GpuFlopsTally& gpu_flops() const noexcept { return _flops; }
+  // Everything the forwards credited the meter with: the tally's flushed
+  // count plus what Sol credited itself at a load's first forward (its
+  // routed attention at the share that forward realized, which routed()
+  // could not count while it encoded). A stage's rate reads this.
+  std::uint64_t flops_counted() const noexcept
+  {
+    return _flops.flushed() + _sol_late;
+  }
 
   // What the attached branch's blocks hold, plus the two per-forward
   // buffers the hybrid adds. Reported apart from resident_block_bytes()
@@ -2951,11 +3014,13 @@ class MetalMiniMaxH3Transformer {
   // from load() once the blocks exist.
   bool bind_lora_(const LoraSpec& spec, LoraSlot& slot, std::string* err);
   // The file's whole-tensor overwrites (LoraSlot::set_blocks & co.),
-  // in the diffusers spelling pi-H3 publishes. `*took` false for a file
-  // that carries none; false + `err` for one this DiT cannot take (the
-  // AdaLN's on a released DiT, a tensor of no known place, a rank).
+  // in the diffusers spelling pi-H3 publishes or this model's own (DWD
+  // UltraFrame's, int8 ConvRot projections among them). `*took` false
+  // for a file that carries none; `*diffusers` which spelling it took;
+  // false + `err` for one this DiT cannot take (the AdaLN's on a
+  // released DiT, a tensor of no known place, two spellings at once).
   bool bind_sets_(const std::string& path, LoraSlot& slot, bool* took,
-                  std::string* err);
+                  bool* diffusers, std::string* err);
   // Main block L as a forward runs it: `b`, or -- where a live slot
   // overwrites any of its projections -- a copy in `tmp` with them in
   // place.
@@ -3142,6 +3207,7 @@ class MetalMiniMaxH3Transformer {
   // retire; Sol's exact half at the keep ratio it realizes.
   GpuFlopsTally _flops;
   SolFlops _sol_flops;
+  std::uint64_t _sol_late = 0;   // what _sol_flops.finish() credited
   // The int8 QK prologue and its operands. Null when the box has no
   // matrix cores or the config did not ask -- and every use is guarded,
   // because a box without them runs the same forward densely.

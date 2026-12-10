@@ -16,11 +16,13 @@
 #include "apple-silicon/tensor-beat.h"
 #include "common/beat-payload-intf.h"
 #include "common/flex-data.h"
+#include "common/perf-flops.h"
 #include "common/perf-scope.h"
 #include "common/vpipe-format.h"
 #include "generative-models/flashvsr/flashvsr-family.h"
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/minimax-h3/minimax-h3-references.h"
+#include "generative-models/pil-resize.h"
 #include "generative-models/tensor-parallel.h"
 #include "generative-models/shared/comfy-checkpoint.h"
 #include "generative-models/weight-set.h"
@@ -788,7 +790,7 @@ VaeDecodeStage::load_note_(const VpipeFormat& msg) const
 // carry it -- one registry lookup per beat, against a decode measured
 // in hundreds of milliseconds.
 void
-VaeDecodeStage::publish_image_arena_(int px_w, int px_h)
+VaeDecodeStage::publish_image_arena_(int px_w, int px_h, std::size_t extra)
 {
   if (px_w <= 0 || px_h <= 0 || _hf_dir.empty()) { return; }
   // The VAE `video_vae_dir` names, read as the root of itself, where it
@@ -796,7 +798,7 @@ VaeDecodeStage::publish_image_arena_(int px_w, int px_h)
   const std::string root = resolve_model_dir(session(), _hf_dir);
   revise_decode_arena_(model_memory::vae_decode_scratch_bytes(
       h3_vae_root_(root) == root ? root : vae_resolved_(root), px_w,
-      px_h));
+      px_h) + extra);
 }
 
 void
@@ -1963,6 +1965,113 @@ crop_to_box_(const TensorBeatPayload& lat,
   return true;
 }
 
+// A picture made on a canvas other than the size asked for comes back at
+// that size (sideband::kResizeTo [w, h] on the latent), resized as its
+// reference does on its 8-bit pixels: Pillow's BICUBIC
+// (sideband::kResizeFilter "bicubic") or Lanczos (the default). An F16
+// picture is rounded to 8 bits for it, as the reference's is. True if
+// resized; `why` names a resize asked for and not done.
+bool
+resize_back_(const TensorBeatPayload& lat,
+             std::unique_ptr<TensorBeatPayload>& out, std::string* why)
+{
+  if (!lat.sideband.is_object() || out == nullptr ||
+      out->shape.size() != 3) {
+    return false;
+  }
+  FlexData sb = lat.sideband;            // as_object() is a view: keep it
+  auto so = sb.as_object();
+  if (!so.contains(sideband::kResizeTo)) { return false; }
+  const FlexData rz = so.at(sideband::kResizeTo);
+  if (!rz.is_array() || rz.as_array().size() != 2) { return false; }
+  const int rw = (int)rz.as_array().at(0).as_int(0);
+  const int rh = (int)rz.as_array().at(1).as_int(0);
+  const int C = (int)out->shape[0], H = (int)out->shape[1];
+  const int W = (int)out->shape[2];
+  if (rw <= 0 || rh <= 0 || (rw == W && rh == H)) { return false; }
+  std::string filter = "lanczos";
+  if (so.contains(sideband::kResizeFilter)) {
+    filter = std::string(so.at(sideband::kResizeFilter).as_string(""));
+  }
+  if (filter != "lanczos" && filter != "bicubic") {
+    *why = fmt("unknown resize filter '{}'", filter)();
+    return false;
+  }
+  if (filter == "lanczos" && C != 3) {
+    *why = "the Lanczos resize takes RGB only";
+    return false;
+  }
+  const bool f16 = out->dtype == TensorBeat::DType::F16;
+  if (!f16 && out->dtype != TensorBeat::DType::U8) {
+    *why = "the picture is neither U8 nor F16";
+    return false;
+  }
+  const std::size_t n = (std::size_t)C * H * W;
+  const auto src = out->materialize_contiguous();
+  std::vector<std::uint8_t> px;
+  const std::uint8_t* p8 = src.data();
+  if (f16) {
+    px.resize(n);
+    const auto* h = reinterpret_cast<const _Float16*>(src.data());
+    for (std::size_t i = 0; i < n; ++i) {
+      float u = (float)h[i];
+      if (!(u > 0.0f)) { u = 0.0f; }
+      if (u > 1.0f) { u = 1.0f; }
+      px[i] = (std::uint8_t)std::lround(u * 255.0f);
+    }
+    p8 = px.data();
+  }
+  std::vector<std::uint8_t> rs;
+  if (filter == "bicubic") {
+    rs.resize((std::size_t)C * rh * rw);
+    genai::pil_resize_bicubic_u8(p8, C, H, W, rs.data(), rh, rw);
+  } else if (!genai::minimax_h3::resize_lanczos_planar_rgb(p8, H, W, rh, rw,
+                                                           &rs)) {
+    *why = "the Lanczos resize failed";
+    return false;
+  }
+  auto res = std::make_unique<TensorBeatPayload>();
+  res->dtype = out->dtype;
+  res->shape = {C, rh, rw};
+  res->sideband = out->sideband;
+  const std::size_t m = (std::size_t)C * rh * rw;
+  res->resize_contiguous(m);
+  if (f16) {
+    auto* d = reinterpret_cast<_Float16*>(res->bytes_());
+    for (std::size_t i = 0; i < m; ++i) {
+      d[i] = (_Float16)((float)rs[i] / 255.0f);
+    }
+  } else {
+    std::memcpy(res->bytes_(), rs.data(), m);
+  }
+  out = std::move(res);
+  return true;
+}
+
+// What resize_back_ holds on the host beside the decoded C x H x W
+// picture it is handed, at most (a crop first only makes it less): the
+// picture read contiguous, its 8-bit copy (F16), Pillow's horizontal
+// pass, the resized pixels and the beat they go out in. 0 when the
+// latent asks for no resize.
+std::size_t
+resize_back_bytes_(const TensorBeatPayload& lat, int C, int H, int W,
+                   std::size_t elt)
+{
+  if (!lat.sideband.is_object()) { return 0; }
+  FlexData sb = lat.sideband;            // as_object() is a view: keep it
+  auto so = sb.as_object();
+  if (!so.contains(sideband::kResizeTo)) { return 0; }
+  const FlexData rz = so.at(sideband::kResizeTo);
+  if (!rz.is_array() || rz.as_array().size() != 2) { return 0; }
+  const std::size_t rw = (std::size_t)std::max<std::int64_t>(
+      0, rz.as_array().at(0).as_int(0));
+  const std::size_t rh = (std::size_t)std::max<std::int64_t>(
+      0, rz.as_array().at(1).as_int(0));
+  if (rw == 0 || rh == 0) { return 0; }
+  const std::size_t c = (std::size_t)C, in = c * H * W;
+  return in * elt + in + c * H * rw + c * rh * rw * (1 + elt);
+}
+
 // One decoded sample, already mapped to 0..1, into a picture of either
 // dtype: U8 rounded, F16 as it is -- both clamped to 0..1 (NaN to 0), as
 // the reference's PIL conversion clamps.
@@ -2472,6 +2581,24 @@ cross(genai::TpChannel& ch, int rank, std::uint16_t* clip, int C, int F,
 
 #endif
 
+void
+VaeDecodeStage::resize_back_said_(const TensorBeatPayload& lat,
+                                  std::unique_ptr<TensorBeatPayload>& out)
+{
+  if (out == nullptr || out->shape.size() != 3) { return; }
+  const int dw = (int)out->shape[2], dh = (int)out->shape[1];
+  std::string why;
+  if (resize_back_(lat, out, &why)) {
+    session()->info(fmt(
+        "VaeDecodeStage('{}'): generated at {}x{}, resized to the {}x{} "
+        "asked for", this->id(), dw, dh, out->shape[2], out->shape[1]));
+  } else if (!why.empty()) {
+    session()->warn(fmt(
+        "VaeDecodeStage('{}'): {}; the picture is emitted at {}x{}",
+        this->id(), why, dw, dh));
+  }
+}
+
 Job
 VaeDecodeStage::process(RuntimeContext& ctx)
 {
@@ -2693,7 +2820,12 @@ VaeDecodeStage::process(RuntimeContext& ctx)
     // config geometry to declare from -- and Qwen-Image-Edit has no
     // free_*_dit_for_decode_ at all, so nothing upstream states it
     // either. Same estimator the plan used, at the real pixel size.
-    publish_image_arena_(w16 * px, h16 * px);
+    // An edit made on its reference's grid goes back to the size that
+    // picture came in at (Ideogram 4.6): the resize books its own bytes.
+    publish_image_arena_(
+        w16 * px, h16 * px,
+        resize_back_bytes_(*tbp, 3, h16 * px, w16 * px,
+                           TensorBeat::byte_size_of(_out_dtype)));
     const std::size_t nz = (std::size_t)Cdit * h16 * w16;
     metal_compute::SharedBuffer z = mc->make_shared_buffer(nz * 2);
     { auto* d = static_cast<_Float16*>(z.contents());
@@ -2733,6 +2865,7 @@ VaeDecodeStage::process(RuntimeContext& ctx)
           "reference's {}x{}", this->id(), W, H, out->shape[2],
           out->shape[1]));
     }
+    resize_back_said_(*tbp, out);
     forward_model_name_(*tbp, *out);
     if (_unload_idle) { unload_vae_(); }
     co_await ctx.write(0, std::move(out));
@@ -3055,6 +3188,15 @@ VaeDecodeStage::process(RuntimeContext& ctx)
       // the only unit the decode passes through often enough to be worth
       // reporting, and it is what the bar counts.
       UiProgress bar = session()->open_progress("vae decode");
+      // THE ACHIEVED RATE (perf-flops): what the decoder counted over the
+      // decode's wall time.
+      const auto dec_t0 = std::chrono::steady_clock::now();
+      const std::uint64_t dec_f0 = fastd ? fastd->gpu_flops().flushed()
+                                         : _h3_vae->gpu_flops().flushed();
+      const std::uint64_t dec_a0 =
+          perf_flops::available()
+              ? perf_flops::totals(perf_flops::kAne).flops
+              : 0;
       if (fastd) {
         if (tp_split_asked_()) {
           session()->warn(fmt("VaeDecodeStage('{}'): tensor_parallel: the "
@@ -3112,6 +3254,27 @@ VaeDecodeStage::process(RuntimeContext& ctx)
         _h3_vae->set_tile_progress(nullptr);
       }
       bar.finish();
+      if (!rgb.empty() && F > 0) {
+        const double s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - dec_t0).count();
+        const double tf =
+            (double)((fastd ? fastd->gpu_flops().flushed()
+                            : _h3_vae->gpu_flops().flushed()) -
+                     dec_f0) * 1e-12;
+        const double ane =
+            perf_flops::available()
+                ? (double)(perf_flops::totals(perf_flops::kAne).flops -
+                           dec_a0) * 1e-12
+                : 0.0;
+        session()->info(fmt(
+            "VaeDecodeStage('{}'): {} decoded {} frame(s) of {}x{} in "
+            "{:.1f} s: {:.2f} TFLOP counted, {:.1f} TFLOP/s{}", this->id(),
+            dwd_beat ? "the DWD pixel head"
+                     : fastd ? "the fast decoder" : "the video VAE",
+            F, lw * vp, lh * vp, s, tf, s > 0.0 ? tf / s : 0.0,
+            ane > 0.0 ? fmt(" (+ {:.2f} TFLOP on the ANE)", ane)()
+                      : std::string()));
+      }
       // Set the module booking to what is HELD after this decode: the
       // module's bytes when the tier armed, 0 when it declined. Both ways,
       // every clip, so the ledger follows a reload that arms after one that
@@ -4126,7 +4289,11 @@ VaeDecodeStage::process(RuntimeContext& ctx)
     // config geometry to declare from -- and Qwen-Image-Edit has no
     // free_*_dit_for_decode_ at all, so nothing upstream states it
     // either. Same estimator the plan used, at the real pixel size.
-  publish_image_arena_(w8 * px, h8 * px);
+  publish_image_arena_(
+      w8 * px, h8 * px,
+      resize_back_bytes_(*tbp, std::max(3, _vae->config().out_channels),
+                         h8 * px, w8 * px,
+                         TensorBeat::byte_size_of(_out_dtype)));
   metal_compute::SharedBuffer zw = _vae->unwhiten(z, h8, w8);
   if (zw.empty()) {
     session()->warn(fmt(
@@ -4183,6 +4350,7 @@ VaeDecodeStage::process(RuntimeContext& ctx)
         "reference's {}x{}", this->id(), W, H, out->shape[2],
         out->shape[1]));
   }
+  resize_back_said_(*tbp, out);
   forward_model_name_(*tbp, *out);
   if (_unload_idle) { unload_vae_(); }
   co_await ctx.write(0, std::move(out));

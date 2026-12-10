@@ -24,6 +24,7 @@
 namespace vpipe {
 namespace genai {
 
+class GpuFlopsTally;
 class I8GemmContext;
 class MetalSageAttention;
 class WeightSet;
@@ -171,6 +172,14 @@ class Ops {
   // VPIPE_RELAYVSR_NO_MMA2=1 keeps them on the steel tiles).
   bool matrix_cores() const noexcept { return _mma; }
   metal_compute::MetalCompute* mc() const noexcept { return _mc; }
+
+  // THE FLOP METER (perf-flops.h): with a tally set, every GEMM, 3x3
+  // conv and cross_attention this load runs is counted into it at encode
+  // -- 2 M N K a projection whatever its route (int8, widened, dense), 4
+  // heads n kn 128 an attention -- and the owner flushes it at its
+  // commits. window_attention is NOT counted (its pairs depend on the
+  // windows). Null (the default): nothing counted.
+  void set_flops(GpuFlopsTally* t) noexcept { _flops = t; }
 
   // y[M, N] = x[M, K] W[N, K]^T (+ b). Byte offsets on x and y.
   void gemm(metal_compute::ComputeEncoder& enc,
@@ -347,16 +356,53 @@ class Ops {
   // P*V too (MetalSageAttention's prologue, into the encoder before the
   // dispatch) -- from 4096 queries, where it pays. Without matrix cores
   // `i8` is ignored.
+  // `q_off`, `kv_off` (K and V alike) and `o_off` are byte offsets: a
+  // range of a token-major buffer's rows (Vidu-S3's keys are one buffer
+  // the history, the references and the streams are written into).
+  // `lay` lays an operand out HEAD-MAJOR instead -- [heads, rows, 128],
+  // its heads `rows` rows apart (Vidu-S3's keys under Sol-Attn, which
+  // reads them so); 0 (and no `lay`) keeps it token-major. The kernel is
+  // the same either way: only its strides move.
+  struct CrossLayout {
+    int q_rows = 0, kv_rows = 0, o_rows = 0;
+  };
   void cross_attention(metal_compute::ComputeEncoder& enc,
                        const metal_compute::SharedBuffer& q, int n,
                        const metal_compute::SharedBuffer& k,
                        const metal_compute::SharedBuffer& v, int kn,
                        const metal_compute::SharedBuffer& out,
-                       int heads, int i8 = 0) const;
+                       int heads, int i8 = 0, std::size_t q_off = 0,
+                       std::size_t kv_off = 0, std::size_t o_off = 0,
+                       const CrossLayout* lay = nullptr) const;
+  // The SageAttention prologue cross_attention runs, for a caller that
+  // drives another attention over the same calls -- Sol-Attn's exact
+  // half, which takes it at the same tiles (one prologue, reserved once
+  // for the run's widest call, serves both). Null where cross_attention
+  // takes no int8 (no matrix cores, or none loaded).
+  MetalSageAttention* cross_sage() const noexcept
+  {
+    return _xnax ? _sage_x.get() : nullptr;
+  }
+  // The query rows from which cross_attention takes that int8 (4096;
+  // VPIPE_RELAYVSR_XSAGE_MIN_ROWS, read per call).
+  static int sage_min_rows();
   bool cross_on_matrix_cores() const noexcept { return _xnax; }
   // What its int8 prologue holds (MetalSageAttention's scratch, grown to
   // the largest call). 0 at `i8` 0, and where `n` takes no int8.
   static std::uint64_t cross_int8_bytes(int heads, int n, int kn, int i8);
+  // Builds that scratch for calls of up to `n` queries over `kn` keys,
+  // before the first: without it a call of another geometry rebuilds it
+  // at its own (a model whose calls differ, Vidu-S3's, would build one a
+  // call inside one command buffer, each kept until it completes). Holds
+  // cross_int8_bytes(heads, n, kn, i8). False where nothing is built --
+  // no int8 here, `n` under the int8 line, or the allocation refused.
+  bool reserve_cross_int8(int heads, int n, int kn, int i8) const;
+  // TEST SEAM: the cross-attentions that ran int8 since load (1 the QK, 2
+  // the P*V too).
+  long cross_int8_calls(int mode) const noexcept
+  {
+    return mode == 2 ? _x8_calls[1] : mode == 1 ? _x8_calls[0] : 0;
+  }
 
   // The kernels, by name -- relayvsr.metal's and a few shared ones.
   metal_compute::ComputeFunction upload, lq_rows, rms_silu, patch_rows,
@@ -407,6 +453,9 @@ class Ops {
   metal_compute::ComputeFunction _fn_xnax[3][4];
   bool _xnax = false;
   std::unique_ptr<MetalSageAttention> _sage_x;
+  mutable long _x8_calls[2] = {0, 0};
+  GpuFlopsTally* _flops = nullptr;
+  void count_gemm_(long long m, long long n, long long k) const;
 };
 
 // VPIPE_RELAYVSR_PROFILE=1: a keyframe's or a frame's GPU time by section.

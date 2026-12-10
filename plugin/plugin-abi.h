@@ -183,7 +183,9 @@
 // A MiniMax H3 rank binds pi-H3's adapters -- their whole-tensor
 // overwrites cut to the share as the weights they replace -- over a
 // pruned DiT in bf16, or in ComfyUI's int8 ConvRot on the int8 Per Token
-// tier (its codes cut on the rotation's group edges).
+// tier (its codes cut on the rotation's group edges). A peer listing
+// only this may refuse that int8 file off the Per Token tiers; one
+// listing tensor-parallel-dwd-ultraframe/1 cuts it on any tier.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_PI_H3 "tensor-parallel-pi-h3/1"
 // train-lora's `tensor_parallel`: a MiniMax H3 LoRA trained split across
 // hosts -- each a rank of the DiT, rank 0 handing the others its encoded
@@ -227,6 +229,21 @@
 // downs by columns), on its own two-time embedding or pi-H3's stock
 // curve. A Flash rank is stated only to a peer listing this.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_FLASH "tensor-parallel-flash/1"
+// vidu-s3-generate's `tensor_parallel`: Vidu S3's backbone (Pro's MoE in
+// whole quarters of its heads, the release's own ranks; Mini's at any
+// head) and its refiner split by heads, every partial sum exchanged
+// before its gated residual, one channel a clip carrying both models'
+// exchanges in turn. A host states a rank only to a peer listing this.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_VIDU_S3 "tensor-parallel-vidu-s3/1"
+// generate-image's `tensor_parallel` over Ideogram 4.6's DiT: every
+// block cut by heads and feed-forward rows, each sandwich-normed
+// sublayer's partial completed by the others' sum before its post-norm
+// (two exchanges a block, banded under `min_band_rows`); the modulation
+// and the model-level linears whole on every rank, a runtime LoRA's
+// factors cut as the weights. A host states a rank only to a peer
+// listing this.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_IDEOGRAM46 \
+  "tensor-parallel-ideogram46/1"
 // A schedule AS RUN where a graph gives one: scheduler-select's `sigmas`
 // (the flow models' grid, any type), minimax-h3-model-config's
 // `audio_sigmas` beside its `sigmas` -- each a list falling from at most
@@ -254,6 +271,15 @@
 // asks for both only where this is listed.
 #define VPIPE_FEATURE_MINIMAX_H3_KEYFRAMES_WITH_REFERENCES \
   "minimax-h3-keyframes-with-references/1"
+// A MiniMax H3 rank runs DWD UltraFrame, each of its graph's two
+// generate-video stages a rank of one share: the adapter's overwrites in
+// the pruned DiT's own names cut to the share -- blocks 46-49's int8
+// ConvRot held as their share of the codes on the int8 Per Token tiers,
+// as bf16 elsewhere -- and ComfyUI's int8 ConvRot base cut on ANY tier
+// (its codes widened per GEMM off the Per Token tiers and under the
+// ANE's). A host asks a peer for it before handing it such a rank.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_DWD_ULTRAFRAME \
+  "tensor-parallel-dwd-ultraframe/1"
 
 #ifdef __cplusplus
 namespace vpipe { class VpipePluginContext; }

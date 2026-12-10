@@ -25,6 +25,7 @@
 // survived in the first place.
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
 #include "generative-models/flux3/metal-flux3-transformer.h"
+#include "generative-models/ideogram46/metal-ideogram46-transformer.h"
 #include "generative-models/shared/metal-sage-attention.h"
 #include "generative-models/shared/metal-sol-attention.h"
 #include <iterator>
@@ -939,4 +940,147 @@ TEST(image_memory_plan, flux3_books_its_attention_tiers)
   EXPECT_TRUE(pv8 - none == want_pv8);
   EXPECT_TRUE(want_pv8 > want_sage);
   EXPECT_TRUE(sol - none == want_sol);
+}
+
+// IDEOGRAM 4.6's ANE tiers are claimed as one CoreML unit at what the
+// family builds: the feed-forward module, and with ane_qkv the q / k / v
+// module beside it (strictly more), at the joint sequence the picture
+// implies -- and nothing without ane_ffn, or on a tensor-parallel rank,
+// which runs no ANE tier. The activation booking with the ANE asked is
+// the larger of the two arms (beside the ANE the int8 tiers' held layout
+// is off). Configs only: VPIPE_IDEOGRAM46_TEST_MODEL_PATH, the repo root.
+TEST(image_memory_plan, ideogram46_claims_its_ane_modules)
+{
+  const char* root = std::getenv("VPIPE_IDEOGRAM46_TEST_MODEL_PATH");
+  if (root == nullptr || *root == '\0') { return; }
+  using Dit = genai::MetalIdeogram46Transformer;
+  Dit::Config dims;
+  const std::string dit =
+      (std::filesystem::path(root) / "transformer").string();
+  if (!Dit::Config::read_dims(dit, &dims)) { return; }
+  Session sess;
+  struct Got {
+    std::size_t coreml = 0;
+    int coreml_claims = 0;
+    std::size_t scratch = 0;
+  };
+  auto claims = [&](bool ane, bool qkv, bool rank) {
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(root));
+    cfg.as_object().insert("width", FlexData::make_int(1024));
+    cfg.as_object().insert("height", FlexData::make_int(768));
+    if (ane) { cfg.as_object().insert("ane_ffn", FlexData::make_bool(true)); }
+    if (qkv) { cfg.as_object().insert("ane_qkv", FlexData::make_bool(true)); }
+    if (rank) {
+      cfg.as_object().insert(
+          "tensor_parallel",
+          FlexData::from_json("{\"rank\": 0, \"ranks\": 2, \"heads\": "
+                              "[0, 9], \"transport\": \"in-process\"}"));
+    }
+    GenerateImageStage stage(&sess, "t2i", std::vector<InEdge>{},
+                             std::move(cfg));
+    if (!stage.config_error().empty()) {
+      std::printf("[image_memory_plan] config refused: %s\n",
+                  stage.config_error().c_str());
+    }
+    Got g;
+    for (const ResourceClaim& c : stage.declare_resources()) {
+      std::string label;
+      std::size_t ub = 0;
+      int un = 0;
+      if (model_memory::parse_coreml_claim(c, &label, &ub, &un)) {
+        g.coreml += ub * (std::size_t)un;
+        ++g.coreml_claims;
+        continue;
+      }
+      const std::string pre = "ideogram46-dit:t2i|";
+      if (c.kind == model_memory::kScratchKind &&
+          c.key.rfind(pre, 0) == 0) {
+        g.scratch = (std::size_t)std::stoull(c.key.substr(pre.size()));
+      }
+    }
+    return g;
+  };
+  const Got none = claims(false, false, false);
+  const Got ff = claims(true, false, false);
+  const Got both = claims(true, true, false);
+  const Got rank = claims(true, true, true);
+  Dit::Config c = dims;
+  c.ane_ffn = true;
+  const std::size_t want_ff =
+      Dit::ane_runtime_bytes(c, Dit::ane_plan_seq(1024, 768));
+  c.ane_qkv = true;
+  const std::size_t want_both =
+      Dit::ane_runtime_bytes(c, Dit::ane_plan_seq(1024, 768));
+  std::printf("[image_memory_plan] Ideogram 4.6 ANE claim at 1024x768: ff "
+              "%.1f MB (want %.1f), ff+qkv %.1f MB (want %.1f), none %zu, "
+              "a rank %zu claim(s); activations %.1f / %.1f MB (rank "
+              "%.1f)\n", ff.coreml / 1048576.0, want_ff / 1048576.0,
+              both.coreml / 1048576.0, want_both / 1048576.0,
+              (std::size_t)none.coreml_claims,
+              (std::size_t)rank.coreml_claims, none.scratch / 1048576.0,
+              both.scratch / 1048576.0, rank.scratch / 1048576.0);
+  EXPECT_TRUE(none.coreml_claims == 0);
+  EXPECT_TRUE(ff.coreml_claims == 1 && ff.coreml == want_ff);
+  EXPECT_TRUE(both.coreml_claims == 1 && both.coreml == want_both);
+  EXPECT_TRUE(want_both > want_ff && want_ff > 0);
+  EXPECT_TRUE(rank.coreml_claims == 0);
+  // The rank's arm is not vacuous: its activations are its share's.
+  EXPECT_TRUE(rank.scratch > 0 && rank.scratch < none.scratch);
+  // Without int8 the two arms book alike.
+  EXPECT_TRUE(both.scratch == none.scratch && none.scratch > 4096);
+}
+
+// An IDEOGRAM 4.6 EDIT is made at its first picture's size, with that
+// picture beside it as reference tokens (32 x 32 pixels each). The
+// launch cannot see the picture, but it can see the WIRING: a graph with
+// a reference latent wired books the default canvas with its picture as
+// a reference beside it -- more than the text-to-image graph by exactly
+// those 4,096 rows. Configs only: VPIPE_IDEOGRAM46_TEST_MODEL_PATH.
+TEST(image_memory_plan, an_ideogram46_edit_books_its_reference_rows)
+{
+  const char* root = std::getenv("VPIPE_IDEOGRAM46_TEST_MODEL_PATH");
+  if (root == nullptr || *root == '\0') { return; }
+  using Dit = genai::MetalIdeogram46Transformer;
+  Dit::Config dims;
+  const std::string dit =
+      (std::filesystem::path(root) / "transformer").string();
+  if (!Dit::Config::read_dims(dit, &dims)) { return; }
+  Session sess;
+  // Any vertex will do as the producer: the plan reads the edge alone.
+  GenerateImageStage up(&sess, "up", std::vector<InEdge>{},
+                        FlexData::make_object());
+  auto booked = [&](int port) -> std::size_t {
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(root));
+    std::vector<InEdge> in(9, InEdge{nullptr, 0});
+    if (port >= 0) { in[(std::size_t)port] = InEdge{&up, 0}; }
+    GenerateImageStage stage(&sess, "ed", std::move(in), std::move(cfg));
+    const std::string pre = "ideogram46-dit:ed|";
+    for (const ResourceClaim& c : stage.declare_resources()) {
+      if (c.kind == model_memory::kScratchKind &&
+          c.key.rfind(pre, 0) == 0) {
+        return (std::size_t)std::stoull(c.key.substr(pre.size()));
+      }
+    }
+    return 0;
+  };
+  const std::size_t t2i = booked(-1);
+  const std::size_t edit5 = booked(5);
+  const std::size_t edit8 = booked(8);
+  Session probe;
+  auto* mc = probe.metal_compute();
+  const bool nax = mc != nullptr && mc->supports_matrix_cores();
+  const int img = 128 * 128;
+  const std::size_t want_t2i =
+      Dit::forward_scratch_bytes(dims, img + 512, 512, img, false, nax);
+  const std::size_t want_edit = Dit::forward_scratch_bytes(
+      dims, img + 4096 + 512, 512, img, false, nax);
+  std::printf("[image_memory_plan] Ideogram 4.6 launch: text-to-image "
+              "%.1f MB (want %.1f), an edit %.1f / %.1f MB (want %.1f)\n",
+              t2i / 1048576.0, want_t2i / 1048576.0, edit5 / 1048576.0,
+              edit8 / 1048576.0, want_edit / 1048576.0);
+  EXPECT_TRUE(t2i == want_t2i);
+  EXPECT_TRUE(edit5 == want_edit && edit8 == want_edit);
+  EXPECT_TRUE(want_edit > want_t2i);
 }
