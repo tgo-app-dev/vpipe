@@ -28,6 +28,7 @@
 #include "stages/audio-video/image-resample-stage.h"
 #include "stages/generate-image-stage.h"
 #include "stages/ideogram46-model-config-stage.h"
+#include "stages/tensor-list-stage.h"
 #include "stages/vae-decode-stage.h"
 #include "stages/vae-encode-stage.h"
 
@@ -599,4 +600,79 @@ TEST(ideogram46_stage, a_picture_off_the_grid_comes_back_at_its_size)
   EXPECT_TRUE(lt->shape == (std::vector<std::int64_t>{128, 8, 12}));
   EXPECT_TRUE(lt_wh == (std::vector<std::int64_t>{W, H}));
   EXPECT_TRUE(it->shape == (std::vector<std::int64_t>{3, H, W}));
+}
+
+// The same through the `images` LIST, as an edit sends its pictures:
+// each latent carries the size its own picture came in at (vae-encode's
+// list path dropped it, and an edit of a picture off the grid came back
+// at the grid's size, so diff-snapback restored nothing). Two pictures
+// of different sizes, so a size taken from the wrong one shows.
+TEST(ideogram46_stage, each_picture_of_a_list_keeps_its_size)
+{
+  const char* rv = std::getenv("VPIPE_IDEOGRAM46_TEST_MODEL_PATH");
+  if (rv == nullptr || *rv == '\0') {
+    std::printf("  [skip] VPIPE_IDEOGRAM46_TEST_MODEL_PATH unset\n");
+    return;
+  }
+  Session sess;
+  if (sess.metal_compute() == nullptr) { return; }
+  struct Pic { int W, H; std::int64_t gw, gh; };
+  const Pic pics[2] = {{200, 150, 192, 128}, {300, 260, 288, 256}};
+  auto pl = std::make_unique<Pipeline>("ideogram46-off-grid-list", &sess);
+  std::vector<InEdge> items;
+  for (int k = 0; k < 2; ++k) {
+    auto pu = std::make_unique<SourcePicture>(
+        &sess, "pic" + std::to_string(k), std::vector<InEdge>{},
+        FlexData::make_object());
+    pu->H = pics[k].H; pu->W = pics[k].W;
+    pu->chw.resize((std::size_t)3 * pics[k].H * pics[k].W);
+    for (std::size_t i = 0; i < pu->chw.size(); ++i) {
+      pu->chw[i] = (std::uint8_t)((i * (37 + k)) % 251);
+    }
+    auto* pic = pl->insert_stage(std::move(pu));
+    FlexData rc = FlexData::make_object();
+    rc.as_object().insert("fit", FlexData::make_string("shrink_to_grid"));
+    rc.as_object().insert("grid", FlexData::make_int(32));
+    rc.as_object().insert("algorithm", FlexData::make_string("bicubic"));
+    items.push_back({pl->insert_stage(std::make_unique<ImageResampleStage>(
+                         &sess, "fit" + std::to_string(k),
+                         std::vector<InEdge>{{pic, 0}}, std::move(rc))),
+                     0});
+  }
+  auto* list = pl->insert_stage(std::make_unique<TensorListStage>(
+      &sess, "list", std::move(items), FlexData::make_object()));
+  FlexData hf = FlexData::make_object();
+  hf.as_object().insert("hf_dir", FlexData::make_string(rv));
+  auto* venc = pl->insert_stage(std::make_unique<VaeEncodeStage>(
+      &sess, "venc",
+      std::vector<InEdge>{{nullptr, 0}, {nullptr, 0}, {list, 0}},
+      std::move(hf)));
+  auto* lat = static_cast<SinkCapture*>(pl->insert_stage(
+      std::make_unique<SinkCapture>(&sess, "lat",
+                                    std::vector<InEdge>{{venc, 1}},
+                                    FlexData::make_object())));
+  PipelineRuntime rt(pl.get(), &sess);
+  EXPECT_TRUE(rt.launch());
+  rt.wait_idle();
+  rt.stop();
+  ASSERT_TRUE(lat->captured.size() == 1);
+  if (lat->captured.size() != 1) { return; }
+  const auto* lp =
+      dynamic_cast<const TensorListPayload*>(lat->captured[0].get());
+  ASSERT_TRUE(lp != nullptr && lp->items.size() == 2);
+  if (lp == nullptr || lp->items.size() != 2) { return; }
+  for (int k = 0; k < 2; ++k) {
+    const TensorBeat& item = lp->items[k];
+    TensorBeatPayload one;
+    one.sideband = item.sideband;
+    const auto wh = resize_to_(&one);
+    std::printf("[ideogram46_stage] list item %d: %dx%d -> latent "
+                "[%lld, %lld, %lld] resize_to %s\n", k, pics[k].W,
+                pics[k].H, (long long)item.shape[0],
+                (long long)item.shape[1], (long long)item.shape[2],
+                wh.size() == 2 ? "carried" : "NONE");
+    EXPECT_TRUE(item.shape == (std::vector<std::int64_t>{
+                                  128, pics[k].gh / 16, pics[k].gw / 16}));
+    EXPECT_TRUE(wh == (std::vector<std::int64_t>{pics[k].W, pics[k].H}));
+  }
 }

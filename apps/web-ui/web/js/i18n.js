@@ -4324,6 +4324,29 @@ const STRINGS = {
       + '下，它隨片段一起被重新加雜訊，在映射到音訊 shift 的精修 sigma 上'
       + '再次去噪，由精修寫出音軌；未接時，精修保持一段編碼後的靜音且不寫'
       + '音軌。其他精修忽略它'],
+  'port.generate-video.control_latent': ['',
+      '可选（MiniMax-H3，模型配置上设了 `controlnet`）：控制片段的潜变量，'
+      + 'f32 [z, T, h, w]，已白化——即控制视频（深度、姿态、边缘……）按片段'
+      + '的帧数和尺寸经 vae-encode 作为片段编码的结果。它的行作为 ControlNet '
+      + '各块的条件。较短的片段重复其最后一个潜变量帧，较长的被截断；尺寸不同'
+      + '则拒绝。仅限文生视频（无关键帧、参考、引导或精修）',
+      '可選（MiniMax-H3，模型設定上設了 `controlnet`）：控制片段的潛變數，'
+      + 'f32 [z, T, h, w]，已白化——即控制影片（深度、姿態、邊緣……）按片段'
+      + '的影格數和尺寸經 vae-encode 作為片段編碼的結果。它的列作為 '
+      + 'ControlNet 各區塊的條件。較短的片段重複其最後一個潛變數影格，較長'
+      + '的被截斷；尺寸不同則拒絕。僅限文生影片（無關鍵影格、參考、引導或'
+      + '精修）'],
+  'port.generate-video.inpaint_condition': ['',
+      '可选（MiniMax-H3，`controlnet` 带有遮罩通道，如 Union 2.0）：修补'
+      + '条件——源片段连同其 `mask` 经 vae-encode 编码得到的 `latent`，f32 '
+      + '[1 + z, T, h, w]，先是可见度图，再是遮罩后的潜变量。被遮罩的区域会'
+      + '重新生成，其余部分跟随源片段；若同时接了 `control_latent`，重新生成'
+      + '的区域还会跟随控制。帧数和尺寸要求同 `control_latent`',
+      '可選（MiniMax-H3，`controlnet` 帶有遮罩通道，如 Union 2.0）：修補'
+      + '條件——來源片段連同其 `mask` 經 vae-encode 編碼得到的 `latent`，'
+      + 'f32 [1 + z, T, h, w]，先是可見度圖，再是遮罩後的潛變數。被遮罩的'
+      + '區域會重新產生，其餘部分跟隨來源片段；若同時接了 `control_latent`'
+      + '，重新產生的區域還會跟隨控制。影格數和尺寸要求同 `control_latent`'],
   'port.generate-video.latent': ['',
       'f32 潜在视频 [z, T, H/r, W/r]（已白化），边带 {fps, frames}。z/r 即'
       + '常驻模型族的 VAE 几何参数',
@@ -5075,6 +5098,17 @@ const STRINGS = {
       + 'torch 的 CPU 產生器按 `posterior_seed` 為潛在的 [1, z, T, H, W] 抽'
       + '取：Open-H3-Regenerate-2K 編碼草稿時就是這樣做的。單張圖片總是取平'
       + '均值'],
+  'cfg.vae-encode.masked_pixels': ['',
+      "MINIMAX-H3 修补（接了 `mask`）：片段中被遮罩的像素在编码前变成什么。"
+      + "'post_norm'（默认）——在像素归一化之后置零，空洞落在数据集的平均颜"
+      + "色：Union 2.0 的做法。'pre_norm'——在归一化之前于 [0, 1] 中置零，空"
+      + "洞为黑色：首个 Fun-Controlnet-Union 发布版的做法。请与该条件所喂的 "
+      + 'ControlNet 保持一致；两者不符时 generate-video 会发出警告',
+      "MINIMAX-H3 修補（接了 `mask`）：片段中被遮罩的像素在編碼前變成什麼。"
+      + "'post_norm'（預設）——在像素正規化之後置零，空洞落在資料集的平均顏"
+      + "色：Union 2.0 的做法。'pre_norm'——在正規化之前於 [0, 1] 中置零，空"
+      + "洞為黑色：首個 Fun-Controlnet-Union 發布版的做法。請與該條件所餵的 "
+      + 'ControlNet 保持一致；兩者不符時 generate-video 會發出警告'],
   'cfg.vae-encode.posterior_seed': ['',
       '`posterior: sample` 的种子（发布版的 --vae-seed，42）',
       '`posterior: sample` 的種子（發布版的 --vae-seed，42）'],
@@ -5143,6 +5177,29 @@ const STRINGS = {
       + '段片段——即 temporal-stack 發出的形狀，也是影片 VAE 一次呼叫就能編'
       + '碼的形狀，因為它是因果的。影像 VAE 遇到片段會拒絕，而不是只取它的'
       + '第一格'],
+  'port.vae-encode.mask': ['',
+      '可选，仅限 MiniMax-H3：`image` 上片段的修补遮罩（ControlNet 的修补'
+      + '条件）：片段 [frames,C,H,W]，或用于每一帧的单张图片 [C,H,W]；第一个'
+      + '通道高于其取值范围一半处（U8 0..255、f16 0..1、f32 按 '
+      + '`input_range`）标记要重新生成的区域。按发布版的方式适配到片段（重复'
+      + '最后一帧，尺寸不同的帧缩放后再次二值化）。片段中被遮罩的像素在像素'
+      + '归一化之后置零（发布版的 post_norm；`masked_pixels: pre_norm` 则在'
+      + '归一化之前置零，即首个发布版的做法），并以后验均值编码，`latent` '
+      + '输出修补条件：f32 [1 + z, T, h, w]，先是潜变量网格上的可见度图 '
+      + 'trilinear(1 - mask)，再是遮罩后的潜变量（边带 inpaint_condition: '
+      + 'true）——即 generate-video 的 `inpaint_condition`。每个片段读一个'
+      + '节拍；端口结束时保留最后一个',
+      '可選，僅限 MiniMax-H3：`image` 上片段的修補遮罩（ControlNet 的修補'
+      + '條件）：片段 [frames,C,H,W]，或用於每一影格的單張影像 [C,H,W]；第'
+      + '一個通道高於其取值範圍一半處（U8 0..255、f16 0..1、f32 按 '
+      + '`input_range`）標記要重新產生的區域。按發布版的方式適配到片段（重複'
+      + '最後一影格，尺寸不同的影格縮放後再次二值化）。片段中被遮罩的像素在'
+      + '像素正規化之後置零（發布版的 post_norm；`masked_pixels: pre_norm` '
+      + '則在正規化之前置零，即首個發布版的做法），並以後驗均值編碼，'
+      + '`latent` 輸出修補條件：f32 [1 + z, T, h, w]，先是潛變數網格上的可見'
+      + '度圖 trilinear(1 - mask)，再是遮罩後的潛變數（邊帶 '
+      + 'inpaint_condition: true）——即 generate-video 的 '
+      + '`inpaint_condition`。每個片段讀一個節拍；埠結束時保留最後一個'],
   'port.vae-encode.model': ['',
       '可选的共享模型引用，来自 model-select 源；覆盖 hf_dir 配置',
       '可選的共享模型參照，來自 model-select 來源；覆寫 hf_dir 設定'],
@@ -7153,6 +7210,52 @@ const STRINGS = {
       + '（diffusion-sampler-select）決定，預設 Euler。蒸餾模型是按它訓練時的'
       + '網格擬合的，所以少步轉接器換到別的網格上就偏離了訓練條件。留空（預設'
       + '）：模型自己的網格'],
+  'cfg.minimax-h3-model-config.controlnet': ['',
+      '可选：一个 ControlNet（alibaba-pai 的 MiniMax-H3-Fun-Controlnet-'
+      + 'Union：一个 .safetensors，或存放它的已注册模型 / 目录），用于 FL2VA '
+      + 'DiT 上的文生视频：主干旁的一支控制块，每块对一条由控制潜变量（'
+      + 'generate-video 的 `control_latent`，即控制视频经 vae-encode：Canny'
+      + '、深度、HED、MLSD、姿态、涂鸦、布局或灰度）以及在 union 检查点上的'
+      + '修补条件（`inpaint_condition`：源片段在其 `mask` 下经 vae-encode 的'
+      + '潜变量——可见度图和遮罩后片段的潜变量）喂入的流做与主块相同的运算。'
+      + '其提示加在它所喂的主块之后。这是 DiT 旁的第二个检查点：整体常驻，'
+      + '或在容不下 DiT 主干的机器上逐块读取；加载时生效，同 '
+      + '`linear_branch`。不适用于剪枝版或 HyperFlow Flash DiT、拆分的 DiT'
+      + '、VDN 或 TaoMate-H3。Union 2.0 和首个发布版都能加载；首个发布版的'
+      + '修补条件需要 vae-encode 的 `masked_pixels: pre_norm`',
+      '可選：一個 ControlNet（alibaba-pai 的 MiniMax-H3-Fun-Controlnet-'
+      + 'Union：一個 .safetensors，或存放它的已註冊模型 / 目錄），用於 FL2VA '
+      + 'DiT 上的文生影片：主幹旁的一支控制區塊，每塊對一條由控制潛變數（'
+      + 'generate-video 的 `control_latent`，即控制影片經 vae-encode：Canny'
+      + '、深度、HED、MLSD、姿態、塗鴉、版面或灰階）以及在 union 檢查點上的'
+      + '修補條件（`inpaint_condition`：來源片段在其 `mask` 下經 vae-encode '
+      + '的潛變數——可見度圖和遮罩後片段的潛變數）餵入的流做與主區塊相同的'
+      + '運算。其提示加在它所餵的主區塊之後。這是 DiT 旁的第二個檢查點：整'
+      + '體常駐，或在容不下 DiT 主幹的機器上逐塊讀取；載入時生效，同 '
+      + '`linear_branch`。不適用於剪枝版或 HyperFlow Flash DiT、拆分的 DiT'
+      + '、VDN 或 TaoMate-H3。Union 2.0 和首個發布版都能載入；首個發布版的'
+      + '修補條件需要 vae-encode 的 `masked_pixels: pre_norm`'],
+  'cfg.minimax-h3-model-config.controlnet_scale': ['',
+      'ControlNet 的强度（发布版的 control_context_scale）：每个提示在加入'
+      + '前都乘以它。1（默认）为最强的控制，即发布版的；小于 1 则较弱；0 '
+      + '关闭这一支。即时生效：节拍可在不重新加载的情况下改变它',
+      'ControlNet 的強度（發布版的 control_context_scale）：每個提示在加入'
+      + '前都乘以它。1（預設）為最強的控制，即發布版的；小於 1 則較弱；0 '
+      + '關閉這一支。即時生效：節拍可在不重新載入的情況下改變它'],
+  'cfg.minimax-h3-model-config.controlnet_places': ['',
+      '可选：ControlNet 各块所喂的主块，逗号分隔且递增（"0,5,10"）；运行'
+      + '其最前面的若干块，每个位置一块，因为每块读取前一块。不设：文件里的'
+      + '全部块，从 0 起均匀分布在 50 个主块上——Union 2.0 的十块每隔五块'
+      + '一个，第一版的五块每隔十块一个',
+      '可選：ControlNet 各區塊所餵的主區塊，逗號分隔且遞增（"0,5,10"）；'
+      + '執行其最前面的若干區塊，每個位置一塊，因為每塊讀取前一塊。不設：'
+      + '檔案裡的全部區塊，從 0 起均勻分布在 50 個主區塊上——Union 2.0 的十'
+      + '塊每隔五塊一個，第一版的五塊每隔十塊一個'],
+  'cfg.minimax-h3-model-config.controlnet_audio': ['',
+      'ControlNet 的提示是否作用到配乐的行。关闭（默认）时与发布版的训练和'
+      + '运行方式一致：配乐只由主干决定',
+      'ControlNet 的提示是否作用到配樂的列。關閉（預設）時與發布版的訓練和'
+      + '執行方式一致：配樂只由主幹決定'],
   'cfg.minimax-h3-model-config.linear_branch': ['',
       '可选：VDN-H3 的发布根目录——也就是放着它的 config.json 与 '
       + 'linear_branch/ 的那个目录。给了它，每个主 block 的注意力就变成混合式'
@@ -10638,6 +10741,481 @@ const STRINGS = {
       + '输出一张，带着输入的边带',
       '修復（x1）或放大（x2、x4）後的影像，平面 RGB [3, sH, sW]，每輸入一張'
       + '輸出一張，帶著輸入的邊帶'],
+
+  // ---- Depth Estimate (vision) ----
+  'stage.depth-estimate.name': ['', '深度估计', '深度估計'],
+  'stage.depth-estimate.doc': ['',
+      '度量深度：以图片自身的尺寸给出每个像素以米为单位的深度，焦距来自调用'
+      + '方、EXIF 或模型的估计。可处理单张图片，也可把节拍当作一段视频。模型'
+      + '由 hf_dir 选定（目前为 Depth Pro 2），并由其家族在 model_config 输入'
+      + '端口上的模型配置源设置。',
+      '度量深度：以影像自身的尺寸給出每個像素以公尺為單位的深度，焦距來自呼'
+      + '叫方、EXIF 或模型的估計。可處理單張影像，也可把節拍當作一段影片。模'
+      + '型由 hf_dir 選定（目前為 Depth Pro 2），並由其家族在 model_config 輸'
+      + '入埠上的模型設定源設定。'],
+  'cfg.depth-estimate.hf_dir': ['',
+      '深度模型：模型库中的键或其目录的路径。目前为 Depth Pro 2'
+      + '（apple/DepthPro2-S、-B、-L 或 -H：S 最快，H 最准确）；它自己的参'
+      + '数来自 model_config 输入端口上的 depth-pro2-model-config 源',
+      '深度模型：模型庫中的鍵或其目錄的路徑。目前為 Depth Pro 2'
+      + '（apple/DepthPro2-S、-B、-L 或 -H：S 最快，H 最準確）；它自己的參'
+      + '數來自 model_config 輸入埠上的 depth-pro2-model-config 源'],
+  'cfg.depth-estimate.mode': ['',
+      '"picture"（默认）：每个节拍各自独立，焦距各自求。"video"：所有节拍是'
+      + '同一段视频，按模型读视频的方式处理（Depth Pro 2：交叉淡化的片段或逐'
+      + '帧，见其模型配置的 video_mode、window 与 overlap），只用一个焦距',
+      '"picture"（預設）：每個節拍各自獨立，焦距各自求。"video"：所有節拍是'
+      + '同一段影片，按模型讀影片的方式處理（Depth Pro 2：交叉淡化的片段或逐'
+      + '格，見其模型設定的 video_mode、window 與 overlap），只用一個焦距'],
+  'cfg.depth-estimate.f_px': ['',
+      '输入的焦距（像素），已知时填写（标定过的相机）。0（默认）：取自图片'
+      + ' EXIF，否则估计',
+      '輸入的焦距（像素），已知時填寫（校正過的相機）。0（預設）：取自影像'
+      + ' EXIF，否則估計'],
+  'cfg.depth-estimate.use_exif': ['',
+      '元数据输入端口的 EXIF 带有 FocalLengthIn35mmFilm 时，用它求焦距（与'
+      + '参考实现相同）。默认 true',
+      '中繼資料輸入埠的 EXIF 帶有 FocalLengthIn35mmFilm 時，用它求焦距（與'
+      + '參考實作相同）。預設 true'],
+  'cfg.depth-estimate.i8_gemm': ['',
+      '加速模式（有损）：编码器（及焦距估计器）各块的投影——q|k|v、注意力'
+      + '输出、MLP 的两层——走 int8 GEMM 档位；图块嵌入和解码器保持 f16。'
+      + '仅矩阵核心（M5 及之后）：其他 GPU 上不起作用。环境变量 '
+      + 'VPIPE_I8_GEMM 优先',
+      '加速模式（有損）：編碼器（及焦距估計器）各區塊的投影——q|k|v、注意力'
+      + '輸出、MLP 的兩層——走 int8 GEMM 檔位；圖塊嵌入和解碼器保持 f16。'
+      + '僅矩陣核心（M5 及之後）：其他 GPU 上不起作用。環境變數 '
+      + 'VPIPE_I8_GEMM 優先'],
+  'cfg.depth-estimate.i8_gemm_tier': ['',
+      'i8_gemm 用哪种 int8：accurate（默认）每次调用以 64 为组量化 f16 '
+      + '权重（只对深度 1024 及以上的投影：S 和 B 的注意力投影保持 f16）；'
+      + 'fast 和 token 以旋转分组或逐通道把投影常驻为 int8（约为其字节数'
+      + '的一半）；token_plain 同 token 但不旋转',
+      'i8_gemm 用哪種 int8：accurate（預設）每次呼叫以 64 為組量化 f16 '
+      + '權重（只對深度 1024 及以上的投影：S 和 B 的注意力投影保持 f16）；'
+      + 'fast 和 token 以旋轉分組或逐通道把投影常駐為 int8（約為其位元組數'
+      + '的一半）；token_plain 同 token 但不旋轉'],
+  'cfg.depth-estimate.sage_attn': ['',
+      '加速模式（有损）：在矩阵核心上用 SageAttention 的 int8 QK 计算每个'
+      + '查询行数 2048 及以上的注意力（Q、K 逐 token，K 以其均值平滑）：'
+      + '约 1.5 MP 起的图片各块，片段或缓存的跨帧块。仅矩阵核心（M5 及之'
+      + '后）：其他 GPU 上不起作用',
+      '加速模式（有損）：在矩陣核心上用 SageAttention 的 int8 QK 計算每個'
+      + '查詢列數 2048 及以上的注意力（Q、K 逐 token，K 以其均值平滑）：'
+      + '約 1.5 MP 起的影像各區塊，片段或快取的跨格區塊。僅矩陣核心（M5 及'
+      + '之後）：其他 GPU 上不起作用'],
+  'cfg.depth-estimate.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8',
+      '配合 sage_attn：P*V 也用 int8'],
+  'cfg.depth-estimate.autotune': ['',
+      'int8 accurate 档位的 split-K 调优器是否实测：false 取认为最快的'
+      + '选择、不计时，使运行逐位可重复。默认 true',
+      'int8 accurate 檔位的 split-K 調優器是否實測：false 取認為最快的'
+      + '選擇、不計時，使執行逐位元可重現。預設 true'],
+  'port.depth-estimate.in.image': ['',
+      '每个节拍一张图片或一帧视频：平面 RGB TensorBeat [3, H, W]（RGBA '
+      + '[4, H, W] 取其颜色平面），u8，或 [0, 1] 的 f16 / f32',
+      '每個節拍一張影像或一格影片：平面 RGB TensorBeat [3, H, W]（RGBA '
+      + '[4, H, W] 取其顏色平面），u8，或 [0, 1] 的 f16 / f32'],
+  'port.depth-estimate.in.metadata': ['',
+      '可选：load-image 的元数据，每张图片一个；其 EXIF 的 '
+      + 'FocalLengthIn35mmFilm 给出焦距',
+      '選用：load-image 的中繼資料，每張影像一個；其 EXIF 的 '
+      + 'FocalLengthIn35mmFilm 給出焦距'],
+  'port.depth-estimate.in.model_config': ['',
+      '可选：模型自己的参数，来自其家族的模型配置源'
+      + '（depth-pro2-model-config）。加载时生效：第一个节拍设置模型；之后不'
+      + '同的节拍会被报告且不生效。未接时用发布时的默认值',
+      '選用：模型自己的參數，來自其家族的模型設定源'
+      + '（depth-pro2-model-config）。載入時生效：第一個節拍設定模型；之後不'
+      + '同的節拍會被回報且不生效。未接時用發佈時的預設值'],
+  'port.depth-estimate.out.depth': ['',
+      'f32 [1, H, W]：每个像素以米为单位的深度（模型看不到深度处为无穷大，'
+      + '例如天空）；带着输入的边带，外加 focal_length_px 与 depth_units（'
+      + '"m"，焦距未知时为 "relative"）',
+      'f32 [1, H, W]：每個像素以公尺為單位的深度（模型看不到深度處為無窮大'
+      + '，例如天空）；帶著輸入的邊帶，外加 focal_length_px 與 depth_units（'
+      + '"m"，焦距未知時為 "relative"）'],
+  'port.depth-estimate.out.inverse_depth': ['',
+      'f32 [1, H, W]：1 / 深度，单位 1/m，无穷远处为 0',
+      'f32 [1, H, W]：1 / 深度，單位 1/m，無窮遠處為 0'],
+  'port.depth-estimate.out.color': ['',
+      'u8 [3, H, W]：逆深度经 Turbo 色图上色，远处深蓝、近处深红，按图片（'
+      + '视频则按第一帧）缩放',
+      'u8 [3, H, W]：逆深度經 Turbo 色圖上色，遠處深藍、近處深紅，按影像（'
+      + '影片則按第一格）縮放'],
+
+  // ---- Depth Pro 2 Model Config ----
+  'stage.depth-pro2-model-config.name': ['',
+      'Depth Pro 2 模型配置',
+      'Depth Pro 2 模型設定'],
+  'stage.depth-pro2-model-config.doc': ['',
+      '源：Depth Pro 2 自己的参数，供 depth-estimate 使用——焦距估计器，以及'
+      + '视频的读法（buffered 片段或 unbuffered 缓存、window、overlap）。按'
+      + '发布方式运行时一个都不需要。发一个节拍即结束；若接了 trigger 输入端'
+      + '口，则每收到一个节拍发一次。',
+      '源：Depth Pro 2 自己的參數，供 depth-estimate 使用——焦距估計器，以及'
+      + '影片的讀法（buffered 片段或 unbuffered 快取、window、overlap）。按'
+      + '發佈方式執行時一個都不需要。發一個節拍即結束；若接了 trigger 輸入埠'
+      + '，則每收到一個節拍發一次。'],
+  'cfg.depth-pro2-model-config.focal_dir': ['',
+      '焦距估计器（apple/DepthPro2-focal）：既没有深度阶段的 f_px 也没有图'
+      + '片 EXIF 给出焦距时，换算成米需要它。"auto"（默认）：深度模型旁边的 '
+      + 'DepthPro2-focal 目录，或模型库中的那个；"none"：不用估计器（焦距未知'
+      + '时深度为相对值）',
+      '焦距估計器（apple/DepthPro2-focal）：既沒有深度階段的 f_px 也沒有影'
+      + '像 EXIF 給出焦距時，換算成公尺需要它。"auto"（預設）：深度模型旁邊的 '
+      + 'DepthPro2-focal 目錄，或模型庫中的那個；"none"：不用估計器（焦距未知'
+      + '時深度為相對值）'],
+  'cfg.depth-pro2-model-config.video_mode': ['',
+      '深度阶段 mode: video 时如何读节拍。"buffered"（默认）：以 window 帧'
+      + '为一个片段、相邻片段重叠 overlap 帧并交叉淡化，所以一帧也看得到它之'
+      + '后的帧（也要等它们）。"unbuffered"：每帧一到就用它自己和之前的 '
+      + 'window - 1 帧预测',
+      '深度階段 mode: video 時如何讀節拍。"buffered"（預設）：以 window 格'
+      + '為一個片段、相鄰片段重疊 overlap 格並交叉淡化，所以一格也看得到它之'
+      + '後的格（也要等它們）。"unbuffered"：每格一到就用它自己和之前的 '
+      + 'window - 1 格預測'],
+  'cfg.depth-pro2-model-config.window': ['',
+      '视频一起注意的帧数——片段（buffered）或缓存（unbuffered，含当前帧）'
+      + '；也是估计焦距所用的帧数。1 .. 256，未设置为 16',
+      '影片一起注意的格數——片段（buffered）或快取（unbuffered，含目前這格）'
+      + '；也是估計焦距所用的格數。1 .. 256，未設定為 16'],
+  'cfg.depth-pro2-model-config.overlap': ['',
+      'buffered：相邻片段共享的帧数，小于 window。未设置为 4',
+      'buffered：相鄰片段共享的格數，小於 window。未設定為 4'],
+  'port.depth-pro2-model-config.trigger': ['',
+      '可选的节拍，用于控制何时重新发出配置。负载内容不限——收到本身就是信'
+      + '号。未接时，本阶段每次运行只发一次',
+      '可選的節拍，用於控制何時重新發出設定。負載內容不限——收到本身就是訊'
+      + '號。未接時，本階段每次執行只發一次'],
+  'port.depth-pro2-model-config.model_config': ['',
+      'Depth Pro 2 参数，作为一个 FlexData 对象 {model_family: depth-pro2, '
+      + '+focal_dir，+video_mode，+window，+overlap}，供 depth-estimate 的 '
+      + 'model_config 输入端口使用',
+      'Depth Pro 2 參數，作為一個 FlexData 物件 {model_family: depth-pro2, '
+      + '+focal_dir，+video_mode，+window，+overlap}，供 depth-estimate 的 '
+      + 'model_config 輸入埠使用'],
+
+  // ---- Pose Estimate (vision) ----
+  'stage.pose-estimate.name': ['', '姿态估计', '姿態估計'],
+  'stage.pose-estimate.doc': ['',
+      '人体姿态：图片中每个人的关键点，人物来自检测器的框（或整张图片）。模型由'
+      + ' hf_dir 选定（Sapiens pose：308 个 Goliat'
+      + 'h、133 个 COCO-WholeBody 或 17 个 COCO 关'
+      + '键点；RTMW：133 个 COCO-WholeBody 关键点），并由'
+      + '其家族在 model_config 输入端口上的模型配置源设置。',
+      '人體姿態：影像中每個人的關鍵點，人物來自偵測器的框（或整張影像）。模型由'
+      + ' hf_dir 選定（Sapiens pose：308 個 Goliat'
+      + 'h、133 個 COCO-WholeBody 或 17 個 COCO 關'
+      + '鍵點；RTMW：133 個 COCO-WholeBody 關鍵點），並由'
+      + '其家族在 model_config 輸入埠上的模型設定源設定。'],
+  'cfg.pose-estimate.hf_dir': ['',
+      '姿态模型：模型库中的键，或其目录或检查点的路径：Sapiens pose'
+      + '（facebook/sapiens-pose-0.3b、-0.6b、-1'
+      + 'b 以及 2B）或 RTMW（akore/rtmw-m-256x192、'
+      + '-l-、-x-、-x-384x288 等）；它自己的参数来自 model'
+      + '_config 输入端口上其家族的模型配置源（sapiens-pose-'
+      + 'model-config、rtmw-pose-model-config）',
+      '姿態模型：模型庫中的鍵，或其目錄或檢查點的路徑：Sapiens pose'
+      + '（facebook/sapiens-pose-0.3b、-0.6b、-1'
+      + 'b 以及 2B）或 RTMW（akore/rtmw-m-256x192、'
+      + '-l-、-x-、-x-384x288 等）；它自己的參數來自 model'
+      + '_config 輸入埠上其家族的模型設定源（sapiens-pose-m'
+      + 'odel-config、rtmw-pose-model-config）'],
+  'cfg.pose-estimate.min_box_score': ['',
+      'boxes 输入端口上的人物框得分不低于此值才使用。默认 0.3',
+      'boxes 輸入埠上的人物框分數不低於此值才使用。預設 0.3'],
+  'cfg.pose-estimate.person_class': ['',
+      '检测结果不带 class_name 时，表示“人”的 class_id（否则按 "person"）。'
+      + '默认 0（COCO 的）',
+      '偵測結果不帶 class_name 時，表示「人」的 class_id（否則按 "person"）'
+      + '。預設 0（COCO 的）'],
+  'cfg.pose-estimate.max_persons': ['',
+      '每张图片最多处理这么多人，得分最高的框优先。0（默认）：全部',
+      '每張影像最多處理這麼多人，分數最高的框優先。0（預設）：全部'],
+  'cfg.pose-estimate.min_keypoint_score': ['',
+      '叠加图只绘制得分不低于此值的关键点及其连线。默认 0.3（mmpose 的 kpt_'
+      + 'thr）',
+      '疊加圖只繪製分數不低於此值的關鍵點及其連線。預設 0.3（mmpose 的 kpt_'
+      + 'thr）'],
+  'cfg.pose-estimate.radius': ['',
+      '叠加图中关键点的半径（像素）。0（默认）：按图片尺寸',
+      '疊加圖中關鍵點的半徑（像素）。0（預設）：按影像尺寸'],
+  'cfg.pose-estimate.thickness': ['',
+      '叠加图中连线的宽度（像素）。0（默认）：按图片尺寸',
+      '疊加圖中連線的寬度（像素）。0（預設）：按影像尺寸'],
+  'cfg.pose-estimate.draw_boxes': ['',
+      '叠加图绘制每个人的框。默认 true',
+      '疊加圖繪製每個人的框。預設 true'],
+  'cfg.pose-estimate.overlay_style': ['',
+      '叠加图的画法：\'skeleton\'（默认）用模型自己的骨架与颜色；\'openpose\''
+      + ' 按 DWPose 的画法，即 ControlNet 姿态条件训练所用的样式（skeleton-to-vide'
+      + 'o 在纯色背景上画同样的图）',
+      '疊加圖的畫法：\'skeleton\'（預設）用模型自己的骨架與顏色；\'openpose\''
+      + ' 按 DWPose 的畫法，即 ControlNet 姿態條件訓練所用的樣式（skeleton-to-vide'
+      + 'o 在純色背景上畫同樣的圖）'],
+  'cfg.pose-estimate.i8_gemm': ['',
+      '加速模式（有损）：主干各块的投影——q|k|v、注意力输出、MLP 的两'
+      + '层——走 int8 GEMM 档位（Sapiens；RTMW 不使用）；'
+      + '图块嵌入与头部保持 f16。仅限矩阵核心（M5 及以后）：其他设备上不起'
+      + '作用。环境变量 VPIPE_I8_GEMM 优先',
+      '加速模式（有損）：主幹各區塊的投影——q|k|v、注意力輸出、MLP 的'
+      + '兩層——走 int8 GEMM 檔位（Sapiens；RTMW 不使用）'
+      + '；圖塊嵌入與頭部保持 f16。僅限矩陣核心（M5 及以後）：其他裝置上不'
+      + '起作用。環境變數 VPIPE_I8_GEMM 優先'],
+  'cfg.pose-estimate.i8_gemm_tier': ['',
+      'i8_gemm 运行哪一档 int8：\'accurate\'（默认）每次调用按 64 一组量化 f1'
+      + '6 权重；\'fast\' 与 \'token\' 把投影以 int8 保存（约一半字节），分别按旋'
+      + '转分组或按通道；\'token_plain\' 同上但不旋转',
+      'i8_gemm 執行哪一檔 int8：\'accurate\'（預設）每次呼叫按 64 一組量化 f1'
+      + '6 權重；\'fast\' 與 \'token\' 把投影以 int8 保存（約一半位元組），分別按'
+      + '旋轉分組或按通道；\'token_plain\' 同上但不旋轉'],
+  'cfg.pose-estimate.sage_attn': ['',
+      '加速模式（有损）：每个块的注意力在矩阵核心上用 SageAttentio'
+      + 'n 的 int8 QK（每个裁剪 3072 个 token；Sapien'
+      + 's）。仅限矩阵核心（M5 及以后）：其他设备上不起作用',
+      '加速模式（有損）：每個區塊的注意力在矩陣核心上用 SageAttenti'
+      + 'on 的 int8 QK（每個裁切 3072 個 token；Sapie'
+      + 'ns）。僅限矩陣核心（M5 及以後）：其他裝置上不起作用'],
+  'cfg.pose-estimate.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8',
+      '配合 sage_attn：P*V 也用 int8'],
+  'cfg.pose-estimate.autotune': ['',
+      'int8 accurate 档的 split-K 调优器是否实测：false 时取认为最快的选择、'
+      + '不计时，使运行逐位可重复。默认 true',
+      'int8 accurate 檔的 split-K 調校器是否實測：false 時取認為最快的選擇、'
+      + '不計時，使執行逐位元可重複。預設 true'],
+  'port.pose-estimate.in.image': ['',
+      '每个节拍一张图片或视频帧：平面 RGB TensorBeat [3, H, W]（RGBA [4, H,'
+      + ' W]：取其颜色平面），u8，或 [0, 1] 内的 f16 / f32',
+      '每個節拍一張影像或影片格：平面 RGB TensorBeat [3, H, W]（RGBA [4, H,'
+      + ' W]：取其顏色平面），u8，或 [0, 1] 內的 f16 / f32'],
+  'port.pose-estimate.in.boxes': ['',
+      '可选：yolo-detection（或 byte-track）的记录，每张图片一条：其中的人物'
+      + '框即为要估计姿态的人。未接时，整张图片视为一个人',
+      '可選：yolo-detection（或 byte-track）的記錄，每張影像一條：其中的人物'
+      + '框即為要估計姿態的人。未接時，整張影像視為一個人'],
+  'port.pose-estimate.in.model_config': ['',
+      '可选：模型自己的参数，来自其家族的模型配置源（sapiens-pose-'
+      + 'model-config、rtmw-pose-model-config）'
+      + '。加载时生效：第一个节拍设置模型；之后不同的节拍会被报告但不应用。未接时'
+      + '使用发布版的默认值',
+      '可選：模型自己的參數，來自其家族的模型設定源（sapiens-pose-'
+      + 'model-config、rtmw-pose-model-config）'
+      + '。載入時生效：第一個節拍設定模型；之後不同的節拍會被報告但不套用。未接時'
+      + '使用發佈版的預設值'],
+  'port.pose-estimate.out.poses': ['',
+      'FlexData {frame_width, frame_height, skeleton, keypoint_count, perso'
+      + 'ns: [{x1, y1, x2, y2, box_score, track_id?, score, keypoints: [x, y,'
+      + ' score, ...]}], sideband}，格式 vpipe.pose/1（docs/POSE-ESTIMATE.md）'
+      + '：每个人在图片像素坐标中的关键点',
+      'FlexData {frame_width, frame_height, skeleton, keypoint_count, perso'
+      + 'ns: [{x1, y1, x2, y2, box_score, track_id?, score, keypoints: [x, y,'
+      + ' score, ...]}], sideband}，格式 vpipe.pose/1（docs/POSE-ESTIMATE.md）'
+      + '：每個人在影像像素座標中的關鍵點'],
+  'port.pose-estimate.out.overlay': ['',
+      'u8 [3, H, W]：绘有每个人骨架的图片',
+      'u8 [3, H, W]：繪有每個人骨架的影像'],
+
+  // ---- Skeleton to Video ----
+  'stage.skeleton-to-video.name': ['', '骨架转视频', '骨架轉影片'],
+  'stage.skeleton-to-video.doc': ['',
+      '把姿态记录画成图片，每条记录一张：用于姿态条件生成的 OpenPose / DWPos'
+      + 'e 骨架，或模型自己的骨架，画在纯色背景或一张图片上。',
+      '把姿態記錄畫成影像，每筆記錄一張：用於姿態條件生成的 OpenPose / DWPos'
+      + 'e 骨架，或模型自己的骨架，畫在純色背景或一張影像上。'],
+  'cfg.skeleton-to-video.style': ['',
+      '\'openpose\'（默认）：DWPose 的画法，即 ControlNet 的姿态条件——记录按'
+      + '关键点名称转换为 DWPose 的 134 点布局，身体的肢体画成椭圆，加上手和脸。'
+      + '\'skeleton\'：模型自己的骨架与颜色',
+      '\'openpose\'（預設）：DWPose 的畫法，即 ControlNet 的姿態條件——記錄按'
+      + '關鍵點名稱轉換為 DWPose 的 134 點布局，身體的肢體畫成橢圓，加上手和臉。'
+      + '\'skeleton\'：模型自己的骨架與顏色'],
+  'cfg.skeleton-to-video.width': ['',
+      '帧的宽度；0（默认）：记录的 frame_width（或接入图片的宽度）。姿态按此缩放',
+      '幀的寬度；0（預設）：記錄的 frame_width（或接入影像的寬度）。姿態按此縮放'],
+  'cfg.skeleton-to-video.height': ['',
+      '帧的高度；0（默认）：记录的 frame_height',
+      '幀的高度；0（預設）：記錄的 frame_height'],
+  'cfg.skeleton-to-video.background': ['',
+      '背景颜色，#rrggbb，默认黑色（#000000）——iport1 接了图片时不用',
+      '背景顏色，#rrggbb，預設黑色（#000000）——iport1 接了影像時不用'],
+  'cfg.skeleton-to-video.min_keypoint_score': ['',
+      '关键点得分达到此值才绘制（DWPose 的 0.3）',
+      '關鍵點得分達到此值才繪製（DWPose 的 0.3）'],
+  'cfg.skeleton-to-video.body': ['',
+      'openpose：绘制身体（18 个关键点、17 条肢体）。默认 true',
+      'openpose：繪製身體（18 個關鍵點、17 條肢體）。預設 true'],
+  'cfg.skeleton-to-video.hands': ['',
+      'openpose：绘制双手（各 21 个关键点）。默认 true',
+      'openpose：繪製雙手（各 21 個關鍵點）。預設 true'],
+  'cfg.skeleton-to-video.face': ['',
+      'openpose：绘制脸部的 68 个关键点。默认 true',
+      'openpose：繪製臉部的 68 個關鍵點。預設 true'],
+  'cfg.skeleton-to-video.feet': ['',
+      'openpose：也绘制双脚（6 个关键点）——DWPose 不画。默认 false',
+      'openpose：也繪製雙腳（6 個關鍵點）——DWPose 不畫。預設 false'],
+  'cfg.skeleton-to-video.line_scale': ['',
+      'openpose：所有线宽与半径乘以此值（DWPose 为 1，即默认；图片大于模型的'
+      + '尺寸时可调大）',
+      'openpose：所有線寬與半徑乘以此值（DWPose 為 1，即預設；影像大於模型的'
+      + '尺寸時可調大）'],
+  'cfg.skeleton-to-video.thickness': ['',
+      'skeleton：连线宽度（像素）；0（默认）：按帧的尺寸',
+      'skeleton：連線寬度（像素）；0（預設）：按幀的尺寸'],
+  'cfg.skeleton-to-video.radius': ['',
+      'skeleton：关键点半径（像素）；0（默认）：按帧的尺寸',
+      'skeleton：關鍵點半徑（像素）；0（預設）：按幀的尺寸'],
+  'cfg.skeleton-to-video.draw_boxes': ['',
+      'skeleton：同时绘制每个人的框。默认 false',
+      'skeleton：同時繪製每個人的框。預設 false'],
+  'port.skeleton-to-video.in.poses': ['',
+      '每个节拍一条姿态记录（pose-estimate 的 poses，格式 vpipe.pose/1）',
+      '每個節拍一筆姿態記錄（pose-estimate 的 poses，格式 vpipe.pose/1）'],
+  'port.skeleton-to-video.in.image': ['',
+      '可选：每个节拍一张用于绘制的图片（平面 [3, H, W] 或 [4, H, W]，u8、f16 或'
+      + ' [0, 1] 的 f32），按顺序与记录配对。未接时用背景颜色',
+      '可選：每個節拍一張用於繪製的影像（平面 [3, H, W] 或 [4, H, W]，u8、f16 或'
+      + ' [0, 1] 的 f32），按順序與記錄配對。未接時用背景顏色'],
+  'port.skeleton-to-video.out.frames': ['',
+      'u8 [3, H, W]：画出的骨架，附带记录的 sideband（含 fps）',
+      'u8 [3, H, W]：畫出的骨架，附帶記錄的 sideband（含 fps）'],
+
+  // ---- Edge Detect ----
+  'stage.edge-detect.name': ['', '边缘检测', '邊緣偵測'],
+  'stage.edge-detect.doc': ['',
+      '找出图片的边缘，每张图片一张边缘图：在 GPU 上运行 Canny（与 OpenCV '
+      + '的 cv2.Canny 逐字节相同），用于以边缘为条件的生成（ControlNet canny）'
+      + '或分析。',
+      '找出影像的邊緣，每張影像一張邊緣圖：在 GPU 上執行 Canny（與 OpenCV '
+      + '的 cv2.Canny 逐位元組相同），用於以邊緣為條件的生成（ControlNet canny）'
+      + '或分析。'],
+  'cfg.edge-detect.method': ['',
+      '边缘检测算法。"canny"（默认）：在 GPU 上运行 OpenCV 的 cv2.Canny，'
+      + '与其逐字节相同',
+      '邊緣偵測演算法。"canny"（預設）：在 GPU 上執行 OpenCV 的 cv2.Canny，'
+      + '與其逐位元組相同'],
+  'cfg.edge-detect.low_threshold': ['',
+      'canny：梯度幅值超过此值、且与强边缘相连的像素为边缘（cv2.Canny 的 '
+      + 'threshold1；low 大于 high 时两者互换）。默认 100',
+      'canny：梯度幅值超過此值、且與強邊緣相連的像素為邊緣（cv2.Canny 的 '
+      + 'threshold1；low 大於 high 時兩者互換）。預設 100'],
+  'cfg.edge-detect.high_threshold': ['',
+      'canny：梯度幅值超过此值的像素为边缘（threshold2）。默认 200',
+      'canny：梯度幅值超過此值的像素為邊緣（threshold2）。預設 200'],
+  'cfg.edge-detect.aperture': ['',
+      'canny：Sobel 算子的大小，3（默认）或 5。幅值随之增大：5 需要约为 3 '
+      + '的 4-8 倍的阈值',
+      'canny：Sobel 運算子的大小，3（預設）或 5。幅值隨之增大：5 需要約為 3 '
+      + '的 4-8 倍的閾值'],
+  'cfg.edge-detect.l2_gradient': ['',
+      'canny：梯度幅值取 sqrt(dx^2 + dy^2)（true）或 |dx| + |dy|（false，'
+      + '默认，即 cv2.Canny 的 L2gradient）',
+      'canny：梯度幅值取 sqrt(dx^2 + dy^2)（true）或 |dx| + |dy|（false，'
+      + '預設，即 cv2.Canny 的 L2gradient）'],
+  'cfg.edge-detect.channels': ['',
+      'canny：如何读取彩色图片。"color"（默认）：每个像素取梯度最大的通道，'
+      + '与 cv2.Canny 读彩色图片相同（ControlNet 的 canny 标注器）；"luma"：'
+      + '取其亮度，按 OpenCV cvtColor(RGB2GRAY) 的算法——亮度相同的颜色之间'
+      + '的边缘会丢失',
+      'canny：如何讀取彩色影像。"color"（預設）：每個像素取梯度最大的通道，'
+      + '與 cv2.Canny 讀彩色影像相同（ControlNet 的 canny 標註器）；"luma"：'
+      + '取其亮度，按 OpenCV cvtColor(RGB2GRAY) 的演算法——亮度相同的顏色之間'
+      + '的邊緣會遺失'],
+  'cfg.edge-detect.output_channels': ['',
+      '边缘图为 3 个平面（默认：一张图片，ControlNet 或视频写入器所需）或 1 个',
+      '邊緣圖為 3 個平面（預設：一張影像，ControlNet 或影片寫入器所需）或 1 個'],
+  'cfg.edge-detect.invert': ['',
+      '白底黑边（true）或黑底白边（false，默认）',
+      '白底黑邊（true）或黑底白邊（false，預設）'],
+  'port.edge-detect.in.image': ['',
+      '每个节拍一张图片：平面 [C, H, W]（C 为 1、3 或 4——不读 alpha）或 '
+      + '[H, W]；u8、f16 或 [0, 1] 的 f32',
+      '每個節拍一張影像：平面 [C, H, W]（C 為 1、3 或 4——不讀 alpha）或 '
+      + '[H, W]；u8、f16 或 [0, 1] 的 f32'],
+  'port.edge-detect.out.edges': ['',
+      'u8 [output_channels, H, W]：边缘处 255，其余 0（invert 时相反），附带'
+      + '图片的 sideband',
+      'u8 [output_channels, H, W]：邊緣處 255，其餘 0（invert 時相反），附帶'
+      + '影像的 sideband'],
+
+  // ---- Sapiens Pose Model Config ----
+  'stage.sapiens-pose-model-config.name': ['', 'Sapiens 姿态模型配置', 'Sapiens 姿態模型設定'],
+  'stage.sapiens-pose-model-config.doc': ['',
+      '源：Sapiens pose 自己的参数，供 pose-estimate 使用——骨架（选哪个检查'
+      + '点）、翻转测试、每次前向的人数与框的扩展。按发布版运行时都不需要。发'
+      + '出一个节拍后结束；接了 trigger 输入端口时，每收到一个节拍发出一个。',
+      '源：Sapiens pose 自己的參數，供 pose-estimate 使用——骨架（選哪個檢查'
+      + '點）、翻轉測試、每次前向的人數與框的擴展。按發佈版執行時都不需要。發'
+      + '出一個節拍後結束；接了 trigger 輸入埠時，每收到一個節拍發出一個。'],
+  'cfg.sapiens-pose-model-config.keypoints': ['',
+      '骨架，用于模型目录中每种都有检查点时："goliath"（308 个关键点：身体、'
+      + '手、脸，发布版默认）、"coco_wholebody"（133）或 "coco"（17）。未设置'
+      + '：目录中唯一的检查点',
+      '骨架，用於模型目錄中每種都有檢查點時："goliath"（308 個關鍵點：身體、'
+      + '手、臉，發佈版預設）、"coco_wholebody"（133）或 "coco"（17）。未設定'
+      + '：目錄中唯一的檢查點'],
+  'cfg.sapiens-pose-model-config.flip_test': ['',
+      '每个人的裁剪也做镜像运行并平均热图，与发布版评测相同（工作量加倍）。'
+      + '未设置为 true',
+      '每個人的裁切也做鏡像執行並平均熱圖，與發佈版評測相同（工作量加倍）。'
+      + '未設定為 true'],
+  'cfg.sapiens-pose-model-config.batch': ['',
+      '每次前向的人数，1 .. 16：人多时更快，占用更多内存。未设置为 1',
+      '每次前向的人數，1 .. 16：人多時更快，佔用更多記憶體。未設定為 1'],
+  'cfg.sapiens-pose-model-config.box_padding': ['',
+      '裁剪前把人物框放大这么多倍，1 .. 3（mmpose 的框扩展）。未设置为 1.25',
+      '裁切前把人物框放大這麼多倍，1 .. 3（mmpose 的框擴展）。未設定為 1.25'],
+  'port.sapiens-pose-model-config.trigger': ['',
+      '可选的节拍，用于控制何时重新发出配置。负载内容不限——收到本身就是信号'
+      + '。未接时，本阶段每次运行只发一次',
+      '可選的節拍，用於控制何時重新發出設定。負載內容不限——收到本身就是訊號'
+      + '。未接時，本階段每次執行只發一次'],
+  'port.sapiens-pose-model-config.model_config': ['',
+      'Sapiens pose 参数，作为一个 FlexData 对象 {model_family: sapiens-pos'
+      + 'e, +keypoints，+flip_test，+batch，+box_padding}，供 pose-estimate 的'
+      + ' model_config 输入端口使用',
+      'Sapiens pose 參數，作為一個 FlexData 物件 {model_family: sapiens-pos'
+      + 'e, +keypoints，+flip_test，+batch，+box_padding}，供 pose-estimate 的'
+      + ' model_config 輸入埠使用'],
+
+  // ---- RTMW Pose Model Config ----
+  'stage.rtmw-pose-model-config.name': ['', 'RTMW 姿态模型配置', 'RTMW 姿態模型設定'],
+  'stage.rtmw-pose-model-config.doc': ['',
+      '源：RTMW 自己的参数，供 pose-estimate 使用——翻转测'
+      + '试、每次前向的人数与框的扩展。按发布版运行时都不需要。发出一个节拍后结束'
+      + '；接了 trigger 输入端口时，每收到一个节拍发出一个。',
+      '源：RTMW 自己的參數，供 pose-estimate 使用——翻轉測'
+      + '試、每次前向的人數與框的擴展。按發佈版執行時都不需要。發出一個節拍後結束'
+      + '；接了 trigger 輸入埠時，每收到一個節拍發出一個。'],
+  'cfg.rtmw-pose-model-config.flip_test': ['',
+      '每个人的裁剪也做镜像运行并平均 SimCC 向量，与发布版评测相同（工作'
+      + '量加倍）。未设置为 true',
+      '每個人的裁切也做鏡像執行並平均 SimCC 向量，與發佈版評測相同（工作'
+      + '量加倍）。未設定為 true'],
+  'cfg.rtmw-pose-model-config.batch': ['',
+      '每次前向的人数，1 .. 16：人多时更快，占用更多内存。未设置为 4',
+      '每次前向的人數，1 .. 16：人多時更快，佔用更多記憶體。未設定為 4'],
+  'cfg.rtmw-pose-model-config.box_padding': ['',
+      '裁剪前把人物框放大这么多倍，1 .. 3（mmpose 的框扩展）。未设'
+      + '置为 1.25',
+      '裁切前把人物框放大這麼多倍，1 .. 3（mmpose 的框擴展）。未設'
+      + '定為 1.25'],
+  'port.rtmw-pose-model-config.trigger': ['',
+      '可选的节拍，用于控制何时重新发出配置。负载内容不限——收到本身就是信号。'
+      + '未接时，本阶段每次运行只发一次',
+      '可選的節拍，用於控制何時重新發出設定。負載內容不限——收到本身就是訊號。'
+      + '未接時，本階段每次執行只發一次'],
+  'port.rtmw-pose-model-config.model_config': ['',
+      'RTMW 参数，作为一个 FlexData 对象 {model_fami'
+      + 'ly: rtmw, +flip_test，+batch，+box_pad'
+      + 'ding}，供 pose-estimate 的 model_config'
+      + ' 输入端口使用',
+      'RTMW 參數，作為一個 FlexData 物件 {model_fami'
+      + 'ly: rtmw, +flip_test，+batch，+box_pad'
+      + 'ding}，供 pose-estimate 的 model_config'
+      + ' 輸入埠使用'],
 
   // ---- Vidu S3 Generate (visual) ----
   'stage.vidu-s3-generate.name': ['', 'Vidu S3 生成', 'Vidu S3 生成'],

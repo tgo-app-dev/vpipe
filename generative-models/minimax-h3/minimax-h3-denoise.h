@@ -175,6 +175,12 @@ struct DenoiseRequest {
   // Text conditioning [num_text_rows, text_dim] bf16 -- the Qwen3-VL
   // layer-50 tap, unchanged across steps.
   const metal_compute::SharedBuffer* text = nullptr;
+  // A ControlNet's condition (Step::control): the DiT's attach_control
+  // embedding of the condition rows, bf16 [video rows, hidden] in the
+  // layout's `video_indices` order, the same every step (and every
+  // forward of a step: a guided pair's, a dial branch's). Null: none.
+  const metal_compute::SharedBuffer* control = nullptr;
+  float control_scale = 1.0f;
 
   // Caller-owned f32 state, updated IN PLACE.
   //

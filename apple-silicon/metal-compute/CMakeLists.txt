@@ -157,6 +157,19 @@ add_vpipe_metal_kernel(relayvsr_bf16 SRC ops/relayvsr.metal
 # cross-attention bias and the one step. bf16 only: the model runs bf16.
 add_vpipe_metal_kernel(kandinsky_sr_bf16 SRC ops/kandinsky_sr.metal
                        DEFINES VPIPE_ELT=bfloat)
+# Depth Pro 2 (generative-models/depth-pro-2/): the picture's patch rows,
+# the DINOv3 token stream (f32 residual, LayerNorm, rotary embedding,
+# layer-scaled residual, SwiGLU), the cross-frame blocks' token moves and
+# key / value ring, the decoder's fusion input, the head's last layer and
+# the colour / gray pictures. f16 only: the model runs f16.
+add_vpipe_metal_kernel(depth_pro2 SRC ops/depth_pro2.metal)
+# Sapiens pose (generative-models/sapiens/): the crop's patch rows, the
+# ViT's small ops, the heatmap head's InstanceNorm and the heatmaps.
+add_vpipe_metal_kernel(sapiens SRC ops/sapiens.metal)
+# RTMW pose (generative-models/rtmw/): every step of a forward -- the
+# crop (cv2's bilinear, bit for bit: no fast math), the NHWC convolutions,
+# the CSP layers' attention, the head and the SimCC decode.
+add_vpipe_metal_kernel(rtmw SRC ops/rtmw.metal FLAGS -fno-fast-math)
 # MAGI-2-preview (generative-models/magi2/): its f32 GEMM (adapters, router,
 # hyper-connection projections), the hyper-connections' pre / post steps,
 # per-modality norms, q/k norm + element-wise rope, the attention gate,
@@ -344,6 +357,10 @@ add_vpipe_metal_kernel(vidu_vae SRC ops/vidu_vae.metal
 # where the GPU has them.
 add_vpipe_metal_kernel(vidu_vae_nax SRC ops/vidu_vae_nax.metal
                        STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS})
+# RTMW's convolutions and head GEMMs on the matrix cores (metal4.0 + MPP):
+# a library of its own, loaded only where the GPU has them.
+add_vpipe_metal_kernel(rtmw_nax SRC ops/rtmw_nax.metal STD metal4.0
+                       FLAGS ${VPIPE_NAX_MIN_OS} -fno-fast-math)
 # LoRA training: the backward's elementwise ops, loss and optimizers; the
 # GEMM shapes the forward's NT kernels do not cover (TN over the rows,
 # NN against a small factor); and the flash attention's backward.
@@ -574,6 +591,8 @@ add_vpipe_metal_kernel(motion_signature_u8
                        SRC image-processing/motion_signature_u8.metal)
 add_vpipe_metal_kernel(motion_diff_u8
                        SRC image-processing/motion_diff_u8.metal)
+add_vpipe_metal_kernel(canny_u8
+                       SRC image-processing/canny_u8.metal)
 
 set(VPIPE_SOURCES ${VPIPE_SOURCES} PARENT_SCOPE)
 set(VPIPE_HEADERS ${VPIPE_HEADERS} PARENT_SCOPE)

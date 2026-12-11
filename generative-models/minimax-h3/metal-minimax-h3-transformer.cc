@@ -8035,6 +8035,8 @@ MetalMiniMaxH3Transformer::load(std::shared_ptr<WeightSet> ws_in,
   m->_fn_residual  = m->_lib_elt.function("residual_add_f16");
   m->_fn_bias_add  = m->_lib_elt.function("bias_add_rows_f16");
   m->_fn_fill_zero = m->_lib_elt.function("fill_zero_f16");
+  // A ControlNet's hint scale (attach_control).
+  m->_fn_scale_inplace = m->_lib_elt.function("scale_inplace_f16");
   // The blit a baked AdaLN needs when an adapter has to be added on top.
   m->_fn_copy      = m->_lib_elt.function("copy_f16");
   // The per-head row copies (Sol's band gather, the streaming K/V).
@@ -11295,6 +11297,11 @@ MetalMiniMaxH3Transformer::release_forward_scratch()
   _w_deq = metal_compute::SharedBuffer{};
   _cr_codes = metal_compute::SharedBuffer{};
   if (_i8) { _i8->release_scratch(); }
+  // A ControlNet's stream and hint (control_scratch_bytes; booked apart
+  // from scratch_bytes, as the stage books them).
+  freed += _ctl_x.byte_size() + _ctl_hint.byte_size();
+  _ctl_x = metal_compute::SharedBuffer{};
+  _ctl_hint = metal_compute::SharedBuffer{};
   return freed;
 }
 
@@ -12779,6 +12786,25 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   const bool vdn_on = (bool)_vdn && in.video_grid_h > 0
                       && in.video_grid_w > 0 && L.num_video_rows > 0
                       && !sattn;
+  // A CONTROLNET's condition (attach_control): its stream runs beside the
+  // stack, a main block's arithmetic with the reference's dense
+  // attention, so nothing that replaces or splits the attention or the
+  // block may run with it.
+  if (in.control != nullptr) {
+    if (!_ctl_on) {
+      return fail("a control condition and no ControlNet attached");
+    }
+    if (sattn || vdn_on || in.train != nullptr || c.tp.active()) {
+      return fail("a ControlNet runs with none of streaming attention, "
+                  "VDN's hybrid attention, a training tap or a split DiT");
+    }
+    const std::size_t want =
+        L.video_indices.size() * (std::size_t)c.hidden * 2;
+    if (in.control->byte_size() < want) {
+      return fail("the control condition holds fewer rows than the "
+                  "layout's video rows");
+    }
+  }
   const int whole_max = whole_rows_max(c, vdn_on);
   if (band == 0 && seq > whole_max) {
     return fail("a " + std::to_string(seq) + "-row sequence is too long "
@@ -14070,6 +14096,12 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     // `dense_layers` alone: the first blocks are where the residual
     // stream is least redundant, and the published profile keeps one of
     // 48 exact for that reason.
+    // A CONTROLNET's block is being encoded (attach_control): a main
+    // block's arithmetic over the control stream, with the reference's
+    // dense attention -- no streaming attention, Sol, Sage, VDN or wide
+    // tile, no adapter, no ANE, no qkv staged ahead. Set around each
+    // control block in the stack below.
+    bool ctl_mode = false;
     auto attn = [&](int rows, bool main, int layer) {
       // perf-flops: every arm below counts the (query, key) pairs it
       // attends -- the window's share of them on the windowed arms.
@@ -14082,7 +14114,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       };
       // TaoMate-H3's split, on the main blocks. The refiner below is text
       // alone either way.
-      if (sattn && main) {
+      if (sattn && main && !ctl_mode) {
         // Text over the text, the media over the cache and the whole
         // sequence.
         _flops.attention(NH,
@@ -14122,7 +14154,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // attends over the prompt alone. There is no video sequence there
       // to be sparse in, and the published profile likewise leaves
       // everything but video self-attention dense.
-      if (sol_on && main && layer >= c.sol.dense_layers) {
+      if (sol_on && main && !ctl_mode && layer >= c.sol.dense_layers) {
         // The SINK is the layout's, not the config's: everything below
         // video_start is prompt and soundtrack, and those rows have to
         // be read exactly. Rounded outward to whole blocks inside the
@@ -14183,7 +14215,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // window admits. `has_spans` is a function constant, so the dense
       // instantiations are unchanged -- the specialisation is resolved
       // before codegen.
-      if (spans_ok && main) {
+      if (spans_ok && main && !ctl_mode) {
         enc.set_function(_fn_attn_spans);
         if (fused_qkv) {
           enc.set_buffer(0, s.qkv, (std::size_t)Q_OFF * 2);
@@ -14204,7 +14236,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         _flops.attention(NH, windowed(), HD);
         return;
       }
-      if (vdn_linear && main) {
+      if (vdn_linear && main && !ctl_mode) {
         enc.set_function(_fn_sdpa_spans);
         enc.set_buffer(0, s.qh); enc.set_buffer(1, s.kh);
         enc.set_buffer(2, s.vh); enc.set_buffer(3, s.oh);
@@ -14235,7 +14267,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         // attention will -- the fused projection in place, or the
         // head-major transposes -- so the two cannot disagree about
         // which head is which.
-        const bool i8 = sage_on && main && _fn_attn_main_i8.valid() &&
+        const bool i8 = sage_on && main && !ctl_mode &&
+                        _fn_attn_main_i8.valid() &&
                         layer >= c.sage.dense_layers;
         bool i8_ok = false;
         if (i8) {
@@ -14270,13 +14303,16 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         // 128 query rows per threadgroup, so the whole-K/V re-read happens
         // half as often. Its own pipeline and parameter block; everything
         // else (text rows, spans, Sage's int8 twin) stays at BQ 64.
-        const bool wide_avail = wide_tile && main && !i8_ok &&
+        const bool wide_avail = wide_tile && main && !ctl_mode && !i8_ok &&
                                 _attn_bq128_seq == rows &&
                                 _fn_attn_main_bq128.valid() &&
                                 !_attn_p_main_bq128.empty();
         // The probe runs HERE, one verdict per block, and the block's own
         // wall time comes back at the streamed commit below.
+        // A control block (ctl_mode) runs the BQ 64 tile and is no
+        // sample of the probe.
         const bool use_wide =
+            !ctl_mode &&
             plan_attn_tile_(wide_avail, _stream_blocks) == 128;
         if (use_wide) {
           enc.set_function(_fn_attn_main_bq128);
@@ -14519,19 +14555,20 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     auto block = [&](const Block& b, const SharedBuffer& x, int rows,
                      bool modulated, int lora_layer) {
       const bool lref = !modulated;
-      const LoraStack lo_qkv = lora_stack_(lref, lora_layer,
-                                           &BlockLora::qkv);
-      const LoraStack lo_out = lora_stack_(lref, lora_layer,
-                                           &BlockLora::out);
-      const LoraStack lo_fc1 = lora_stack_(lref, lora_layer,
-                                           &BlockLora::fc1);
-      const LoraStack lo_fc2 = lora_stack_(lref, lora_layer,
-                                           &BlockLora::fc2);
+      // A control block (ctl_mode) takes no adapter: the files name this
+      // model's blocks, not the ControlNet's.
+      auto stack_of = [&](lora::Factors BlockLora::* m) {
+        return ctl_mode ? LoraStack{} : lora_stack_(lref, lora_layer, m);
+      };
+      const LoraStack lo_qkv = stack_of(&BlockLora::qkv);
+      const LoraStack lo_out = stack_of(&BlockLora::out);
+      const LoraStack lo_fc1 = stack_of(&BlockLora::fc1);
+      const LoraStack lo_fc2 = stack_of(&BlockLora::fc2);
       // Stage this block's feed-forward weights for the ANE NOW, on the ANE
       // worker, so the conversion runs under the attention encoded below;
       // the split joins it. Refiner blocks run the text rows alone.
       const bool ane_ok =
-          modulated && ane_on &&
+          modulated && !ctl_mode && ane_on &&
           ane_eligible_(lora_layer, b, !lo_fc1.empty() || !lo_fc2.empty());
       const AneFeedForward::Plan ane_plan =
           ane_ok ? _ane->plan_block() : AneFeedForward::Plan::kGpu;
@@ -14558,8 +14595,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // are staged first -- they are needed before the attention -- and the
       // FF's move to just after the qkv join, where they still run under
       // the attention: the two share one ANE worker.
-      const bool qkv_ok =
-          modulated && qkv_on && ane_qkv_eligible_(lora_layer, b);
+      const bool qkv_ok = modulated && !ctl_mode && qkv_on &&
+                          ane_qkv_eligible_(lora_layer, b);
       const AneFeedForward::Plan qkv_plan =
           qkv_ok ? _ane_qkv->plan_block() : AneFeedForward::Plan::kGpu;
       const bool qkv_block = qkv_plan == AneFeedForward::Plan::kSplit;
@@ -14684,7 +14721,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       }
       // The qkv slots are free again (this block's split has finished, or
       // never ran): the next block's qkv, under this block's attention.
-      if (modulated) { qkv_stage_ahead(lora_layer + 1); }
+      if (modulated && !ctl_mode) { qkv_stage_ahead(lora_layer + 1); }
       bdump("qkv", s.qkv, 3 * I);
       trip(trip_blk, 2, s.qkv, (std::size_t)rows * 3 * I);
       psplit(t_qkv);
@@ -14696,7 +14733,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // alone; full cover only happens on clips of at most
       // (radius + 1) * chunk frames, which is not the geometry anyone
       // pays this for.
-      if (modulated && vdn_on) {
+      if (modulated && !ctl_mode && vdn_on) {
         std::string verr;
         if (!_vdn->ensure_block(lora_layer, &verr)) {
           vdn_err = "VDN block " + std::to_string(lora_layer) + ": " + verr;
@@ -14721,7 +14758,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // own fused, per-head-grouped bf16 buffer where it lies, and the
       // video rows are addressed as the run they are inside the packed
       // sequence. See MetalVdnBranch::Inputs.
-      if (modulated && vdn_linear) {
+      if (modulated && !ctl_mode && vdn_linear) {
         minimax_h3::MetalVdnBranch::Inputs vi;
         vi.x = &s.nm;
         vi.q_raw = vi.k_raw = vi.v_raw = &s.qkv;
@@ -14788,7 +14825,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // back toward the share it actually captured -- so it belongs
       // BEFORE the out projection, and it reads the same x the branch
       // did, which s.nm still holds until the GEMM below overwrites it.
-      if (modulated && vdn_on) {
+      if (modulated && !ctl_mode && vdn_on) {
         std::string verr;
         if (!_vdn->encode_softmax_gate(enc, lora_layer, rows, s.nm, 0, true,
                                        H, s.ob, 0, &verr)) {
@@ -14822,7 +14859,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // steel routing live -- and the add is masked to the video run
       // because the window covers the global rows exactly, so anything
       // the branch put there would be counted twice.
-      if (modulated && vdn_linear) {
+      if (modulated && !ctl_mode && vdn_linear) {
         const metal_compute::SharedBuffer* wl =
             _vdn->out_linear(lora_layer);
         if (wl == nullptr || wl->empty()) {
@@ -15022,10 +15059,14 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
                    {(unsigned)HD, 1, 1});
     };
     auto block_banded = [&](const Block& b, int layer) {
-      const LoraStack lo_qkv = lora_stack_(false, layer, &BlockLora::qkv);
-      const LoraStack lo_out = lora_stack_(false, layer, &BlockLora::out);
-      const LoraStack lo_fc1 = lora_stack_(false, layer, &BlockLora::fc1);
-      const LoraStack lo_fc2 = lora_stack_(false, layer, &BlockLora::fc2);
+      // A control block (ctl_mode): no adapter, no ANE, no Sol or Sage.
+      auto stack_of = [&](lora::Factors BlockLora::* m) {
+        return ctl_mode ? LoraStack{} : lora_stack_(false, layer, m);
+      };
+      const LoraStack lo_qkv = stack_of(&BlockLora::qkv);
+      const LoraStack lo_out = stack_of(&BlockLora::out);
+      const LoraStack lo_fc1 = stack_of(&BlockLora::fc1);
+      const LoraStack lo_fc2 = stack_of(&BlockLora::fc2);
       const int rot = c.rope_rot();
       // ---- THE ANE TIERS, BANDED (a rank's: band_rows keeps a whole
       // model's blocks whole under them). Planned and staged once for the
@@ -15034,13 +15075,14 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // feed-forward's in pass 2 -- the module taking a band's rows a call
       // (ane_setup_'s `seq`, at a chunk the band holds).
       const bool ane_ok =
-          ane_on &&
+          !ctl_mode && ane_on &&
           ane_eligible_(layer, b, !lo_fc1.empty() || !lo_fc2.empty());
       const AneFeedForward::Plan ane_plan =
           ane_ok ? _ane->plan_block() : AneFeedForward::Plan::kGpu;
       const bool ane_block = ane_plan == AneFeedForward::Plan::kSplit;
       const bool ane_probe = ane_plan == AneFeedForward::Plan::kProbe;
-      const bool qkv_ok = qkv_on && ane_qkv_eligible_(layer, b);
+      const bool qkv_ok =
+          !ctl_mode && qkv_on && ane_qkv_eligible_(layer, b);
       const AneFeedForward::Plan qkv_plan =
           qkv_ok ? _ane_qkv->plan_block() : AneFeedForward::Plan::kGpu;
       const bool qkv_block = qkv_plan == AneFeedForward::Plan::kSplit;
@@ -15186,15 +15228,16 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // The FF's staging, deferred past the qkv's as block() defers it,
       // and the next block's qkv staged ahead, under this one's work.
       if (qkv_block && ane_block) { ane_stage_(layer, b, lo_fc1, lo_fc2); }
-      qkv_stage_ahead(layer + 1);
+      if (!ctl_mode) { qkv_stage_ahead(layer + 1); }
       // The layer's attention, chosen as block() chooses it: Sol on its
       // routed layers (Sage on its exact half where both are on), Sage's
       // int8 kernels past its dense layers, else the dense kernel. Sage's
       // keys -- and V, under the int8 P*V -- once for the layer, the
       // band's queries before each band.
-      const bool sol_here = sol_on && layer >= c.sol.dense_layers;
+      const bool sol_here =
+          sol_on && !ctl_mode && layer >= c.sol.dense_layers;
       const bool sage_here =
-          sage_on && _sage && layer >= c.sage.dense_layers &&
+          sage_on && !ctl_mode && _sage && layer >= c.sage.dense_layers &&
           (sol_here ? _sol->uses_matrix_cores()
                     : _fn_attn_bandv[0][pv8_on ? 3 : 1].valid());
       bool keys_ok = false;
@@ -15896,6 +15939,72 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     // while the GPU runs block L - 1, so every block -- resident ones too
     // -- is committed and waited for: that wait is what frees a slot for
     // the next read and hands a clean forward's new rows to their file.
+    // THE CONTROLNET'S STREAM (attach_control): a copy of the stack's
+    // input whose video rows are the condition's embedding, through
+    // before_proj and added to that input -- the reference's control block
+    // 0 reads `before_proj(c) + x` with x the main stack's INPUT, which is
+    // s.x now, wherever control block 0 runs. Then control block n runs
+    // just before main block places[n], and its hint (after_proj of its
+    // output, the soundtrack's rows zeroed unless the ControlNet applies
+    // to them, times the scale) is added after that main block.
+    const bool ctl = in.control != nullptr;
+    int ctl_next = 0;
+    // A step of rows the projections and adds run in: a band's, where the
+    // forward is banded (s.nm is one band), else the whole sequence.
+    const int ctl_step = band > 0 ? band : seq;
+    auto ctl_add = [&](const SharedBuffer& a, std::size_t a_row,
+                       const SharedBuffer& b, std::size_t b_row,
+                       const SharedBuffer& out, std::size_t o_row,
+                       int rows) {
+      enc.set_function(_fn_residual);
+      for (int e0 = 0; e0 < rows; e0 += elt_h) {
+        const int n = std::min(elt_h, rows - e0);
+        enc.set_buffer(0, a, (a_row + (std::size_t)e0) * H * 2);
+        enc.set_buffer(1, b, (b_row + (std::size_t)e0) * H * 2);
+        enc.set_buffer(2, out, (o_row + (std::size_t)e0) * H * 2);
+        enc.set_constant(3, n * H);
+        enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
+      }
+    };
+    auto ctl_copy = [&](const SharedBuffer& src, std::size_t s_row,
+                        const SharedBuffer& dst, std::size_t d_row,
+                        int rows) {
+      enc.set_function(_fn_copy);
+      for (int e0 = 0; e0 < rows; e0 += elt_h) {
+        const int n = std::min(elt_h, rows - e0);
+        enc.set_buffer(0, src, (s_row + (std::size_t)e0) * H * 2);
+        enc.set_buffer(1, dst, (d_row + (std::size_t)e0) * H * 2);
+        enc.set_constant(2, 0);
+        enc.set_constant(3, n * H);
+        enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
+      }
+    };
+    if (ctl) {
+      const std::size_t xb = (std::size_t)seq * (std::size_t)H * 2;
+      for (SharedBuffer* b : {&_ctl_x, &_ctl_hint}) {
+        if (b->byte_size() < xb) {
+          *b = SharedBuffer{};
+          *b = _mc->make_shared_buffer(xb);
+          if (b->empty()) {
+            return fail("no memory for the ControlNet's stream");
+          }
+        }
+      }
+      ctl_copy(s.x, 0, _ctl_x, 0, seq);
+      std::size_t vo = 0;
+      for (const auto& run : L.video_runs) {
+        ctl_copy(*in.control, vo, _ctl_x, (std::size_t)run.start,
+                 run.count);
+        vo += (std::size_t)run.count;
+      }
+      for (int r0 = 0; r0 < seq; r0 += ctl_step) {
+        const int n = std::min(ctl_step, seq - r0);
+        gemm_(enc, _ctl_x, (std::size_t)r0 * H, _ctl_before, s.nm, 0, n, H,
+              H);
+        ctl_add(s.nm, 0, s.x, (std::size_t)r0, _ctl_x, (std::size_t)r0,
+                n);
+      }
+    }
     const bool kv_io = sattn && skv->on_disk();
     for (int Lx = 0; Lx < c.n_layers; ++Lx) {
       // Cooperative stop, checked EVERY block rather than only on the
@@ -15940,6 +16049,13 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // The per-block allocation, used only when the slots cannot serve
       // this checkpoint. Empty in the ordinary case.
       Block streamed;
+      // A STREAMED control block (attach_control's `stream`), read at its
+      // use and kept until this iteration's commit has been waited for.
+      Block  ctl_streamed;
+      Linear ctl_after_streamed;
+      const bool ctl_here = ctl &&
+                            ctl_next < (int)_ctl_places.size() &&
+                            _ctl_places[(std::size_t)ctl_next] == Lx;
       // Declared after `streamed`, so it destroys FIRST: a block that exits
       // between staging its weights for the ANE and the split that joins
       // them must not free what the staging job is still reading.
@@ -16140,6 +16256,77 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // checkpoint. bake_adaln replaces the GEMM with a slice of a table
       // computed once for the whole schedule -- see its comment for why
       // that is a memory decision rather than a speed one.
+      // CONTROL BLOCK ctl_next, ahead of this main block: its own AdaLN
+      // over the step's time embedding into s.mod (the main block's
+      // modulation is set below, after it), then a main block's
+      // arithmetic over the control stream, then its hint.
+      if (ctl_here) {
+        const int cn = ctl_next;
+        if (_ctl_stream &&
+            !load_control_block_(*_ctl_ws, cn, ctl_streamed,
+                                 ctl_after_streamed, Retain::Streamed)) {
+          return fail("control block " + std::to_string(cn) +
+                      " did not load");
+        }
+        const Block& cb =
+            _ctl_stream ? ctl_streamed : _ctl_blocks[(std::size_t)cn];
+        const Linear& ca =
+            _ctl_stream ? ctl_after_streamed : _ctl_after[(std::size_t)cn];
+        mod_buf = &s.mod;
+        mod_off = 0;
+        gemm_(enc, s.temb, 0, cb.adaln, s.mod, 0, n_t, c.adaln_out(),
+              c.time_dim);
+        ctl_mode = true;
+        if (band > 0) {
+          // The banded block reads and writes s.x by name: the control
+          // stream in its place for this block.
+          std::swap(s.x, _ctl_x);
+          _route_rows = seq;
+          block_banded(cb, Lx);
+          _route_rows = 0;
+          std::swap(s.x, _ctl_x);
+        } else {
+          block(cb, _ctl_x, seq, true, Lx);
+        }
+        ctl_mode = false;
+        for (int r0 = 0; r0 < seq; r0 += ctl_step) {
+          const int n = std::min(ctl_step, seq - r0);
+          gemm_(enc, _ctl_x, (std::size_t)r0 * H, ca, _ctl_hint,
+                (std::size_t)r0 * H, n, H, H);
+        }
+        if (!_ctl_audio) {
+          enc.set_function(_fn_fill_zero);
+          for (const auto& run : L.audio_runs) {
+            for (int e0 = 0; e0 < run.count; e0 += elt_h) {
+              const int n = std::min(elt_h, run.count - e0);
+              enc.set_buffer(0, _ctl_hint,
+                             (std::size_t)(run.start + e0) * H * 2);
+              enc.set_constant(1, (std::uint32_t)(n * H));
+              enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
+            }
+          }
+        }
+        if (in.control_scale != 1.0f) {
+          enc.set_function(_fn_scale_inplace);
+          for (int e0 = 0; e0 < seq; e0 += elt_h) {
+            const int n = std::min(elt_h, seq - e0);
+            enc.set_buffer(0, _ctl_hint, (std::size_t)e0 * H * 2);
+            enc.set_constant(1, n * H);
+            enc.set_constant(2, in.control_scale);
+            enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
+          }
+        }
+        // The Neural Engine's split times its block's own work: the
+        // control block's is drained first.
+        if (ane_on || qkv_on) {
+          enc.end();
+          _flops.flush(stream);
+          stream.commit().wait();
+          enc = stream.begin_compute();
+          mark = std::chrono::steady_clock::now();
+        }
+        psplit(t_elt);
+      }
       const LoraStack ada_lo =
           lora_stack_(/*refiner=*/false, Lx, &BlockLora::adaln);
       const bool curved = curve_live_(Lx);
@@ -16340,6 +16527,11 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       }
       ane_on_commit = nullptr;
       tp_on_commit = nullptr;
+      // This main block's hint (its control block ran above).
+      if (ctl_here) {
+        ctl_add(s.x, 0, _ctl_hint, 0, s.x, 0, seq);
+        ++ctl_next;
+      }
       if (!vdn_err.empty()) { return fail(vdn_err); }
       if (!sol_err.empty()) { return fail(sol_err); }
       if (!tp_err.empty()) { return fail(tp_err); }
@@ -16360,7 +16552,9 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // an unwatched run, so this drops a diagnostic that was only
       // present when a bar happened to be attached rather than one
       // anything relied on.
-      if (streaming || kv_io) {
+      // A streamed control block's weights are held until this wait too.
+      const bool ctl_wait = ctl_here && _ctl_stream;
+      if (streaming || kv_io || ctl_wait) {
         enc.end();
         // This block's FLOPs ride the buffer committed below, which it
         // waits on: flushed at the next block's start they would land on

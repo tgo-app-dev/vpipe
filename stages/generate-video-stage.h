@@ -427,6 +427,16 @@ private:
   // which is where it is configured. Not a key on this stage: it is a
   // fact about one family and nothing else here reads it.
   std::string   _vdn_dir;
+  // The ControlNet the DiT was built with (h3_control_key_; empty: none)
+  // and its file, latched with the model config as `_vdn_dir` is.
+  std::string   _ctl_key;
+  std::string   _ctl_file;
+  // Condition beats wired with no ControlNet named / a layout the
+  // ControlNet was not trained with, each said once a run.
+  bool _ctl_ignored_said = false;
+  // An inpaint condition encoded with another recipe than the attached
+  // release was trained on, said once a run.
+  bool _ctl_recipe_said = false;
 
   // The branch the CONFIG asks for, straight out of the beat.
   //
@@ -452,6 +462,15 @@ private:
   // resolves them -- read off the pre-launch constant, so the plan books
   // their factors and their scratch before anything loads.
   std::vector<std::string> h3_plan_lora_files_() const;
+  // The ControlNet the model config names (`controlnet`), resolved to
+  // its file as the attach resolves it; empty when none is named or the
+  // name holds none. And how many of its blocks a run uses: the places
+  // named, or -1 (all the file holds).
+  std::string h3_control_file_() const;
+  int h3_control_blocks_() const;
+  // The ControlNet as the config asks for it now (`controlnet`, its
+  // places and audio rule): latched at the DiT's load like `_vdn_dir`.
+  std::string h3_control_key_() const;
   // A live adapter on the model config states a TWO-STAGE contract
   // (SamplingContract::split; DWD UltraFrame): this stage is its draft
   // without an init latent, its refine with one.
@@ -530,12 +549,13 @@ private:
   GenerationInput _cond_in, _sampler_in, _scheduler_in, _cfg_in;
   GenerationInput _ref0_in, _ref1_in, _ref_video_in, _ref_audio_in,
                   _audio_cond_in, _init_in, _guide_in, _guide_audio_in,
-                  _init_audio_in;
+                  _init_audio_in, _control_in, _inpaint_in;
   std::unique_ptr<BeatPayloadIntf> _cond_beat, _neg_beat;
   std::unique_ptr<BeatPayloadIntf> _ref0_beat, _ref1_beat, _ref_video_beat,
                                    _ref_audio_beat, _audio_cond_beat,
                                    _init_beat, _guide_beat,
-                                   _guide_audio_beat, _init_audio_beat;
+                                   _guide_audio_beat, _init_audio_beat,
+                                   _control_beat, _inpaint_beat;
 
   // The last model-config beat, held UNPARSED. Which family's parser
   // reads it is not known until the checkpoint resolves, and a config
@@ -887,7 +907,8 @@ private:
                              const genai::minimax_h3::PackedLayout& L,
                              int grid_h,
                              int grid_w,
-                             std::size_t pageable = 0);
+                             std::size_t pageable = 0,
+                             bool control = false);
   // `r2v` is the `ref2va` request when there is one; null is the
   // `t2va` / `fl2va` path, where `ref` carries the keyframe anchors
   // instead. The two are mutually exclusive by construction -- they are
@@ -951,7 +972,17 @@ private:
                std::vector<float>* video_out, std::vector<int>* video_shape,
                std::vector<float>* audio_out, std::vector<int>* audio_shape,
                const H3Refine* refine = nullptr,
-               const H3Guide* guide = nullptr);
+               const H3Guide* guide = nullptr,
+               const class TensorBeatPayload* control = nullptr,
+               const class TensorBeatPayload* inpaint = nullptr);
+  // A ControlNet's condition rows for this clip ([lt, lh, lw] latent
+  // grid): f32 [n, cols], n the clip's video rows, in `*rows`. A clip of
+  // other length repeats its last latent frame or is cut. False, having
+  // said why, when the beats do not fit the clip.
+  bool h3_control_rows_(const class TensorBeatPayload* control,
+                        const class TensorBeatPayload* inpaint, int lt,
+                        int lh, int lw, std::vector<float>* rows,
+                        int* cols);
   bool _guide_ignored_said = false;
   // A keyframe wired on MiniMax-H3-Image (one picture), said once.
   bool _h3i_kf_said = false;
@@ -1001,6 +1032,8 @@ private:
   mutable std::string _dit_dir_declared_;
   // The adapter files decide_resources() phased with it.
   mutable std::vector<std::string> _lora_files_declared_;
+  // ...and the ControlNet's file.
+  mutable std::string _ctl_file_declared_;
   bool _unload_idle     = false;
   bool _unload_resolved = false;
 #endif

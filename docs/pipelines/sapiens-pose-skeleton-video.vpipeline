@@ -1,0 +1,122 @@
+{
+  "id": "sapiens-pose-skeleton-video",
+  "stages": [
+    {
+      "id": "load-video",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "input.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "video-to-rgb",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "yolo-detection",
+      "type": "yolo-detection",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "model_path": "yolox_l_1024x640",
+        "confidence_threshold": 0.3
+      }
+    },
+    {
+      "id": "byte-track",
+      "type": "byte-track",
+      "iports": [
+        {
+          "src": "yolo-detection",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "sapiens-pose-model-config",
+      "type": "sapiens-pose-model-config",
+      "iports": [],
+      "config": {
+        "flip_test": false,
+        "batch": 4
+      }
+    },
+    {
+      "id": "pose-estimate",
+      "type": "pose-estimate",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        },
+        {
+          "src": "byte-track",
+          "oport": 0
+        },
+        {
+          "src": "sapiens-pose-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "facebook/sapiens-pose-1b"
+      }
+    },
+    {
+      "id": "skeleton-to-video",
+      "type": "skeleton-to-video",
+      "iports": [
+        {
+          "src": "pose-estimate",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "style": "openpose"
+      }
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "skeleton-to-video",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_url": "sapiens-pose-skeleton.mp4",
+        "enable_audio": false
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

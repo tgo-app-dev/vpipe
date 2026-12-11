@@ -1,6 +1,9 @@
 #include "stages/model-detect.h"
 
 #include "generative-models/bs-roformer/bs-roformer-config.h"
+#include "generative-models/depth-pro-2/metal-depth-pro2.h"
+#include "generative-models/rtmw/metal-rtmw.h"
+#include "generative-models/sapiens/metal-sapiens-pose.h"
 #include "generative-models/kandinsky-sr/kandinsky-sr.h"
 #include "generative-models/relayvsr/relayvsr-stream.h"
 #include "generative-models/rife/metal-rife.h"
@@ -236,6 +239,7 @@ family_version_(const std::string& mt, std::string& family,
       {"minimax-h3-fl2va",       "MiniMax",     "H3-FL2VA"},
       {"minimax-h3-ref2va",      "MiniMax",     "H3-Ref2VA"},
       {"minimax-h3-dit",         "MiniMax",     "H3-FL2VA"},
+      {"minimax-h3-controlnet",  "MiniMax",     "H3-FL2VA"},
       {"minimax-h3-text-encoder", "MiniMax",    "H3-FL2VA"},
       {"p-h3-image",             "P-H3",        "Image"},
       {"minimax-h3-image",       "MiniMax",     "H3-Image"},
@@ -252,6 +256,9 @@ family_version_(const std::string& mt, std::string& family,
       {"rife",                   "RIFE",        "Practical-RIFE 4"},
       {"relayvsr",               "RelayVSR",    "1.0"},
       {"kandinsky-image-sr",     "Kandinsky",   "ImageSR 2.0"},
+      {"depth-pro2",             "Depth Pro",   "2"},
+      {"sapiens-pose",           "Sapiens",     "pose"},
+      {"rtmw",                   "RTMW",        "COCO-WholeBody"},
       {"vidu-s3",                "Vidu",        "S3"},
       {"magi2",                  "MAGI-2",      "preview"},
       {"dflash",                 "DFlash",      "1"},
@@ -918,6 +925,61 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     d.detected_by = "kandinsky-image-sr-manifest";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
   }
+  // Depth Pro 2 (a depth model or the focal-length estimator), by its
+  // tensors: no class name says so. Only a folder of config.json +
+  // model.safetensors is asked.
+  if (d.is_dir && d.model_type.empty() &&
+      fs::exists(fs::path(dir) / "config.json") &&
+      fs::exists(fs::path(dir) / "model.safetensors")) {
+    genai::MetalDepthPro2::Config c;
+    std::string e;
+    if (genai::MetalDepthPro2::config_from_dir(dir, &c, &e)) {
+      d.model_type  = "depth-pro2";
+      d.detected_by = c.kind == genai::MetalDepthPro2::Config::Kind::kFocal
+                          ? "depth-pro2-focal-tensors"
+                          : "depth-pro2-tensors";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+      if (c.kind == genai::MetalDepthPro2::Config::Kind::kFocal) {
+        d.outputs.clear();
+      }
+    }
+  }
+  // RTMW (mmpose's whole-body RTMPose), by its config.json's model_type
+  // and the tensors beside it: the folder, or its model.safetensors.
+  if (d.model_type.empty()) {
+    std::string e;
+    const std::string rd = genai::MetalRtmw::checkpoint_dir(dir, &e);
+    genai::MetalRtmw::Config c;
+    if (!rd.empty() && genai::MetalRtmw::config_from_dir(rd, &c, &e)) {
+      d.model_type    = "rtmw";
+      d.detected_by   = "rtmw-config";
+      d.weight_format = "safetensors";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+    }
+  }
+  // Sapiens pose, by its checkpoint's tensors: a torch .pth (the file, or
+  // a folder holding one) of the pose estimator's backbone and head.
+  if (d.model_type.empty()) {
+    const bool pth = !d.is_dir &&
+                     lower_(fs::path(dir).extension().string()) == ".pth";
+    // A folder is asked about its first .pth only (no tree walk).
+    std::string f = pth ? dir : std::string();
+    if (d.is_dir) {
+      const auto all = files_with_extension(fs::path(dir), ".pth");
+      if (!all.empty()) { f = all.front().string(); }
+    }
+    if (!f.empty()) {
+      std::string e;
+      genai::MetalSapiensPose::Config c;
+      if (!f.empty() &&
+          genai::MetalSapiensPose::config_from_file(f, &c, &e)) {
+        d.model_type    = "sapiens-pose";
+        d.detected_by   = "sapiens-pose-tensors";
+        d.weight_format = "pth";
+        catalog_default_io(d.model_type, d.inputs, d.outputs);
+      }
+    }
+  }
   // MiniMax-H3-Image, by its model_index.json: an audio-less H3 DiT whose
   // `_minimax_h3.partition` ("image") is neither of the video ones.
   if (d.is_dir && d.model_type.empty() && genai::h3i::is_root(dir)) {
@@ -996,6 +1058,16 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
       genai::minimax_h3::is_diffusers_dit_file(dir)) {
     d.model_type    = "minimax-h3-dit";
     d.detected_by   = "diffusers-names";
+    d.weight_format = "safetensors";
+    catalog_default_io(d.model_type, d.inputs, d.outputs);
+  }
+  // VideoX-Fun's MiniMax-H3 ControlNet: one file of control blocks, no
+  // config, told by its tensor names -- the file itself, or a release
+  // folder holding it beside its license and readme.
+  if (d.model_type.empty() &&
+      !genai::MetalMiniMaxH3Transformer::control_file_of(dir).empty()) {
+    d.model_type    = "minimax-h3-controlnet";
+    d.detected_by   = "control-names";
     d.weight_format = "safetensors";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
   }

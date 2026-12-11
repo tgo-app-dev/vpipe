@@ -94,6 +94,12 @@ std::size_t work_bytes(int w, int h, const Params& p = Params{},
 int gaussian_ksize(double sigma);
 // getGaussianKernel(n, sigma, CV_32F).
 std::vector<float> gaussian_kernel(int n, double sigma);
+// GaussianBlur of a float32 plane [h, w] by the separable kernel `k`
+// (gaussian_kernel's), BORDER_REFLECT_101, OpenCV's row-then-column
+// arithmetic; `tmp` [h, w] holds the row pass; `dst` may be `src`.
+// `threads` 0: every core.
+void gaussian_blur(const float* src, float* tmp, float* dst, int w, int h,
+                   const std::vector<float>& k, int threads = 0);
 
 // One pixel through cvtColor(RGB2LAB) on k / 255.0f, and one back
 // through cvtColor(LAB2RGB) -- whose arithmetic depends on where the

@@ -1,0 +1,32 @@
+{
+  "id": "prepare-rtmw",
+  "stages": [
+    {
+      "id": "fetch-rtmw-x-384x288",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "akore/rtmw-x-384x288",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-yolox-l",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "yolox_l_1024x640",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

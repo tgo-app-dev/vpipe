@@ -10,6 +10,7 @@
 #include "common/perf-scope.h"
 #include "common/vpipe-format.h"
 #include "generative-models/generative-model-manager.h"
+#include "generative-models/minimax-h3/minimax-h3-control-rows.h"
 #include "generative-models/shared/comfy-checkpoint.h"
 #include "generative-models/shared/torch-randn.h"
 #include "generative-models/vae-host-ext.h"
@@ -119,6 +120,14 @@ VaeEncodeStage::VaeEncodeStage(const SessionContextIntf* s,
     _posterior_sample = pm == "sample";
     _posterior_seed = (std::uint64_t)attr_int("posterior_seed");
   }
+  {
+    const std::string mp = attr_str("masked_pixels");
+    if (mp != "" && mp != "post_norm" && mp != "pre_norm") {
+      fail_config(fmt("VaeEncodeStage('{}'): masked_pixels must be "
+                      "post_norm or pre_norm (got '{}')", this->id(), mp));
+    }
+    _mask_pre_norm = mp == "pre_norm";
+  }
   _target_w = (int)attr_int("target_width");
   _target_h = (int)attr_int("target_height");
   if ((_target_w > 0) != (_target_h > 0)) {
@@ -212,6 +221,8 @@ namespace {
 // The picture LIST and its latents. After every older port, so a graph
 // written before them keeps its port numbers.
 [[maybe_unused]] constexpr unsigned kImagesPort  = 2;
+// MiniMax-H3's inpaint mask, read beside each clip on `image`.
+[[maybe_unused]] constexpr unsigned kMaskPort    = 3;
 [[maybe_unused]] constexpr unsigned kLatentsPort = 1;
 
 // WHAT AN F32 RGB BEAT MEANS, and why this key has to exist.
@@ -251,6 +262,9 @@ constexpr SpecExtra kI8TierChoices[] = {
 };
 constexpr SpecExtra kPosteriorChoices[] = {
   {spec_key::kChoices, "mean,sample"},
+};
+constexpr SpecExtra kMaskedPixelsChoices[] = {
+  {spec_key::kChoices, "post_norm,pre_norm"},
 };
 constexpr ConfigKey kAttrs[] = {
   {.key = "autotune", .type = ConfigType::Bool,
@@ -322,6 +336,15 @@ constexpr ConfigKey kAttrs[] = {
           "Open-H3-Regenerate-2K encodes a draft with. A picture always "
           "takes the mean",
    .def_str = "mean", .extra = kPosteriorChoices},
+  {.key = "masked_pixels", .type = ConfigType::String, .required = false,
+   .doc = "MINIMAX-H3 INPAINT (`mask` wired): what the clip's masked "
+          "pixels become before the encode. 'post_norm' (default) -- "
+          "zeroed AFTER the pixel normalization, the holes at the "
+          "dataset's mean colour: Union 2.0's recipe. 'pre_norm' -- "
+          "zeroed in [0, 1] before it, the holes black: the first "
+          "Fun-Controlnet-Union release's. Match the ControlNet the "
+          "condition feeds; generate-video warns when the two disagree",
+   .def_str = "post_norm", .extra = kMaskedPixelsChoices},
   {.key = "posterior_seed", .type = ConfigType::Int, .required = false,
    .doc = "the seed of `posterior: sample` (the release's --vae-seed, 42)",
    .def_int = 42},
@@ -379,6 +402,25 @@ const PortSpec kIports[] = {
           "with the pictures the conditioner sees",
    .type = &typeid(TensorListPayload),
    .tags = "rgb-frames-list", .clock_group = 0},
+  {.name = "mask",
+   .doc = "OPTIONAL MiniMax-H3 only: an INPAINT mask for the clip on "
+          "`image` (a ControlNet's inpaint condition): a clip "
+          "[frames,C,H,W] or one picture [C,H,W] for every frame, its "
+          "first channel above half of its range (U8 0..255, f16 0..1, "
+          "f32 per `input_range`) marking what to REGENERATE. Fitted to "
+          "the clip as the release fits it (the last frame repeated, a "
+          "frame of another size resized and binarized again). The clip's "
+          "masked pixels are zeroed AFTER the pixel normalization (the "
+          "release's post_norm; `masked_pixels: pre_norm` zeroes them "
+          "before it, the first release's) and encoded at the posterior's "
+          "mean, and "
+          "`latent` carries the INPAINT CONDITION: f32 [1 + z, T, h, w], "
+          "the visibility map trilinear(1 - mask) on the latent grid "
+          "first, then the masked latent (sideband inpaint_condition: "
+          "true) -- generate-video's `inpaint_condition`. Read one beat a "
+          "clip; the last is held when the port ends",
+   .type = &typeid(TensorBeatPayload),
+   .tags = "rgb-frames", .clock_group = 0},
 };
 const PortSpec kOports[] = {
   {.name = "latent", .doc = "f32 whitened latent [z_dim, H/8, W/8] (unpacked)",
@@ -447,6 +489,8 @@ VaeEncodeStage::reset_run_state()
   // run's selection.
   _model_latched = false;
   _batch = false;
+  _mask_beat.reset();
+  _mask_ignored_said = false;
   _scratch_stated = 0;
 }
 std::string
@@ -1609,6 +1653,8 @@ VaeEncodeStage::process(RuntimeContext& ctx)
             lp->items.size()));
         co_return;
       }
+      // `item` is still the list's (encode_one_ was given no release).
+      carry_placement_(item.shape.size() == 3, item.sideband, *lat);
       out->items.push_back(std::move(static_cast<TensorBeat&>(*lat)));
     }
     if (_unload_idle) { unload_vae_(); }
@@ -1638,29 +1684,52 @@ VaeEncodeStage::process(RuntimeContext& ctx)
   // What is read of it afterwards is taken first; `tb` dangles after.
   const bool still = tb->shape.size() == 3;
   FlexData in_sb = tb->sideband;
-  auto out = encode_one_(*tb, in->describe(), [&in] { in.reset(); });
-  tb = nullptr;
-  if (!out) { co_return; }
-  // A picture padded out to a canvas (image-resample `pad_to_grid`) says
-  // where it sits on it; the latent of that canvas carries the box on, in
-  // the same pixels -- so only when the picture is encoded at its own
-  // size, since a target_width/height letterbox would move it.
-  if (still && !(_target_w > 0 && _target_h > 0) && in_sb.is_object()) {
-    FlexData sb = in_sb;                 // as_object() is a view: keep it
-    auto so = sb.as_object();
-    // Likewise the size a reference was shrunk from (image-resample
-    // `shrink_to_grid`), which an edit made at this size returns to.
-    for (std::string_view k : {sideband::kCropBox, sideband::kResizeTo,
-                               sideband::kResizeFilter}) {
-      if (!so.contains(k)) { continue; }
-      if (!out->sideband.is_object()) {
-        out->sideband = FlexData::make_object();
-      }
-      out->sideband.as_object().insert_or_assign(k, so.at(k));
-    }
+  // MiniMax-H3's inpaint mask, one beat a clip; the last held once the
+  // port ends (one mask serving every clip).
+  if ((int)ctx.num_iports() > (int)kMaskPort &&
+      ctx.iport_connected(kMaskPort) && !ctx.eos(kMaskPort)) {
+    if (auto mb = co_await ctx.read(kMaskPort)) { _mask_beat = std::move(mb); }
   }
+  const auto* mask =
+      _mask_beat ? dynamic_cast<const TensorBeatPayload*>(_mask_beat.get())
+                 : nullptr;
+  if (_mask_beat && mask == nullptr) {
+    session()->warn(fmt(
+        "VaeEncodeStage('{}'): `mask` expects a picture or a clip, got {}; "
+        "encoding without it", this->id(), _mask_beat->describe()));
+  }
+  auto out = encode_one_(*tb, in->describe(), [&in] { in.reset(); }, mask);
+  tb = nullptr;
+  if (mask != nullptr && _family != "minimax-h3" && !_mask_ignored_said) {
+    _mask_ignored_said = true;
+    session()->warn(fmt(
+        "VaeEncodeStage('{}'): `mask` is MiniMax-H3's inpaint condition; "
+        "this is a {} VAE -- the mask is IGNORED", this->id(), _family));
+  }
+  if (!out) { co_return; }
+  carry_placement_(still, in_sb, *out);
   if (_unload_idle && !_batch) { unload_vae_(); }
   co_await ctx.write(0, std::move(out));
+}
+
+void
+VaeEncodeStage::carry_placement_(bool still, const FlexData& in_sideband,
+                                 TensorBeatPayload& out) const
+{
+  if (!still || (_target_w > 0 && _target_h > 0) ||
+      !in_sideband.is_object()) {
+    return;
+  }
+  FlexData sb = in_sideband;             // as_object() is a view: keep it
+  auto so = sb.as_object();
+  for (std::string_view k : {sideband::kCropBox, sideband::kResizeTo,
+                             sideband::kResizeFilter}) {
+    if (!so.contains(k)) { continue; }
+    if (!out.sideband.is_object()) {
+      out.sideband = FlexData::make_object();
+    }
+    out.sideband.as_object().insert_or_assign(k, so.at(k));
+  }
 }
 
 // One picture (or clip) -> one latent, through whichever family the
@@ -1668,7 +1737,8 @@ VaeEncodeStage::process(RuntimeContext& ctx)
 // `what` names the input in that message.
 std::unique_ptr<TensorBeatPayload>
 VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
-                            const std::function<void()>& release)
+                            const std::function<void()>& release,
+                            const TensorBeat* mask)
 {
   const TensorBeat* tbp = &in_tb;
   // WHAT ARRIVED IS SAID BY THE RANK, the same convention
@@ -1967,6 +2037,65 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
       (float)_pad_g / 255.0f * 2.0f - 1.0f,
       (float)_pad_b / 255.0f * 2.0f - 1.0f,
     };
+    // AN INPAINT MASK (the `mask` port; a ControlNet's inpaint condition):
+    // binary at the clip's frames and size, 1 where the clip is to be
+    // regenerated. Fitted as the release fits it -- against the clip
+    // encoded at its OWN size: a letterbox to target_width / height would
+    // move the clip under a mask stretched to it.
+    std::vector<std::uint8_t> mbin;
+    if (mask != nullptr) {
+      const bool r4 = mask->shape.size() == 4;
+      const int mf = r4 ? (int)mask->shape[0] : 1;
+      const int mc_ = (int)mask->shape[r4 ? 1 : 0];
+      const int mh = mask->shape.size() >= 3 ? (int)mask->shape[r4 ? 2 : 1]
+                                             : 0;
+      const int mw = mask->shape.size() >= 3 ? (int)mask->shape[r4 ? 3 : 2]
+                                             : 0;
+      const bool dt_ok = mask->dtype == TensorBeat::DType::U8 ||
+                         mask->dtype == TensorBeat::DType::F16 ||
+                         mask->dtype == TensorBeat::DType::F32;
+      if (!stacked) {
+        session()->warn(fmt(
+            "VaeEncodeStage('{}'): an inpaint `mask` is for a CLIP "
+            "([frames,3,H,W]); a picture arrived -- skipping", this->id()));
+        return nullptr;
+      }
+      if (rs && (sH != H || sW != W)) {
+        session()->warn(fmt(
+            "VaeEncodeStage('{}'): an inpaint `mask` needs the clip encoded "
+            "at its own size; target_width/height letterbox it from {}x{} "
+            "to {}x{} -- resize it upstream (image-resample) instead; "
+            "skipping", this->id(), sW, sH, W, H));
+        return nullptr;
+      }
+      if ((mask->shape.size() != 3 && !r4) || mf <= 0 || mc_ <= 0 ||
+          mc_ > 4 || mh <= 0 || mw <= 0 || !dt_ok) {
+        session()->warn(fmt(
+            "VaeEncodeStage('{}'): `mask` must be a U8/f16/f32 clip "
+            "[frames,C,H,W] or picture [C,H,W]; skipping", this->id()));
+        return nullptr;
+      }
+      AlignedVector<std::uint8_t> mhold;
+      const Samples ms = samples_of_(*mask, &mhold);
+      // Above half the range, as the pixels are read: U8 0..255, F16
+      // 0..1, F32 per `input_range` (its value mapped to [-1, 1] > 0).
+      const bool mu8 = mask->dtype == TensorBeat::DType::U8;
+      const bool mf16 = mask->dtype == TensorBeat::DType::F16;
+      const float msc = mu8 ? 2.0f / 255.0f : mf16 ? 2.0f : _f32_scale;
+      const float mof = mu8 || mf16 ? -1.0f : _f32_offset;
+      const std::size_t mplane = (std::size_t)mh * mw;
+      std::vector<std::uint8_t> src((std::size_t)mf * mplane);
+      for (int f = 0; f < mf; ++f) {
+        const std::size_t s0 = (std::size_t)f * mc_ * mplane;   // channel 0
+        for (std::size_t i = 0; i < mplane; ++i) {
+          src[(std::size_t)f * mplane + i] =
+              ms[s0 + i] * msc + mof > 0.0f ? 1 : 0;
+        }
+      }
+      mbin = genai::minimax_h3::control::fit_mask(src.data(), mf, mh, mw,
+                                                  in_frames, H, W);
+      if (mbin.empty()) { return nullptr; }
+    }
     // A CLIP IS ENCODED AS A CLIP, in one call. This VAE is causal, so
     // frames encoded one at a time and concatenated are a different
     // tensor -- which is also why `encode_video` has always taken a
@@ -1984,7 +2113,13 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
                ? 0 : Pixels::float_bytes(stacked, in_frames, 3, 3, sH, sW,
                                          H, W)) +
           (std::size_t)vc.z_channels * vox *
-              (8 + (_posterior_sample && stacked ? 4 : 0)));
+              (8 + (_posterior_sample && stacked ? 4 : 0)) +
+          // An inpaint mask: the binary clip, the visibility map's two
+          // passes and its channel of the latent.
+          (mbin.empty() ? 0
+                        : mbin.size() + (std::size_t)in_frames * H *
+                                            (W / vc.patch) * 4 +
+                              vox * 8));
     }
     metal_compute::SharedBuffer frame =
         mc->make_shared_buffer((std::size_t)3 * in_frames * plane * 2);
@@ -2003,9 +2138,19 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
       // The pixels are [3][frames][H][W] and the mean/std are PER
       // CHANNEL, so the whole of one channel's time series takes the
       // same pair.
-      pix.each([d](int c, std::size_t k, float x) {
+      // An inpaint mask zeroes the masked samples AFTER the
+      // normalization -- the release's post_norm, its holes at 0, the
+      // dataset's mean colour -- or, pre_norm, BEFORE it: the sample
+      // taken as black (-1 here, 0 in [0, 1]) and normalized as any.
+      const std::uint8_t* mk = mbin.empty() ? nullptr : mbin.data();
+      const std::size_t span = (std::size_t)in_frames * plane;
+      const bool pre = _mask_pre_norm;
+      pix.each([d, mk, span, pre](int c, std::size_t k, float x) {
         const float pm = kImagenetMean[c], ps = kImagenetStd[c];
-        const float v = ((x + 1.0f) * 0.5f - pm) / ps;
+        const bool hole = mk != nullptr && mk[k % span] != 0;
+        if (hole && pre) { x = -1.0f; }
+        const float v = hole && !pre ? 0.0f
+                                     : ((x + 1.0f) * 0.5f - pm) / ps;
         std::uint32_t u;
         std::memcpy(&u, &v, 4);
         d[k] = (std::uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
@@ -2041,7 +2186,9 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
     // CPU generator for the whole [1, z, T, H, W] (randn_tensor draws on
     // the CPU when the generator is).
     std::vector<float> noise;
-    if (_posterior_sample && stacked) {
+    // An inpaint condition is the posterior's MODE, as the release takes
+    // it, whatever `posterior` says.
+    if (_posterior_sample && stacked && mbin.empty()) {
       genai::TorchCpuRandn g(_posterior_seed);
       noise = g.randn((std::size_t)Cz * vox);
       if (noise.empty()) {
@@ -2050,12 +2197,27 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
                             this->id()));
       }
     }
+    // With a mask the beat is the INPAINT CONDITION: the visibility map
+    // trilinear(1 - mask) on the latent grid, then the masked latent.
+    std::vector<float> vis;
+    if (!mbin.empty()) {
+      vis = genai::minimax_h3::control::visibility_map(
+          mbin.data(), in_frames, H, W, lf, lh, lw);
+      mbin = std::vector<std::uint8_t>();
+      if (vis.size() != vox) { return nullptr; }
+    }
+    const int c0 = vis.empty() ? 0 : 1;
     auto out = std::make_unique<TensorBeatPayload>();
     out->dtype = TensorBeat::DType::F32;
-    out->shape = {Cz, lf, lh, lw};
-    out->resize_contiguous((std::size_t)Cz * vox);
+    out->shape = {c0 + Cz, lf, lh, lw};
+    out->resize_contiguous((std::size_t)(c0 + Cz) * vox);
     const auto* mp = static_cast<const std::uint16_t*>(mom.contents());
     float* op = out->as_f32();
+    if (c0 > 0) {
+      std::memcpy(op, vis.data(), vox * sizeof(float));
+      vis = std::vector<float>();
+      op += vox;
+    }
     const bool whiten = (int)vc.latents_mean.size() == Cz &&
                         (int)vc.latents_std.size() == Cz;
     for (int c = 0; c < Cz; ++c) {
@@ -2086,6 +2248,14 @@ VaeEncodeStage::encode_one_(const TensorBeat& in_tb, const std::string& what,
     if (stacked) {
       sb.as_object().insert_or_assign(
           sideband::kFrames, FlexData::make_int((std::int64_t)in_frames));
+    }
+    if (c0 > 0) {
+      sb.as_object().insert_or_assign(
+          genai::minimax_h3::control::kInpaintConditionKey,
+          FlexData::make_bool(true));
+      sb.as_object().insert_or_assign(
+          genai::minimax_h3::control::kMaskedPixelsKey,
+          FlexData::make_string(_mask_pre_norm ? "pre_norm" : "post_norm"));
     }
     out->sideband = std::move(sb);
     session()->log_debug(fmt(

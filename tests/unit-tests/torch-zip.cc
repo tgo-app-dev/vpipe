@@ -369,6 +369,92 @@ TEST(torch_zip, a_training_state_keeps_its_ema_beside_the_model)
 // What it will not do, each refused with a message naming why. The first
 // is the one that matters: a pickle naming any global off the allowlist
 // is not executed, not skipped -- the read fails.
+// mmengine's checkpoint (Sapiens, every mmpose / mmdet release): the
+// state_dict beside a `meta` dict holding numpy arrays (rebuilt through
+// numpy.core.multiarray._reconstruct, a dtype, their bytes by
+// _codecs.encode, then BUILD) and the run's ConfigDict. Those globals are
+// INERT: the read passes over them, nothing is called, and only the
+// state_dict's tensors reach the table.
+TEST(torch_zip, an_mmengine_checkpoint_passes_over_its_meta)
+{
+  Pickle pk;
+  pk.begin_dict();
+  pk.str("meta");
+  pk.global("collections", "OrderedDict");             // a plain dict
+  pk.op(')');
+  pk.op('R');
+  pk.op('(');
+  pk.str("dataset_meta");
+  //   numpy.core.multiarray._reconstruct(numpy.ndarray, (0,), b'b')
+  pk.global("numpy.core.multiarray", "_reconstruct");
+  pk.global("numpy", "ndarray");
+  pk.op('(');
+  pk.i32(0);
+  pk.op('t');
+  pk.global("_codecs", "encode");
+  pk.str("b");
+  pk.str("latin1");
+  pk.op(0x86);                                         // TUPLE2
+  pk.op('R');
+  pk.op(0x87);                                         // TUPLE3
+  pk.op('R');
+  //   .__setstate__((1, (3,), dtype('int64'), False, bytes))
+  pk.op('(');
+  pk.i32(1);
+  pk.op('(');
+  pk.i32(3);
+  pk.op('t');
+  pk.global("numpy", "dtype");
+  pk.str("i8");
+  pk.op(0x88);
+  pk.op(0x89);
+  pk.op(0x87);
+  pk.op('R');
+  pk.op('(');
+  pk.i32(3);
+  pk.i32(4);
+  pk.op('l');
+  pk.op('b');                                          // BUILD on the dtype
+  pk.op(0x89);
+  pk.str("xxxxxxxxxxxxxxxxxxxxxxxx");
+  pk.op('t');
+  pk.op('b');                                          // BUILD on the array
+  pk.str("cfg");
+  pk.global("mmengine.config.config", "ConfigDict");
+  pk.op(')');
+  pk.op(0x81);                                         // NEWOBJ
+  pk.op('(');
+  pk.str("type");
+  pk.str("TopdownPoseEstimator");
+  pk.op('u');                                          // SETITEMS on it
+  pk.op('u');                                          // the meta dict
+  pk.str("state_dict");
+  pk.begin_dict();
+  pk.str("backbone.pos_embed");
+  pk.tensor("FloatStorage", "0", 6, 0, {1, 2, 3}, {6, 3, 1});
+  pk.end_dict();
+  pk.end_dict();
+  Zip z;
+  z.add("iter_1/data.pkl", pk.done());
+  z.add("iter_1/data/0",
+        f32_bytes({0.f, 1.f, 2.f, 3.f, 4.f, 5.f}));
+  const fs::path p = write_tmp_("vpipe-torchzip-mmengine", z.finish());
+  std::vector<torch_zip::Tensor> t;
+  std::string err;
+  const bool ok = index_of_(p, &t, &err);
+  std::printf("  mmengine -> %s, %zu tensor(s)\n",
+              ok ? "read" : err.c_str(), t.size());
+  ASSERT_TRUE(ok);
+  ASSERT_TRUE(t.size() == 1);
+  EXPECT_TRUE(t[0].name == "backbone.pos_embed");
+  EXPECT_TRUE(t[0].shape == (std::vector<std::int64_t>{1, 2, 3}));
+  // Through a weight set: the bytes are the tensor's.
+  auto w = MetalLlamaWeights::open(p.string());
+  EXPECT_TRUE(w.has_value());
+  std::error_code ec;
+  fs::remove(p, ec);
+}
+
 TEST(torch_zip, refuses_what_it_cannot_map)
 {
   auto expect_refusal = [&](const char* what,

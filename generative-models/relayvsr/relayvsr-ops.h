@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -225,6 +226,27 @@ class Ops {
                  const std::string& key, bool hold = true,
                  const fp8::Weight* q = nullptr, bool cache = true,
                  std::string* err = nullptr);
+  // ...the same for a weight the CALLER assembles (two tensors stacked,
+  // say): on a tier that holds the layout at K, the layout, converted once
+  // into a derived entry under `key` from what `elt` makes -- the [N, K]
+  // weight in the element type, uncached, consumed in the builder;
+  // elsewhere `dense()`, the element-type weight as the caller keeps it.
+  // `bias` is held as given (may be empty). Invalid on a failure.
+  Proj make_proj(WeightSet& ws, const std::string& key, int N, int K,
+                 const std::function<metal_compute::SharedBuffer()>& elt,
+                 const std::function<metal_compute::SharedBuffer()>& dense,
+                 metal_compute::SharedBuffer bias);
+  // The group a held layout takes at depth K on this load's tier (0: the
+  // element-type weight).
+  int held_gc(int K) const;
+  // THE INT8 CONTEXT'S SCRATCH at a forward's largest shapes, made before
+  // its first GEMM (I8GemmContext::reserve): the activation at m rows of
+  // depth k_act, a per-call weight of [n_w, k_w] (0: none). Without it a
+  // forward encoded as one command buffer holds every size its shapes
+  // grew through until the buffer completes. A no-op at tier -1.
+  bool reserve_i8(int m, int k_act, int n_w, int k_w);
+  // ...and give the context's scratch back (it regrows on demand).
+  void release_i8();
   // The weight a dense GEMM reads: `p.w`, or a stored int8 weight widened
   // into this load's scratch (encoded into `enc`; valid until the next
   // widening). Null for a held layout, or when the widening cannot run.
@@ -438,6 +460,9 @@ class Ops {
   // The int8 widening (bf16 only), loaded at the first int8 weight.
   std::unique_ptr<fp8::Expander> _x8;
   bool widen_(metal_compute::ComputeEncoder& enc, const Proj& p) const;
+  // The layout at group gc into the derived entry `entry`, from `elt`.
+  Proj hold_(WeightSet& ws, const std::string& entry, Proj p, int gc,
+             const std::function<metal_compute::SharedBuffer()>& elt);
   Proj load_int8_(WeightSet& ws, const std::string& weight, Proj p,
                   const std::string& key, bool hold, const fp8::Weight& q,
                   bool cache, std::string* err);

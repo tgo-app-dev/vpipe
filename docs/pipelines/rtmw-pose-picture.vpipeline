@@ -1,0 +1,104 @@
+{
+  "id": "rtmw-pose-picture",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "photo.jpg"
+        ]
+      }
+    },
+    {
+      "id": "yolo-detection",
+      "type": "yolo-detection",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "model_path": "yolox_l_1024x640",
+        "confidence_threshold": 0.3
+      }
+    },
+    {
+      "id": "rtmw-pose-model-config",
+      "type": "rtmw-pose-model-config",
+      "iports": [],
+      "config": {
+        "flip_test": true
+      }
+    },
+    {
+      "id": "pose-estimate",
+      "type": "pose-estimate",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "yolo-detection",
+          "oport": 0
+        },
+        {
+          "src": "rtmw-pose-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "akore/rtmw-x-384x288",
+        "min_box_score": 0.3,
+        "min_keypoint_score": 0.3
+      }
+    },
+    {
+      "id": "save-text",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "pose-estimate",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "rtmw-pose.jsonl",
+        "format": "json"
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "pose-estimate",
+          "oport": 1
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "pose-estimate",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "path": "rtmw-pose-overlay.png"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

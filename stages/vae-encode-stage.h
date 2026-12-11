@@ -151,9 +151,26 @@ private:
   // cannot be. Serves both the `image` port and each item of `images`.
   // `release`, when given, is called once the picture's pixels are in
   // the buffer the VAE encodes from -- `in` is not read after it.
+  // `mask`: MiniMax-H3's inpaint mask for a clip (the `mask` port), or
+  // null -- the latent is then the inpaint condition.
   std::unique_ptr<TensorBeatPayload>
   encode_one_(const TensorBeat& in, const std::string& what,
-              const std::function<void()>& release = {});
+              const std::function<void()>& release = {},
+              const TensorBeat* mask = nullptr);
+  // What a picture's sideband says of where it sits, carried onto its
+  // latent: a picture padded out to a canvas (image-resample
+  // `pad_to_grid`, sideband::kCropBox) and the size a picture was shrunk
+  // from (`shrink_to_grid`, kResizeTo / kResizeFilter), which an edit
+  // made at this size returns to. Only for a still encoded at its own
+  // size (a target_width/height letterbox would move it), and for each
+  // picture of the `images` list as for one on `image`.
+  void carry_placement_(bool still, const FlexData& in_sideband,
+                        TensorBeatPayload& out) const;
+  // The inpaint mask (iport 3) last read; held when the port ends.
+  std::unique_ptr<BeatPayloadIntf> _mask_beat;
+  bool _mask_ignored_said = false;
+  // `masked_pixels: pre_norm`: the holes black before the normalization.
+  bool _mask_pre_norm = false;
 
   // ---- the stage's own working set, in the plan ---------------------
   // What it allocates to encode a picture beside the VAE's weights: the

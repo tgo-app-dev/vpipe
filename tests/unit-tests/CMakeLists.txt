@@ -226,6 +226,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         minimax-h3-layout.cc
         minimax-h3-taomate.cc
         minimax-h3-regenerate.cc
+        minimax-h3-controlnet.cc
         minimax-h3-train.cc
         minimax-h3-train-split.cc
         minimax-h3-guide.cc
@@ -293,6 +294,11 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         rife.cc
         relayvsr.cc
         kandinsky-image-sr.cc
+        depth-pro2.cc
+        pose-record.cc
+        sapiens-pose.cc
+        rtmw-pose.cc
+        edge-detect.cc
         magi2.cc
         vidu-s3-kernels.cc
         vidu-s3-media.cc

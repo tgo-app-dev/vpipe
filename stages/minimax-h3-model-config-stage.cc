@@ -10,6 +10,7 @@
 #include "generative-models/minimax-h3/minimax-h3-dials.h"
 #include "generative-models/minimax-h3/minimax-h3-scheduler.h"
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -140,6 +141,48 @@ const ConfigKey kAttrs[] = {
    // the LoRA field -- they are not interchangeable, and the failure
    // when they are swapped is a model that loads and renders.
    .suggest_db_type = "minimax-h3-vdn"},
+  {.key = "controlnet", .type = ConfigType::String, .required = false,
+   .doc = "OPTIONAL a ControlNet (alibaba-pai's MiniMax-H3-Fun-Controlnet-"
+          "Union: one .safetensors, or a registered model / directory "
+          "holding it) for TEXT-TO-VIDEO on the FL2VA DiT: a branch of "
+          "control blocks beside the main stack, each a main block's "
+          "arithmetic over a stream fed the control latent "
+          "(generate-video's `control_latent`, a vae-encode of the "
+          "control video: Canny, depth, HED, MLSD, pose, scribble, "
+          "layout or grey) and, on the union checkpoints, the inpaint "
+          "condition (`inpaint_condition`: vae-encode's latent of the "
+          "source clip under its `mask` -- the visibility map and the "
+          "masked clip's latent). Its hint is added after the main block "
+          "it feeds. A SECOND checkpoint beside the DiT, held whole, or "
+          "read a block at a time on a box too small for the DiT's "
+          "stack; LOAD-TIME, like `linear_branch`. Not on "
+          "a pruned or HyperFlow Flash DiT, a split one, VDN or "
+          "TaoMate-H3. Union 2.0 and the first release both load; the "
+          "first's inpaint condition wants vae-encode's `masked_pixels: "
+          "pre_norm`",
+   .suggest_db = kModelRegistryDb,
+   .suggest_db_type = "minimax-h3-controlnet",
+   .is_path = true, .path_filter = "weights"},
+  {.key = "controlnet_scale", .type = ConfigType::Real, .required = false,
+   .doc = "the ControlNet's strength (the release's control_context_scale)"
+          ": every hint is scaled by it before it is added. 1 (default) "
+          "the strongest control, the release's; under 1 weaker; 0 the "
+          "branch off. LIVE: a beat may change it without a reload",
+   .def_real = 1.0},
+  {.key = "controlnet_places", .type = ConfigType::String,
+   .required = false,
+   .doc = "OPTIONAL the main blocks the ControlNet's blocks feed, comma "
+          "separated and rising (\"0,5,10\"); its FIRST blocks run, one "
+          "a place, since each reads the one before. Unset: every block "
+          "the file holds, spread over the 50 main blocks from 0 -- "
+          "Union 2.0's ten at every fifth, the first release's five at "
+          "every tenth",
+   .def_str = ""},
+  {.key = "controlnet_audio", .type = ConfigType::Bool, .required = false,
+   .doc = "whether the ControlNet's hints reach the soundtrack's rows. "
+          "Off (default), as the release trains and runs it: the "
+          "soundtrack is the main stack's alone",
+   .def_bool = false},
   {.key = "lora", .type = ConfigType::String, .required = false,
    .doc = "a LoRA applied AT RUNTIME -- every adapted projection computes "
           "W x + scale * B (A x) rather than having the delta folded into "
@@ -358,6 +401,40 @@ MiniMaxH3ModelConfigStage::MiniMaxH3ModelConfigStage(
   _refine_shift  = attr_real("refine_shift");
   _schedule_shift = attr_real("schedule_shift");
   _linear_branch = attr_str("linear_branch");
+  _controlnet = attr_str("controlnet");
+  _controlnet_scale = attr_real("controlnet_scale");
+  _controlnet_audio = attr_bool("controlnet_audio");
+  {
+    // Parsed here so a bad list fails the config, not the load.
+    const std::string t = attr_str("controlnet_places");
+    std::size_t i = 0;
+    std::string why;
+    while (i < t.size() && why.empty()) {
+      while (i < t.size() && (t[i] == ' ' || t[i] == ',')) { ++i; }
+      if (i >= t.size()) { break; }
+      std::size_t j = i;
+      while (j < t.size() && t[j] >= '0' && t[j] <= '9') { ++j; }
+      if (j == i || j - i > 4) {
+        why = "not a list of block numbers";
+        break;
+      }
+      const int v = std::atoi(t.substr(i, j - i).c_str());
+      if (!_controlnet_places.empty() && v <= _controlnet_places.back()) {
+        why = "the blocks must rise";
+        break;
+      }
+      _controlnet_places.push_back(v);
+      i = j;
+      if (i < t.size() && t[i] != ',' && t[i] != ' ') {
+        why = "not a list of block numbers";
+      }
+    }
+    if (!why.empty()) {
+      fail_config(fmt(
+          "MiniMaxH3ModelConfigStage('{}'): controlnet_places: {} (got "
+          "\"{}\")", this->id(), why, t));
+    }
+  }
   _two_stage_mode = attr_str("two_stage_mode");
   // The modes MetalMiniMaxH3Transformer::ultraframe_grid knows.
   if (!_two_stage_mode.empty() && _two_stage_mode != "fast" &&
@@ -535,6 +612,21 @@ MiniMaxH3ModelConfigStage::resolved_config() const
   if (!_linear_branch.empty()) {
     o.insert_or_assign("linear_branch",
                        FlexData::make_string(_linear_branch));
+  }
+  // Emitted only when SET, as the branch's key is; its three companions
+  // ride with it.
+  if (!_controlnet.empty()) {
+    o.insert_or_assign("controlnet", FlexData::make_string(_controlnet));
+    o.insert_or_assign("controlnet_scale",
+                       FlexData::make_real(_controlnet_scale));
+    o.insert_or_assign("controlnet_audio",
+                       FlexData::make_bool(_controlnet_audio));
+    if (!_controlnet_places.empty()) {
+      FlexData pl = FlexData::make_array();
+      auto a = pl.as_array();
+      for (int v : _controlnet_places) { a.push_back(FlexData::make_int(v)); }
+      o.insert_or_assign("controlnet_places", std::move(pl));
+    }
   }
   // Emitted only when SET. An empty `lora` key would read as "the graph
   // asked for no adapter", which is indistinguishable from "the graph

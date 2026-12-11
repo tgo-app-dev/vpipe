@@ -30,6 +30,7 @@
 #include "apple-silicon/metal-compute/shared-buffer.h"
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-audio-vae.h"
+#include "generative-models/minimax-h3/minimax-h3-control-rows.h"
 #include "generative-models/minimax-h3/minimax-h3-dials.h"
 #include "generative-models/minimax-h3/minimax-h3-reference-encoder.h"
 #include "generative-models/minimax-h3/minimax-h3-scheduler.h"
@@ -784,6 +785,26 @@ const PortSpec kIports[] = {
           "writes none. Ignored by any other refine",
    .type = &typeid(TensorBeatPayload),
    .tags = "latent", .clock_group = 0},
+  {.name = "control_latent",
+   .doc = "OPTIONAL (MiniMax-H3 with a `controlnet` on its model config) "
+          "the CONTROL clip's latent: f32 [z, T, h, w], whitened -- "
+          "vae-encode of the control video (depth, pose, edges, ...) at "
+          "the clip's frames and size, as a clip. Its rows condition the "
+          "ControlNet's blocks. A shorter clip repeats its last latent "
+          "frame, a longer one is cut; another size is refused. Text "
+          "to video only (no keyframes, references, guide or refine)",
+   .type = &typeid(TensorBeatPayload),
+   .tags = "latent", .clock_group = 0},
+  {.name = "inpaint_condition",
+   .doc = "OPTIONAL (MiniMax-H3 with a `controlnet` trained with the mask "
+          "channels, Union 2.0's) the INPAINT condition: vae-encode's "
+          "`latent` for the source clip encoded with its `mask` -- f32 "
+          "[1 + z, T, h, w], the visibility map then the masked latent. "
+          "The masked regions are regenerated, the rest follows the "
+          "source; with `control_latent` too, the regenerated regions "
+          "follow the control. Frames and size as `control_latent`'s",
+   .type = &typeid(TensorBeatPayload),
+   .tags = "latent", .clock_group = 0},
 };
 [[maybe_unused]] constexpr unsigned kModelPort   = 2;
 [[maybe_unused]] constexpr unsigned kSamplerPort = 3;
@@ -798,6 +819,8 @@ const PortSpec kIports[] = {
 [[maybe_unused]] constexpr unsigned kGuidePort        = 12;
 [[maybe_unused]] constexpr unsigned kGuideAudioPort   = 13;
 [[maybe_unused]] constexpr unsigned kInitAudioPort    = 14;
+[[maybe_unused]] constexpr unsigned kControlPort      = 15;
+[[maybe_unused]] constexpr unsigned kInpaintPort      = 16;
 
 // The keys that MOVED to the per-family config stages. Named here so a
 // pipeline written against the old union says what to do instead of
@@ -1967,9 +1990,72 @@ GenerateVideoStage::h3_forward_scratch_bytes_(const std::string& dit) const
     rank += T::lora_footprint(f, c.n_layers, &c).rank;
   }
   n += (std::size_t)rows * (std::size_t)rank * 2;
+  // A ControlNet's stream and hint (whole-sequence, banded or not) and
+  // its condition's projected rows, at most a row a sequence row.
+  if (!h3_control_file_().empty()) {
+    n += T::control_scratch_bytes(c, seq) + T::control_rows_bytes(c, seq);
+  }
   // (A DWD adapter's features outlive the forward: the payload claim in
   // declare_resources books them, from the denoise through the decode.)
   return n;
+}
+
+std::string
+GenerateVideoStage::h3_control_file_() const
+{
+#ifdef VPIPE_BUILD_APPLE_SILICON
+  if (!_model_cfg.is_object()) { return {}; }
+  const auto o = _model_cfg.as_object();
+  if (!o.contains("controlnet")) { return {}; }
+  const std::string p(o.at("controlnet").as_string(""));
+  if (p.empty()) { return {}; }
+  // A registry key, a file, or a directory holding one: the record names
+  // its file where one is registered; a directory is scanned for the
+  // ControlNet itself (a release folder holds other safetensors too).
+  std::string ignored;
+  std::string f = resolve_adapter_file(session(), p, &ignored);
+  if (f.empty()) {
+    f = resolved_subtree_dir(resolve_model(session(), p));
+    if (f.empty()) { f = p; }
+  }
+  return genai::MetalMiniMaxH3Transformer::control_file_of(f);
+#else
+  return {};
+#endif
+}
+
+int
+GenerateVideoStage::h3_control_blocks_() const
+{
+  if (!_model_cfg.is_object()) { return -1; }
+  const auto o = _model_cfg.as_object();
+  if (!o.contains("controlnet_places")) { return -1; }
+  const FlexData pl = o.at("controlnet_places");
+  const int n = pl.is_array() ? (int)pl.as_array().size() : 0;
+  return n > 0 ? n : -1;
+}
+
+std::string
+GenerateVideoStage::h3_control_key_() const
+{
+  if (!_model_cfg.is_object()) { return {}; }
+  const auto o = _model_cfg.as_object();
+  if (!o.contains("controlnet")) { return {}; }
+  std::string k(o.at("controlnet").as_string(""));
+  if (k.empty()) { return {}; }
+  if (o.contains("controlnet_places")) {
+    FlexData pl = o.at("controlnet_places");
+    if (pl.is_array()) {
+      for (const FlexData& v : pl.as_array()) {
+        k += fmt("|{}", v.as_int(-1))();
+      }
+    }
+  }
+  if (o.contains("controlnet_audio") &&
+      o.at("controlnet_audio").as_bool(false)) {
+    k += "|audio";
+  }
+  return k;
 }
 
 std::vector<std::string>
@@ -2718,6 +2804,18 @@ GenerateVideoStage::declare_resources() const
                        (std::int64_t)fp.whole);
       out.push_back(std::move(lc));
     }
+    // A CONTROLNET (`controlnet`): its blocks kept beside the DiT, or --
+    // where the DiT's blocks stream for want of room -- read one at its
+    // use, the trunk alone held.
+    if (const std::string cf = h3_control_file_(); !cf.empty()) {
+      const std::size_t whole =
+          T::control_file_bytes(cf, false, h3_control_blocks_());
+      ResourceClaim cc = model_memory::weight_claim_streamable(
+          cf, T::control_file_bytes(cf, true));
+      bag::set_integer(cc.extra, model_memory::kClaimHeldBytes,
+                       (std::int64_t)whole);
+      out.push_back(std::move(cc));
+    }
     // A PRUNED DiT under an adapter that moves its timestep embedding
     // bakes the part the curve cannot carry, through the released AdaLN,
     // as the denoise starts (bake_adaln): its tables for the schedule's
@@ -2933,6 +3031,11 @@ GenerateVideoStage::declare_memory() const
       m.hold(f, fp.whole, fp.streamed,
              _unload_cfg == model_memory::UnloadPolicy::kDestroy);
     }
+    if (const std::string cf = h3_control_file_(); !cf.empty()) {
+      m.hold(cf, T::control_file_bytes(cf, false, h3_control_blocks_()),
+             T::control_file_bytes(cf, true),
+             _unload_cfg == model_memory::UnloadPolicy::kDestroy);
+    }
   }
 
   int aw = _width, ah = _height, af = _frames;
@@ -2996,12 +3099,16 @@ GenerateVideoStage::decide_resources() const
   // factors. (A registered family claims for itself.)
   std::vector<std::string> dirs{dit};
   _lora_files_declared_.clear();
+  _ctl_file_declared_.clear();
   if (genai::VideoModelRegistry::get().claim_for(
           session(), root, resolve_model(session(), _hf_dir).model_type) ==
       nullptr) {
     _lora_files_declared_ = h3_plan_lora_files_();
     dirs.insert(dirs.end(), _lora_files_declared_.begin(),
                 _lora_files_declared_.end());
+    // ...and a ControlNet, held by the model too.
+    _ctl_file_declared_ = h3_control_file_();
+    if (!_ctl_file_declared_.empty()) { dirs.push_back(_ctl_file_declared_); }
   }
   return model_memory::weight_claims_in_phase(std::move(dirs),
                                               model_memory::kPhaseDenoise);
@@ -3032,7 +3139,8 @@ GenerateVideoStage::reset_run_state()
                               &_cfg_in, &_ref0_in, &_ref1_in,
                               &_ref_video_in, &_ref_audio_in,
                               &_audio_cond_in, &_init_in, &_guide_in,
-                              &_guide_audio_in, &_init_audio_in}) {
+                              &_guide_audio_in, &_init_audio_in,
+                              &_control_in, &_inpaint_in}) {
     in->reset();
   }
   _cond_beat.reset();
@@ -3046,7 +3154,11 @@ GenerateVideoStage::reset_run_state()
   _guide_beat.reset();
   _guide_audio_beat.reset();
   _init_audio_beat.reset();
+  _control_beat.reset();
+  _inpaint_beat.reset();
   _guide_ignored_said = false;
+  _ctl_ignored_said = false;
+  _ctl_recipe_said = false;
 #ifdef VPIPE_BUILD_APPLE_SILICON
   // A keyframe ignored is said once a RUN: a relaunch says it again.
   _h3i_kf_said = false;
@@ -3608,6 +3720,20 @@ GenerateVideoStage::apply_model_config_()
             "load-time argument", this->id()));
       } else {
         _vdn_dir = want_vdn;
+      }
+    }
+    // A ControlNet likewise: attached as the DiT loads, its file and
+    // places with it (its strength, `controlnet_scale`, is live).
+    const std::string want_ctl = h3_control_key_();
+    if (want_ctl != _ctl_key) {
+      if (_h3_dit != nullptr) {
+        session()->warn(fmt(
+            "GenerateVideoStage('{}'): the DiT is already built, so the "
+            "model_config beat's `controlnet` is IGNORED -- it is "
+            "attached as the DiT loads", this->id()));
+      } else {
+        _ctl_key = want_ctl;
+        _ctl_file = h3_control_file_();
       }
     }
   } else {
@@ -4404,13 +4530,14 @@ GenerateVideoStage::ensure_expert_(int which)
     // and that is what a warm hold keeps (keep_h3_warm_ checks it). A
     // TIGHT box -- its blocks stream for want of room -- keeps nothing.
     _h3_may_keep = _keep_loaded > 0 && !bounded && _vdn_dir.empty() &&
-                   taomate_slot < 0 && !_h3i;
+                   _ctl_key.empty() && taomate_slot < 0 && !_h3i;
     if (_keep_loaded > 0 && !_h3_may_keep) {
       session()->info(fmt(
           "GenerateVideoStage('{}'): keep_loaded is not taken -- {}",
           this->id(),
           bounded ? "the DiT's blocks stream on this box for want of room"
           : !_vdn_dir.empty() ? "a VDN branch rides on the DiT"
+          : !_ctl_key.empty() ? "a ControlNet rides on the DiT"
           : taomate_slot >= 0 ? "TaoMate-H3's adapter rides on the DiT"
                               : "MiniMax-H3-Image's per-step heads ride on "
                                 "the DiT"));
@@ -4549,6 +4676,71 @@ GenerateVideoStage::ensure_expert_(int which)
             "half beyond it", this->id(), _vdn_range,
             _h3_dit->vdn_checkpoint_radius()));
       }
+    }
+    // A CONTROLNET (`controlnet` on the model config). After the DiT
+    // loads, as VDN's branch is, and a failed config rather than a
+    // warning for the same reason: a graph that names one and runs
+    // without it makes a plausible clip that ignores its control. Its
+    // blocks stream only on a TIGHT box (`bounded`) -- one with no room
+    // for the DiT's stack has none for 13.5 GB more -- and are held
+    // whole elsewhere. Not `stream_blocks`: the DiT streams on every box
+    // and keeps what residency promotes, where a streamed ControlNet
+    // keeps nothing and would read its 13.5 GB again every forward. The
+    // claim books both: its floor (the projection and one block) where
+    // it streams, the whole file as held.
+    if (_h3_dit && !_ctl_key.empty()) {
+      std::string why;
+      if (_ctl_file.empty()) {
+        why = "it names no MiniMax-H3 ControlNet (control_proj_in and "
+              "control_blocks expected)";
+      } else if (!_vdn_dir.empty()) {
+        why = "a ControlNet runs with the reference's dense attention, "
+              "not VDN's hybrid";
+      } else if (taomate_slot >= 0) {
+        why = "a ControlNet runs over the whole clip, not TaoMate-H3's "
+              "streamed chunks";
+      } else if (_h3i || _ph3 || _h3_cfg.partition == "ref2va") {
+        why = "the ControlNet was trained on the FL2VA DiT's text to video";
+      }
+      genai::MetalMiniMaxH3Transformer::ControlConfig cc;
+      if (_model_cfg.is_object()) {
+        const auto o = _model_cfg.as_object();
+        if (o.contains("controlnet_places")) {
+          const FlexData pl = o.at("controlnet_places");
+          if (pl.is_array()) {
+            for (const FlexData& v : pl.as_array()) {
+              cc.places.push_back((int)v.as_int(-1));
+            }
+          }
+        }
+        cc.apply_audio = o.contains("controlnet_audio") &&
+                         o.at("controlnet_audio").as_bool(false);
+      }
+      std::string cerr;
+      if (why.empty() &&
+          !_h3_dit->attach_control(_ctl_file, cc, bounded, &cerr)) {
+        why = cerr;
+      }
+      if (!why.empty()) {
+        // Let go first: error() unwinds.
+        _h3_dit.reset();
+        session()->error(fmt(
+            "GenerateVideoStage('{}'): controlnet '{}' cannot be attached: "
+            "{}", this->id(), _ctl_file.empty() ? _ctl_key : _ctl_file,
+            why));
+        return false;
+      }
+      std::string pl;
+      for (int p : _h3_dit->control_places()) {
+        pl += (pl.empty() ? "" : ",") + std::to_string(p);
+      }
+      session()->info(fmt(
+          "GenerateVideoStage('{}'): ControlNet on -- {} control blocks "
+          "before main blocks {}, {} condition columns, {} MB {}",
+          this->id(), _h3_dit->control_places().size(), pl,
+          _h3_dit->control_columns(), _h3_dit->control_bytes() >> 20,
+          bounded ? "streamed, each block read at its use"
+                  : "held resident"));
     }
     // HYPERFLOW H3 FLASH (VideoRebirthAI/hyperflow-h3-flash): a DiT that
     // samples its own grids -- 4, 6 or 8 steps, `steps` choosing -- with
@@ -5018,7 +5210,7 @@ bool
 GenerateVideoStage::preflight_h3_scratch_(int seq, int text_rows,
                                           const h3::PackedLayout& L,
                                           int grid_h, int grid_w,
-                                          std::size_t pageable)
+                                          std::size_t pageable, bool control)
 {
   auto* mc = session()->services()->metal_compute();
   if (mc == nullptr || seq <= 0) { return true; }
@@ -5118,7 +5310,17 @@ GenerateVideoStage::preflight_h3_scratch_(int seq, int text_rows,
       _h3_dit && _h3_dit->dwd_slot() >= 0
           ? L.video_indices.size() * (std::size_t)_h3_cfg.hidden * 2
           : 0;
-  const std::size_t gpu_need = dit + vdn + sol + sage + i8 + lora + dwd;
+  // AND A CONTROLNET'S: its stream and hint over the whole sequence, and
+  // the condition's projected rows the denoise holds.
+  const std::size_t ctl =
+      control && _h3_dit && _h3_dit->has_control()
+          ? genai::MetalMiniMaxH3Transformer::control_scratch_bytes(_h3_cfg,
+                                                                    seq) +
+                genai::MetalMiniMaxH3Transformer::control_rows_bytes(
+                    _h3_cfg, (int)L.video_indices.size())
+          : 0;
+  const std::size_t gpu_need =
+      dit + vdn + sol + sage + i8 + lora + dwd + ctl;
   // THE PLAN'S DENOISE FIGURE, SET TO THIS FORWARD'S. The launch booked
   // `<id>-h3-dit` at a planned sequence -- the canvas, two anchors, 512
   // text rows -- and the rows it could not know arrive only here: a
@@ -5809,6 +6011,100 @@ GenerateVideoStage::h3_dials_(int lt, int alat, const char* no_curves,
 }
 
 bool
+GenerateVideoStage::h3_control_rows_(const TensorBeatPayload* control,
+                                     const TensorBeatPayload* inpaint,
+                                     int lt, int lh, int lw,
+                                     std::vector<float>* rows, int* cols)
+{
+  namespace ctl = genai::minimax_h3::control;
+  const auto& c = _h3_cfg;
+  const int z = c.video_channels;
+  // A beat's [ch, T, h, w] at this clip's latent frames: its last frame
+  // repeated, or cut (the reference's _fit_video_to_canvas, in latents).
+  auto fit = [&](const TensorBeatPayload* t, int ch, const char* what,
+                 std::vector<float>* out) -> bool {
+    if (t == nullptr) { return true; }
+    const auto& sh = t->shape;
+    if (sh.size() != 4 || sh[0] != ch || sh[1] <= 0 ||
+        t->dtype != TensorBeatPayload::DType::F32) {
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): `{}` is {}, not f32 [{}, T, h, w]; "
+          "skipping", this->id(), what, t->describe(), ch));
+      return false;
+    }
+    if (sh[2] != lh || sh[3] != lw) {
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): `{}` is a {}x{} latent grid; this "
+          "clip's is {}x{} (encode the condition at the clip's size); "
+          "skipping", this->id(), what, sh[3], sh[2], lw, lh));
+      return false;
+    }
+    const int T = (int)sh[1];
+    if (T != lt) {
+      session()->info(fmt(
+          "GenerateVideoStage('{}'): `{}` has {} latent frames for the "
+          "clip's {}; {}", this->id(), what, T, lt,
+          T < lt ? "its last is repeated" : "it is cut"));
+    }
+    const std::size_t plane = (std::size_t)lh * lw;
+    out->assign((std::size_t)ch * lt * plane, 0.0f);
+    const float* src = t->as_f32();
+    for (int k = 0; k < ch; ++k) {
+      for (int f = 0; f < lt; ++f) {
+        const int sf = std::min(f, T - 1);
+        std::memcpy(out->data() + ((std::size_t)k * lt + f) * plane,
+                    src + ((std::size_t)k * T + sf) * plane, plane * 4);
+      }
+    }
+    return true;
+  };
+  std::vector<float> cv, iv;
+  // vae-encode's beat says what it is; a hand-built one without a word
+  // is taken at its shape.
+  if (inpaint != nullptr &&
+      bag::has(inpaint->sideband, ctl::kInpaintConditionKey) &&
+      !bag::flag(inpaint->sideband, ctl::kInpaintConditionKey)) {
+    session()->warn(fmt(
+        "GenerateVideoStage('{}'): `inpaint_condition` is not vae-encode's "
+        "inpaint condition (encode the source clip with its `mask` wired); "
+        "skipping", this->id()));
+    return false;
+  }
+  // The masked pixels' recipe against the release's (Union 2.0
+  // post_norm, the first release pre_norm): a mismatch runs, said.
+  if (inpaint != nullptr && !_ctl_recipe_said) {
+    const char* want =
+        ctl::release_masked_pixels(_h3_dit->control_file_blocks());
+    const std::string got =
+        bag::text(inpaint->sideband, ctl::kMaskedPixelsKey);
+    if (want != nullptr && !got.empty() && got != want) {
+      _ctl_recipe_said = true;
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): the inpaint condition's masked pixels "
+          "are {} but this ControlNet ({} control blocks) was trained on "
+          "{} -- set vae-encode's `masked_pixels: {}`", this->id(), got,
+          _h3_dit->control_file_blocks(), want, want));
+    }
+  }
+  if (!fit(control, z, "control_latent", &cv) ||
+      !fit(inpaint, 1 + z, "inpaint_condition", &iv)) {
+    return false;
+  }
+  const int ncols = _h3_dit->control_columns();
+  std::string err;
+  if (!ctl::build_rows(control != nullptr ? cv.data() : nullptr,
+                       inpaint != nullptr ? iv.data() : nullptr, z, lt, lh,
+                       lw, c.patch_h, c.patch_w, ncols, rows, &err)) {
+    session()->warn(fmt(
+        "GenerateVideoStage('{}'): the control condition: {}; skipping",
+        this->id(), err));
+    return false;
+  }
+  *cols = ncols;
+  return true;
+}
+
+bool
 GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
                             int ref_frames, bool ref_last_only,
                             const H3References* r2v,
@@ -5816,7 +6112,9 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
                             std::vector<int>* video_shape,
                             std::vector<float>* audio_out,
                             std::vector<int>* audio_shape,
-                            const H3Refine* refine, const H3Guide* guide)
+                            const H3Refine* refine, const H3Guide* guide,
+                            const TensorBeatPayload* control,
+                            const TensorBeatPayload* inpaint)
 {
   auto* mc = session()->services()->metal_compute();
   if (mc == nullptr || !_h3_dit) { return false; }
@@ -5987,6 +6285,25 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
         r2v != nullptr ? " and the request's references" : ""));
     return false;
   }
+  // A CONTROLNET's condition, f32 rows a video row (projected after the
+  // preflight, which books them). The caller passes beats only for a
+  // text-to-video request with a ControlNet attached.
+  std::vector<float> ctl_rows;
+  int ctl_cols = 0;
+  if ((control != nullptr || inpaint != nullptr) &&
+      !h3_control_rows_(control, inpaint, lt, lh, lw, &ctl_rows,
+                        &ctl_cols)) {
+    return false;
+  }
+  const bool ctl_on = !ctl_rows.empty();
+  if (ctl_on && ctl_rows.size() / (std::size_t)ctl_cols !=
+                    L.video_indices.size()) {
+    session()->warn(fmt(
+        "GenerateVideoStage('{}'): the control condition has {} rows for "
+        "the clip's {} video rows; skipping", this->id(),
+        ctl_rows.size() / (std::size_t)ctl_cols, L.video_indices.size()));
+    return false;
+  }
   // The sequence length is known now and nothing large has been allocated
   // yet, which is the only moment a preflight is worth anything. VDN's
   // window first: it decides whether the linear half runs, and so what
@@ -6030,13 +6347,38 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
           sizeof(float) +
       genai::denoise_host_bytes(
           L, c, genai::motion_cache::config_from_flex(&_accel).enabled,
-          _preview && _preview->active(), &dial_branches);
+          _preview && _preview->active(), &dial_branches) +
+      (ctl_on ? genai::MetalMiniMaxH3Transformer::control_host_bytes(
+                    c, (int)L.video_indices.size(), ctl_cols)
+              : 0);
   const bool booked = preflight_h3_scratch_(L.seq_len, text_rows, L,
                                             lh / c.patch_h, lw / c.patch_w,
-                                            host);
+                                            host, ctl_on);
   if (_h3_dit) { _h3_dit->set_vdn_radius(_vdn_range); }
   if (!booked) {
     return false;
+  }
+  // The condition projected into the DiT's width (bf16, held through the
+  // denoise), its f32 rows let go.
+  metal_compute::SharedBuffer ctl_buf;
+  float ctl_scale = 1.0f;
+  if (ctl_on) {
+    std::string cerr;
+    ctl_buf = _h3_dit->control_embedding(
+        ctl_rows.data(), (int)L.video_indices.size(), ctl_cols, &cerr);
+    std::vector<float>().swap(ctl_rows);
+    if (ctl_buf.empty()) {
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): the control condition: {}; skipping",
+          this->id(), cerr));
+      return false;
+    }
+    if (_model_cfg.is_object()) {
+      const auto o = _model_cfg.as_object();
+      if (o.contains("controlnet_scale")) {
+        ctl_scale = (float)o.at("controlnet_scale").as_real(1.0);
+      }
+    }
   }
 
   const int PE = c.video_patch_elems();
@@ -6452,6 +6794,10 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   req.dit    = _h3_dit.get();
   req.layout = &L;
   req.text   = &tb;
+  if (ctl_on) {
+    req.control = &ctl_buf;
+    req.control_scale = ctl_scale;
+  }
   req.video  = vid.data();
   req.audio  = aud.data();
   req.num_steps   = _steps;
@@ -7270,6 +7616,8 @@ GenerateVideoStage::process(RuntimeContext& ctx)
     {kGuidePort, &_guide_in, &_guide_beat},
     {kGuideAudioPort, &_guide_audio_in, &_guide_audio_beat},
     {kInitAudioPort, &_init_audio_in, &_init_audio_beat},
+    {kControlPort, &_control_in, &_control_beat},
+    {kInpaintPort, &_inpaint_in, &_inpaint_beat},
   };
   for (const HeldInput& h : held) {
     if (ctx.num_iports() <= h.port || !ctx.iport_connected(h.port) ||
@@ -8000,6 +8348,52 @@ GenerateVideoStage::process(RuntimeContext& ctx)
         gp = &guide;
       }
     }
+    // ---- a CONTROLNET's condition (`controlnet` on the model config):
+    // the control clip's latent and / or the inpaint condition, for a
+    // text-to-video clip -- the layout the ControlNet was trained with.
+    // Wired with no ControlNet, or beside a keyframe, reference, guide or
+    // refine, the clip runs WITHOUT it, said once a run; an EMPTY tensor
+    // is "none this time".
+    const TensorBeatPayload* ctl_lat = nullptr;
+    const TensorBeatPayload* ctl_inp = nullptr;
+    {
+      auto given = [&](const std::unique_ptr<BeatPayloadIntf>& b) {
+        const TensorBeatPayload* t = tensor_of(b);
+        return t != nullptr && !t->shape.empty() && t->element_count() > 0
+                   ? t : nullptr;
+      };
+      const auto* cl = given(_control_beat);
+      const auto* ci = given(_inpaint_beat);
+      const bool attached = _h3_dit && _h3_dit->has_control();
+      const char* why =
+          !attached ? "no `controlnet` is named on the model config"
+          : rp != nullptr ? "a refine re-noises its init latent alone"
+          : tm_slot >= 0 ? "TaoMate-H3 streams from the prompt alone"
+          : refp != nullptr || have_r2v || gp != nullptr
+              ? "the ControlNet was trained on text to video, and this "
+                "request carries keyframes, references or a guide"
+              : nullptr;
+      if (cl == nullptr && ci == nullptr) {
+        if (attached && !_ctl_ignored_said) {
+          _ctl_ignored_said = true;
+          session()->info(fmt(
+              "GenerateVideoStage('{}'): a ControlNet is attached but no "
+              "condition reached iport{} / iport{}; the clip runs without "
+              "one", this->id(), kControlPort, kInpaintPort));
+        }
+      } else if (why != nullptr) {
+        if (!_ctl_ignored_said) {
+          _ctl_ignored_said = true;
+          session()->warn(fmt(
+              "GenerateVideoStage('{}'): a control condition is wired on "
+              "iport{} / iport{} but {} -- the condition is IGNORED",
+              this->id(), kControlPort, kInpaintPort, why));
+        }
+      } else {
+        ctl_lat = cl;
+        ctl_inp = ci;
+      }
+    }
     // A RANK opens this clip's channel to the other ranks (it waits for
     // them there, as the transport does) and a fresh exchange count: what
     // its last clip did -- stopped part way, run on a channel since let
@@ -8037,7 +8431,8 @@ GenerateVideoStage::process(RuntimeContext& ctx)
                               tm_slot, &vlat, &vshape, &alat_out, &ashape)
             : run_h3_(cond->data.data(), (int)cond->shape[0], refp,
                       ref_frames, last_only, have_r2v ? &r2v : nullptr,
-                      &vlat, &vshape, &alat_out, &ashape, rp, gp);
+                      &vlat, &vshape, &alat_out, &ashape, rp, gp,
+                      ctl_lat, ctl_inp);
     // The clip's link let go -- the stop still set -- before anything
     // else: the peers learn this clip is over, and the next opens anew.
     if (_h3_dit) { _h3_dit->end_tp_generation(); }
@@ -8109,6 +8504,9 @@ GenerateVideoStage::process(RuntimeContext& ctx)
         // ...and the adapters' factors, freed with the model.
         for (const std::string& f : _lora_files_declared_) {
           mgr->note_phase_released(f);
+        }
+        if (!_ctl_file_declared_.empty()) {
+          mgr->note_phase_released(_ctl_file_declared_);
         }
       }
     }

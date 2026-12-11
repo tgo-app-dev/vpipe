@@ -1213,8 +1213,8 @@ TEST(generate_video, family_generic_surface)
   EXPECT_TRUE(std::string(sp.iports[8].name) == "ref_audio_rows");
   EXPECT_TRUE(std::string(sp.iports[9].name) == "model_config");
   EXPECT_TRUE(std::string(sp.iports[10].name) == "audio_conditioning");
-  EXPECT_TRUE(sp.iports.size() == 15);
-  if (sp.iports.size() == 15) {
+  EXPECT_TRUE(sp.iports.size() == 17);
+  if (sp.iports.size() == 17) {
     // A MiniMax-H3 refine's clip (Open-H3-Regenerate-2K).
     EXPECT_TRUE(std::string(sp.iports[11].name) == "init_latent");
     // A MiniMax-H3 guide: latent frames and their soundtrack, pinned.
@@ -1222,6 +1222,10 @@ TEST(generate_video, family_generic_surface)
     EXPECT_TRUE(std::string(sp.iports[13].name) == "guide_audio_latent");
     // A two-stage refine's carried soundtrack (DWD UltraFrame).
     EXPECT_TRUE(std::string(sp.iports[14].name) == "init_audio_latent");
+    // A MiniMax-H3 ControlNet's condition: the control clip's latent and
+    // vae-encode's inpaint condition.
+    EXPECT_TRUE(std::string(sp.iports[15].name) == "control_latent");
+    EXPECT_TRUE(std::string(sp.iports[16].name) == "inpaint_condition");
   }
   // The tag is the whole compatibility check between a config source and
   // this port: the composer offers a source only if it matches.

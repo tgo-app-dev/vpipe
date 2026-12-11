@@ -1,0 +1,32 @@
+{
+  "id": "prepare-depth-pro2",
+  "stages": [
+    {
+      "id": "fetch-depth-pro2-s",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "apple/DepthPro2-S",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-depth-pro2-focal",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "apple/DepthPro2-focal",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

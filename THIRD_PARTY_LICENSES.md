@@ -534,3 +534,150 @@ Reproduced verbatim from llama.cpp's `LICENSE`:
 > CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 > TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 > SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## Turbo colour map
+
+The `depth-estimate` stage colours inverse depth with Google's Turbo colour
+map (<https://research.google/blog/turbo-an-improved-rainbow-colormap-for-visualization/>),
+sampled at 256 points as matplotlib's `turbo` colormap does and stored
+as bytes in `stages/vision/turbo-colormap.h`, compiled into `libvpipe`.
+
+Turbo is distributed under the Apache License, Version 2.0 -- the
+license vpipe itself is under; its text is the root `LICENSE` file.
+
+### Copyright notice
+
+> Copyright 2019 Google LLC.
+>
+> Licensed under the Apache License, Version 2.0 (the "License");
+> you may not use this file except in compliance with the License.
+> You may obtain a copy of the License at
+>
+>     http://www.apache.org/licenses/LICENSE-2.0
+>
+> Unless required by applicable law or agreed to in writing, software
+> distributed under the License is distributed on an "AS IS" BASIS,
+> WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+> implied. See the License for the specific language governing
+> permissions and limitations under the License.
+
+---
+
+## Sapiens keypoint tables
+
+The `pose-estimate` stage names, links, colours and mirrors the keypoints
+of Sapiens' three skeletons (Goliath's 308, COCO-WholeBody's 133, COCO's
+17) from tables in `generative-models/pose/pose-skeletons.inc`, compiled
+into `libvpipe`. The tables are generated from the dataset metainfo
+files of the Sapiens repository (<https://github.com/facebookresearch/sapiens>,
+`pose/configs/_base_/datasets/{goliath,coco_wholebody,coco}.py`): the
+keypoint names and order, the skeleton's links, their drawing colours
+and each keypoint's mirror. They are the order in which the Sapiens
+checkpoints emit their heatmaps, which any reader of those checkpoints
+must follow. The COCO and COCO-WholeBody layouts are those of the COCO
+(<https://cocodataset.org>) and COCO-WholeBody datasets as also
+published by MMPose (Apache License 2.0).
+
+### Copyright notice
+
+> Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+>
+> This source code is licensed under the license found in the LICENSE
+> file in the root directory of this source tree (Creative Commons
+> Attribution-NonCommercial 4.0 International).
+
+---
+
+## OpenCV drawing primitives
+
+`stages/vision/pose-render.cc` (compiled into `libvpipe`) restates
+OpenCV's drawing routines from `modules/imgproc/src/drawing.cpp`
+(<https://github.com/opencv/opencv>): the sine table, `ellipse2Poly`,
+`clipLine`, the 8-connected line iterator, `FillConvexPoly`, the midpoint
+`Circle` and the thick line with its round caps, so that a skeleton drawn
+here is, pixel for pixel, the one OpenCV draws. OpenCV 4.5 and later are
+distributed under the Apache License 2.0; the file carries the Intel
+notice below.
+
+### Copyright notice
+
+> Copyright (C) 2000, Intel Corporation, all rights reserved.
+> Third party copyrights are property of their respective owners.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+>   * Redistribution's of source code must retain the above copyright
+>     notice, this list of conditions and the following disclaimer.
+>
+>   * Redistribution's in binary form must reproduce the above copyright
+>     notice, this list of conditions and the following disclaimer in the
+>     documentation and/or other materials provided with the
+>     distribution.
+>
+>   * The name of Intel Corporation may not be used to endorse or promote
+>     products derived from this software without specific prior written
+>     permission.
+>
+> This software is provided by the copyright holders and contributors "as
+> is" and any express or implied warranties, including, but not limited
+> to, the implied warranties of merchantability and fitness for a
+> particular purpose are disclaimed. In no event shall the Intel
+> Corporation or contributors be liable for any direct, indirect,
+> incidental, special, exemplary, or consequential damages (including,
+> but not limited to, procurement of substitute goods or services; loss
+> of use, data, or profits; or business interruption) however caused and
+> on any theory of liability, whether in contract, strict liability, or
+> tort (including negligence or otherwise) arising in any way out of the
+> use of this software, even if advised of the possibility of such
+> damage.
+
+---
+
+## DWPose / OpenPose drawing
+
+The `openpose` style of `skeleton-to-video` and `pose-estimate`'s overlay
+(`stages/vision/pose-render.cc`) and the `openpose` / `openpose_wholebody`
+keypoint tables (`generative-models/pose/openpose-skeletons.inc`, generated
+by `tools/gen_openpose_skeletons.py`) follow the drawing of DWPose's
+ControlNet annotator (<https://github.com/IDEA-Research/DWPose>,
+<https://github.com/lllyasviel/ControlNet-v1-1-nightly>) as VideoX-Fun
+(<https://github.com/aigc-apps/VideoX-Fun>) uses it: OpenPose's 18 body
+keypoints and 17 limbs, their colours, the 134-keypoint whole-body order
+with the neck made from the shoulders, the hand edges' colours, the sizes
+and the drawing order. These projects are licensed under the Apache
+License 2.0.
+
+---
+
+## MMPose (RTMW) and OpenCV's affine warp
+
+`generative-models/rtmw/` and `gpu-kernels/metal/ops/rtmw.metal` (compiled
+into `libvpipe`) run OpenMMLab's RTMW whole-body pose model as MMPose
+defines it (<https://github.com/open-mmlab/mmpose>): the CSPNeXt backbone
+and its PAFPN neck, the RTMW head's gated attention unit and SimCC
+classifiers, the flip test (`flip_vectors`) and the SimCC decode, restated
+from MMPose's source and its published configurations. MMPose and the RTMW
+weights are licensed under the Apache License 2.0.
+
+The person crop (`stages/vision/pose-topdown.cc`, and the warp in
+`rtmw.metal`) restates OpenCV's `getAffineTransform` (its LU solve) and
+the bilinear `warpAffine` of `modules/imgproc/src/imgwarp.cpp`
+(<https://github.com/opencv/opencv>), so a crop is byte for byte the one
+OpenCV makes. OpenCV 4.5 and later are distributed under the Apache
+License 2.0.
+
+### Copyright notice
+
+> Copyright 2018-2023 OpenMMLab. All rights reserved.
+>
+> Licensed under the Apache License, Version 2.0 (the "License"); you may
+> not use this file except in compliance with the License. You may obtain
+> a copy of the License at <http://www.apache.org/licenses/LICENSE-2.0>.
+>
+> Unless required by applicable law or agreed to in writing, software
+> distributed under the License is distributed on an "AS IS" BASIS,
+> WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+> implied. See the License for the specific language governing
+> permissions and limitations under the License.

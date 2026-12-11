@@ -142,6 +142,11 @@ set(LOCAL_SOURCES
   relayvsr/relayvsr-stream.cc
   kandinsky-sr/metal-kandinsky-sr-dit.cc
   kandinsky-sr/kandinsky-sr.cc
+  depth-pro-2/metal-depth-pro2.cc
+  depth-pro-2/depth-pro2-stream.cc
+  pose/pose-skeleton.cc
+  sapiens/metal-sapiens-pose.cc
+  rtmw/metal-rtmw.cc
   vidu-s3/metal-vidu-s3-backbone.cc
   vidu-s3/metal-vidu-s3-refiner.cc
   vidu-s3/metal-vidu-s3-vae.cc
@@ -195,6 +200,7 @@ set(LOCAL_SOURCES
   wan/metal-umt5-encoder.cc
   wan/metal-wan-transformer.cc
   minimax-h3/minimax-h3-layout.cc
+  minimax-h3/minimax-h3-control-rows.cc
   minimax-h3/minimax-h3-diffusers-layout.cc
   minimax-h3/vdn-geometry.cc
   minimax-h3/vdn-delta-solve.cc
@@ -208,6 +214,7 @@ set(LOCAL_SOURCES
   minimax-h3/minimax-h3-image.cc
   minimax-h3/minimax-h3-reference-encoder.cc
   minimax-h3/metal-minimax-h3-transformer.cc
+  minimax-h3/metal-minimax-h3-control.cc
   minimax-h3/metal-minimax-h3-video-vae.cc
   minimax-h3/metal-minimax-h3-audio-vae.cc
   minimax-h3/metal-minimax-h3-fast-vae.cc
@@ -289,6 +296,11 @@ set(LOCAL_HEADERS
   relayvsr/relayvsr-stream.h
   kandinsky-sr/metal-kandinsky-sr-dit.h
   kandinsky-sr/kandinsky-sr.h
+  depth-pro-2/metal-depth-pro2.h
+  depth-pro-2/depth-pro2-stream.h
+  pose/pose-skeleton.h
+  sapiens/metal-sapiens-pose.h
+  rtmw/metal-rtmw.h
   vidu-s3/metal-vidu-s3-backbone.h
   vidu-s3/metal-vidu-s3-refiner.h
   vidu-s3/metal-vidu-s3-vae.h

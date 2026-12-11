@@ -420,7 +420,7 @@ Ops::load_proj(WeightSet& ws, const std::string& weight,
   if (q != nullptr) {
     return load_int8_(ws, weight, std::move(p), key, hold, *q, cache, err);
   }
-  const int gc = hold && _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
+  const int gc = hold ? held_gc(K) : 0;
   if (gc == 0) {
     if (cache) {
       p.w = tensor_elt(ws, _mc, weight, _bf16, key);
@@ -440,39 +440,90 @@ Ops::load_proj(WeightSet& ws, const std::string& weight,
     }
     return p;
   }
+  MetalCompute* mc = _mc;
+  return hold_(ws, key + (_bf16 ? "bf16/" : "f16/") +
+                       _i8->layout_tag(gc) + "/" + weight,
+               std::move(p), gc, [&]() -> SharedBuffer {
+                 // The element-type weight, read uncached and consumed.
+                 const auto* info = ws.src().info(weight);
+                 if (info == nullptr) { return {}; }
+                 if (info->dtype == (_bf16 ? "BF16" : "F16")) {
+                   return ws.read(weight, mc, WeightSet::Residency::Copied);
+                 }
+                 RawTensor r;
+                 return read_raw(ws, mc, weight, &r)
+                            ? convert_elt(mc, r, _bf16)
+                            : SharedBuffer{};
+               });
+}
+
+int
+Ops::held_gc(int K) const
+{
+  return _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
+}
+
+Proj
+Ops::hold_(WeightSet& ws, const std::string& entry, Proj p, int gc,
+           const std::function<SharedBuffer()>& elt)
+{
+  const int N = p.n, K = p.k;
   const std::size_t nk = (std::size_t)N * (std::size_t)K;
   const std::size_t sb = I8GemmContext::fast_scale_bytes(N, K, gc);
   MetalCompute* mc = _mc;
-  SharedBuffer both = ws.derived(
-      key + (_bf16 ? "bf16/" : "f16/") + _i8->layout_tag(gc) + "/" + weight,
-      [&]() -> SharedBuffer {
-        // The element-type weight, read uncached and consumed here.
-        const auto* info = ws.src().info(weight);
-        if (info == nullptr) { return {}; }
-        SharedBuffer f;
-        if (info->dtype == (_bf16 ? "BF16" : "F16")) {
-          f = ws.read(weight, mc, WeightSet::Residency::Copied);
-        } else {
-          RawTensor r;
-          if (read_raw(ws, mc, weight, &r)) { f = convert_elt(mc, r, _bf16); }
-        }
-        SharedBuffer out = mc->make_shared_buffer(nk + sb);
-        if (f.empty() || f.byte_size() < nk * 2 || out.empty()) { return {}; }
-        metal_compute::CommandStream st = mc->make_command_stream();
-        bool ok = false;
-        {
-          ComputeEncoder e = st.begin_compute();
-          ok = _i8->encode_quant_fast(e, f, out.subview(0, nk),
-                                      out.subview(nk, sb), gc, N, K);
-        }
-        return ok && st.commit().wait_ok(nullptr) ? std::move(out)
-                                                  : SharedBuffer{};
-      });
+  SharedBuffer both = ws.derived(entry, [&]() -> SharedBuffer {
+    SharedBuffer f = elt();
+    if (f.empty() || f.byte_size() < nk * 2) { return {}; }
+    SharedBuffer out = mc->make_shared_buffer(nk + sb);
+    if (out.empty()) { return {}; }
+    metal_compute::CommandStream st = mc->make_command_stream();
+    bool ok = false;
+    {
+      ComputeEncoder e = st.begin_compute();
+      ok = _i8->encode_quant_fast(e, f, out.subview(0, nk),
+                                  out.subview(nk, sb), gc, N, K);
+    }
+    return ok && st.commit().wait_ok(nullptr) ? std::move(out)
+                                              : SharedBuffer{};
+  });
   if (both.empty()) { return Proj{}; }
   p.gc = gc;
   p.codes = both.subview(0, nk);
   p.scales = both.subview(nk, sb);
   return p;
+}
+
+Proj
+Ops::make_proj(WeightSet& ws, const std::string& key, int N, int K,
+               const std::function<SharedBuffer()>& elt,
+               const std::function<SharedBuffer()>& dense, SharedBuffer bias)
+{
+  Proj p;
+  p.n = N;
+  p.k = K;
+  p.b = std::move(bias);
+  const int gc = held_gc(K);
+  if (gc == 0) {
+    p.w = dense();
+    if (p.w.empty() || p.w.byte_size() < (std::size_t)N * K * 2) {
+      return Proj{};
+    }
+    return p;
+  }
+  return hold_(ws, key + (_bf16 ? "bf16/" : "f16/") + _i8->layout_tag(gc),
+               std::move(p), gc, elt);
+}
+
+bool
+Ops::reserve_i8(int m, int k_act, int n_w, int k_w)
+{
+  return !_i8 || _i8->reserve(m, k_act, n_w, k_w);
+}
+
+void
+Ops::release_i8()
+{
+  if (_i8) { _i8->release_scratch(); }
 }
 
 Proj

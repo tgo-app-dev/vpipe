@@ -1530,11 +1530,19 @@ kernel void dense_moe_gate_f16(
 //   S2PAD == 1  a stride-2 conv padded SYMMETRICALLY, torch's
 //             Conv2d(k3, s2, p1): iy = 2*oy + ky - 1 (RIFE's IFNet). The
 //             default 0 is the encoders' (0,1,0,1) pad above.
+//   EPI == 6  y = conv + bias + res (no activation: a residual unit
+//             whose activations come BEFORE its convs, DPT's)
+//   SHUF == s (2, 4)  the input is a stride-s TRANSPOSED conv's GEMM
+//             output read in place: an [H * Wi, s * s * Cin] map whose
+//             row (y, x) holds the s x s output pixels (s y + dy, s x +
+//             dx) in (dy, dx, c) order. H/Wi are that map's dims, OH/OW
+//             the unshuffled s H x s Wi, so the [s H * s Wi, Cin] map is
+//             never written. Stride 1, no upsample, no concat.
 // all on the fp32 accumulator, so the fused output is rounded once where
 // the unfused chain rounded after every op.
 template <typename T, const int BM, const int BK, const int BN,
           const int STRIDE, const int UP = 1, const int EPI = 0,
-          const int CAT = 0, const int S2PAD = 0>
+          const int CAT = 0, const int S2PAD = 0, const int SHUF = 1>
 METAL_FUNC void conv3x3_gemm_impl(
     const device T* inp,
     const device T* Wt,
@@ -1558,13 +1566,17 @@ METAL_FUNC void conv3x3_gemm_impl(
   static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
   static_assert(UP == 1 || (UP == 2 && STRIDE == 1),
                 "the fused upsample is stride-1 only");
+  static_assert(SHUF == 1 || (UP == 1 && CAT == 0 && STRIDE == 1),
+                "a shuffled input is stride-1, unconcatenated, at scale");
   constexpr int WM = 2;
   constexpr int WN = 2;
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int THREADS = WM * WN * SIMD_SIZE;
   // The bounds a tap is checked against: the UPSAMPLED map's when UP == 2,
   // before the tap is folded back onto the source pixel it duplicates.
-  const int LH = H * UP, LW = Wi * UP;
+  const int LH = H * UP * SHUF, LW = Wi * UP * SHUF;
+  // A shuffled input's row holds SHUF * SHUF pixels of CS channels.
+  constexpr int SS = SHUF * SHUF;
   // The row stride of the map a channel is read from: each concat half
   // holds Cin/2 channels per pixel.
   const int CS = CAT ? Cin / 2 : Cin;
@@ -1641,9 +1653,13 @@ METAL_FUNC void conv3x3_gemm_impl(
             // concat half is too (CS % 4 == 0), and a quad never straddles
             // the two.
             const bool hi = CAT && ci >= CS;
+            const int sy = iy / (UP * SHUF), sx = ix / (UP * SHUF);
+            const int sub = SHUF > 1 ? (iy - sy * SHUF) * SHUF +
+                                           (ix - sx * SHUF)
+                                     : 0;
             v = *reinterpret_cast<const device vec<T, 4>*>(
-                (hi ? inp2 : inp) +
-                ((int64_t)(iy / UP) * Wi + ix / UP) * CS + (hi ? ci - CS : ci));
+                (hi ? inp2 : inp) + ((int64_t)sy * Wi + sx) * (CS * SS) +
+                sub * CS + (hi ? ci - CS : ci));
           }
         }
         *reinterpret_cast<threadgroup vec<T, 4>*>(Xs + i * BK_padded + cl) = v;
@@ -1665,8 +1681,12 @@ METAL_FUNC void conv3x3_gemm_impl(
           const int ix = (STRIDE == 2) ? (ox * 2 + kx - S2PAD) : (ox + kx - 1);
           if (iy >= 0 && iy < LH && ix >= 0 && ix < LW) {
             const bool hi = CAT && ci >= CS;
-            v = (hi ? inp2 : inp)[((int64_t)(iy / UP) * Wi + ix / UP) * CS +
-                                  (hi ? ci - CS : ci)];
+            const int sy = iy / (UP * SHUF), sx = ix / (UP * SHUF);
+            const int sub = SHUF > 1 ? (iy - sy * SHUF) * SHUF +
+                                           (ix - sx * SHUF)
+                                     : 0;
+            v = (hi ? inp2 : inp)[((int64_t)sy * Wi + sx) * (CS * SS) +
+                                  sub * CS + (hi ? ci - CS : ci)];
           }
         }
         Xs[i * BK_padded + j] = v;
@@ -1691,7 +1711,7 @@ METAL_FUNC void conv3x3_gemm_impl(
       mma_op.apply_epilogue_safe(bias + y_col, 0, 1, short2(num_outs, num_els),
                                  op);
     }
-    if (EPI == 2 || EPI == 4) {
+    if (EPI == 2 || EPI == 4 || EPI == 6) {
       BiasAddEpilogue op;
       mma_op.apply_epilogue_safe(rp, Cout, 1, short2(num_outs, num_els), op);
     }
@@ -1706,7 +1726,7 @@ METAL_FUNC void conv3x3_gemm_impl(
       BiasAddEpilogue op;
       mma_op.apply_epilogue(bias + y_col, 0, 1, op);
     }
-    if (EPI == 2 || EPI == 4) {
+    if (EPI == 2 || EPI == 4 || EPI == 6) {
       BiasAddEpilogue op;
       mma_op.apply_epilogue(rp, Cout, 1, op);
     }
@@ -1861,6 +1881,48 @@ VPIPE_CONV3X3_GEMM_LEAKY_ENTRY(conv3x3_gemm_s1_bn64_silu_f16,
                                64, 64, 1, 5, 0)
 VPIPE_CONV3X3_GEMM_LEAKY_ENTRY(conv3x3_gemm_s2p1_bn128_f16,
                                64, 128, 2, 0, 1)
+
+// Depth Pro 2's DPT decoder (generative-models/depth-pro-2/): its residual
+// units add their input back with no activation after (EPI 6), and its
+// convs read a transposed conv's GEMM output in place (SHUF): the
+// reassembled 4x / 2x levels and the 2x deconvs of the decoder and the
+// head. Buffer 11 the residual (read at EPI 6 only; bind anything valid).
+#define VPIPE_CONV3X3_GEMM_DP2_ENTRY(NAME, BN_, EPI_, SHUF_)                 \
+  kernel void NAME(                                                           \
+      const device VPIPE_ELT* inp  [[buffer(0)]],                             \
+      const device VPIPE_ELT* Wt   [[buffer(1)]],                             \
+      const device VPIPE_ELT* bias [[buffer(2)]],                             \
+      device VPIPE_ELT*       y    [[buffer(3)]],                             \
+      const constant int& H        [[buffer(4)]],                             \
+      const constant int& Wi       [[buffer(5)]],                             \
+      const constant int& Cin      [[buffer(6)]],                             \
+      const constant int& Cout     [[buffer(7)]],                             \
+      const constant int& OH       [[buffer(8)]],                             \
+      const constant int& OW       [[buffer(9)]],                             \
+      const constant int& has_bias [[buffer(10)]],                            \
+      const device VPIPE_ELT* res  [[buffer(11)]],                            \
+      uint3 tid      [[threadgroup_position_in_grid]],                        \
+      uint  simd_gid [[simdgroup_index_in_threadgroup]],                      \
+      uint  simd_lid [[thread_index_in_simdgroup]],                           \
+      uint  lid      [[thread_index_in_threadgroup]])                         \
+  {                                                                           \
+    constexpr int BK = 32;                                                    \
+    constexpr int BK_padded = (BK + 16 / sizeof(VPIPE_ELT));                  \
+    threadgroup VPIPE_ELT Xs[64 * BK_padded];                                 \
+    threadgroup VPIPE_ELT Ws[BN_ * BK_padded];                                \
+    conv3x3_gemm_impl<VPIPE_ELT, 64, BK, BN_, 1, 1, EPI_, 0, 0, SHUF_>(       \
+        inp, Wt, bias, y, Xs, Ws, H, Wi, Cin, Cout, OH, OW, has_bias, res,    \
+        (const device VPIPE_ELT*)nullptr, tid, simd_gid, simd_lid, lid);      \
+  }
+
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_s1_bn64_add_f16, 64, 6, 1)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_s1_bn32_add_f16, 32, 6, 1)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_shuf2_bn128_f16, 128, 0, 2)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_shuf2_bn64_f16, 64, 0, 2)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_shuf2_bn32_f16, 32, 0, 2)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_shuf2_bn32_relu_f16, 32, 1, 2)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_shuf4_bn128_f16, 128, 0, 4)
+VPIPE_CONV3X3_GEMM_DP2_ENTRY(conv3x3_gemm_shuf4_bn64_f16, 64, 0, 4)
 
 // ---- the tiny autoencoders' ConvNeXt-style block ---------------------------
 //

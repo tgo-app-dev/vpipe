@@ -249,7 +249,32 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_SOURCES coreml-inference-stage.cc)
   list(APPEND LOCAL_HEADERS coreml-inference-stage.h)
   list(APPEND LOCAL_SOURCES vision/yolo-detection-stage.cc)
+  list(APPEND LOCAL_SOURCES vision/depth-estimate-stage.cc
+                            vision/depth-pro2-model-config-stage.cc
+                            vision/pose-estimate-stage.cc
+                            vision/pose-family.cc
+                            vision/pose-record.cc
+                            vision/pose-render.cc
+                            vision/pose-topdown.cc
+                            vision/skeleton-to-video-stage.cc
+                            vision/sapiens-pose-model-config-stage.cc
+                            vision/rtmw-pose-model-config-stage.cc
+                            vision/edge-detect-stage.cc
+                            vision/canny-gpu.cc)
   list(APPEND LOCAL_HEADERS vision/yolo-detection-stage.h)
+  list(APPEND LOCAL_HEADERS vision/depth-estimate-stage.h
+                            vision/depth-pro2-model-config-stage.h
+                            vision/turbo-colormap.h
+                            vision/pose-estimate-stage.h
+                            vision/pose-family.h
+                            vision/pose-record.h
+                            vision/pose-render.h
+                            vision/pose-topdown.h
+                            vision/skeleton-to-video-stage.h
+                            vision/sapiens-pose-model-config-stage.h
+                            vision/rtmw-pose-model-config-stage.h
+                            vision/edge-detect-stage.h
+                            vision/canny-gpu.h)
 endif()
 
 list(TRANSFORM LOCAL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")

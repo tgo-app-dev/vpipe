@@ -23,8 +23,13 @@
 // and recognises a short allowlist of globals BY NAME, calling none of
 // them: `collections.OrderedDict` (and `dict`), torch's
 // `_rebuild_tensor_v2` / `_rebuild_tensor` / `_rebuild_parameter`, its
-// storage classes and dtypes, and `torch.Size`. Any other global fails
-// the read, naming it. That is all a plain state_dict needs -- MEASURED
+// storage classes and dtypes, and `torch.Size`. A few more are INERT:
+// the numpy objects (`_reconstruct`, `scalar`, `ndarray`, `dtype`),
+// `_codecs.encode` and mmengine's `ConfigDict` that an mmengine training
+// checkpoint keeps in its `meta` -- each becomes a placeholder holding
+// nothing, what it is built from and appended to dropped, so `meta` reads
+// as empty and `state_dict` as ever. Any other global fails the read,
+// naming it. That is all a plain state_dict needs -- MEASURED
 // against FlashVSR-v1.1's three torch files: an OrderedDict of bf16
 // tensors, a 194-tensor fp32 Wan VAE whose tensors are views into a few
 // shared storages at non-zero offsets, and a bare bf16 tensor.

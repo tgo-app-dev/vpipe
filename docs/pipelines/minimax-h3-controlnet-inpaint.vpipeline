@@ -1,0 +1,384 @@
+{
+  "id": "minimax-h3-controlnet-inpaint",
+  "stages": [
+    {
+      "id": "model-select",
+      "type": "model-select",
+      "iports": [],
+      "config": {
+        "hf_dir": "MiniMaxAI/MiniMax-H3-FL2VA"
+      }
+    },
+    {
+      "id": "load-source",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "minimax-h3-inpaint-source.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "source-frames",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-source",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "source-24fps",
+      "type": "temporal-resample",
+      "iports": [
+        {
+          "src": "source-frames",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_fps": 24,
+        "method": "nearest"
+      }
+    },
+    {
+      "id": "source-head",
+      "type": "temporal-slice",
+      "iports": [
+        {
+          "src": "source-24fps",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "start": 0,
+        "end": 124
+      }
+    },
+    {
+      "id": "source-fit",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "source-head",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 1280,
+        "height": 704,
+        "fit": "stretch",
+        "algorithm": "bilinear"
+      }
+    },
+    {
+      "id": "source-clip",
+      "type": "temporal-stack",
+      "iports": [
+        {
+          "src": "source-fit",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "mode": "video",
+        "group_size": 0,
+        "max_mb": 4096
+      }
+    },
+    {
+      "id": "load-mask",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "minimax-h3-inpaint-mask.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "mask-frames",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-mask",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "mask-24fps",
+      "type": "temporal-resample",
+      "iports": [
+        {
+          "src": "mask-frames",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_fps": 24,
+        "method": "nearest"
+      }
+    },
+    {
+      "id": "mask-head",
+      "type": "temporal-slice",
+      "iports": [
+        {
+          "src": "mask-24fps",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "start": 0,
+        "end": 124
+      }
+    },
+    {
+      "id": "mask-fit",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "mask-head",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "width": 1280,
+        "height": 704,
+        "fit": "stretch",
+        "algorithm": "bilinear"
+      }
+    },
+    {
+      "id": "mask-clip",
+      "type": "temporal-stack",
+      "iports": [
+        {
+          "src": "mask-fit",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "mode": "video",
+        "group_size": 0,
+        "max_mb": 4096
+      }
+    },
+    {
+      "id": "inpaint-encode",
+      "type": "vae-encode",
+      "iports": [
+        {
+          "src": "source-clip",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "mask-clip",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "destroy"
+      }
+    },
+    {
+      "id": "text-prompt",
+      "type": "text-prompt",
+      "iports": [],
+      "config": {
+        "text": "A dog shakes its head on a sofa."
+      }
+    },
+    {
+      "id": "diffusion-conditioner",
+      "type": "diffusion-conditioner",
+      "iports": [
+        {
+          "src": "text-prompt",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "minimax-h3-model-config",
+      "type": "minimax-h3-model-config",
+      "iports": [],
+      "config": {
+        "controlnet": "alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0",
+        "controlnet_scale": 1.0
+      }
+    },
+    {
+      "id": "generate-video",
+      "type": "generate-video",
+      "iports": [
+        {
+          "src": "diffusion-conditioner",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "minimax-h3-model-config",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "inpaint-encode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "height": 704,
+        "width": 1280,
+        "frames": 124,
+        "fps": 24,
+        "steps": 40,
+        "seed": 43,
+        "unload_when_idle": "always"
+      }
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "generate-video",
+          "oport": 1
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "vae-decode",
+      "type": "vae-decode",
+      "iports": [
+        {
+          "src": "generate-video",
+          "oport": 0
+        },
+        {
+          "src": "model-select",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "fps": 24
+      }
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        },
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_url": "minimax-h3-controlnet-inpaint.mp4",
+        "enable_video": true,
+        "enable_audio": true
+      }
+    }
+  ],
+  "subpipelines": []
+}

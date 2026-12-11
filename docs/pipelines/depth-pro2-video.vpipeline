@@ -1,0 +1,87 @@
+{
+  "id": "depth-pro2-video",
+  "stages": [
+    {
+      "id": "load-video",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "input.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "video-to-rgb",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "depth-pro2-model-config",
+      "type": "depth-pro2-model-config",
+      "iports": [],
+      "config": {
+        "focal_dir": "apple/DepthPro2-focal",
+        "video_mode": "buffered",
+        "window": 16,
+        "overlap": 4
+      }
+    },
+    {
+      "id": "depth-estimate",
+      "type": "depth-estimate",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        },
+        {
+          "src": "",
+          "oport": 0
+        },
+        {
+          "src": "depth-pro2-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "apple/DepthPro2-S",
+        "mode": "video"
+      }
+    },
+    {
+      "id": "rgb-to-video",
+      "type": "rgb-to-video",
+      "iports": [
+        {
+          "src": "depth-estimate",
+          "oport": 2
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-video",
+      "type": "save-video",
+      "iports": [
+        {
+          "src": "rgb-to-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_url": "depth-pro2-color.mp4",
+        "enable_audio": false
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

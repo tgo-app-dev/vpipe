@@ -1,0 +1,91 @@
+{
+  "id": "depth-pro2-picture",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "photo.jpg"
+        ]
+      }
+    },
+    {
+      "id": "image-resample",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "fit": "shrink_to_grid",
+        "grid": 2,
+        "max_pixels": 4194304,
+        "algorithm": "lanczos"
+      }
+    },
+    {
+      "id": "depth-pro2-model-config",
+      "type": "depth-pro2-model-config",
+      "iports": [],
+      "config": {
+        "focal_dir": "apple/DepthPro2-focal"
+      }
+    },
+    {
+      "id": "depth-estimate",
+      "type": "depth-estimate",
+      "iports": [
+        {
+          "src": "image-resample",
+          "oport": 0
+        },
+        {
+          "src": "load-image",
+          "oport": 1
+        },
+        {
+          "src": "depth-pro2-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "apple/DepthPro2-S",
+        "mode": "picture"
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "image-resample",
+          "oport": 0
+        },
+        {
+          "src": "depth-estimate",
+          "oport": 2
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "depth-estimate",
+          "oport": 2
+        }
+      ],
+      "config": {
+        "path": "depth-pro2-color.png"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

@@ -916,6 +916,8 @@ denoise(const DenoiseRequest& req, std::string* err)
       st.video  = &vb;
       st.audio  = &ab;
       st.text   = req.text;
+      st.control       = req.control;
+      st.control_scale = req.control_scale;
       st.layout = &L;
       st.timesteps          = &uniq;
       st.row_timestep_index = &row_idx;

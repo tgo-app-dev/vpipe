@@ -88,6 +88,12 @@ arrives in **8–16 steps** instead of 30+.
     - [Sparse attention](#sparse-attention)
     - [On an M5: the int8 tiers, Sage and Sol](#on-an-m5-the-int8-tiers-sage-and-sol)
     - [Where vpipe differs from UltraFrame's release](#where-vpipe-differs-from-ultraframes-release)
+  - [Following a control clip — VideoX-Fun's ControlNet](#following-a-control-clip--videox-funs-controlnet)
+    - [Get the checkpoint and the graphs](#get-the-checkpoint-and-the-graphs)
+    - [The ControlNet's keys](#the-controlnets-keys)
+    - [What the control blocks cost](#what-the-control-blocks-cost)
+    - [Where vpipe differs from VideoX-Fun](#where-vpipe-differs-from-videox-fun)
+    - [Checked against a restatement of the release](#checked-against-a-restatement-of-the-release)
   - [Steering with dials — ComfyUI-Dials' files](#steering-with-dials--comfyui-dials-files)
   - [Three steps, streamed — TaoMate-H3](#three-steps-streamed--taomate-h3)
   - [A draft at 2K — Open-H3-Regenerate-2K](#a-draft-at-2k--open-h3-regenerate-2k)
@@ -3602,6 +3608,159 @@ books for its share. Not yet run across two Macs.
   centre-crops a last one; the graphs crop both (`fit: crop`), as the
   release's workflows already hand both nodes pictures of the canvas's size.
 
+### Following a control clip — VideoX-Fun's ControlNet
+
+[MiniMax-H3-Fun-Controlnet-Union-2.0](https://huggingface.co/alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0)
+(alibaba-pai, trained with VideoX-Fun) makes the FL2VA DiT follow a
+**control clip**: an edge map, a depth map, a pose skeleton, line segments,
+a scribble, a layout of coloured boxes or a plain grey clip, each an
+ordinary RGB video. The same file also **inpaints**: a source clip and a
+mask clip, and what the mask marks is drawn again from the prompt while the
+rest stays.
+
+It is not a LoRA. It is a second checkpoint beside the DiT (13.5 GB): ten
+**control blocks**, each with a main block's own arithmetic, run on a
+stream of their own that starts from the condition, and each one's output
+is added, through a projection trained to start at zero, after a main
+block — blocks 0, 5, 10, …, 45. The main stack is the released one,
+unchanged.
+
+#### Get the checkpoint and the graphs
+
+[`prepare-minimax-h3-controlnet.vpipeline`](pipelines/prepare-minimax-h3-controlnet.vpipeline)
+fetches it as `alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0`, with its
+`LICENSE` and `NOTICE`. Two graphs run it:
+
+- [`minimax-h3-controlnet-to-video.vpipeline`](pipelines/minimax-h3-controlnet-to-video.vpipeline)
+  — text to video under a control clip (`minimax-h3-control.mp4`).
+- [`minimax-h3-controlnet-inpaint.vpipeline`](pipelines/minimax-h3-controlnet-inpaint.vpipeline)
+  — inpainting: a source clip (`minimax-h3-inpaint-source.mp4`) and a mask
+  clip (`minimax-h3-inpaint-mask.mp4`, white where the picture is drawn
+  again).
+
+Both run the release's own settings: 40 steps, seed 43, 24 fps, a 1280 ×
+704 canvas and 124 frames. The checkpoint is named on the config stage:
+
+```json
+"controlnet": "alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0",
+"controlnet_scale": 1.0
+```
+
+and the log says what it attached:
+
+```
+GenerateVideoStage('generate-video'): ControlNet on -- 10 control blocks
+before main blocks 0,5,10,15,20,25,30,35,40,45, 196 condition columns, ...
+```
+
+The control clip travels as a **latent**: the graph reads it, brings it to
+24 fps, cuts it to the clip's length, fits it to the canvas and stacks it
+into one clip, and `vae-encode` encodes it with the DiT's own video VAE.
+`generate-video` takes that latent on `control_latent`. For inpainting,
+`vae-encode` is given the mask too, on its `mask` port, and its latent
+becomes the **inpaint condition** — the visibility map (1 − mask, brought
+down to the latent grid) and the latent of the source clip with the masked
+pixels blanked — which `generate-video` takes on `inpaint_condition`. The
+two can be wired together: a control clip and an inpaint condition in one
+run.
+
+The whole clip is generated again: nothing is pasted back from the source.
+Outside the mask the picture follows the source closely without being a
+copy of it. In one test (a box over a fox, a wolf asked for, 640 × 352 ×
+39), the area outside the box came back 22.7 dB from the source and the
+area inside 12.1. Where the subject runs past the mask's edge, as that
+fox's tail did, the new subject inherits what is left of the old one.
+
+#### The ControlNet's keys
+
+On `minimax-h3-model-config`:
+
+- **`controlnet`** — the checkpoint: a registered model, a directory
+  holding one `.safetensors`, or the file. Read at load, like
+  `linear_branch`.
+- **`controlnet_scale`** — the release's `control_context_scale`: every
+  block's output is scaled by it before it is added. 1 (default, the
+  release's) is the strongest control; 0 turns the branch off. Live: a new
+  value takes effect without a reload.
+- **`controlnet_places`** — the main blocks the control blocks feed
+  (`"0,5,10"`). Unset, every block the file holds, spread over the stack
+  from block 0, as the release places them.
+- **`controlnet_audio`** — whether the control reaches the soundtrack's
+  rows. Off, as the release trains and runs it.
+
+On `vae-encode`: **`mask`** (a port) and **`masked_pixels`** — what the
+masked pixels become before the encode. Union 2.0 blanks them **after**
+the pixel normalization, so a hole sits at the training set's mean colour
+(`post_norm`, the default); the first release blanked them **before** it,
+so a hole was black (`pre_norm`). Nothing in a file says which recipe it
+was trained on, so match it to the checkpoint; `generate-video` warns when
+the condition and the attached release disagree.
+
+The first release,
+[MiniMax-H3-Fun-Controlnet-Union](https://huggingface.co/alibaba-pai/MiniMax-H3-Fun-Controlnet-Union)
+(five control blocks, at every tenth main block; Canny, depth, HED, MLSD
+and pose), is catalogued too and loads the same way. Its authors
+recommend 2.0.
+
+#### What the control blocks cost
+
+The ten blocks are ten more blocks of a 50-block stack's work wherever the
+clip's rows run through them: about a fifth more GPU time a step. Memory:
+the file is held whole (13.5 GB) where the box has room for it beside the
+DiT; on a box where the DiT itself is short of room, each control block is
+read at its use and let go — the plan books one block (1.4 GB) and the
+projection the control stream starts from.
+
+Measured on an M4 Pro (64 GB), the bf16 FL2VA DiT and the ControlNet both
+streamed, a 640 × 352 × 39 clip from a Canny control at 20 steps against the
+same prompt and seed without one:
+
+| | without | with the ControlNet |
+|---|---:|---:|
+| a step | 17.9 s | 22.8 s |
+| TFLOP a step (counted) | 119.0 | 144.5 |
+| the whole graph | 6 m 37 s | 8 m 52 s |
+| peak wired | 35.6 GB | 36.5 GB |
+| the plan's denoise phase | 4173 MB | 5631 MB |
+
+The control blocks add 21% of the arithmetic and 27% of the time: the rest
+is each streamed block's read, which the step waits for (about a second a
+step here).
+
+#### Where vpipe differs from VideoX-Fun
+
+- **The canvas.** The release keeps the control clip's own aspect ratio at
+  the pixel budget; the graphs stretch it to the canvas they name. Set
+  `width` and `height` (and the fit stages') to the clip's aspect.
+- **A short clip.** The release repeats a short control clip's last pixel
+  frame before it encodes; vpipe encodes the clip as it is and repeats its
+  last latent frame. A clip as long as the generation is the same either
+  way.
+- **The noise.** torch's CUDA generator is not reproduced; seed 43 is not
+  the release's seed-43 video.
+
+Refused at load, each by name: a pruned or HyperFlow Flash DiT, Ref2VA,
+MiniMax-H3-Image and P-H3-Image (the control was trained on FL2VA's text
+to video), a DiT split across Macs, VDN-H3's linear branch and
+TaoMate-H3's streaming. A request that carries keyframes, references or a
+guide, or a refine, runs **without** the condition, and the log says so
+once a run: the release trained on text to video alone.
+
+#### Checked against a restatement of the release
+
+`tools/dump_minimax_h3_controlnet_golden.py` restates the control
+transformer and the condition rows from VideoX-Fun's code (read, not run)
+over the release's weights, in fp32 and in bf16 — bf16 being the bar.
+Two of the released main blocks and the first two control blocks,
+504 rows: the video's velocity 0.00502 from fp32 against the reference's
+own bf16 0.00481 (1.04×), the soundtrack's 0.00343 against 0.00320
+(1.07×); the condition moves the video by 0.1672, the reference's by
+0.1680. The condition rows (control, visibility, masked latent) are the
+reference's exactly, a mask fitted from a smaller, a larger and the same
+size; streamed, held and banded forwards are byte-identical. What a
+control forward allocates beyond a plain one is what the plan books for
+it: the control stream and its hint, and, streamed, one control block.
+
 ### Steering with dials — ComfyUI-Dials' files
 
 A **dial** is a training-free steering direction: one vector, the width of
@@ -5344,6 +5503,22 @@ fetches beside them.
   howpublished = {\url{https://pika.art/blog/pika-h3-flex-research}}
 }
 ```
+
+**MiniMax-H3-Fun-Controlnet-Union** (2.0 and the first release) — the
+ControlNet of
+[Following a control clip](#following-a-control-clip--videox-funs-controlnet)
+— is by Alibaba PAI, trained with their VideoX-Fun code. The weights are
+Model Derivatives of MiniMax H3 under the same **MiniMax H3 Community
+Licence Agreement**, with the licence and its `NOTICE` in each repository,
+which the prepare graph fetches beside the weights. vpipe's implementation
+is written from VideoX-Fun's published sources; none of that code is run or
+copied here.
+
+- Weights (2.0):
+  <https://huggingface.co/alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0>
+- Weights (first release):
+  <https://huggingface.co/alibaba-pai/MiniMax-H3-Fun-Controlnet-Union>
+- Code: <https://github.com/aigc-apps/VideoX-Fun>
 
 **VideoDeltaNet on MiniMax H3 (VDN-H3)** — the hybrid attention of
 [Faster attention](#faster-attention--the-vdn-linear-branch) — is by Haocheng

@@ -50,6 +50,8 @@ reflect101(int p, int len)
   return p;
 }
 
+}  // namespace
+
 // ---- the blur: GaussianBlur(d, (0, 0), sigma) on float32 ---------------
 //
 // sepFilter2D: the row filter first (RowFilter + RowVec_32f: the
@@ -98,6 +100,8 @@ gaussian_blur(const float* src, float* tmp, float* dst, int w, int h,
     }
   });
 }
+
+namespace {
 
 // ---- distanceTransform(src, DIST_L2, 5): the 5x5 chamfer ----------------
 //

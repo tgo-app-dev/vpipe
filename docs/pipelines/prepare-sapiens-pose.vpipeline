@@ -1,0 +1,32 @@
+{
+  "id": "prepare-sapiens-pose",
+  "stages": [
+    {
+      "id": "fetch-sapiens-pose-1b",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "facebook/sapiens-pose-1b",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-yolox-l",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "yolox_l_1024x640",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

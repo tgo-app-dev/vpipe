@@ -1121,6 +1121,14 @@ class MetalMiniMaxH3Transformer {
     // token refiner -- after set_dials()'s constant shift, where the
     // model has one. The dialled branch of a time curve; null for none.
     const metal_compute::SharedBuffer* text_shift = nullptr;
+    // A CONTROLNET's condition (attach_control): the control branch's
+    // input, bf16 [num_video_rows, hidden] in the order of
+    // `layout->video_indices` -- control_embedding() of the condition
+    // rows, made once a request (it does not depend on the step) -- and
+    // the hints' strength (the reference's control_context_scale). Null:
+    // the stock model, whatever is attached.
+    const metal_compute::SharedBuffer* control = nullptr;
+    float control_scale = 1.0f;
     // TaoMate-H3's STREAMING attention (minimax-h3-stream-kv.h). Set, and
     // every main block's attention splits in two:
     //   text rows   -> the text rows alone
@@ -1361,6 +1369,100 @@ class MetalMiniMaxH3Transformer {
     return _vdn->resident_bytes() + _vdn_ro.byte_size()
            + _vdn_proj.byte_size();
   }
+
+  // ---- A CONTROLNET (VideoX-Fun's MiniMax-H3 Fun ControlNet Union) ----
+  //
+  // A second stack beside this one: control block n is a MAIN block of
+  // this model's shape with weights of its own (AdaLN, q / k / v, out,
+  // q / k norms, the feed-forward), run over a copy of the sequence whose
+  // video rows are the condition's embedding; its output, through
+  // `after_proj`, is a HINT added to the residual after main block
+  // places[n]. Block 0 first adds `before_proj` of its input to the main
+  // stack's own input. The control blocks share the step's time
+  // embedding, rope and modality rows, and nothing else: no adapters, no
+  // ANE, no Sol or Sage, no VDN (refused) -- the reference's dense
+  // attention. The release's file names its blocks in the diffusers
+  // spelling (to_q / to_k / to_v, to_out.0, ff.net.0.proj with its halves
+  // swapped, norm_q / norm_k), read into this model's layout -- q / k / v
+  // in its grouping.
+  struct ControlConfig {
+    // The main block each control block feeds, ascending: control block n
+    // runs just before main block places[n] and its hint is added after
+    // it; the FIRST places.size() control blocks run (block n reads
+    // block n - 1's output). Empty: as many as the file holds, spread
+    // over the 50 released blocks from 0 (2.0's ten at every fifth, the
+    // first release's five at every tenth), those inside this DiT.
+    std::vector<int> places;
+    // Whether the hints reach the soundtrack's rows (the release: no --
+    // every hint's audio rows are multiplied by 0).
+    bool apply_audio = false;
+  };
+  // Attach the ControlNet in `path` (a .safetensors, or a directory
+  // holding one), through the manager. `stream`: read each control block
+  // at its use and drop it after (a box that streams its main stack has
+  // no room for 13.5 GB more); else every block is kept. Replaces an
+  // attached one.
+  bool attach_control(const std::string& path, const ControlConfig& cc,
+                      bool stream, std::string* err);
+  void detach_control();
+  bool has_control() const { return _ctl_on; }
+  // control_proj_in's input width: the condition's columns a video row
+  // (196 in the release: 24 control channels, the mask and 24 masked
+  // latent channels, each over a 1 x 2 x 2 patch).
+  int control_columns() const { return _ctl_cols; }
+  const std::vector<int>& control_places() const { return _ctl_places; }
+  // The control blocks the attached file holds (placed or not).
+  int control_file_blocks() const { return _ctl_file_blocks; }
+  // The condition rows, f32 [n, cols] (cols <= control_columns(); the
+  // rest read as 0, as the reference pads a narrower condition),
+  // projected by control_proj_in in f32 on the host and rounded to bf16:
+  // a Step's `control`. Empty on failure.
+  metal_compute::SharedBuffer control_embedding(const float* rows, int n,
+                                                int cols,
+                                                std::string* err) const;
+  // What the attached ControlNet holds now: every block kept, or the
+  // trunk (control_proj_in) streamed.
+  std::size_t control_bytes() const;
+  // The file's figures for a plan, off its header: what it holds whole
+  // (the blocks it uses at bf16 -- `blocks` of them, every one when
+  // negative -- control_proj_in at f32) and streamed (the trunk and one
+  // control block, read at its use). 0 when `path` holds no ControlNet.
+  static std::size_t control_file_bytes(const std::string& path,
+                                        bool stream, int blocks = -1);
+  // The two whole-sequence buffers a forward with a control condition
+  // adds (the control stream and its hint), bf16 [seq, hidden] each, at
+  // the 16 KB pages the device allocates them in.
+  static std::size_t control_scratch_bytes(const Config& cfg, int seq)
+  {
+    return seq <= 0 ? 0
+                    : 2 * pages_(
+                              (std::size_t)seq * (std::size_t)cfg.hidden * 2);
+  }
+  // control_embedding's: its output, bf16 [rows, hidden] (a Step's
+  // `control`, held through the denoise), and on the host a block of
+  // f32 products and, for a condition narrower than the file reads, the
+  // rows widened -- beside the caller's f32 [rows, cols].
+  static constexpr int kControlRowBlock = 4096;
+  static std::size_t control_rows_bytes(const Config& cfg, int rows)
+  {
+    return rows <= 0 ? 0 : pages_((std::size_t)rows * cfg.hidden * 2);
+  }
+  // A buffer's bytes at the 16 KB pages the device allocates.
+  static constexpr std::size_t pages_(std::size_t n)
+  {
+    return (n + 16383) / 16384 * 16384;
+  }
+  static std::size_t control_host_bytes(const Config& cfg, int rows,
+                                        int cols)
+  {
+    if (rows <= 0) { return 0; }
+    return (std::size_t)rows * cols * 4 * 2 +
+           (std::size_t)std::min(rows, kControlRowBlock) * cfg.hidden * 4;
+  }
+  // Whether `path` (a file, or a directory holding one .safetensors) is
+  // a MiniMax-H3 ControlNet: control blocks and control_proj_in.
+  static bool is_control_file(const std::string& path);
+  static std::string control_file_of(const std::string& path);
 
   // Precompute every step's modulation and drop the projections that
   // produce it. `schedule` is one entry per step: that step's distinct
@@ -2399,6 +2501,28 @@ class MetalMiniMaxH3Transformer {
                        std::size_t arena_floor, int band = 0);
   Scratch _s;
   int     _scratch_rebuilds = 0;
+
+  // ---- the ControlNet (attach_control) ------------------------------
+  bool _ctl_on = false;
+  bool _ctl_stream = false;
+  bool _ctl_audio = false;
+  int  _ctl_cols = 0;
+  int  _ctl_file_blocks = 0;
+  std::vector<int> _ctl_places;
+  std::shared_ptr<WeightSet> _ctl_ws;
+  // Kept blocks (not streaming): control block n and its after_proj.
+  std::vector<Block>  _ctl_blocks;
+  std::vector<Linear> _ctl_after;
+  Linear _ctl_before;
+  // control_proj_in, f32: [hidden, cols] and [hidden].
+  std::vector<float> _ctl_in_w, _ctl_in_b;
+  // A forward's control stream and its hint, bf16 [seq, hidden].
+  metal_compute::SharedBuffer _ctl_x, _ctl_hint;
+  metal_compute::ComputeFunction _fn_scale_inplace;
+  bool load_control_block_(WeightSet& ws, int n, Block& b, Linear& after,
+                           Retain r);
+  // A ControlNet's q / k / v, in this model's grouping.
+  Linear control_qkv_(WeightSet& ws, const std::string& pfx, Retain r);
 
   // ---- VDN-H3's hybrid attention -------------------------------------
   //

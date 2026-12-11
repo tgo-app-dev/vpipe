@@ -2650,6 +2650,129 @@ builtin_catalog_()
                "vae/config.json",
                "vae/diffusion_pytorch_model.safetensors"},
      .needs_tokenizer_json = false},
+    // ---- Depth Pro 2 (image / video -> metric depth) -------------------
+    // Apple's Depth Pro 2 (apple-amlr: research use only, not
+    // commercial): metric depth of a picture or a video at its own size --
+    // a DINOv3 ViT over a 1/32 grid, its cross-frame blocks attending a
+    // clip's frames together, the taps fused back up to full size -- with
+    // a separate field-of-view estimator for the focal length metres need
+    // when neither the caller nor the EXIF gives it. Four sizes of one
+    // layout; the depth-estimate stage runs them (configured by a
+    // depth-pro2-model-config source), F32 safetensors read as f16.
+    {.family = "Depth Pro", .version = "2", .param_class = "21M",
+     .variant = "S, fastest (ViT-S/16)",
+     .hf_path = "apple/DepthPro2-S",
+     .model_type = "depth-pro2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"config.json", "model.safetensors", "README.md", "LICENSE"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Pro", .version = "2", .param_class = "86M",
+     .variant = "B (ViT-B/16)",
+     .hf_path = "apple/DepthPro2-B",
+     .model_type = "depth-pro2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"config.json", "model.safetensors", "README.md", "LICENSE"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Pro", .version = "2", .param_class = "0.3B",
+     .variant = "L (ViT-L/16)",
+     .hf_path = "apple/DepthPro2-L",
+     .model_type = "depth-pro2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"config.json", "model.safetensors", "README.md", "LICENSE"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Pro", .version = "2", .param_class = "0.8B",
+     .variant = "H+, most accurate (ViT-H+/16, SwiGLU)",
+     .hf_path = "apple/DepthPro2-H",
+     .model_type = "depth-pro2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"config.json", "model.safetensors", "README.md", "LICENSE"},
+     .needs_tokenizer_json = false},
+    // The focal-length estimator (a ViT-S field-of-view regressor): an
+    // ATTACHMENT to any size, which the stage finds beside it.
+    {.family = "Depth Pro", .version = "2", .param_class = "21M",
+     .variant = "focal-length estimator",
+     .hf_path = "apple/DepthPro2-focal",
+     .model_type = "depth-pro2",
+     .inputs = {"image"}, .outputs = {},
+     .parent_model_type = "depth-pro2",
+     .files = {"config.json", "model.safetensors", "README.md", "LICENSE"},
+     .needs_tokenizer_json = false},
+    // ---- Sapiens pose (image -> keypoints) ----------------------------
+    // Meta's Sapiens (CC BY-NC 4.0): a ViT pretrained on 300M human
+    // pictures, fine-tuned for TOP-DOWN pose -- each person's 1024 x 768
+    // crop to heatmaps, decoded by DARK-UDP. The pose-estimate stage runs
+    // them (configured by a sapiens-pose-model-config source), the .pth
+    // read in place. Meta publishes the Goliath heads (308 keypoints:
+    // body, hands, face) of 0.3B, 0.6B and 1B; the COCO (17) and
+    // COCO-WholeBody (133) heads, and every 2B, sit in a GATED mirror
+    // (accept its terms on HuggingFace first), a record a file.
+    {.family = "Sapiens", .version = "pose", .param_class = "0.3B",
+     .variant = "Goliath, 308 keypoints",
+     .hf_path = "facebook/sapiens-pose-0.3b",
+     .model_type = "sapiens-pose",
+     .inputs = {"image", "video"}, .outputs = {"pose"},
+     .files = {"README.md", "sapiens_0.3b_goliath_best_goliath_AP_573.pth"},
+     .needs_tokenizer_json = false},
+    {.family = "Sapiens", .version = "pose", .param_class = "0.6B",
+     .variant = "Goliath, 308 keypoints",
+     .hf_path = "facebook/sapiens-pose-0.6b",
+     .model_type = "sapiens-pose",
+     .inputs = {"image", "video"}, .outputs = {"pose"},
+     .files = {"README.md", "sapiens_0.6b_goliath_best_goliath_AP_609.pth"},
+     .needs_tokenizer_json = false},
+    {.family = "Sapiens", .version = "pose", .param_class = "1B",
+     .variant = "Goliath, 308 keypoints",
+     .hf_path = "facebook/sapiens-pose-1b",
+     .model_type = "sapiens-pose",
+     .inputs = {"image", "video"}, .outputs = {"pose"},
+     .files = {"README.md", "sapiens_1b_goliath_best_goliath_AP_639.pth"},
+     .needs_tokenizer_json = false},
+#define VPIPE_SAPIENS_GATED_(size, head, file, alias)                       \
+  {.family = "Sapiens", .version = "pose", .param_class = size,            \
+   .variant = head " (gated mirror)",                                      \
+   .hf_path = "noahcao/sapiens-pose-coco", .model_type = "sapiens-pose",   \
+   .inputs = {"image", "video"}, .outputs = {"pose"},                      \
+   .files = {"sapiens_host/pose/checkpoints/" file},                       \
+   .needs_tokenizer_json = false,                                          \
+   .extra = local_subdir_aliases_extra_(                                   \
+       "sapiens_host/pose/checkpoints/" file, {alias}),                    \
+   .name = "noahcao/sapiens-pose-coco-" alias}
+    VPIPE_SAPIENS_GATED_("2B", "COCO, 17 keypoints",
+                         "sapiens_2b/sapiens_2b_coco_best_coco_AP_822.pth",
+                         "2b-coco"),
+    VPIPE_SAPIENS_GATED_("2B", "COCO-WholeBody, 133 keypoints",
+                         "sapiens_2b/sapiens_2b_coco_wholebody_best_"
+                         "coco_wholebody_AP_745.pth",
+                         "2b-coco-wholebody"),
+    VPIPE_SAPIENS_GATED_("1B", "COCO, 17 keypoints",
+                         "sapiens_1b/sapiens_1b_coco_best_coco_AP_821.pth",
+                         "1b-coco"),
+    VPIPE_SAPIENS_GATED_("1B", "COCO-WholeBody, 133 keypoints",
+                         "sapiens_1b/sapiens_1b_coco_wholebody_best_"
+                         "coco_wholebody_AP_727.pth",
+                         "1b-coco-wholebody"),
+#undef VPIPE_SAPIENS_GATED_
+    // ---- RTMW (image -> keypoints) -------------------------------------
+    // OpenMMLab's RTMW (mmpose, Apache-2.0): whole-body RTMPose -- each
+    // person's crop through a CSPNeXt backbone, a PAFPN neck and a
+    // GAU-refined SimCC head to 133 COCO-WholeBody keypoints. akore's
+    // repacks of the released .pth as safetensors with an mmpose-style
+    // config.json (model_type "rtmw"). The pose-estimate stage runs them
+    // on the GPU end to end (configured by an rtmw-pose-model-config
+    // source); m / l / x by width, 256x192 or 384x288 crops.
+#define VPIPE_RTMW_(size, input, cls)                                      \
+  {.family = "RTMW", .version = "COCO-WholeBody", .param_class = cls,      \
+   .variant = "RTMW-" size " " input ", 133 keypoints",                    \
+   .hf_path = "akore/rtmw-" size "-" input, .model_type = "rtmw",          \
+   .inputs = {"image", "video"}, .outputs = {"pose"},                      \
+   .files = {"config.json", "model.safetensors", "README.md"},             \
+   .needs_tokenizer_json = false}
+    VPIPE_RTMW_("m", "256x192", "32M"),
+    VPIPE_RTMW_("l", "256x192", "57M"),
+    VPIPE_RTMW_("x", "256x192", "92M"),
+    VPIPE_RTMW_("l", "384x288", "57M"),
+    VPIPE_RTMW_("x", "384x288", "92M"),
+#undef VPIPE_RTMW_
     // ---- FlashVSR (video -> video, streaming RESTORATION) -------------
     // FlashVSR-v1.1 (OpenImagingLab, arXiv 2510.12747): one-step streaming
     // 4x video super-resolution. Like VOSR it conditions on no text -- its
@@ -3490,6 +3613,37 @@ builtin_catalog_()
                "stage-dmd-step-250/metadata.json"},
      .needs_tokenizer_json = false,
      .name = "OpenVDN/vdn-minimax-h3-stage-dmd"},
+    // VideoX-Fun's ControlNet for MiniMax-H3 (alibaba-pai; under the
+    // MiniMax H3 Community License, as the base): Union 2.0's ten
+    // control blocks on the FL2VA DiT, a zero-gated skip into a main
+    // block each, fed by a control clip's latent (pose, depth, canny,
+    // ...) and, for inpainting, vae-encode's inpaint condition.
+    // minimax-h3-model-config `controlnet` names it; generate-video's
+    // `control_latent` and `inpaint_condition` carry the clips. One file
+    // a repo; the license and notice come with it.
+    {.family = "MiniMax", .version = "H3-FL2VA",
+     .param_class = "ControlNet",
+     .variant = "Fun ControlNet Union 2.0 (alibaba-pai)",
+     .hf_path = "alibaba-pai/MiniMax-H3-Fun-Controlnet-Union-2.0",
+     .model_type = "minimax-h3-controlnet",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"MiniMax-H3-Fun-Controlnet-Union-2.0.safetensors",
+               "LICENSE", "NOTICE", "README.md"},
+     .needs_tokenizer_json = false},
+    // The first release: five control blocks (every tenth main block),
+    // the same columns, its inpaint condition encoded with the masked
+    // pixels zeroed BEFORE the normalization (vae-encode's
+    // `masked_pixels: pre_norm`). Superseded by 2.0, kept for graphs
+    // made with it.
+    {.family = "MiniMax", .version = "H3-FL2VA",
+     .param_class = "ControlNet",
+     .variant = "Fun ControlNet Union, first release (alibaba-pai)",
+     .hf_path = "alibaba-pai/MiniMax-H3-Fun-Controlnet-Union",
+     .model_type = "minimax-h3-controlnet",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"MiniMax-H3-Fun-Controlnet-Union.safetensors",
+               "LICENSE", "NOTICE", "README.md"},
+     .needs_tokenizer_json = false},
     {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
      .variant = "Turbo few-step v4-600 EMA (larryvrh)",
      .hf_path = "larryvrh/MiniMax-H3-Turbo-Lora",
@@ -4695,6 +4849,14 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
   } else if (mt == "rife") {
     // A frame interpolator: frames in, more (or retimed) frames out.
     set({"video"}, {"video"});
+  } else if (mt == "sapiens-pose" || mt == "rtmw") {
+    // Sapiens pose, RTMW: a picture or a video's frames in, each
+    // person's keypoints out (pose-estimate).
+    set({"image", "video"}, {"pose"});
+  } else if (mt == "depth-pro2") {
+    // Depth Pro 2: a picture or a video in, its depth out
+    // (depth-estimate).
+    set({"image", "video"}, {"image", "video"});
   } else if (mt == "kandinsky-image-sr") {
     // Kandinsky ImageSR: a picture in, the same picture restored or
     // upscaled out (kandinsky-image-sr). No prompt.

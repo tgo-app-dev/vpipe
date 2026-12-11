@@ -102,6 +102,12 @@ private:
   std::vector<double> _audio_sigmas;
   // The VDN-H3 release root, or empty for the stock attention.
   std::string _linear_branch;
+  // The ControlNet (`controlnet`), its strength, places (empty: the
+  // file's own spread) and whether its hints reach the soundtrack.
+  std::string      _controlnet;
+  double           _controlnet_scale = 1.0;
+  std::vector<int> _controlnet_places;
+  bool             _controlnet_audio = false;
   // A two-stage adapter's mode (fast / cinema / draft); empty: its own.
   std::string _two_stage_mode;
   // The runtime-LoRA slots, `lora` .. `lora8` (stages/lora-slots.h).

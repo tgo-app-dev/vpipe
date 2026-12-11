@@ -177,7 +177,10 @@ using VP = std::shared_ptr<Value>;
 struct Value {
   enum class K {
     None, Bool, Int, Float, Str, Bytes, Tuple, List, Dict, Global, Storage,
-    Tensor
+    Tensor,
+    // Built by an INERT global (below): something a training checkpoint
+    // keeps beside its weights. Nothing is read out of it.
+    Opaque
   };
   K k = K::None;
   std::int64_t i = 0;
@@ -248,10 +251,37 @@ itemsize_(const std::string& st)
   return 1;
 }
 
+// INERT GLOBALS: what a training framework's checkpoint keeps beside its
+// state_dict -- mmengine's `meta` holds numpy arrays (the dataset's
+// keypoint tables), a numpy dtype, the bytes they are rebuilt from and
+// the run's ConfigDict. Each is named here so the read can pass over it:
+// a REDUCE or NEWOBJ of one builds an Opaque value, whatever it is given,
+// and the items or state set on that value are dropped. Nothing is ever
+// called, and nothing in an Opaque value reaches the tensor table.
+bool
+inert_global_(const std::string& g)
+{
+  static const char* const kInert[] = {
+      "numpy.core.multiarray _reconstruct",
+      "numpy._core.multiarray _reconstruct",
+      "numpy.core.multiarray scalar",
+      "numpy._core.multiarray scalar",
+      "numpy ndarray",
+      "numpy dtype",
+      "_codecs encode",
+      "mmengine.config.config ConfigDict",
+  };
+  for (const char* n : kInert) {
+    if (g == n) { return true; }
+  }
+  return false;
+}
+
 // THE ALLOWLIST. Recognised by name; nothing here is ever called.
 bool
 allowed_global_(const std::string& g)
 {
+  if (inert_global_(g)) { return true; }
   if (g == "collections OrderedDict" || g == "builtins dict" ||
       g == "__builtin__ dict") {
     return true;
@@ -365,6 +395,10 @@ Unpickler::reduce_(std::string* err)
     return fail_(err, "pickle: REDUCE of something that is not a global");
   }
   const std::string& g = fn->s;
+  if (inert_global_(g)) {
+    push_(mk_(Value::K::Opaque));
+    return true;
+  }
   if (g == "collections OrderedDict" || g == "builtins dict" ||
       g == "__builtin__ dict") {
     push_(mk_(Value::K::Dict));
@@ -523,6 +557,9 @@ Unpickler::step_(std::uint8_t op, std::string* err)
     case 'a': {                                          // APPEND
       VP v;
       if (!pop_(&v, err)) { return false; }
+      if (!_stack.empty() && _stack.back()->k == Value::K::Opaque) {
+        return true;
+      }
       if (_stack.empty() || _stack.back()->k != Value::K::List) {
         return fail_(err, "pickle: APPEND to a non-list");
       }
@@ -532,6 +569,9 @@ Unpickler::step_(std::uint8_t op, std::string* err)
     case 'e': {                                          // APPENDS
       std::vector<VP> items;
       if (!pop_mark_(&items, err)) { return false; }
+      if (!_stack.empty() && _stack.back()->k == Value::K::Opaque) {
+        return true;
+      }
       if (_stack.empty() || _stack.back()->k != Value::K::List) {
         return fail_(err, "pickle: APPENDS to a non-list");
       }
@@ -545,6 +585,9 @@ Unpickler::step_(std::uint8_t op, std::string* err)
       if (!pop_mark_(&items, err)) { return false; }
       if (items.size() % 2 != 0) { return fail_(err, "pickle: odd dict"); }
       if (op == 'd') { push_(mk_(Value::K::Dict)); }
+      if (!_stack.empty() && _stack.back()->k == Value::K::Opaque) {
+        return true;
+      }
       if (_stack.empty() || _stack.back()->k != Value::K::Dict) {
         return fail_(err, "pickle: SETITEMS on a non-dict");
       }
@@ -556,6 +599,9 @@ Unpickler::step_(std::uint8_t op, std::string* err)
     case 's': {                                          // SETITEM
       VP v, key;
       if (!pop_(&v, err) || !pop_(&key, err)) { return false; }
+      if (!_stack.empty() && _stack.back()->k == Value::K::Opaque) {
+        return true;
+      }
       if (_stack.empty() || _stack.back()->k != Value::K::Dict) {
         return fail_(err, "pickle: SETITEM on a non-dict");
       }

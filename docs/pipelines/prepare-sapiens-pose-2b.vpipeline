@@ -1,0 +1,33 @@
+{
+  "id": "prepare-sapiens-pose-2b",
+  "stages": [
+    {
+      "id": "fetch-sapiens-pose-2b-wholebody",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "noahcao/sapiens-pose-coco",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false,
+        "model_variant": "2b-coco-wholebody"
+      }
+    },
+    {
+      "id": "fetch-yolox-l",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "yolox_l_1024x640",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

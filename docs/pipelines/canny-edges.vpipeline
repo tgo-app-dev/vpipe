@@ -1,0 +1,60 @@
+{
+  "id": "canny-edges",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "photo.jpg"
+        ]
+      }
+    },
+    {
+      "id": "edge-detect",
+      "type": "edge-detect",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "method": "canny",
+        "low_threshold": 100,
+        "high_threshold": 200
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "edge-detect",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "edge-detect",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "canny-edges.png"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}
