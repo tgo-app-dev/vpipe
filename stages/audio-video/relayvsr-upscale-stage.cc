@@ -160,6 +160,14 @@ constexpr ConfigKey kAttrs[] = {
           "bf16 the bar), the worst keyframe / frame: sage_attn alone "
           "1.19x / 1.10x the bar, with sage_pv8 1.73x / 1.31x",
    .def_bool = false},
+  {.key = "defer_load", .type = ConfigType::Bool, .required = false,
+   .doc = "load the models at the first frame rather than at launch, and book "
+          "them (and the run's working set) in the CONDITION phase, as "
+          "latent-upscale does: for an upscaler standing between a draft "
+          "and its refine, whose models must not sit beside the other "
+          "stages' before it runs. They go back at the end of the stream "
+          "either way. False (default) loads at launch",
+   .def_bool = false},
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the int8 accurate tier's split-K tuner MEASURES: false "
           "takes the choice believed fastest on this GPU, timing nothing "
@@ -293,6 +301,7 @@ RelayVsrUpscaleStage::RelayVsrUpscaleStage(const SessionContextIntf* s,
   _sage_attn = attr_bool("sage_attn");
   _sage_pv8 = _sage_attn && attr_bool("sage_pv8");
   _autotune = attr_bool("autotune");
+  _defer_load = attr_bool("defer_load");
 }
 
 RelayVsrUpscaleStage::~RelayVsrUpscaleStage() = default;
@@ -408,8 +417,14 @@ RelayVsrUpscaleStage::declare_resources() const
   const std::pair<std::string, std::uint64_t> held[] = {
       {cf.wan_file, genai::MetalRelayVsrWan::weight_bytes(wc)},
       {cf.flash_file, genai::MetalRelayVsrDecoder::weight_bytes(dc)}};
+  // Deferred (`defer_load`), it is the conditioning phase's: loaded at its
+  // first frame, before the refine it feeds, given back after its last.
+  const std::string_view phase =
+      _defer_load ? model_memory::kPhaseCondition : std::string_view();
   for (const auto& [file, bytes] : held) {
-    for (auto& c : model_memory::weight_claims({file})) {
+    for (auto& c : _defer_load ? model_memory::weight_claims_in_phase(
+                                     {file}, phase)
+                               : model_memory::weight_claims({file})) {
       bag::set_integer(c.extra, model_memory::kClaimHeldBytes,
                        (std::int64_t)bytes);
       out.push_back(std::move(c));
@@ -426,7 +441,7 @@ RelayVsrUpscaleStage::declare_resources() const
   for (auto& c : model_memory::scratch_claims(
            scratch_label_(),
            genai::RelayVsrStream::run_bytes(wc, dc, ph, pw, _window),
-           {})) {
+           phase)) {
     out.push_back(std::move(c));
   }
   // The ANE modules, one a model, in UNITS: CoreML holds their bytes where
@@ -435,14 +450,15 @@ RelayVsrUpscaleStage::declare_resources() const
   if (_ane_ffn && genai::MetalRelayVsrWan::ane_stages(wc)) {
     for (auto& c : model_memory::coreml_claims(
              ane_label_("keyframe"),
-             genai::MetalRelayVsrWan::ane_runtime_bytes(wc), 1)) {
+             genai::MetalRelayVsrWan::ane_runtime_bytes(wc), 1, phase)) {
       out.push_back(std::move(c));
     }
   }
   if (_ane_ffn && genai::MetalRelayVsrDecoder::ane_stages(dc)) {
     for (auto& c : model_memory::coreml_claims(
              ane_label_("decoder"),
-             genai::MetalRelayVsrDecoder::ane_runtime_bytes(dc), 1)) {
+             genai::MetalRelayVsrDecoder::ane_runtime_bytes(dc), 1,
+             phase)) {
       out.push_back(std::move(c));
     }
   }
@@ -779,10 +795,32 @@ RelayVsrUpscaleStage::book_ane_()
                       _m->dec->ane_held_bytes());
 }
 
+// A load at the first frame: whatever it throws -- its own error, a config
+// gone unreadable -- what the plan booked for it is given back first.
+bool
+RelayVsrUpscaleStage::load_deferred_()
+{
+  try {
+    if (load_()) { return true; }
+  } catch (...) {
+    release_();
+    throw;
+  }
+  release_();
+  return false;
+}
+
 void
 RelayVsrUpscaleStage::release_()
 {
-  if (!_m) { return; }
+  if (!_m) {
+    // Deferred and never loaded -- no frame came, or the load failed --
+    // the plan's bookings still stand.
+    if (_defer_load && !_booked_wan.empty()) {
+      withdraw_(_booked_wan, _booked_flash);
+    }
+    return;
+  }
   const std::string wan = _m->wan_file, flash = _m->flash_file;
   _m->bar.finish();
   _m.reset();
@@ -833,7 +871,15 @@ RelayVsrUpscaleStage::initialize(RuntimeContext& ctx)
       co_return;
     }
   }
-  load_();
+  if (!_defer_load) {
+    load_();
+    co_return;
+  }
+  Configs cf;
+  if (configs_(&cf)) {
+    _booked_wan = cf.wan_file;
+    _booked_flash = cf.flash_file;
+  }
   co_return;
 }
 
@@ -893,7 +939,9 @@ RelayVsrUpscaleStage::process(RuntimeContext& ctx)
       }
     }
   } else {
-    if (!_m || !_m->wan) { co_return; }     // its error was at launch
+    // At launch its error was raised there. Deferred, it loads below, once
+    // a frame says how large the run is.
+    if (!(_m && _m->wan) && !_defer_load) { co_return; }
     const auto* tb = dynamic_cast<const TensorBeatPayload*>(p.get());
     if (tb == nullptr || tb->shape.size() != 3 || tb->shape[0] != 3 ||
         tb->shape[1] <= 0 || tb->shape[2] <= 0 ||
@@ -918,15 +966,25 @@ RelayVsrUpscaleStage::process(RuntimeContext& ctx)
                                 ? genai::RelayVsrStream::In::kF32
                                 : genai::RelayVsrStream::In::kF16;
     std::string why;
-    if (!_m->stream &&
-        !fits_(0, run_bytes_(h, w), h, w, Gate::kFirstFrame, &why)) {
+    const bool held = _m && _m->wan;
+    std::uint64_t to_load = 0;
+    Configs cf;
+    if (!held && configs_(&cf)) {
+      to_load = genai::MetalRelayVsrWan::weight_bytes(cf.wan) +
+                genai::MetalRelayVsrDecoder::weight_bytes(cf.dec);
+    }
+    if (!(held && _m->stream) &&
+        !fits_(to_load, run_bytes_(h, w), h, w, Gate::kFirstFrame, &why)) {
       // The models let go and everything booked withdrawn BEFORE the
       // error, which throws: the runtime then ends this stage, closing its
       // output and letting its producer go, so the pipeline ends.
+      // Nothing held (deferred): what initialize() saw booked, whatever the
+      // files read as by now.
       release_();
       session()->error(fmt("{}", why));
       co_return;
     }
+    if (!held && !load_deferred_()) { co_return; }
     if (!_m->stream) {
       _f32_out = _out_dtype == "f32" ||
                  (_out_dtype == "auto" &&

@@ -1,0 +1,60 @@
+{
+  "id": "esrgan-upscale",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "low-resolution.jpg"
+        ]
+      }
+    },
+    {
+      "id": "esrgan",
+      "type": "esrgan-upscale",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "Kim2091/UltraSharp",
+        "tile": 128,
+        "overlap": 16
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "esrgan",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "esrgan",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "esrgan-x4.png"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

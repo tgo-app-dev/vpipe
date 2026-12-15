@@ -29,6 +29,7 @@
 #include "common/flex-bag.h"
 #include "common/memory-owner.h"
 #include "generative-models/generative-model-manager.h"
+#include "generative-models/lm-gguf-head.h"
 
 #include <algorithm>
 #include <chrono>
@@ -150,8 +151,41 @@ load_q4_(Session& sess, genai::MetalQwenModel::Config* out = nullptr)
     cache_mb = (std::size_t)std::atoll(e);
   }
   c.expert_cache_bytes = cache_mb << 20;
+  // A standalone MTP head over the GGUF's own (VPIPE_QWEN4_MTP_HEAD: an
+  // MTP/mtp-*.gguf), laid over it as MetalQwenModelExec lays it.
+  const char* head = std::getenv("VPIPE_QWEN4_MTP_HEAD");
+  c.gguf_head = head != nullptr ? head : "";
   if (out != nullptr) { *out = c; }
+  genai::LmGgufHead scope(c.gguf_head);
   return genai::MetalQwenModel::load(mp, mc, c);
+}
+
+// The prompt the speculative tests decode after: the golden's ids less
+// its last 20 (VPIPE_QWEN4_GOLDEN), else a passage of prose and code
+// tokenized by the model's own tokenizer.
+std::vector<std::int32_t>
+spec_prompt_(const Session& sess)
+{
+  if (const char* gp = std::getenv("VPIPE_QWEN4_GOLDEN")) {
+    const auto all = read_raw_<std::int32_t>(std::string(gp) + "/ids.i32");
+    if (all.size() < 32) { return {}; }
+    return {all.begin(), all.end() - 20};
+  }
+  const char* mp = std::getenv("VPIPE_QWEN4_TEST_MODEL_PATH");
+  if (mp == nullptr) { return {}; }
+  const auto tok = tokenizer_of_(mp, sess);
+  if (tok == nullptr) { return {}; }
+  static const char* kText =
+      "The lighthouse keeper climbed the spiral stairs each evening, "
+      "counting the steps as his father had taught him: one hundred and "
+      "twelve, no more and no fewer. At the top he trimmed the wick, "
+      "polished the great lens and wrote the hour in the log.\n\n"
+      "Below is a Python function that returns the n-th Fibonacci number "
+      "with memoization, followed by a short explanation of how it works."
+      "\n\n```python\nfrom functools import lru_cache\n\n"
+      "@lru_cache(maxsize=None)\ndef fib(n: int) -> int:\n";
+  const auto ids = tok->encode(kText);
+  return {ids.begin(), ids.end()};
 }
 
 std::int32_t
@@ -1678,23 +1712,21 @@ TEST(qwen4, mtp_head_matches_reference)
 }
 
 // Speculative decode with the MTP head keeps the plain decode's tokens,
-// greedy and sampled with penalties: the golden's prompt prefilled (the
-// head primed with it), N tokens by the pipelined decode and by mtp_decode
-// on contexts of their own.
+// greedy and sampled with penalties: the prompt (spec_prompt_) prefilled
+// (the head primed with it), N tokens by the pipelined decode and by
+// mtp_decode on contexts of their own. VPIPE_QWEN4_MTP_HEAD: a standalone
+// head (MTP/mtp-*.gguf) over the GGUF's own -- the rounds it keeps are
+// the head's measure.
 TEST(qwen4, mtp_decode_keeps_the_plain_tokens)
 {
-  const char* gp = std::getenv("VPIPE_QWEN4_GOLDEN");
-  if (gp == nullptr || std::getenv("VPIPE_QWEN4_TEST_MODEL_PATH") == nullptr) {
-    return;
-  }
+  if (std::getenv("VPIPE_QWEN4_TEST_MODEL_PATH") == nullptr) { return; }
   Session sess;
   genai::MetalQwenModel::Config c;
   auto m = load_q4_(sess, &c);
   ASSERT_TRUE(m != nullptr && m->has_mtp());
   if (m == nullptr || !m->has_mtp()) { return; }
-  const auto all = read_raw_<std::int32_t>(std::string(gp) + "/ids.i32");
-  if (all.size() < 32) { return; }
-  const std::vector<std::int32_t> prompt(all.begin(), all.end() - 20);
+  const std::vector<std::int32_t> prompt = spec_prompt_(sess);
+  if (prompt.size() < 12) { return; }
   int N = 48;
   if (const char* e = std::getenv("VPIPE_QWEN4_MTP_TOKENS")) {
     N = std::max(2, std::atoi(e));
@@ -1806,13 +1838,14 @@ TEST(qwen4, mtp_decode_keeps_the_plain_tokens)
 // nothing of the plain decode. Its taps (layers 19 / 23 / 27 / 31 / 35)
 // are each as the next layer's attention reads it: MEASURED, not read off
 // a reference (the mean of the four streams kept fewer). Env
-// VPIPE_QWEN4_GOLDEN + VPIPE_QWEN4_TEST_MODEL_PATH + VPIPE_QWEN4_DFLASH
-// (the drafter's directory); VPIPE_QWEN4_DFLASH_TOKENS (default 96).
+// VPIPE_QWEN4_TEST_MODEL_PATH + VPIPE_QWEN4_DFLASH (the drafter's
+// directory, or llama.cpp's GGUF of it: unsloth's MTP/dflash-*.gguf),
+// VPIPE_QWEN4_GOLDEN (else a built-in passage, spec_prompt_);
+// VPIPE_QWEN4_DFLASH_TOKENS (default 96).
 TEST(qwen4, dflash_decode_keeps_the_plain_tokens)
 {
-  const char* gp = std::getenv("VPIPE_QWEN4_GOLDEN");
   const char* dp = std::getenv("VPIPE_QWEN4_DFLASH");
-  if (gp == nullptr || dp == nullptr ||
+  if (dp == nullptr ||
       std::getenv("VPIPE_QWEN4_TEST_MODEL_PATH") == nullptr) {
     return;
   }
@@ -1821,9 +1854,8 @@ TEST(qwen4, dflash_decode_keeps_the_plain_tokens)
   auto m = load_q4_(sess, &c);
   ASSERT_TRUE(m != nullptr);
   if (m == nullptr) { return; }
-  const auto all = read_raw_<std::int32_t>(std::string(gp) + "/ids.i32");
-  if (all.size() < 32) { return; }
-  const std::vector<std::int32_t> prompt(all.begin(), all.end() - 20);
+  const std::vector<std::int32_t> prompt = spec_prompt_(sess);
+  if (prompt.size() < 12) { return; }
   int N = 96;
   if (const char* e = std::getenv("VPIPE_QWEN4_DFLASH_TOKENS")) {
     N = std::max(8, std::atoi(e));

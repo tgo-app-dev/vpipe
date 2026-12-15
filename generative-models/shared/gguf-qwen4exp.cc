@@ -11,7 +11,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
+#include <system_error>
 
 namespace vpipe::genai {
 
@@ -238,6 +240,105 @@ gguf_to_qwen4exp_config(const GgufFile& g, ModelConfig* out)
   if (!parsed) { return false; }
   *out = std::move(*parsed);
   return out->n_layers > 0;
+}
+
+namespace {
+
+// A head GGUF: the architecture, a nextn block at its last index, and no
+// layer of the model before it.
+bool
+is_head_gguf_(const GgufFile& g)
+{
+  const auto a = g.get_string("general.architecture");
+  const std::int64_t L = g.get_int("qwen4exp.block_count").value_or(0);
+  const std::int64_t n =
+      g.get_int("qwen4exp.nextn_predict_layers").value_or(0);
+  if (!a || *a != "qwen4exp" || L <= 1 || n <= 0) { return false; }
+  const std::string b = "blk." + std::to_string(L - n) + ".";
+  return g.tensor(b + "nextn.eh_proj.weight") != nullptr &&
+         g.tensor("blk.0.attn_norm.weight") == nullptr &&
+         g.tensor("blk.0.hc_attn_norm.weight") == nullptr &&
+         g.tensor("blk.0.ffn_gate_inp.weight") == nullptr;
+}
+
+}  // namespace
+
+bool
+gguf_qwen4exp_is_head(const GgufFile& g)
+{
+  return is_head_gguf_(g);
+}
+
+std::string
+gguf_qwen4exp_head_file(const std::string& path)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (path.empty()) { return {}; }
+  if (fs::is_regular_file(path, ec)) {
+    if (fs::path(path).extension() != ".gguf") { return {}; }
+    const auto g = GgufFile::open_single(path);
+    return g && is_head_gguf_(*g) ? path : std::string();
+  }
+  if (!fs::is_directory(path, ec)) { return {}; }
+  std::string found;
+  int n = 0;
+  for (const auto& e : fs::directory_iterator(path, ec)) {
+    if (ec) { break; }
+    const fs::path p = e.path();
+    if (!e.is_regular_file() || p.extension() != ".gguf" ||
+        p.filename().string().rfind("._", 0) == 0) {
+      continue;
+    }
+    const auto g = GgufFile::open_single(p.string());
+    if (g && is_head_gguf_(*g)) {
+      found = p.string();
+      ++n;
+    }
+  }
+  // several (a folder of every precision): which one is not ours to guess
+  return n == 1 ? found : std::string();
+}
+
+bool
+gguf_qwen4exp_head_fits(const std::string& model, const std::string& head,
+                        std::string* err)
+{
+  auto fail = [&](std::string m) {
+    if (err != nullptr) { *err = std::move(m); }
+    return false;
+  };
+  const auto m = GgufFile::open(model);
+  const auto h = GgufFile::open_single(head);
+  if (!m || !h) { return fail("cannot open " + (m ? head : model)); }
+  const auto a = m->get_string("general.architecture");
+  if (!a || *a != "qwen4exp") { return fail(model + " is not qwen4exp"); }
+  if (!is_head_gguf_(*h)) { return fail(head + " is not an MTP head"); }
+  for (const char* k : {"qwen4exp.block_count",
+                        "qwen4exp.nextn_predict_layers",
+                        "qwen4exp.embedding_length",
+                        "qwen4exp.expert_count",
+                        "qwen4exp.expert_feed_forward_length",
+                        "qwen4exp.attention.head_count"}) {
+    if (m->get_int(k) != h->get_int(k)) {
+      return fail(std::string(k) + " differs between " + model + " and " +
+                  head);
+    }
+  }
+  return true;
+}
+
+bool
+gguf_qwen4exp_take_head(GgufFile& model, const std::string& head,
+                        std::string* err)
+{
+  const int Lm = gguf_qwen4exp_main_layers(model);
+  if (Lm <= 0 || Lm >= (int)model.get_int("qwen4exp.block_count")
+                              .value_or(0)) {
+    if (err != nullptr) { *err = "the checkpoint carries no MTP head"; }
+    return false;
+  }
+  return model.overlay(head, "blk." + std::to_string(Lm) + ".", err);
 }
 
 // ---- the converter -------------------------------------------------------

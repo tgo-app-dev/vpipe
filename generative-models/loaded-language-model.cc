@@ -14,6 +14,7 @@
 #include "generative-models/inkling2/metal-inkling2-model-exec.h"
 #include "generative-models/inkling2/metal-inkling2-vision.h"
 #include "generative-models/shared/gguf-convert.h"
+#include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/lfm3/metal-lfm3-model-exec.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
 #include "generative-models/qwen3/metal-qwen-model-exec.h"
@@ -663,6 +664,35 @@ LoadedLanguageModel::LoadedLanguageModel(
         mcfg.max_pages   = (int)max_pages;
         mcfg.use_bf16    = (compute_dtype_in == ComputeDtype::BF16);
         mcfg.mtp_dir     = mtp_dir;
+        // A standalone MTP head named as the drafter (a qwen4exp GGUF's
+        // updated head, published apart) -- set before the expert cache
+        // is sized, so its experts' slabs count as the head holds them.
+        if (!mtp_dir.empty()) {
+          const std::string head = gguf_qwen4exp_head_file(mtp_dir);
+          std::string herr;
+          if (!head.empty() &&
+              gguf_qwen4exp_head_fits(find_gguf_in_dir(model_dir), head,
+                                      &herr)) {
+            mcfg.gguf_head = head;
+          } else if (!head.empty() && session != nullptr) {
+            session->warn(fmt("LoadedLanguageModel('{}'): the MTP head {} "
+                              "is not this model's ({}); its own is used",
+                              model_dir, head, herr));
+          } else if (head.empty() && session != nullptr) {
+            // Neither a head GGUF (a folder of several precisions is not
+            // one: which is not ours to guess) nor a drafter the model's
+            // loader reads (its model.safetensors).
+            std::error_code ec;
+            if (!std::filesystem::exists(mtp_dir + "/model.safetensors",
+                                         ec)) {
+              session->warn(fmt(
+                  "LoadedLanguageModel('{}'): the MTP drafter '{}' is "
+                  "neither one MTP head GGUF nor a drafter's "
+                  "model.safetensors; the model's own head is used",
+                  model_dir, mtp_dir));
+            }
+          }
+        }
         // A Mixture-of-Experts model too big for the box keeps its ROUTED
         // EXPERTS in a cache (the rest resident and wired, a missed expert
         // read from disk, the most-selected kept): the engine's call, on

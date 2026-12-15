@@ -185,6 +185,60 @@ build_rows(const float* control, const float* inpaint, int z, int lt,
   return true;
 }
 
+bool
+lay_beside_conditions(const std::vector<float>& clip, int cols, int lt,
+                      const std::vector<ConditionRun>& runs,
+                      std::vector<float>* rows, std::string* err)
+{
+  auto fail = [&](const std::string& why) {
+    if (err != nullptr) { *err = why; }
+    return false;
+  };
+  if (rows == nullptr || cols <= 0 || lt <= 0 ||
+      clip.size() % ((std::size_t)cols * lt) != 0 || clip.empty()) {
+    return fail("the clip's control rows are not lt frames of rows");
+  }
+  const std::size_t per = clip.size() / ((std::size_t)cols * lt);
+  std::size_t n = 0;
+  for (const ConditionRun& r : runs) {
+    if (r.rows < 0) { return fail("a condition run of negative rows"); }
+    if (r.frame >= 0) {
+      if (r.frame >= lt) {
+        return fail("a condition stands for latent frame " +
+                    std::to_string(r.frame) + " of a clip of " +
+                    std::to_string(lt));
+      }
+      if ((std::size_t)r.rows != per) {
+        return fail("a framed condition of " + std::to_string(r.rows) +
+                    " rows, not a frame's " + std::to_string(per));
+      }
+    }
+    n += (std::size_t)r.rows;
+  }
+  const std::size_t w = (std::size_t)cols;
+  rows->assign((n + per * lt) * w, 0.0f);
+  std::size_t at = 0;
+  for (const ConditionRun& r : runs) {
+    if (r.frame >= 0) {
+      std::memcpy(rows->data() + at * w,
+                  clip.data() + (std::size_t)r.frame * per * w,
+                  per * w * sizeof(float));
+    }
+    at += (std::size_t)r.rows;
+  }
+  std::memcpy(rows->data() + at * w, clip.data(),
+              clip.size() * sizeof(float));
+  return true;
+}
+
+int
+latent_of_pixel_frame(int frame)
+{
+  int k = 0;
+  while (guide_pixel_frames(k + 1) <= frame) { ++k; }
+  return k;
+}
+
 }  // namespace control
 }  // namespace minimax_h3
 }  // namespace genai

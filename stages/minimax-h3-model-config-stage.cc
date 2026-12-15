@@ -61,8 +61,12 @@ const ConfigKey kAttrs[] = {
           "to, in (0, 1]. Default (-1): the release's own grid for the "
           "step count -- 3 steps run 0.909375, 0.857, 0.667; 2 run 0.7, "
           "0.494. Lower keeps more of the input; the steps after it follow "
-          "`refine_shift`. Not used under a flow-map adapter, whose own "
-          "grid's last `steps` the refine runs",
+          "`refine_shift`. Under a TWO-STAGE adapter (DWD UltraFrame) it "
+          "replaces the level its second stage starts from (0.7198 in "
+          "'fast', what it was trained at): lower keeps more of the "
+          "enlarged draft, its slips too. Not used under a flow-map "
+          "adapter, whose own grid's "
+          "last `steps` the refine runs",
    .def_real = -1.0},
   {.key = "refine_shift", .type = ConfigType::Real, .required = false,
    .doc = "a REFINE only: the shift its steps follow from "
@@ -169,6 +173,13 @@ const ConfigKey kAttrs[] = {
           "the strongest control, the release's; under 1 weaker; 0 the "
           "branch off. LIVE: a beat may change it without a reload",
    .def_real = 1.0},
+  {.key = "controlnet_scales", .type = ConfigType::String,
+   .required = false,
+   .doc = "SEVERAL controls' strengths (generate-video's `control_latents` "
+          "beside `control_latent`), comma-separated, one a control in "
+          "order -- iport 15's first: \"0.3, 0.7\". Their contributions "
+          "SUM: keep the total near 1. A control past the list takes the "
+          "last; empty: `controlnet_scale` for each"},
   {.key = "controlnet_places", .type = ConfigType::String,
    .required = false,
    .doc = "OPTIONAL the main blocks the ControlNet's blocks feed, comma "
@@ -403,6 +414,28 @@ MiniMaxH3ModelConfigStage::MiniMaxH3ModelConfigStage(
   _linear_branch = attr_str("linear_branch");
   _controlnet = attr_str("controlnet");
   _controlnet_scale = attr_real("controlnet_scale");
+  {
+    const std::string t = attr_str("controlnet_scales");
+    std::string cur;
+    _controlnet_scales.clear();
+    for (char ch : t + ",") {
+      if (ch == ',' || ch == ' ' || ch == '[' || ch == ']') {
+        if (!cur.empty()) {
+          char* end = nullptr;
+          const double v = std::strtod(cur.c_str(), &end);
+          if (end == cur.c_str() || *end != '\0' || v < 0.0 || v > 4.0) {
+            fail_config(fmt("MiniMaxH3ModelConfigStage('{}'): "
+                            "controlnet_scales: '{}' is no strength in "
+                            "0..4", this->id(), cur));
+          }
+          _controlnet_scales.push_back(v);
+          cur.clear();
+        }
+      } else {
+        cur.push_back(ch);
+      }
+    }
+  }
   _controlnet_audio = attr_bool("controlnet_audio");
   {
     // Parsed here so a bad list fails the config, not the load.
@@ -619,6 +652,14 @@ MiniMaxH3ModelConfigStage::resolved_config() const
     o.insert_or_assign("controlnet", FlexData::make_string(_controlnet));
     o.insert_or_assign("controlnet_scale",
                        FlexData::make_real(_controlnet_scale));
+    if (!_controlnet_scales.empty()) {
+      FlexData sc = FlexData::make_array();
+      auto a = sc.as_array();
+      for (double v : _controlnet_scales) {
+        a.push_back(FlexData::make_real(v));
+      }
+      o.insert_or_assign("controlnet_scales", std::move(sc));
+    }
     o.insert_or_assign("controlnet_audio",
                        FlexData::make_bool(_controlnet_audio));
     if (!_controlnet_places.empty()) {

@@ -1,0 +1,46 @@
+{
+  "id": "moss-soundeffect-m5",
+  "stages": [
+    {
+      "id": "generate-audio",
+      "type": "generate-audio",
+      "iports": [],
+      "config": {
+        "hf_dir": "OpenMOSS-Team/MOSS-SoundEffect-v2.0",
+        "style": "A heavy wooden door slams shut in a tiled hallway, then the latch clicks.",
+        "max_seconds": 4.0,
+        "seed": 7,
+        "i8_gemm": true,
+        "i8_gemm_tier": "fast"
+      }
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "generate-audio",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "OpenMOSS-Team/MOSS-SoundEffect-v2.0"
+      }
+    },
+    {
+      "id": "save-audio",
+      "type": "save-audio",
+      "iports": [
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_path": "moss-soundeffect.m4a",
+        "bitrate": 256000
+      }
+    }
+  ],
+  "subpipelines": []
+}

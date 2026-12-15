@@ -147,6 +147,20 @@ template [[host_name("attn_steel_h_bd256_bf16")]] [[kernel]] decltype(attention<
                                                                  float>)
 attention<bfloat, 32, 16, 256, 4, 1, bfloat, float>;
 
+// The same at half: ACE-Music's DiT backbone and caption tower (8 heads
+// x 256; their residuals stay inside f16's range -- the lyric tower's
+// does not and runs bf16) on a GPU without matrix cores.
+template [[host_name("attn_steel_h_bd256")]] [[kernel]] decltype(attention<
+                                                                 half,
+                                                                 32,
+                                                                 16,
+                                                                 256,
+                                                                 4,
+                                                                 1,
+                                                                 half,
+                                                                 float>)
+attention<half, 32, 16, 256, 4, 1, half, float>;
+
 // head_dim=64 variant for the Qwen3-VL vision tower / Qwen3-ASR audio
 // encoder (both d_model/n_heads == 64). Same BQ/BK/WM/WN as bd128; only
 // BD changes. Driven non-causal (do_causal function constant = false) for

@@ -280,6 +280,15 @@ const MirrorEntry kMirrors[] = {
     // repo lookup returns "record not found", 2026-09-12).
     {.source = "modelscope", .hf_path = "JunhaoZhuang/FlashVSR-v1.1",
      .path = ""},
+    // AtomicChat's uncensored Qwen4 GGUFs have no ModelScope counterpart:
+    // the repo lookup returns "record not found" (2026-12-14). Their
+    // ModelScope account does carry "AtomicChat/Qwen4-35B-A3B-GGUF", but
+    // that is their OTHER line -- not a mirror: not one Uncensored file
+    // in it, only the two mmproj files the same. Without this row the
+    // fetch tried the identical path and failed at once (a Valtz user's
+    // download over a whole copy, which then read as partial).
+    {.source = "modelscope",
+     .hf_path = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", .path = ""},
 };
 
 // Plugin-contributed rows, published as immutable snapshots for the same

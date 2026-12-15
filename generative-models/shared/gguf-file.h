@@ -91,6 +91,16 @@ public:
   // last shard of a set).
   static std::optional<GgufFile> open_single(const std::string& path);
   std::size_t file_count() const { return _paths.size(); }
+
+  // Another file's tensors IN PLACE of this one's under `prefix` (a part
+  // a release published again apart -- Qwen4's updated MTP head beside
+  // GGUFs that carry the earlier one): each of its tensors under the
+  // prefix replaces its namesake, of the same shape in any format, read
+  // from that file (its index past the shards, file_path()). It must
+  // hold every tensor this one has there and no other. False -- this
+  // file untouched -- with *err otherwise.
+  bool overlay(const std::string& path, const std::string& prefix,
+               std::string* err = nullptr);
   const std::string& file_path(int file) const { return _paths[file]; }
 
   GgufFile(GgufFile&&) noexcept;

@@ -184,6 +184,51 @@ GgufFile::open(const std::string& path)
   return g;
 }
 
+bool
+GgufFile::overlay(const std::string& path, const std::string& prefix,
+                  std::string* err)
+{
+  auto fail = [&](std::string m) {
+    if (err != nullptr) { *err = std::move(m); }
+    return false;
+  };
+  if (prefix.empty()) { return fail("an overlay needs a prefix"); }
+  auto o = open_one_(path);
+  if (!o) { return fail("cannot open " + path); }
+  auto under = [&](const std::string& n) {
+    return n.compare(0, prefix.size(), prefix) == 0;
+  };
+  std::size_t here = 0, theirs = 0;
+  for (const Tensor& t : _tensors) {
+    if (under(t.name)) { ++here; }
+  }
+  for (const Tensor& t : o->_tensors) {
+    if (!under(t.name)) { continue; }
+    ++theirs;
+    const Tensor* mine = tensor(t.name);
+    if (mine == nullptr) {
+      return fail(path + " has " + t.name + ", which the checkpoint has not");
+    }
+    if (mine->dims != t.dims) {
+      return fail(t.name + " is another shape in " + path);
+    }
+  }
+  if (here == 0 || theirs != here) {
+    return fail(path + " holds " + std::to_string(theirs) + " of the " +
+                std::to_string(here) + " tensors under " + prefix);
+  }
+  const int file = (int)_paths.size();
+  _paths.push_back(path);
+  for (const Tensor& t : o->_tensors) {
+    if (!under(t.name)) { continue; }
+    Tensor c = t;
+    c.file = file;
+    _tensors[_tensor_index.at(t.name)] = std::move(c);
+  }
+  _splits.push_back(std::move(*o));
+  return true;
+}
+
 std::optional<GgufFile>
 GgufFile::open_single(const std::string& path)
 {

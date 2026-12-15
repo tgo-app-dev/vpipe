@@ -31,6 +31,8 @@
 #include "pipeline/pipeline.h"
 #include "pipeline/runtime-context.h"
 #include "pipeline/typed-stage.h"
+#include "plugin/plugin-abi.h"
+#include "plugin/plugin-context.h"
 #include "stages/model-detect.h"
 #include "stages/vae-encode-stage.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
@@ -239,7 +241,9 @@ struct Rig {
 
   // The forward's bf16 output words, video then audio.
   std::vector<std::uint16_t>
-  forward(bool with_control, float scale = 1.0f)
+  forward(bool with_control, float scale = 1.0f,
+          const std::vector<std::pair<const SharedBuffer*,
+                                      float>>& more = {})
   {
     MetalMiniMaxH3Transformer::Step st;
     st.video = &vx;
@@ -251,6 +255,10 @@ struct Rig {
     st.dense_attention = true;
     st.control = with_control ? &ctl : nullptr;
     st.control_scale = scale;
+    for (const auto& [b, k] : more) {
+      st.more_controls.push_back(b);
+      st.more_control_scales.push_back(k);
+    }
     std::string err;
     const auto out = model->forward(st, &err);
     std::vector<std::uint16_t> w;
@@ -447,6 +455,142 @@ TEST(minimax_h3_controlnet, holds_and_bands_agree)
   }
 }
 
+// SEVERAL CONTROLS (a depth and a pose, chained as ComfyUI chains its
+// ControlNets): each its own stream through the control blocks, the hints
+// summed at their strengths. A second at strength 0 is the first alone,
+// bit for bit; the first twice at 0.4 and 0.6 is it once at 1 (to bf16's
+// rounding of the two hints); another condition moves the clip, banded
+// as whole.
+TEST(minimax_h3_controlnet, several_controls_add_their_hints)
+{
+  EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MINIMAX_H3_SEVERAL_CONTROLS) ==
+              "minimax-h3-several-controls/1");
+  EXPECT_TRUE(host_has_feature("minimax-h3-several-controls/1"));
+  Golden g;
+  if (!load_golden_(&g)) { return; }
+  Rig rig;
+  ASSERT_TRUE(rig.load(g, false));
+  ASSERT_TRUE(rig.attach(g, false));
+  const std::vector<std::uint16_t> base = rig.forward(false);
+  const std::vector<std::uint16_t> one = rig.forward(true);
+  ASSERT_TRUE(!base.empty() && !one.empty());
+  const std::vector<std::uint16_t> plus_zero =
+      rig.forward(true, 1.0f, {{&rig.ctl, 0.0f}});
+  std::printf("[minimax_h3_controlnet] a second control at 0: %zu differ\n",
+              diff_(plus_zero, one));
+  EXPECT_TRUE(diff_(plus_zero, one) == 0);
+
+  const std::vector<std::uint16_t> split =
+      rig.forward(true, 0.4f, {{&rig.ctl, 0.6f}});
+  const double moves = rel_l2_(rig.video_of(base), rig.video_of(one));
+  const double apart = rel_l2_(rig.video_of(split), rig.video_of(one));
+  std::printf("[minimax_h3_controlnet] 0.4 + 0.6 against 1: %.5f (the "
+              "condition moves it %.4f)\n", apart, moves);
+  EXPECT_TRUE(apart < 0.05 * moves);
+
+  // Another condition: the rows negated.
+  std::vector<float> rows = g.f32("control_rows");
+  for (float& v : rows) { v = -v; }
+  const int cols = g.geti("control_cols", 196);
+  std::string err;
+  SharedBuffer other = rig.model->control_embedding(
+      rows.data(), (int)(rows.size() / (std::size_t)cols), cols, &err);
+  ASSERT_TRUE(!other.empty());
+  // STREAMS APART: the first at 0 beside `other` at 1 is `other` alone,
+  // bit for bit (a 0 hint adds exactly) -- a further stream reading the
+  // first's condition or stream would not be.
+  {
+    const std::vector<std::uint16_t> beside =
+        rig.forward(true, 0.0f, {{&other, 1.0f}});
+    std::swap(rig.ctl, other);
+    const std::vector<std::uint16_t> alone = rig.forward(true, 1.0f);
+    std::swap(rig.ctl, other);
+    std::printf("[minimax_h3_controlnet] the first at 0 beside another at "
+                "1, against that one alone: %zu differ\n",
+                diff_(beside, alone));
+    EXPECT_TRUE(diff_(beside, alone) == 0);
+  }
+  const std::vector<std::uint16_t> two =
+      rig.forward(true, 0.5f, {{&other, 0.5f}});
+  // The ORDER swapped: the same sum, to bf16's rounding.
+  {
+    std::swap(rig.ctl, other);
+    const std::vector<std::uint16_t> swapped =
+        rig.forward(true, 0.5f, {{&other, 0.5f}});
+    std::swap(rig.ctl, other);
+    const double d = rel_l2_(rig.video_of(swapped), rig.video_of(two));
+    std::printf("[minimax_h3_controlnet] the two in the other order: "
+                "%.5f\n", d);
+    EXPECT_TRUE(d < 0.05 * moves);
+  }
+  const double moved = rel_l2_(rig.video_of(two), rig.video_of(one));
+  std::printf("[minimax_h3_controlnet] another control beside it moves the "
+              "clip %.4f\n", moved);
+  EXPECT_TRUE(moved > 0.1 * moves);
+  if (rig.L.seq_len >= 256) {
+    ::setenv("VPIPE_H3_BAND_ROWS", "128", 1);
+    const std::vector<std::uint16_t> banded =
+        rig.forward(true, 0.5f, {{&other, 0.5f}});
+    ::unsetenv("VPIPE_H3_BAND_ROWS");
+    std::printf("[minimax_h3_controlnet] two controls banded: %zu "
+                "differ\n", diff_(banded, two));
+    EXPECT_TRUE(diff_(banded, two) == 0);
+  }
+  // What two book: a stream each, the hint and one apart.
+  const auto& c = rig.cfg;
+  EXPECT_TRUE(MetalMiniMaxH3Transformer::control_scratch_bytes(c, 1000, 2) ==
+              2 * MetalMiniMaxH3Transformer::control_scratch_bytes(c, 1000));
+}
+
+// NO HINT ON A CONDITION'S ROWS: on a layout whose first latent frame is
+// a condition run (as a first frame's anchor lies) and whose soundtrack
+// leads with condition rows (a guide's audio), the hint the forward adds
+// is zero on every condition row -- the soundtrack's too, though this
+// ControlNet applies to the soundtrack -- and not on the clip's own.
+TEST(minimax_h3_controlnet, no_hint_on_a_conditions_rows)
+{
+  Golden g;
+  if (!load_golden_(&g)) { return; }
+  Rig rig;
+  ASSERT_TRUE(rig.load(g, false));
+  ASSERT_TRUE(rig.attach(g, false, {}, /*apply_audio=*/true));
+  auto& L = rig.L;
+  ASSERT_TRUE(L.video_runs.size() == 1 && L.audio_runs.size() == 1);
+  const int per = (g.geti("lh", 12) / rig.cfg.patch_h) *
+                  (g.geti("lw", 20) / rig.cfg.patch_w);
+  const h3t::RowRun v = L.video_runs[0];
+  ASSERT_TRUE(v.count > per && L.audio_runs[0].count > 4);
+  L.video_runs = {{v.start, per}, {v.start + per, v.count - per}};
+  L.video_start = v.start + per;
+  L.condition_start = v.start;
+  L.num_condition_rows = per;
+  L.num_condition_video_rows = per;
+  L.num_video_rows -= per;
+  L.num_condition_audio_rows = 4;
+  ASSERT_TRUE(!rig.forward(true).empty());
+  const SharedBuffer& hint = rig.model->control_hint_for_test();
+  const int H = rig.cfg.hidden;
+  ASSERT_TRUE(hint.byte_size() >= (std::size_t)L.seq_len * H * 2);
+  const auto* w = static_cast<const std::uint16_t*>(hint.contents());
+  auto zero_rows = [&](int r0, int n) {
+    for (std::size_t i = (std::size_t)r0 * H; i < (std::size_t)(r0 + n) * H;
+         ++i) {
+      if ((w[i] & 0x7fff) != 0) { return false; }
+    }
+    return true;
+  };
+  const int a0 = L.audio_runs[0].start;
+  const bool cond_video = zero_rows(v.start, per);
+  const bool cond_audio = zero_rows(a0, 4);
+  const bool clip_video = zero_rows(v.start + per, v.count - per);
+  const bool clip_audio = zero_rows(a0 + 4, L.audio_runs[0].count - 4);
+  std::printf("[minimax_h3_controlnet] hints zero: condition video %d, "
+              "condition audio %d; the clip's video %d, its audio %d\n",
+              cond_video, cond_audio, clip_video, clip_audio);
+  EXPECT_TRUE(cond_video && cond_audio);
+  EXPECT_TRUE(!clip_video && !clip_audio);
+}
+
 // What a control forward allocates beyond the plain forward's is what the
 // stage books for it: the control stream and its hint (control_scratch_
 // bytes) and, streamed, one control block at a time (the file's streamed
@@ -505,6 +649,48 @@ TEST(minimax_h3_controlnet, a_control_forward_allocates_what_it_books)
     EXPECT_TRUE(live - base <= booked);
     // And booked by what it needs, not by a margin it never meets.
     EXPECT_TRUE(live - base >= 0.5 * booked);
+    // TWO controls: a stream each and a hint apart, as
+    // control_scratch_bytes(seq, 2) books them.
+    {
+      const std::int64_t d0 =
+          (std::int64_t)rig.mc->memory_budget().allocated;
+      std::atomic<bool> done{false};
+      std::atomic<std::int64_t> dp{d0};
+      std::thread sampler([&]() {
+        while (!done.load()) {
+          const std::int64_t d =
+              (std::int64_t)rig.mc->memory_budget().allocated;
+          if (d > dp.load()) { dp.store(d); }
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+      });
+      const bool ok = !rig.forward(true, 0.5f, {{&rig.ctl, 0.5f}}).empty();
+      done.store(true);
+      sampler.join();
+      ASSERT_TRUE(ok);
+      // Grown past what the one-control forward left allocated.
+      const double more = (double)(dp.load() - d0);
+      const double two_booked =
+          (double)(MetalMiniMaxH3Transformer::control_scratch_bytes(
+                       rig.cfg, seq, 2) -
+                   MetalMiniMaxH3Transformer::control_scratch_bytes(
+                       rig.cfg, seq, 1));
+      std::printf("[minimax_h3_controlnet] %s, two controls: %.2f MB more "
+                  "than one, booked %.2f\n", stream ? "streamed" : "held",
+                  more / MB, two_booked / MB);
+      // (Less the plain forward's own growth, as above.)
+      EXPECT_TRUE(more - base <= two_booked + (double)block);
+      EXPECT_TRUE(more - base >= 0.5 * two_booked);
+      // And a later one-control forward lets the hint apart go.
+      const std::size_t before =
+          (std::size_t)rig.mc->memory_budget().allocated;
+      ASSERT_TRUE(!rig.forward(true).empty());
+      const std::size_t after =
+          (std::size_t)rig.mc->memory_budget().allocated;
+      std::printf("[minimax_h3_controlnet] one control after two: %.2f MB "
+                  "let go\n", ((double)before - (double)after) / MB);
+      EXPECT_TRUE(after < before);
+    }
   }
 }
 
@@ -692,6 +878,57 @@ TEST(minimax_h3_controlnet, condition_rows_refuse_what_cannot_be_read)
   EXPECT_TRUE(c::fit_mask(m.data(), 1, 2, 3, 1, 2, 3) == m);
   EXPECT_TRUE(c::fit_mask(nullptr, 1, 2, 3, 1, 2, 3).empty());
   EXPECT_TRUE(c::visibility_map(m.data(), 1, 2, 3, 0, 1, 1).empty());
+}
+
+// Beside a request's conditions: a framed run copies its clip frame's
+// rows, a reference's run is zeros, the clip's rows follow; a frame past
+// the clip or a run that is not one frame's rows is refused. A guide's
+// pixel frame maps to the latent it starts on (1 + 4 + 4 + 4 + 4).
+TEST(minimax_h3_controlnet, condition_rows_beside_the_requests)
+{
+  namespace c = h3t::control;
+  const int cols = 3, lt = 3, per = 2;
+  std::vector<float> clip((std::size_t)lt * per * cols);
+  for (std::size_t i = 0; i < clip.size(); ++i) {
+    clip[i] = (float)(1 + i / ((std::size_t)per * cols));  // frame + 1
+  }
+  std::vector<float> r;
+  std::string err;
+  // [a reference of 5 rows | first frame | last frame | clip].
+  ASSERT_TRUE(c::lay_beside_conditions(
+      clip, cols, lt, {{5, -1}, {per, 0}, {per, lt - 1}}, &r, &err));
+  ASSERT_TRUE(r.size() == (5 + 2 * per + lt * per) * (std::size_t)cols);
+  auto row = [&](int k) { return r[(std::size_t)k * cols]; };
+  bool ok = true;
+  for (int k = 0; k < 5; ++k) { ok = ok && row(k) == 0.0f; }
+  for (int k = 5; k < 5 + per; ++k) { ok = ok && row(k) == 1.0f; }
+  for (int k = 5 + per; k < 5 + 2 * per; ++k) {
+    ok = ok && row(k) == (float)lt;
+  }
+  for (int k = 0; k < lt * per; ++k) {
+    ok = ok && row(5 + 2 * per + k) == (float)(1 + k / per);
+  }
+  EXPECT_TRUE(ok);
+  // No runs: the clip's rows as they were.
+  ASSERT_TRUE(c::lay_beside_conditions(clip, cols, lt, {}, &r, &err));
+  EXPECT_TRUE(r == clip);
+  // A frame past the clip; a framed run of other than a frame's rows.
+  EXPECT_TRUE(!c::lay_beside_conditions(clip, cols, lt, {{per, lt}}, &r,
+                                        &err));
+  EXPECT_TRUE(!c::lay_beside_conditions(clip, cols, lt, {{per + 1, 0}},
+                                        &r, &err));
+  std::printf("[minimax_h3_controlnet] %s\n", err.c_str());
+  EXPECT_TRUE(c::latent_of_pixel_frame(0) == 0);
+  EXPECT_TRUE(c::latent_of_pixel_frame(1) == 1);
+  EXPECT_TRUE(c::latent_of_pixel_frame(4) == 1);
+  EXPECT_TRUE(c::latent_of_pixel_frame(5) == 2);
+  EXPECT_TRUE(c::latent_of_pixel_frame(17) == 5);
+  EXPECT_TRUE(c::latent_of_pixel_frame(18) == 6);
+  EXPECT_TRUE(c::latent_of_pixel_frame(22) == 7);
+  EXPECT_TRUE(std::string_view(
+                  VPIPE_FEATURE_MINIMAX_H3_CONTROL_BESIDE_CONDITIONS) ==
+              "minimax-h3-control-beside-conditions/1");
+  EXPECT_TRUE(host_has_feature("minimax-h3-control-beside-conditions/1"));
 }
 
 // ---- vae-encode's inpaint condition ------------------------------------

@@ -168,7 +168,7 @@ public:
   using TypedStage::TypedStage;
 
   int beats = 0, rows = 0, dim = 0, rate = 0;
-  double seconds = 0.0;
+  double seconds = 0.0, cut_from = 0.0;
 
   Job
   process(RuntimeContext& ctx) override
@@ -189,6 +189,9 @@ public:
         }
         if (o.contains("seconds")) {
           seconds = o.at("seconds").as_real(0.0);
+        }
+        if (o.contains("cut_from_seconds")) {
+          cut_from = o.at("cut_from_seconds").as_real(0.0);
         }
       }
     }
@@ -217,12 +220,12 @@ register_stub_()
 
 struct Result {
   int beats = 0, rows = 0, dim = 0, rate = 0;
-  double seconds = 0.0;
+  double seconds = 0.0, cut_from = 0.0;
 };
 
 Result
 run_(int n_beats, int per_beat, int src_rate, int second_rate,
-     const char* hf_dir, bool batch = false)
+     const char* hf_dir, bool batch = false, double max_seconds = 0.0)
 {
   g_seen = Seen{};
   Session sess;
@@ -240,6 +243,10 @@ run_(int n_beats, int per_beat, int src_rate, int second_rate,
 
   auto cfg = FlexData::make_object();
   cfg.as_object().insert_or_assign("hf_dir", FlexData::make_string(hf_dir));
+  if (max_seconds > 0.0) {
+    cfg.as_object().insert_or_assign("max_seconds",
+                                     FlexData::make_real(max_seconds));
+  }
   auto enc_u = std::make_unique<AudioVaeEncodeStage>(
       &sess, "aenc", std::vector<InEdge>{{src, 0}}, cfg);
   auto* enc =
@@ -254,7 +261,8 @@ run_(int n_beats, int per_beat, int src_rate, int second_rate,
   if (!rt.launch()) { return {}; }
   rt.wait_idle();
   rt.stop();
-  return {sink->beats, sink->rows, sink->dim, sink->rate, sink->seconds};
+  return {sink->beats, sink->rows, sink->dim, sink->rate, sink->seconds,
+          sink->cut_from};
 }
 
 }  // namespace
@@ -318,6 +326,32 @@ TEST(audio_vae_encode, a_batch_encodes_each_beat_alone)
   EXPECT_TRUE(r.beats == 3);
   EXPECT_TRUE(r.rows == 1600 / 640);
   EXPECT_TRUE(r.seconds > 0.099 && r.seconds < 0.101);
+}
+
+// A sound past max_seconds keeps its first max_seconds, wherever in a
+// beat that falls -- one sent as a single beat too, which had left no
+// latent at all -- and says what it was cut from.
+TEST(audio_vae_encode, a_sound_past_max_seconds_is_cut_there)
+{
+  EXPECT_TRUE(register_stub_());
+  const Result one = run_(1, 16000, 16000, 0, "/ut/aenc-model", false, 0.25);
+  EXPECT_TRUE(g_seen.calls == 1 && g_seen.n_samples == 4000);
+  // Channel 1's last sample kept is its 4000th of 16000.
+  EXPECT_TRUE(std::fabs(g_seen.last - (100.0f + 3999.0f / 16000.0f)) < 1e-4f);
+  EXPECT_TRUE(one.beats == 1 && one.rows == 4000 / 640);
+  EXPECT_TRUE(std::fabs(one.seconds - 0.25) < 1e-6);
+  EXPECT_TRUE(std::fabs(one.cut_from - 1.0) < 1e-6);
+  // Mid-stream: the beat it falls in is cut, the ones after left out.
+  const Result many = run_(4, 1600, 16000, 0, "/ut/aenc-model", false, 0.25);
+  EXPECT_TRUE(g_seen.calls == 1 && g_seen.n_samples == 4000);
+  EXPECT_TRUE(g_seen.last > 2100.0f && g_seen.last < 2100.6f);
+  EXPECT_TRUE(std::fabs(many.cut_from - 0.4) < 1e-6);
+  // Exactly as long as allowed: whole, and nothing said of a cut.
+  const Result fits = run_(4, 1600, 16000, 0, "/ut/aenc-model", false, 0.4);
+  EXPECT_TRUE(g_seen.n_samples == 6400 && fits.cut_from == 0.0);
+  // One of a BATCH pairs with a clip: refused, not shortened.
+  const Result series = run_(2, 8000, 16000, 0, "/ut/aenc-model", true, 0.25);
+  EXPECT_TRUE(g_seen.calls == 0 && series.beats == 0);
 }
 
 TEST(audio_vae_encode, a_rate_the_encoder_does_not_want_is_refused)

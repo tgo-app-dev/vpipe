@@ -133,9 +133,29 @@ VaeDecodeStage::VaeDecodeStage(const SessionContextIntf* s,
   allocate_oports(spec().oports.size());
 }
 
+// The decode is the run's LAST phase: where it decoded once at most, no
+// peer ran past it expecting these bytes, and its claim's promise is kept
+// as its stream ends. One that decoded again held them through the next
+// prompt's denoise: left for the manager's audit to say. Once a launch, and
+// for the launch it ran in only: a stage torn down after another began
+// would vouch for that one's claim on the same checkpoint.
+void
+VaeDecodeStage::note_run_released_()
+{
+  if (_run_epoch == 0 || session() == nullptr) { return; }
+  auto* mgr = session()->services()->generative_model_manager();
+  if (mgr != nullptr && _latents_read <= 1 &&
+      mgr->launch_epoch() == _run_epoch) {
+    mgr->note_phase_released(vae_dir_for_release_());
+  }
+  _run_epoch = 0;
+}
+
 VaeDecodeStage::~VaeDecodeStage()
 {
   if (_tp_teardown.joinable()) { _tp_teardown.join(); }
+  // A run that never reached its end of stream -- stopped, failed.
+  note_run_released_();
   // Kept warm (`keep_loaded`) where it was kept resident between beats:
   // a stage that unloads after each beat does so because the box is
   // tight.
@@ -475,6 +495,7 @@ VaeDecodeStage::apply_constant(unsigned iport, const FlexData& beat)
 void
 VaeDecodeStage::reset_run_state()
 {
+  _latents_read = 0;
   // If a previous run left the weights UNLOADED (the idle-unload
   // policy drops them between beats), let this launch load them again:
   // ensure_loaded_'s once-only guard is per-Stage, not per-launch, so
@@ -732,6 +753,17 @@ VaeDecodeStage::dwd_head_label_() const
 }
 
 std::string
+VaeDecodeStage::arena_label() const
+{
+  const auto* gv =
+      iport_edges().empty()
+          ? nullptr
+          : dynamic_cast<const GenerateVideoStage*>(iport_edges()[0].v);
+  return gv != nullptr ? gv->decode_arena_label()
+                       : std::string("vae-decode");
+}
+
+std::string
 VaeDecodeStage::planned_dwd_head_() const
 {
   // The stage feeding the latent port, asked directly: the only producer
@@ -746,6 +778,10 @@ VaeDecodeStage::planned_dwd_head_() const
 Job
 VaeDecodeStage::initialize(RuntimeContext& ctx)
 {
+  if (session() != nullptr) {
+    auto* mgr = session()->services()->generative_model_manager();
+    _run_epoch = mgr != nullptr ? mgr->launch_epoch() : 0;
+  }
   // Defer the VAE load when a model-select source feeds the model iport (its
   // beat only arrives after the init barrier, in process()). Otherwise load
   // now from the config hf_dir, as before.
@@ -836,7 +872,7 @@ VaeDecodeStage::revise_decode_arena_(std::size_t bytes)
     return;
   }
   auto* mgr = session()->services()->generative_model_manager();
-  if (mgr != nullptr) { mgr->revise_scratch("vae-decode", bytes); }
+  if (mgr != nullptr) { mgr->revise_scratch(arena_label(), bytes); }
   // And on the topological plan, where this stage's arena is its OWN
   // scratch rather than a claim generate-video made on its behalf. That
   // indirection exists in the claim model because a phase name has to be
@@ -2642,6 +2678,7 @@ VaeDecodeStage::process(RuntimeContext& ctx)
     (void)ensure_h3_dwd_(_dwd_plan_head, /*warm_only=*/true);
   }
   auto in = co_await ctx.read(0);
+  if (in) { ++_latents_read; }
   if (!in) {                                    // upstream EOS -> close oport
     // Frames held for a cross-fade that never came go out as they are.
     for (const HeldFrame& h : _held) {
@@ -2651,6 +2688,7 @@ VaeDecodeStage::process(RuntimeContext& ctx)
       }
     }
     _held.clear();
+    note_run_released_();
     ctx.signal_done();
     co_return;
   }

@@ -22,6 +22,7 @@
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
+#include "generative-models/shared/gguf-read.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/model-loader.h"
 
@@ -776,5 +777,146 @@ TEST(qwen4exp_gguf, native_experts_are_sized_as_their_slots_hold_them)
   EXPECT_TRUE(MetalQwenModel::gguf_native_expert_bytes((root / "a").string(),
                                                        c) == 0);
   unsetenv("VPIPE_QWEN_GGUF_NATIVE");
+  fs::remove_all(root);
+}
+
+// A standalone MTP head laid over a model GGUF's own (GgufFile::overlay,
+// gguf_qwen4exp_take_head): its tensors under the head's block replace the
+// model's -- read from its file -- the rest stay; a head missing one of the
+// model's tensors there, of another shape, or for another model is
+// refused and changes nothing. Synthetic files: f32 tensors of 4 values.
+TEST(qwen4exp_gguf, a_standalone_head_takes_the_heads_place)
+{
+  namespace fs = std::filesystem;
+  struct T { std::string name; std::int64_t n; float v; };
+  auto write = [](const fs::path& p, int blocks,
+                  const std::vector<T>& ts) {
+    std::vector<std::uint8_t> b;
+    auto u32 = [&](std::uint32_t v) {
+      for (int i = 0; i < 4; ++i) { b.push_back((std::uint8_t)(v >> 8 * i)); }
+    };
+    auto u64 = [&](std::uint64_t v) {
+      for (int i = 0; i < 8; ++i) { b.push_back((std::uint8_t)(v >> 8 * i)); }
+    };
+    auto str = [&](const std::string& s) {
+      u64(s.size());
+      b.insert(b.end(), s.begin(), s.end());
+    };
+    b.insert(b.end(), {'G', 'G', 'U', 'F'});
+    u32(3);
+    u64(ts.size());
+    u64(4);
+    str("general.architecture");
+    u32(8);
+    str("qwen4exp");
+    str("general.alignment");
+    u32(4);
+    u32(32);
+    str("qwen4exp.block_count");
+    u32(4);
+    u32((std::uint32_t)blocks);
+    str("qwen4exp.nextn_predict_layers");
+    u32(4);
+    u32(1);
+    std::uint64_t off = 0;
+    for (const T& t : ts) {
+      str(t.name);
+      u32(1);
+      u64((std::uint64_t)t.n);
+      u32(0);   // F32
+      u64(off);
+      off += ((std::uint64_t)t.n * 4 + 31) / 32 * 32;
+    }
+    while (b.size() % 32 != 0) { b.push_back(0); }
+    for (const T& t : ts) {
+      const std::size_t at = b.size();
+      b.resize(at + ((std::size_t)t.n * 4 + 31) / 32 * 32, 0);
+      for (std::int64_t i = 0; i < t.n; ++i) {
+        std::memcpy(b.data() + at + i * 4, &t.v, 4);
+      }
+    }
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    if (f == nullptr) { return false; }
+    std::fwrite(b.data(), 1, b.size(), f);
+    std::fclose(f);
+    return true;
+  };
+  const fs::path root = fs::temp_directory_path() / "vpipe-head-overlay-test";
+  fs::remove_all(root);
+  fs::create_directories(root);
+  const fs::path model = root / "model.gguf", head = root / "mtp-Q8_0.gguf";
+  ASSERT_TRUE(write(model, 2,
+                    {{"blk.0.attn_norm.weight", 4, 1.0f},
+                     {"blk.1.nextn.eh_proj.weight", 4, 2.0f},
+                     {"blk.1.attn_k_norm.weight", 4, 3.0f}}));
+  ASSERT_TRUE(write(head, 2,
+                    {{"token_embd.weight", 4, 9.0f},
+                     {"blk.1.nextn.eh_proj.weight", 4, 20.0f},
+                     {"blk.1.attn_k_norm.weight", 4, 30.0f}}));
+  // found by file, and alone in a folder; the model is no head
+  EXPECT_TRUE(genai::gguf_qwen4exp_head_file(head.string()) == head.string());
+  EXPECT_TRUE(genai::gguf_qwen4exp_head_file(model.string()).empty());
+  // never the model of the folder it sits in
+  EXPECT_TRUE(genai::find_gguf_in_dir(root.string()) == model.string());
+  {
+    const auto hg = genai::GgufFile::open(head.string());
+    const auto mg = genai::GgufFile::open(model.string());
+    ASSERT_TRUE(hg.has_value() && mg.has_value());
+    if (hg && mg) {
+      EXPECT_TRUE(genai::gguf_qwen4exp_is_head(*hg));
+      EXPECT_FALSE(genai::gguf_qwen4exp_is_head(*mg));
+    }
+  }
+  std::string err;
+  EXPECT_TRUE(genai::gguf_qwen4exp_head_fits(model.string(), head.string(),
+                                             &err));
+  auto g = genai::GgufFile::open(model.string());
+  ASSERT_TRUE(g.has_value());
+  if (!g) { return; }
+  ASSERT_TRUE(genai::gguf_qwen4exp_take_head(*g, head.string(), &err));
+  float v[4] = {};
+  const auto* eh = g->tensor("blk.1.nextn.eh_proj.weight");
+  const auto* kn = g->tensor("blk.1.attn_k_norm.weight");
+  const auto* l0 = g->tensor("blk.0.attn_norm.weight");
+  ASSERT_TRUE(eh != nullptr && kn != nullptr && l0 != nullptr);
+  EXPECT_TRUE(g->file_count() == 2 && eh->file == 1 && kn->file == 1 &&
+              l0->file == 0);
+  EXPECT_TRUE(g->dequant_all_f32(*eh, v) && v[0] == 20.0f && v[3] == 20.0f);
+  EXPECT_TRUE(g->dequant_all_f32(*kn, v) && v[2] == 30.0f);
+  EXPECT_TRUE(g->dequant_all_f32(*l0, v) && v[1] == 1.0f);
+  // ...and through the reader by its file index -- the path the expert
+  // reader takes (pread from file_path(t.file) at file_offset), not the
+  // mapping's pointer
+  {
+    genai::GgufReader rd(&*g);
+    float w[4] = {};
+    ASSERT_TRUE(rd.copy(*eh, reinterpret_cast<std::uint8_t*>(w)));
+    EXPECT_TRUE(w[0] == 20.0f && w[3] == 20.0f);
+    ASSERT_TRUE(rd.copy(*l0, reinterpret_cast<std::uint8_t*>(w)));
+    EXPECT_TRUE(w[0] == 1.0f);
+  }
+  // the head's own table is not laid over anything
+  EXPECT_TRUE(g->tensor("token_embd.weight") == nullptr);
+  // refused, the file untouched: a tensor missing, another shape
+  const fs::path part = root / "part.gguf", wide = root / "wide.gguf";
+  ASSERT_TRUE(write(part, 2, {{"blk.1.nextn.eh_proj.weight", 4, 5.0f}}));
+  ASSERT_TRUE(write(wide, 2,
+                    {{"blk.1.nextn.eh_proj.weight", 8, 5.0f},
+                     {"blk.1.attn_k_norm.weight", 4, 5.0f}}));
+  for (const fs::path& bad : {part, wide}) {
+    auto h = genai::GgufFile::open(model.string());
+    ASSERT_TRUE(h.has_value());
+    if (!h) { continue; }
+    err.clear();
+    EXPECT_FALSE(genai::gguf_qwen4exp_take_head(*h, bad.string(), &err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_TRUE(h->file_count() == 1 &&
+                h->tensor("blk.1.nextn.eh_proj.weight")->file == 0);
+  }
+  // a head of another model's layers does not fit
+  const fs::path other = root / "other.gguf";
+  ASSERT_TRUE(write(other, 3, {{"blk.2.nextn.eh_proj.weight", 4, 5.0f}}));
+  EXPECT_FALSE(genai::gguf_qwen4exp_head_fits(model.string(), other.string(),
+                                              &err));
   fs::remove_all(root);
 }

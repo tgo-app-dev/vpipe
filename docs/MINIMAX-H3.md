@@ -42,6 +42,7 @@ arrives in **8–16 steps** instead of 30+.
     - [Preparing the Ref2VA checkpoint](#preparing-the-ref2va-checkpoint)
     - [Ref2VA-like — references on the FL2VA weights](#ref2va-like--references-on-the-fl2va-weights)
     - [Keyframes and a guide beside references](#keyframes-and-a-guide-beside-references)
+    - [Pictures pinned in time, and a soundtrack held](#pictures-pinned-in-time-and-a-soundtrack-held)
   - [Longer clips — one story in four parts](#longer-clips--one-story-in-four-parts)
     - [Running the chain](#running-the-chain)
     - [How a part takes its guide](#how-a-part-takes-its-guide)
@@ -83,6 +84,7 @@ arrives in **8–16 steps** instead of 30+.
     - [What two and four steps cost](#what-two-and-four-steps-cost)
   - [A draft, then 2K, no VAE decoder — DWD UltraFrame](#a-draft-then-2k-no-vae-decoder--dwd-ultraframe)
     - [Get the adapter, its base and the upscaler](#get-the-adapter-its-base-and-the-upscaler)
+    - [The draft enlarged in pixel space](#the-draft-enlarged-in-pixel-space)
     - [The three modes](#the-three-modes)
     - [What the adapter carries](#what-the-adapter-carries)
     - [Sparse attention](#sparse-attention)
@@ -1571,6 +1573,61 @@ measured on an M5 Max (FL2VA 640x352 at its 4-step Turbo adapter, Ref2VA
   on a picture beside references: its first frame 12 dB from the picture,
   against 30 dB with no references. Make the opening shot from the picture
   alone, then continue it through its end with the references.
+
+#### Pictures pinned in time, and a soundtrack held
+
+Two conditions of `generate-video` for both partitions (feature
+`minimax-h3-pins/1`), after
+[Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake)'s keyframe lock
+and clean audio. Neither needs its LoRA, below.
+
+**Pins.** Pictures the clip passes through at frames of its own. Each is
+VAE-encoded at the clip's size and packed as one latent frame on the clip's
+grid, at the time of its frame and the condition timestep:
+
+`[text | references | anchors | guide video | pins | guide audio | target audio | target video]`
+
+- iport 18 `pin_latents`: `vae-encode`'s latent list (a `tensor-list` of the
+  resampled pictures), or one latent.
+- `pin_frames`: a frame each, `"12, 60"`; negative from the end (`-1` the
+  last). One a frame; any frame, not the latent grid's alone.
+- `pin_steps`: how many of the denoise's first steps each is held for,
+  `"4, 0"` -- 0 all of them, the last value for the pins after it. Let go,
+  a pin's rows LEAVE the sequence: from there the forward is the one a
+  request without it runs, and costs as little. The steps are this
+  stage's own: a two-stage refine counts from its first, so a refine of one
+  step never lets go. With MotionCache on, a step reused just after a
+  release is still predicted from a residual measured with the pin.
+
+They lie beside references (the same picture may be both, as Viggle's are),
+keyframes or a guide -- wiring the port is asking for it, so beside
+references they need no `keyframes_with_references` -- or a control, an
+untrained layout the stage warns of once. A pin that does not fit the clip drops the
+clip with a warning; a plain refine, TaoMate's streaming, MiniMax-H3-Image
+and P-H3-Image take none, and say so.
+
+**A soundtrack held.** iport 19 `soundtrack_latent` (`audio-vae-encode`'s)
+puts a sound's latents in the GENERATED soundtrack's rows, clean at every
+step: the picture is made to it and it comes out unchanged. Cut to the clip;
+a shorter one is followed by silence as the audio VAE encodes it. (A guide's
+sound, port 13, lies beside a soundtrack still being made.) Join the original
+file back for its own quality.
+
+Measured on an M5 Ultra, 832x480x73 at lightx2v's 8-step Turbo adapters, two
+pictures of one camera move pinned at frames 12 and 60; PSNR of those frames
+against the pictures, with NO Viggle LoRA:
+
+| | not pinned | held to the end | 6 of 8 | 4 of 8 | 2 of 8 |
+|---|---|---|---|---|---|
+| Ref2VA, both as references | 22.2 / 25.3 | 32.2 / 32.0 | 31.9 / 31.6 | 31.4 / 31.2 | 29.2 / 30.7 |
+| FL2VA, both as references | 24.4 / 25.0 | 32.9 / 32.9 | | 32.4 / 32.5 | |
+| FL2VA, from words | 10.0 / 10.6 | 32.8 / 32.9 | 26.3 / 26.4 | 20.3 / 22.4 | 16.3 / 18.9 |
+
+So pinning is the layout's, not an adapter's. Released early, a picture that
+is a reference too stays close; from words alone it leaves its composition
+and the model finds its own details. Viggle's swap example (its r128 LoRA, a
+source clip and two references, 226 frames, pins for 4 of 6 steps) measures
+24.0 / 22.5 at its pins.
 
 ### Longer clips — one story in four parts
 
@@ -3438,6 +3495,92 @@ release's `max`: `reference_image_upscale: false`). A picture under 2048 is
 kept at its size. Scaling it up, as the released diffusers pipeline does,
 would make a 1024² picture four times its rows in a sequence of ~170k.
 
+#### The draft enlarged in pixel space
+
+A pixel-space upscaler in the latent upscaler's place
+([`dwd-ultraframe-pixel-upscale-to-video.vpipeline`](pipelines/dwd-ultraframe-pixel-upscale-to-video.vpipeline),
+RelayVSR; feature `minimax-h3-pixel-upscale/1`): the draft decoded to
+frames, each enlarged, the clip encoded back to a latent by H3's VAE and
+refined as ever -- the refine noises it to the second stage's first sigma,
+which evens out what a per-frame upscaler changes from frame to frame.
+
+```
+draft  dwd_output: pixels -> vae-decode (the pixel head)
+  -> relayvsr-upscale | kandinsky-image-sr   defer_load: true
+     | esrgan-upscale (34 MB: loaded at the launch)
+  -> image-resample (lanczos, to the size) -> temporal-stack (one clip)
+  -> vae-encode -> refine   init_latent (iport 11)
+draft  audio_latent ------> init_audio_latent (iport 14)
+```
+
+- **`dwd_output`** (generate-video: `auto` | `latent` | `pixels`): what an
+  adapter with a pixel head hands `vae-decode`. `auto` is a draft's latent
+  and any other clip's features; `pixels` on the draft gives its frames by
+  the adapter's own head. Left at `auto`, the released VAE decodes the
+  draft's latent: crisper, more contrast, with colour fringes and a woven
+  texture the upscaler then sharpens.
+- **`defer_load`** (`relayvsr-upscale`, `kandinsky-image-sr`): the models
+  are read at the first frame and booked in the condition phase, so they
+  never sit beside the text encoder or a denoise; given back at the end of
+  the stream.
+- **`refine_start_sigma`** (the model config) replaces the second stage's
+  first sigma. Leave it: the adapter was trained at its mode's.
+
+MEASURED (M5 Max 64 GB, `fast`, int8 token, 1280 x 704 x 39, one seed;
+sharpness the luma Laplacian's variance, residual the frame-to-frame error
+after block motion search -- lower is steadier):
+
+| enlarged by | whole clip | sharpness | residual |
+|---|---|---|---|
+| LMS, in latent space | 16 s | 231 | 88 |
+| RelayVSR 4x | 38 s | 75 | 34 |
+| RelayVSR 4x, refined from 0.55 | 37 s | 96 | 43 |
+| Kandinsky ImageSR 2x | 1 m 53 s | 146 | 44 |
+| 4x-UltraSharp | 50 s | 62 | 30 |
+| 4x-UltraSharp, the draft by the VAE | 50 s | 379 | 91 |
+
+The pixel routes are steadier and keep the draft's layout, colour and
+lettering closer; the latent one is sharper and redraws more. At the
+release's size (1440 x 2560 x 124) the refine is the cost either way:
+10 m 54 s by LMS (no Sol); RelayVSR 4x adds about a minute of upscaling and two of
+encoding, and its ring grows with the draft's frame (27.6 GB peak against
+44.6 with f32 frames stacked; have the upscaler write `u8`).
+
+#### Two passes on the model's own DiT
+
+The same wiring without the adapter (feature `minimax-h3-second-pass/1`):
+a draft on FL2VA or Ref2VA at any size, steps and LoRAs, enlarged in latent
+or pixel space, then a second `generate-video` from a moderate noise -- a
+ComfyUI graph's two samplers. Each pass has a model config of its own, so
+the second can carry other LoRAs (a few-step one) and its own grid:
+
+```json
+"sigmas": "0.636, 0.498, 0.1579, 0"
+```
+
+or `refine_start_sigma` with generate-video's `steps`. What makes it a
+second pass, and not a held clip regenerated, is **`init_audio_latent`
+wired** (the draft's `audio_latent`): the soundtrack is re-noised to the
+grid's first sigma at the audio's shift, denoised again with the picture
+and written; keyframes (encoded at the second pass's size), pins and
+references are kept. Unwired, the refine is
+Open-H3-Regenerate-2K's: an encoded silence held, no keyframes, no
+soundtrack. Wired with nothing on it (a draft that failed, an empty
+tensor), no clip is made. In a series the port pairs by count, as every
+held input does: a draft that skips one clip's soundtrack and still sends
+its latent leaves each later clip with the soundtrack before its own.
+References need encoding once: their rows are their own size, and both
+passes read the same ones. A guide and a control are the first pass's
+alone.
+
+A few-step LoRA at strength 1 beside a keyframe or a pin leaves a grid of
+32-pixel cells (a token) over the second pass: lightx2v's 4-step FL2VA one
+from 0.64; clean without it, from sigma 1 or with nothing held. 0.6
+measured clean (one shot, one seed). The second pass steps as the rest of
+a one-pass clip does (a reference and a pin, a first frame, a first and a
+last), so the adapter off the noise levels it was distilled at is the
+likely cause; that is not proved.
+
 #### The three modes
 
 `two_stage_mode` is the release's mode selector; the step counts and the
@@ -3742,9 +3885,51 @@ step here).
 Refused at load, each by name: a pruned or HyperFlow Flash DiT, Ref2VA,
 MiniMax-H3-Image and P-H3-Image (the control was trained on FL2VA's text
 to video), a DiT split across Macs, VDN-H3's linear branch and
-TaoMate-H3's streaming. A request that carries keyframes, references or a
-guide, or a refine, runs **without** the condition, and the log says so
-once a run: the release trained on text to video alone.
+TaoMate-H3's streaming. A refine, or TaoMate's streaming, runs
+**without** the condition, and the log says so once a run.
+
+Beside keyframes, FL2VA's references or a guide (a continuation through a
+tail) the condition rides the clip's own rows -- a layout the release
+never trained (text to video alone), said once a run
+(`minimax-h3-control-beside-conditions/1`). Those conditions' rows lead
+the clip's in `video_indices`, and the control's stream reads one row a
+video row, so `control::lay_beside_conditions` gives each condition row
+the control of the frame it pins (a first frame frame 0's, a last frame
+the last's, a guide's latent frames theirs, from its pixel frame) and a
+reference's rows none (zeros); the forward adds **no hint** to any
+condition row (every video run but the clip's), so a pinned latent
+stays as given. The control covers the whole clip made: a guide's frames
+are its first. Measured end to end (640 x 352 x 73, Fast, edge
+correlation of each frame's Sobel edges with the Canny control): from
+words 0.210; opening on a picture 0.217 (0.074 without), its first frame
+23.8 dB from the picture; ending on one 0.198 (0.030); two references
+0.220 (0.066); a continuation through a controlled clip's end 0.050 /
+0.127 over its new frames at two seeds (0.046 / 0.045 without), its
+redone tail as close to the clip's as without. Giving the condition rows
+hints, or zero control, moved nothing past the seeds' spread; hints
+loosened the redone tail by ~0.5 dB.
+
+**On Ref2VA.** Ref2VA's DiT has FL2VA's shape and takes the ControlNet
+as ComfyUI's community workflows run it (a pose under a character drawn
+from its pictures); its references are condition rows, so they get no
+hint, as above. Trained on FL2VA alone: said in the log.
+
+**Several controls** (`minimax-h3-several-controls/1`): iport 17,
+`control_latents`, a list of further control latents beside iport 15's
+-- a depth and a pose, as ComfyUI chains its ControlNets. Each is laid
+and embedded as the first, and runs the ten control blocks in a
+**stream of its own**; at each place the hints are scaled each and
+summed. The strengths are minimax-h3-model-config's `controlnet_scales`
+("0.3, 0.7", one a control in order, iport 15's first). Their
+contributions sum, so keep the total near 1: two at 1 saturate as one
+at 2. Each further control books a stream (bf16 [seq, hidden]) and the
+condition's rows, and costs another pass of the control blocks -- about
+a fifth of a step. Measured end to end on Ref2VA (Med, 640 x 352 x 73,
+a picture reference; Pearson correlation of the clip's edges with a
+Canny guide, and of its Depth Pro 2 depth with a depth guide): none
+0.06 / 0.42 (59.1 s of denoise); edges 0.27 / 0.70 (74.6 s); depth
+0.15 / 0.62 (73.8 s); depth 0.5 + edges 0.5 0.22 / 0.70 (86.3 s); depth
+0.3 + edges 0.7 0.24 / 0.71 (87.0 s).
 
 #### Checked against a restatement of the release
 

@@ -8,6 +8,7 @@
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/shared/gguf-read.h"
 #include "generative-models/shared/gguf-deepseek41.h"
+#include "generative-models/shared/gguf-dflash.h"
 #include "generative-models/shared/gguf-inkling2.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
 
@@ -84,10 +85,11 @@ find_gguf_in_dir(const std::string& dir)
     if (p.extension() != ".gguf" || is_appledouble(p)) { continue; }
     const std::string fn = p.filename().string();
     // Skip the multimodal projector and a drafter beside the model
-    // (Inkling 2's dspark-*.gguf: llama.cpp's `dflash`); pick the main
+    // (Inkling 2's dspark-*.gguf: llama.cpp's `dflash`; unsloth's Qwen4
+    // MTP/dflash-*.gguf and MTP/mtp-*.gguf, a head alone); pick the main
     // model shard.
     if (fn.rfind("mmproj", 0) == 0 || fn.rfind("dspark", 0) == 0 ||
-        fn.rfind("dflash", 0) == 0) {
+        fn.rfind("dflash", 0) == 0 || fn.rfind("mtp-", 0) == 0) {
       continue;
     }
     // A table that is not a model (DeepSeek-V4.1's engram file sits beside
@@ -251,6 +253,10 @@ gguf_to_model_config(const GgufFile& g, ModelConfig* out)
   }
   if (arch && *arch == "inkling2_loop") {
     return gguf_to_inkling2_config(g, out);
+  }
+  if (arch && *arch == "dflash" && gguf_is_dflash_drafter(g)) {
+    // a DFlash 2 drafter, read through a WeightSet (gguf-dflash.h)
+    return gguf_to_dflash_config(g, out);
   }
   if (arch && *arch == "dflash" && g.tensor("blk.0.ctx_mix.weight") &&
       g.tensor("markov_w1.weight")) {

@@ -98,6 +98,13 @@ class VaeDecodeStage final : public TypedStage<VaeDecodeStage> {
 public:
   static constexpr const char* kTypeName = "vae-decode";
 
+  // The label its producer booked this decode's arena under
+  // (GenerateVideoStage::decode_arena_label), which a beat revises. Asked
+  // of the stage wired to the latent port itself: with another between
+  // them it reads "vae-decode", and a refine's own label keeps its launch
+  // figure.
+  std::string arena_label() const;
+
   VaeDecodeStage(const SessionContextIntf* session,
                  std::string               id,
                  std::vector<InEdge>       iports,
@@ -262,6 +269,9 @@ private:
   // family's tag
   std::string _family;
   std::uint64_t _images_emitted = 0;
+  std::uint64_t _latents_read = 0;     // this run's
+  std::uint64_t _run_epoch = 0;        // its launch; 0: none, or reported
+  void note_run_released_();
 
   // Model iport bookkeeping (used only when a model-select source is wired):
   // latch the model beat once, and load the VAE at most once (lazily, since

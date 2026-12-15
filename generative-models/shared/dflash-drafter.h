@@ -49,6 +49,7 @@
 
 namespace vpipe::genai {
 
+class GgufFile;
 class WeightSet;
 
 // dflash_config + the Qwen3 fields of a drafter's config.json.
@@ -88,14 +89,19 @@ struct DFlashConfig {
   int qd()  const noexcept { return n_heads * head_dim; }
   int kvd() const noexcept { return n_kv_heads * head_dim; }
 
-  // Parse `dir`/config.json. Nullopt (with *err) when it is not a DFlash
-  // drafter this implementation can run.
+  // Parse `dir`/config.json -- or, with none, the llama.cpp GGUF `dir`
+  // names (the file, or the one in the folder: gguf-dflash.h). Nullopt
+  // (with *err) when it is not a DFlash drafter this implementation can
+  // run.
   static std::optional<DFlashConfig> from_dir(const std::string& dir,
                                               std::string* err = nullptr);
+  // The same from a llama.cpp `dflash` GGUF's metadata.
+  static std::optional<DFlashConfig> from_gguf(const GgufFile& g,
+                                               std::string* err = nullptr);
 };
 
 // True iff `dir` holds a DFlash / DFlash 2 drafter (its config.json names
-// DFlashDraftModel or DFlash2DraftModel).
+// DFlashDraftModel or DFlash2DraftModel), or names a drafter's GGUF.
 bool is_dflash_drafter_dir(const std::string& dir);
 
 // What a drafter borrows from its target: the token embedding and the

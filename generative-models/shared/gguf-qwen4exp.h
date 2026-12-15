@@ -61,6 +61,28 @@ bool gguf_is_qwen4(const GgufFile& g);
 // head's nextn blocks.
 int gguf_qwen4exp_main_layers(const GgufFile& g);
 
+// A STANDALONE MTP head for a `qwen4exp` model -- unsloth's
+// MTP/mtp-*.gguf: Qwen's updated head (2026-12-07, trained to draft
+// several tokens) published apart, its nextn block alone beside a token
+// table and head the model has already -- named by file, or the one in a
+// folder. "" none.
+std::string gguf_qwen4exp_head_file(const std::string& path);
+
+// Whether `g` is such a head file (its nextn block alone, no layer of the
+// model): never the model, wherever it is found (model-detect).
+bool gguf_qwen4exp_is_head(const GgufFile& g);
+
+// Whether `head` (a gguf_qwen4exp_head_file) is a head for the model GGUF
+// `model`: the same architecture, layers and widths. False, with *err,
+// where it is not.
+bool gguf_qwen4exp_head_fits(const std::string& model,
+                             const std::string& head, std::string* err);
+
+// That head in place of the one `model` carries (GgufFile::overlay over
+// its nextn block), before any converter or reader is made over it.
+bool gguf_qwen4exp_take_head(GgufFile& model, const std::string& head,
+                             std::string* err);
+
 // A part of one fused GGUF tensor: rows [r0, r0 + nrows) and columns
 // [c0, c0 + ncols) of it (0 rows / cols: the rest), columns on the
 // format's block grid.

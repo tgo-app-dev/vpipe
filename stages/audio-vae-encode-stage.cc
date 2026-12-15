@@ -15,6 +15,7 @@
 #include "stages/model-registry.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -47,9 +48,12 @@ constexpr ConfigKey kAttrs[] = {
           "none. A producer that stamps its rate (audio-to-pcm does) makes "
           "this unnecessary"},
   {.key = "max_seconds", .type = ConfigType::Real, .required = false,
-   .doc = "refuse to buffer more than this many seconds. A reference "
-          "soundtrack is a clip, not a live feed, and an unbounded buffer "
-          "on an open microphone fails as an OOM rather than a message",
+   .doc = "keep the first this many seconds and cut the rest, with a "
+          "warning; the latent's sideband then names `cut_from_seconds`, "
+          "what arrived. A reference soundtrack is a clip, not a live feed, "
+          "and an unbounded buffer on an open microphone fails as an OOM "
+          "rather than a message. A soundtrack of a batch is never cut: a "
+          "longer one stops the series",
    .def_str = "30"},
   {.key = "unload_when_idle", .type = ConfigType::String, .required = false,
    .doc = "drop the VAE weights after the encode. \"auto\" (default) decides "
@@ -342,17 +346,26 @@ AudioVaeEncodeStage::accumulate_(const TensorBeatPayload& tb)
     return false;
   }
 
+  // CUT at max_seconds, wherever in a beat it falls: the producer's chunk
+  // size is nothing a caller asked for, and a beat dropped whole for
+  // passing the limit left a sound sent as ONE beat with no latent at all.
+  _offered += n;
+  int take = n;
   if (_rate > 0 && !_pcm.empty()) {
-    const double have = (double)_pcm[0].size() / _rate;
-    if (have + (double)n / _rate > _max_seconds) {
+    const std::int64_t room =
+        (std::int64_t)std::floor(_max_seconds * _rate + 1e-6) -
+        (std::int64_t)_pcm[0].size();
+    if ((std::int64_t)n > room) {
+      take = (int)std::max<std::int64_t>(0, room);
       if (!_overflowed) {
         _overflowed = true;
         session()->warn(fmt(
-            "AudioVaeEncodeStage('{}'): the reference reached max_seconds "
-            "({:.1f} s); every later sample is dropped. Raise max_seconds, "
-            "or bound the source", this->id(), _max_seconds));
+            "AudioVaeEncodeStage('{}'): the sound is longer than max_seconds "
+            "({:.1f} s); {}. Raise max_seconds, or bound the source",
+            this->id(), _max_seconds,
+            _batch ? "one of a batch is not cut" : "cut there"));
       }
-      return false;
+      if (_batch || take == 0) { return false; }
     }
   }
 
@@ -361,7 +374,7 @@ AudioVaeEncodeStage::accumulate_(const TensorBeatPayload& tb)
   for (int c = 0; c < ch; ++c) {
     _pcm[(std::size_t)c].insert(_pcm[(std::size_t)c].end(),
                                 p + (std::size_t)c * n,
-                                p + (std::size_t)(c + 1) * n);
+                                p + (std::size_t)c * n + take);
   }
   return true;
 }
@@ -386,6 +399,7 @@ AudioVaeEncodeStage::reset_run_state()
   _pcm.clear();
   _rate = 0;
   _overflowed = false;
+  _offered = 0;
   _batch = false;
 }
 
@@ -618,6 +632,7 @@ AudioVaeEncodeStage::process(RuntimeContext& ctx)
       _pcm.clear();
       _rate = 0;
       _overflowed = false;
+      _offered = 0;
       if (accumulate_(*tb)) {
         auto out = encode_gathered_();
         _pcm.clear();
@@ -784,6 +799,10 @@ AudioVaeEncodeStage::encode_gathered_()
         "sample_rate", FlexData::make_int((std::int64_t)_rate));
     sb.as_object().insert_or_assign(
         "seconds", FlexData::make_real((double)n / _rate));
+    if (_offered > n && _overflowed) {
+      sb.as_object().insert_or_assign(
+          "cut_from_seconds", FlexData::make_real((double)_offered / _rate));
+    }
     out->sideband = std::move(sb);
   }
   ++_latents;

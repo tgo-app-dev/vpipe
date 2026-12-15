@@ -280,6 +280,48 @@
 // ANE's). A host asks a peer for it before handing it such a rank.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_DWD_ULTRAFRAME \
   "tensor-parallel-dwd-ultraframe/1"
+// MiniMax-H3's ControlNet beside a request's other conditions: a
+// `control_latent` / `inpaint_condition` read with keyframes,
+// references (FL2VA's or Ref2VA's) or a guide (a continuation through a tail) -- the condition
+// covering the whole clip made, the other conditions' rows given their
+// frames' control and no hint. An older libvpipe runs such a request
+// WITHOUT the condition (said in its log), so an application wires a
+// control beside them only where this is listed.
+#define VPIPE_FEATURE_MINIMAX_H3_CONTROL_BESIDE_CONDITIONS \
+  "minimax-h3-control-beside-conditions/1"
+// MiniMax-H3's generate-video takes SEVERAL control clips at once --
+// iport 17 `control_latents`, a list beside iport 15's, each at its own
+// strength (`controlnet_scales` on the model config) -- each run through
+// the ControlNet's blocks in a stream of its own, their hints summed, as
+// ComfyUI chains its ControlNets (a depth and a pose). An older libvpipe
+// has no iport 17: an application wires one control only without this.
+#define VPIPE_FEATURE_MINIMAX_H3_SEVERAL_CONTROLS \
+  "minimax-h3-several-controls/1"
+// A two-stage MiniMax-H3 adapter's draft (DWD UltraFrame) enlarged in
+// PIXEL space: generate-video's `dwd_output` ("pixels": the draft as the
+// pixel head's frames), relayvsr-upscale's and kandinsky-image-sr's
+// `defer_load` (loaded at the first frame, booked in the condition
+// phase), and the model config's `refine_start_sigma` taken by the
+// adapter's second stage. An older libvpipe reads none of the three --
+// its draft's latent comes out as always, which the released VAE decodes
+// with colour fringes -- so an application wires this only where listed.
+#define VPIPE_FEATURE_MINIMAX_H3_PIXEL_UPSCALE \
+  "minimax-h3-pixel-upscale/1"
+// MiniMax-H3's generate-video holds PICTURES PINNED at frames of the clip
+// (iport 18 `pin_latents`, `pin_frames`), each for the whole denoise or
+// its first steps (`pin_steps`), beside references, keyframes, a guide or
+// a control; and a SOUNDTRACK GIVEN (iport 19 `soundtrack_latent`), its
+// rows held clean while the picture is made to it. An older libvpipe has
+// neither port, so an application wires them only where this is listed.
+#define VPIPE_FEATURE_MINIMAX_H3_PINS "minimax-h3-pins/1"
+// A MiniMax-H3 refine on ANY adapters (or none) is a SECOND PASS of the
+// clip when generate-video's `init_audio_latent` (iport 14) is wired: the
+// draft's soundtrack re-noised, denoised again and written, the keyframes,
+// pins and references kept -- as a ComfyUI graph's second sampler. An
+// older libvpipe reads that port under a two-stage adapter alone: the
+// refine holds a silence, drops the keyframes and writes no soundtrack,
+// so an application lays such a second pass only where this is listed.
+#define VPIPE_FEATURE_MINIMAX_H3_SECOND_PASS "minimax-h3-second-pass/1"
 
 #ifdef __cplusplus
 namespace vpipe { class VpipePluginContext; }

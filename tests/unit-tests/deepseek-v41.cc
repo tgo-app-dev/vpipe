@@ -337,6 +337,26 @@ TEST(deepseek_v41, chat_template_renders_the_reference_turns)
     EXPECT_TRUE(t->assistant_prompt_opens_thinking());
     EXPECT_TRUE(t->sanitize_output("Simple.</think>4") == "4");
   }
+  // The grounding markers (1214's encoding.py): single tokens in what the
+  // assistant wrote, text in what the user wrote.
+  {
+    const std::int32_t ref = id("<｜ref｜>");
+    const std::int32_t unref = id("<｜/ref｜>");
+    const std::int32_t box = id("<｜box｜>");
+    const std::int32_t unbox = id("<｜/box｜>");
+    ASSERT_TRUE(ref >= 0 && unref >= 0 && box >= 0 && unbox >= 0);
+    const char* marked = "<｜ref｜>cat<｜/ref｜>"
+                         "<｜box｜>[1,2,3,4]<｜/box｜>";
+    auto t = make_chat_template("DeepseekV41ForCausalLM", *tok);
+    std::vector<std::int32_t> got;
+    ASSERT_TRUE(t->render_message("assistant", marked, true, &got));
+    EXPECT_TRUE(got == cat({{asst, unthink, ref}, text("cat"), {unref, box},
+                            text("[1,2,3,4]"), {unbox, eos}}));
+    got.clear();
+    t->render_user_turn(marked, true, &got);
+    EXPECT_TRUE(got == cat({{bos, user}, text(marked), {asst, unthink}}));
+    EXPECT_TRUE(std::find(got.begin(), got.end(), ref) == got.end());
+  }
 }
 
 #define DSML_ "\uff5cDSML\uff5c"

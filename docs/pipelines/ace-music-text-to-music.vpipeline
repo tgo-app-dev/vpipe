@@ -1,0 +1,74 @@
+{
+  "id": "ace-music-text-to-music",
+  "stages": [
+    {
+      "id": "ace-music-config",
+      "type": "ace-music-model-config",
+      "iports": [],
+      "config": {
+        "language": "en"
+      }
+    },
+    {
+      "id": "generate-audio",
+      "type": "generate-audio",
+      "iports": [
+        {
+          "src": ""
+        },
+        {
+          "src": "ace-music-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "ACE-Music/ACE-Music-V1-Flash",
+        "style": "Genre: acoustic pop. BPM: 96. Key: C major. Warm and intimate, building gently into a wide final chorus. Vocals: a soft, breathy female lead; light harmonies in the chorus. Arrangement: fingerpicked acoustic guitar throughout, soft piano from the first verse, brushed drums and upright bass in the chorus.",
+        "lyrics": "[intro]\n\n[verse]\nMorning light filtering through the pine\nEvery quiet street is yours and mine\nCoffee steam and windows full of gold\nAll the little stories never told\n\n[chorus]\nSoftly the world begins to breathe\nHold on to the morning, never leave\nEvery road is open, every door\nThis is what the daylight's waiting for\n\n[verse]\nBicycles and bells along the square\nSongs we used to know are in the air\n\n[chorus]\nSoftly the world begins to breathe\nHold on to the morning, never leave\nEvery road is open, every door\nThis is what the daylight's waiting for\n\n[outro]",
+        "max_seconds": 180.0,
+        "seed": 7
+      }
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "generate-audio",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "ACE-Music/ACE-Music-V1-Flash"
+      }
+    },
+    {
+      "id": "save-audio",
+      "type": "save-audio",
+      "iports": [
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_path": "ace-music-song.m4a",
+        "bitrate": 256000
+      }
+    },
+    {
+      "id": "save-score",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "generate-audio",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "path": "ace-music-song.abc"
+      }
+    }
+  ],
+  "subpipelines": []
+}

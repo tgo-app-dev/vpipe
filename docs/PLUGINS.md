@@ -2293,7 +2293,20 @@ clip's grid and clock. An older libvpipe ignores the key and drops them,
 saying so, so an application asks for both only where this is listed --
 on a split MiniMax H3 clip only where every peer lists it, and on every
 rank alike: a rank without the key packs a shorter sequence;
-docs/MINIMAX-H3.md "Keyframes and a guide beside references").
+docs/MINIMAX-H3.md "Keyframes and a guide beside references") and
+`"minimax-h3-pins/1"` (generate-video's `pin_latents` port with
+`pin_frames` / `pin_steps`, pictures held at frames of the clip for the
+whole denoise or its first steps, and its `soundtrack_latent` port, a sound
+held as the clip's own. An older libvpipe has neither port, so an
+application wires them only where this is listed -- on a split clip only
+where every peer lists it; docs/MINIMAX-H3.md "Pictures pinned in time, and
+a soundtrack held") and
+`"minimax-h3-second-pass/1"` (generate-video's `init_audio_latent` read on
+any MiniMax-H3 refine, which is then a second pass of the clip: its
+soundtrack denoised again and written, its keyframes, pins and references
+kept. An older libvpipe reads it under a two-stage adapter alone and
+writes no soundtrack; docs/MINIMAX-H3.md "Two passes on the model's own
+DiT").
 
 ## Where your stages show up
 

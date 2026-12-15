@@ -53,6 +53,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1153,6 +1154,7 @@ public:
   static constexpr const char* kTypeName = "ut-relayvsr-source";
   using TypedStage::TypedStage;
   int h = 0, w = 0, count = 0, n = 0;
+  std::function<void()> before;   // run once, ahead of the first frame
 
   void reset_run_state() override { n = 0; }
 
@@ -1160,6 +1162,7 @@ public:
   process(RuntimeContext& ctx) override
   {
     if (n >= count) { ctx.signal_done(); co_return; }
+    if (n == 0 && before) { before(); }
     if (n == 0) {
       // The models are loaded (initialize ran): the heap's level now is
       // the baseline.
@@ -1385,6 +1388,145 @@ TEST(relayvsr, the_stage_hands_on_a_frame_at_a_time_and_gives_back)
     EXPECT_TRUE(held_w == 0 && held_s == 0);
     EXPECT_TRUE(planned_arena_(*rv) == plan);
   }
+}
+
+// `defer_load`: nothing loaded at launch and everything booked in the
+// condition phase; the first frame loads the models, once, and the end of
+// the stream gives them back -- as does a stream that never brought one,
+// which loads nothing at all.
+TEST(relayvsr, the_stage_defers_its_load)
+{
+  const char* root = env_("VPIPE_RELAYVSR_TEST_MODEL_PATH");
+  if (root == nullptr) { return; }
+  genai::RelayVsrFiles files;
+  std::string err;
+  ASSERT_TRUE(genai::resolve_relayvsr_files(root, &files, &err));
+  Session sess;
+  if (sess.metal_compute() == nullptr) { return; }
+  auto* mgr = sess.services()->generative_model_manager();
+  for (const bool defer : {true, false}) {
+    for (const int count : {0, 3}) {
+      auto pl = std::make_unique<Pipeline>("p", &sess);
+      auto src_u = std::make_unique<RvSource>(
+          &sess, "src", std::vector<InEdge>{}, FlexData::make_object());
+      src_u->h = 96;
+      src_u->w = 128;
+      src_u->count = count;
+      src_u->allocate_oports(1);
+      auto* src = pl->insert_stage(std::move(src_u));
+      FlexData cfg = FlexData::make_object();
+      cfg.as_object().insert_or_assign("hf_dir",
+                                       FlexData::make_string(root));
+      cfg.as_object().insert_or_assign("output_dtype",
+                                       FlexData::make_string("f32"));
+      cfg.as_object().insert_or_assign("defer_load",
+                                       FlexData::make_bool(defer));
+      auto* rv = static_cast<RelayVsrUpscaleStage*>(pl->insert_stage(
+          std::make_unique<RelayVsrUpscaleStage>(
+              &sess, "rv", std::vector<InEdge>{{src, 0}}, cfg)));
+      auto sink_u = std::make_unique<RvSink>(
+          &sess, "sink", std::vector<InEdge>{{rv, 0}},
+          FlexData::make_object());
+      sink_u->h = 96;
+      sink_u->w = 128;
+      pl->insert_stage(std::move(sink_u));
+      bool phased = true;
+      for (const ResourceClaim& c : rv->declare_resources()) {
+        phased = phased && c.phase == (defer ? model_memory::kPhaseCondition
+                                             : std::string_view());
+      }
+      EXPECT_TRUE(phased);
+      g_rv_armed.store(true);           // no heap baseline taken here
+      bool ok = false;
+      {
+        PipelineRuntime rt(pl.get(), &sess);
+        ok = rt.launch();
+        if (ok) {
+          rt.wait_idle();
+          rt.stop();
+        }
+      }
+      ASSERT_TRUE(ok);
+      std::printf("[relayvsr] defer_load %d, %d frame(s): %d load(s), %llu "
+                  "out\n", (int)defer, count, rv->loads(),
+                  (unsigned long long)rv->emitted());
+      EXPECT_TRUE(rv->loads() == (defer && count == 0 ? 0 : 1));
+      EXPECT_TRUE(rv->emitted() == (std::uint64_t)count);
+      EXPECT_TRUE(mgr->planned_weight_bytes(files.wan) == 0 &&
+                  mgr->planned_weight_bytes(files.flash) == 0 &&
+                  mgr->declared_scratch("relayvsr-upscale:rv") == 0);
+    }
+  }
+}
+
+// A DEFERRED LOAD THAT FAILS gives back what the plan booked: the decoder
+// file is gone by the first frame (hard links, so the release's own file
+// is never touched), the stage ends with its error, and nothing of it is
+// counted against what runs after it.
+TEST(relayvsr, a_deferred_load_that_fails_withdraws)
+{
+  namespace fs = std::filesystem;
+  const char* root = env_("VPIPE_RELAYVSR_TEST_MODEL_PATH");
+  if (root == nullptr) { return; }
+  genai::RelayVsrFiles files;
+  std::string err;
+  ASSERT_TRUE(genai::resolve_relayvsr_files(root, &files, &err));
+  const fs::path dir = fs::temp_directory_path() / "ut-relayvsr-gone";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  const fs::path wan = dir / fs::path(files.wan).filename();
+  const fs::path flash = dir / fs::path(files.flash).filename();
+  fs::create_hard_link(files.wan, wan, ec);
+  if (!ec) { fs::create_hard_link(files.flash, flash, ec); }
+  if (ec) {
+    std::printf("[relayvsr] no hard links into %s; skipping\n", dir.c_str());
+    fs::remove_all(dir, ec);
+    return;
+  }
+  Session sess;
+  if (sess.metal_compute() == nullptr) { return; }
+  auto* mgr = sess.services()->generative_model_manager();
+  auto pl = std::make_unique<Pipeline>("p", &sess);
+  auto src_u = std::make_unique<RvSource>(
+      &sess, "src", std::vector<InEdge>{}, FlexData::make_object());
+  src_u->h = 96;
+  src_u->w = 128;
+  src_u->count = 1;
+  std::size_t booked = 0;
+  src_u->before = [&] {
+    booked = mgr->planned_weight_bytes(wan.string());
+    std::error_code e;
+    fs::remove(flash, e);                  // the link alone
+    std::ofstream(flash) << "gone";
+  };
+  src_u->allocate_oports(1);
+  auto* src = pl->insert_stage(std::move(src_u));
+  FlexData cfg = FlexData::make_object();
+  cfg.as_object().insert_or_assign("hf_dir",
+                                   FlexData::make_string(dir.string()));
+  cfg.as_object().insert_or_assign("defer_load", FlexData::make_bool(true));
+  auto* rv = static_cast<RelayVsrUpscaleStage*>(pl->insert_stage(
+      std::make_unique<RelayVsrUpscaleStage>(
+          &sess, "rv", std::vector<InEdge>{{src, 0}}, cfg)));
+  g_rv_armed.store(true);
+  {
+    PipelineRuntime rt(pl.get(), &sess);
+    if (rt.launch()) {
+      rt.wait_idle();
+      rt.stop();
+    }
+  }
+  std::printf("[relayvsr] a deferred load that fails: %zu MB booked before "
+              "it, %zu + %zu MB after, arena %zu MB\n", booked >> 20,
+              mgr->planned_weight_bytes(wan.string()) >> 20,
+              mgr->planned_weight_bytes(flash.string()) >> 20,
+              mgr->declared_scratch("relayvsr-upscale:rv") >> 20);
+  EXPECT_TRUE(booked > 0 && rv->loads() == 0 && rv->emitted() == 0);
+  EXPECT_TRUE(mgr->planned_weight_bytes(wan.string()) == 0 &&
+              mgr->planned_weight_bytes(flash.string()) == 0 &&
+              mgr->declared_scratch("relayvsr-upscale:rv") == 0);
+  fs::remove_all(dir, ec);
 }
 
 // THE STAGE REFUSES A RUN THAT CANNOT FIT, before it allocates, and gives

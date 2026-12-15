@@ -135,6 +135,9 @@ private:
   // off unless a graph asks: a codec's output is looked at directly, so
   // an approximation here has nowhere to be absorbed.
   FlexData _accel{};
+  // `stream_pieces`: a streamed song's pieces each a beat (a live
+  // player), not one beat a song.
+  bool _stream_pieces = false;
 };
 
 }  // namespace vpipe

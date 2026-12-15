@@ -31,6 +31,7 @@
 #include "stages/model-registry.h"
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "stages/vae-decode-stage.h"
+#include "generative-models/vae-model-registry.h"
 #include "stages/generate-video-stage.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
@@ -1506,6 +1507,134 @@ TEST(model_memory, the_wider_lifetime_wins)
   fs::remove_all(root, ec);
 }
 
+namespace {
+
+// A family whose decoder loads, and decodes nothing, at any root that
+// holds "ut-decode-release".
+class NoDecoder : public genai::VaeDecoder {
+public:
+  int latent_channels() const override { return 4; }
+  int spatial_compression() const override { return 8; }
+  bool
+  decode(const genai::VaeDecodeRequest&, const genai::VaeFrameSink&,
+         std::string*) override
+  {
+    return false;
+  }
+};
+
+class NoDecoderFamily : public genai::VaeModelFamily {
+public:
+  std::string_view tag() const noexcept override { return "ut-dec-release"; }
+  bool
+  claims(const std::string& root, const std::string&,
+         const std::string&) const override
+  {
+    return std::filesystem::exists(std::filesystem::path(root) /
+                                   "ut-decode-release");
+  }
+  std::unique_ptr<genai::VaeDecoder>
+  load_decoder(const genai::VaeModelCreateArgs&) override
+  {
+    return std::make_unique<NoDecoder>();
+  }
+  std::string
+  vae_path(const std::string& root, std::string_view) const override
+  {
+    return (std::filesystem::path(root) / "w.safetensors").string();
+  }
+  std::vector<ResourceClaim>
+  declare_resources(const std::string& root,
+                    const std::string&) const override
+  {
+    return model_memory::weight_claims_in_phase(
+        {vae_path(root, kRoleVideo)}, model_memory::kPhaseDecode);
+  }
+};
+
+// `n` beats vae-decode reads and cannot decode, then the end of stream --
+// or, as a model source, the end at once.
+class UndecodableSource : public TypedStage<UndecodableSource> {
+public:
+  static constexpr const char* kTypeName = "ut-undecodable-source";
+  using TypedStage::TypedStage;
+  int beats = 0, sent = 0;
+
+  void reset_run_state() override { sent = 0; }
+  Job
+  process(RuntimeContext& ctx) override
+  {
+    if (sent >= beats) { ctx.signal_done(); co_return; }
+    ++sent;
+    auto b = std::make_unique<TensorBeatPayload>();
+    b->dtype = TensorBeat::DType::F32;
+    b->shape = {4};
+    b->resize_contiguous(4);
+    co_await ctx.write(0, std::move(b));
+  }
+  const StageSpec&
+  spec() const noexcept override
+  {
+    static const PortSpec op[] = {
+      {.name = "out", .doc = "", .type = nullptr}};
+    static const StageSpec s = {.type_name = "ut-undecodable-source",
+                                .doc = "", .display_name = "", .oports = op};
+    return s;
+  }
+};
+
+}  // namespace
+
+// A DECODER'S PHASE CLAIM is kept as its stream ends, where no prompt ran
+// after the one it decoded -- said then, so a graph LAUNCHED AGAIN, its
+// stages never torn down, is not told of a broken promise; nor one torn
+// down before the next. A run that decoded twice held it through a second
+// prompt, and is still named.
+TEST(model_memory, a_decoder_reports_its_release_as_its_stream_ends)
+{
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "vpipe-decode-release";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  const std::string d = make_ckpt(root / "ckpt", 2000);
+  std::ofstream(root / "ckpt" / "ut-decode-release") << "x";
+  static const bool once = genai::VaeModelRegistry::get().add(
+      std::make_unique<NoDecoderFamily>());
+  (void)once;
+  for (const int latents : {0, 1, 2}) {
+    Session sess;
+    auto  ui_owned = std::make_unique<CapturingUi>();
+    auto* log      = ui_owned.get();
+    sess.set_ui_delegate(std::move(ui_owned));
+    if (sess.generative_model_manager() == nullptr) { break; }
+    Pipeline pl("p", &sess);
+    auto source = [&](const char* id, int n) {
+      auto u = std::make_unique<UndecodableSource>(
+          &sess, id, std::vector<InEdge>{}, FlexData::make_object());
+      u->beats = n;
+      u->allocate_oports(1);
+      return pl.insert_stage(std::move(u));
+    };
+    auto* lat = source("lat", latents);
+    auto* model = source("model", 0);
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(d));
+    pl.insert_stage(std::make_unique<VaeDecodeStage>(
+        &sess, "vae", std::vector<InEdge>{{lat, 0}, {model, 0}},
+        std::move(cfg)));
+    for (int run = 0; run < 2; ++run) {
+      PipelineRuntime rt(&pl, &sess);
+      ASSERT_TRUE(rt.launch());
+      rt.wait_idle();
+      rt.stop();
+    }
+    // Launched twice: the second launch audited the first.
+    EXPECT_TRUE(log->contains("never reported being released") ==
+                (latents > 1));
+  }
+  fs::remove_all(root, ec);
+}
+
 // A phase claim is a promise, and nothing else in the system can
 // falsify it: if the encoder is never dropped the run just thrashes,
 // with no line in the log connecting the thrash to the claim that
@@ -2099,6 +2228,45 @@ TEST(model_memory, reopening_the_wired_pool_never_lifts_the_ceiling)
 
   for (auto& b : held) { mgr->unwire_from_pool(b); }
   EXPECT_TRUE(mgr->wired_pool_used() == 0u);
+  mgr->set_wired_pool_pct(0);
+}
+
+// A REFUSAL IS THE LAST LAUNCH'S ANSWER. The box said no under memory that
+// launch held; the next one asks afresh, and so does whoever runs after a
+// language model's worth of wired memory goes back. A small release is no
+// new answer. (Reported: clips and prompts in turn on a 24 GB Mac, the
+// ceiling 18186 -> 14376 -> 6 MB and never back.)
+TEST(model_memory, a_collapsed_pool_does_not_outlive_its_launch)
+{
+  Session s;
+  auto* mgr = s.generative_model_manager();
+  if (mgr == nullptr) { return; }
+  const std::size_t kAsk = 2ull << 30, kHelper = 1ull << 30;
+  mgr->set_wired_pool_bytes(kAsk);
+  if (mgr->wired_pool_limit() != kAsk) { return; }   // a smaller device
+
+  // A helper held, a little more, and the box refuses.
+  mgr->charge_external_wired(kHelper);
+  mgr->charge_external_wired(6ull << 20);
+  mgr->note_wired_pool_refused();
+  EXPECT_TRUE(mgr->wired_pool_limit() == kHelper + (6ull << 20));
+  EXPECT_FALSE(mgr->wired_pool_can_take(1ull << 20));
+
+  // A few megabytes back: still collapsed.
+  mgr->release_external_wired(2ull << 20);
+  EXPECT_TRUE(mgr->wired_pool_limit() == kHelper + (6ull << 20));
+  // The helper evicted: the whole ask again, what is left still charged.
+  mgr->release_external_wired(kHelper);
+  EXPECT_TRUE(mgr->wired_pool_limit() == kAsk);
+  EXPECT_TRUE(mgr->wired_pool_used() == (4ull << 20));
+
+  // Refused with next to nothing held, and the launch ends: the next one
+  // is not held to 4 MB.
+  mgr->note_wired_pool_refused();
+  EXPECT_TRUE(mgr->wired_pool_limit() == (4ull << 20));
+  mgr->clear_declarations();
+  EXPECT_TRUE(mgr->wired_pool_limit() == kAsk);
+  mgr->release_external_wired(4ull << 20);
   mgr->set_wired_pool_pct(0);
 }
 

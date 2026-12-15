@@ -5,8 +5,10 @@
 #include "generative-models/shared/fp8-layout.h"
 
 #include "generative-models/shared/drawthings-store.h"
+#include "generative-models/lm-gguf-head.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-deepseek41.h"
+#include "generative-models/shared/gguf-dflash.h"
 #include "generative-models/shared/gguf-inkling2.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/shared/gguf-file.h"
@@ -491,6 +493,19 @@ MetalLlamaWeights::open_model(const std::string& model_dir)
     if (!gfile) { return std::nullopt; }
     ModelConfig cfg;
     if (!gguf_to_model_config(*gfile, &cfg)) { return std::nullopt; }
+    // A standalone MTP head asked for (LmGgufHead): laid over the one
+    // the checkpoint carries, before its converter reads a tensor. One
+    // that does not take (the file replaced since the caller checked it:
+    // gguf_qwen4exp_head_fits) fails the open, so the set the caller
+    // keys by the head is never the checkpoint without it; the caller
+    // opens it again without the head.
+    if (const std::string& head = LmGgufHead::current(); !head.empty()) {
+      const auto a = gfile->get_string("general.architecture");
+      if (a && *a == "qwen4exp" &&
+          !gguf_qwen4exp_take_head(*gfile, head, nullptr)) {
+        return std::nullopt;
+      }
+    }
     auto backing = std::make_unique<GgufBacking>();
     backing->gguf = std::move(gfile);
     // Pick the arch-specific converter: qwen35 keeps weights native
@@ -509,6 +524,12 @@ MetalLlamaWeights::open_model(const std::string& model_dir)
       // projections and experts as affine codes.
       backing->conv =
           std::make_unique<GgufDeepseek41Converter>(&*backing->gguf);
+    } else if (arch && *arch == "dflash" &&
+               gguf_is_dflash_drafter(*backing->gguf)) {
+      // A DFlash 2 drafter (unsloth's dflash-*.gguf): under the
+      // safetensors release's names, decoded to bf16 for the drafter.
+      backing->conv =
+          std::make_unique<GgufDFlashConverter>(&*backing->gguf);
     } else if (arch && (*arch == "inkling2_loop" || *arch == "clip" ||
                         *arch == "dflash")) {
       // Inkling 2, its vision mmproj and its DSpark drafter

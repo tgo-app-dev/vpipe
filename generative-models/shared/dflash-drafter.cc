@@ -2,6 +2,8 @@
 
 #include "common/flex-data.h"
 #include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/shared/gguf-dflash.h"
+#include "generative-models/shared/gguf-file.h"
 #include "generative-models/weight-set.h"
 
 #include <algorithm>
@@ -127,6 +129,41 @@ align_up_(std::size_t v, std::size_t a)
   return (v + a - 1) / a * a;
 }
 
+// What every drafter must be for this implementation, whichever file
+// stated it.
+bool
+no_(std::string* err, const std::string& why)
+{
+  if (err) { *err = why; }
+  return false;
+}
+
+bool
+dflash_config_checks_(const DFlashConfig& c, std::string* err)
+{
+  if (c.hidden <= 0 || c.n_layers <= 0 || c.n_heads <= 0 ||
+      c.n_kv_heads <= 0 || c.head_dim <= 0 || c.ffn <= 0 || c.vocab <= 0) {
+    return no_(err, "drafter config is missing a dimension");
+  }
+  if (c.n_heads % c.n_kv_heads != 0) {
+    return no_(err, "num_attention_heads is not a multiple of "
+                "num_key_value_heads");
+  }
+  if (c.head_dim % 64 != 0 || c.head_dim > 256) {
+    return no_(err, "head_dim must be a multiple of 64 up to 256");
+  }
+  if (c.n_heads / c.n_kv_heads > 32) {
+    return no_(err, "more than 32 query heads per kv head");
+  }
+  if (c.hidden % 64 != 0 || c.ffn % 64 != 0) {
+    return no_(err, "hidden / intermediate size not a multiple of 64");
+  }
+  if (c.block_size < 2) {
+    return no_(err, "block_size must be at least 2");
+  }
+  return true;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------
@@ -140,6 +177,16 @@ DFlashConfig::from_dir(const std::string& dir, std::string* err)
     if (err) { *err = why; }
     return std::nullopt;
   };
+  // llama.cpp's GGUF of a drafter (unsloth's dflash-*.gguf): named by
+  // file, or the folder holding one, with no config.json.
+  {
+    std::error_code ec;
+    if (!std::filesystem::exists(dir + "/config.json", ec)) {
+      if (const std::string g = dflash_gguf_file(dir); !g.empty()) {
+        if (const auto gf = GgufFile::open(g)) { return from_gguf(*gf, err); }
+      }
+    }
+  }
   const std::optional<FlexData> doc = read_json_(dir + "/config.json");
   if (!doc || !doc->is_object()) {
     return fail("no readable config.json in '" + dir + "'");
@@ -305,26 +352,112 @@ DFlashConfig::from_dir(const std::string& dir, std::string* err)
     c.layer_causal.push_back(has_causal ? causal_all : sliding);
   }
 
-  if (c.hidden <= 0 || c.n_layers <= 0 || c.n_heads <= 0 ||
-      c.n_kv_heads <= 0 || c.head_dim <= 0 || c.ffn <= 0 || c.vocab <= 0) {
-    return fail("drafter config is missing a dimension");
+  std::string why;
+  if (!dflash_config_checks_(c, &why)) { return fail(why); }
+  return c;
+}
+
+std::optional<DFlashConfig>
+DFlashConfig::from_gguf(const GgufFile& g, std::string* err)
+{
+  auto fail = [&](const std::string& why) -> std::optional<DFlashConfig> {
+    if (err) { *err = why; }
+    return std::nullopt;
+  };
+  if (!gguf_is_dflash_drafter(g)) {
+    return fail("not a DFlash drafter GGUF");
   }
-  if (c.n_heads % c.n_kv_heads != 0) {
-    return fail("num_attention_heads is not a multiple of "
-                "num_key_value_heads");
+  auto gi = [&](const char* k, int def) {
+    const auto v = g.get_int(std::string("dflash.") + k);
+    return v ? (int)*v : def;
+  };
+  auto gf = [&](const char* k, double def) {
+    const auto v = g.get_float(std::string("dflash.") + k);
+    return v ? *v : def;
+  };
+  DFlashConfig c;
+  c.hidden = gi("embedding_length", 0);
+  c.n_layers = gi("block_count", 0);
+  c.n_heads = gi("attention.head_count", 0);
+  c.n_kv_heads = gi("attention.head_count_kv", c.n_heads);
+  c.head_dim = gi("attention.key_length",
+                  c.n_heads > 0 ? c.hidden / c.n_heads : 0);
+  c.ffn = gi("feed_forward_length", 0);
+  // the target's vocabulary: the selector's codebooks are a row a token
+  if (const GgufFile::Tensor* p = g.tensor("selector_predecessor.weight");
+      p != nullptr && p->dims.size() == 2) {
+    c.vocab = (int)p->dims[1];
+  } else {
+    c.vocab = (int)g.array_len("tokenizer.ggml.tokens");
   }
-  if (c.head_dim % 64 != 0 || c.head_dim > 256) {
-    return fail("head_dim must be a multiple of 64 up to 256");
+  c.rms_eps = (float)gf("attention.layer_norm_rms_epsilon", 1e-6);
+  c.rope_theta = (float)gf("rope.freq_base", 1.0e7);
+  c.block_size = gi("block_size", 16);
+  // llama.cpp counts a tap as the tapped layer's INPUT -- its place in
+  // the hidden-state list -- the release as the layer whose output it
+  // reads: one less.
+  for (std::int64_t t : g.get_int_array("dflash.target_layers")) {
+    if (t < 1) { return fail("a target layer before the first"); }
+    c.target_layer_ids.push_back((int)t - 1);
   }
-  if (c.n_heads / c.n_kv_heads > 32) {
-    return fail("more than 32 query heads per kv head");
+  if (c.target_layer_ids.empty()) {
+    return fail("dflash.target_layers is missing");
   }
-  if (c.hidden % 64 != 0 || c.ffn % 64 != 0) {
-    return fail("hidden / intermediate size not a multiple of 64");
+  // The mask token: llama.cpp's tokenizer key (the release's id; its slot
+  // in the GGUF's vocabulary only a padding name), else "<|MASK|>" in it.
+  if (const auto m = g.get_int("tokenizer.ggml.mask_token_id")) {
+    c.mask_token_id = (int)*m;
+  } else if (const auto d = g.get_int("dflash.mask_token_id")) {
+    c.mask_token_id = (int)*d;
+  } else {
+    const std::vector<std::string> toks =
+        g.get_string_array("tokenizer.ggml.tokens");
+    const auto it = std::find(toks.begin(), toks.end(), "<|MASK|>");
+    if (it == toks.end()) {
+      return fail("no mask token (tokenizer.ggml.mask_token_id, <|MASK|>)");
+    }
+    c.mask_token_id = (int)(it - toks.begin());
   }
-  if (c.block_size < 2) {
-    return fail("block_size must be at least 2");
+  c.output_multiplier = (float)gf("logit_scale", 1.0);
+  c.final_logit_softcap = (float)gf("final_logit_softcapping", 0.0);
+  c.conv_kernel = gi("conv_kernel_size", 0);
+  c.conv_group = gi("conv_group_size", 0);
+  c.selector_rank = gi("selector_rank", 0);
+  c.selector_top_k = gi("selector_top_k", 0);
+  if (c.conv_kernel > 0 || c.selector_rank > 0) {
+    if (c.conv_kernel <= 0 || c.conv_group <= 0 || c.selector_rank <= 0 ||
+        c.selector_top_k <= 0) {
+      return fail("a DFlash 2 GGUF without conv_* / selector_* keys");
+    }
+    if (c.selector_top_k != 16) {
+      return fail("selector_top_k " + std::to_string(c.selector_top_k) +
+                  " (only 16 is implemented)");
+    }
+    if (c.selector_rank % 32 != 0 || c.selector_rank > 1024) {
+      return fail("selector_rank must be a multiple of 32 up to 1024");
+    }
+    if (c.hidden % c.conv_group != 0) {
+      return fail("the width is not a multiple of conv_group_size");
+    }
   }
+  // Per layer: sliding (at the window) or full, causal as the file says
+  // (llama.cpp's default for a drafter: causal on its sliding layers).
+  const int window = gi("attention.sliding_window", 0);
+  const std::vector<std::int64_t> swa =
+      g.get_int_array("dflash.attention.sliding_window_pattern");
+  const auto causal = g.get_bool("dflash.attention.causal");
+  for (int l = 0; l < c.n_layers; ++l) {
+    const bool sliding = swa.empty()
+        ? window > 0
+        : (std::size_t)l < swa.size() && swa[(std::size_t)l] != 0;
+    if (sliding && window <= 0) {
+      return fail("a sliding layer without dflash.attention.sliding_window");
+    }
+    c.layer_window.push_back(sliding ? window : 0);
+    c.layer_causal.push_back(causal ? *causal : sliding);
+  }
+  std::string why;
+  if (!dflash_config_checks_(c, &why)) { return fail(why); }
   return c;
 }
 

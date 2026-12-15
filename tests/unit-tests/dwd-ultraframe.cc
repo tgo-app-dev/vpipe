@@ -18,6 +18,9 @@
 //   the_two_stages_book_what_they_run
 //                                    + VPIPE_MINIMAX_H3_TEST_MODEL_PATH,
 //                                    configs only
+//   a_second_pass_needs_its_drafts_sound
+//                                    the base and the model path, no
+//                                    adapter: real forwards, tiny clip
 #include "minitest.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/flex-data.h"
@@ -37,8 +40,11 @@
 #include "plugin/plugin-abi.h"
 #include "plugin/plugin-context.h"
 #include "stages/generate-video-stage.h"
+#include "stages/vae-decode-stage.h"
 #include "stages/model-memory.h"
 #include "stages/model-select-stage.h"
+#include "pipeline/pipeline.h"
+#include "pipeline/pipeline-runtime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -283,6 +289,17 @@ TEST(dwd_ultraframe, the_grids_are_comfyuis)
   EXPECT_TRUE(H3::two_stage_sigmas(c, "turbo", 1, 12.0).empty());
   EXPECT_TRUE(H3::two_stage_sigmas(c, "fast", 3, 12.0).empty());
   EXPECT_TRUE(H3::contract_clip_steps(c) == 3);
+  // A refine started elsewhere (`refine_start_sigma`): that level in the
+  // contract's place, one step to 0; the draft untouched; out of (0, 1],
+  // the contract's own.
+  for (const char* m : {"fast", "cinema", "draft"}) {
+    EXPECT_TRUE(H3::two_stage_sigmas(c, m, 2, 12.0, 0.55) ==
+                (std::vector<double>{0.55, 0.0}));
+    EXPECT_TRUE(H3::two_stage_sigmas(c, m, 1, 12.0, 0.55) ==
+                H3::two_stage_sigmas(c, m, 1, 12.0));
+    EXPECT_TRUE(H3::two_stage_sigmas(c, m, 2, 12.0, -1.0) ==
+                H3::two_stage_sigmas(c, m, 2, 12.0));
+  }
 }
 
 // THE CARRIED AUDIO. ComfyUI runs the soundtrack on the VIDEO's sigmas:
@@ -1284,6 +1301,14 @@ TEST(dwd_ultraframe, the_split_feature_is_listed)
     }
   }
   EXPECT_TRUE(before >= 0 && at == before + 1);
+  // ...and its draft enlarged in pixel space (`dwd_output`, `defer_load`,
+  // `refine_start_sigma` under the contract).
+  EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MINIMAX_H3_PIXEL_UPSCALE) ==
+              "minimax-h3-pixel-upscale/1");
+  EXPECT_TRUE(host_has_feature("minimax-h3-pixel-upscale/1"));
+  EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MINIMAX_H3_SECOND_PASS) ==
+              "minimax-h3-second-pass/1");
+  EXPECT_TRUE(host_has_feature("minimax-h3-second-pass/1"));
 }
 
 // The two stages' PLAN, configs only. The draft decodes nothing: no VAE
@@ -1350,7 +1375,8 @@ TEST(dwd_ultraframe, the_two_stages_book_what_they_run)
     return c;
   };
   ModelSelectStage src(&sess, "src", std::vector<InEdge>{}, cfg(ref2va));
-  auto plan = [&](bool init, bool init_audio) {
+  auto plan = [&](bool init, bool init_audio, const char* out = nullptr,
+                  bool adapted = true) {
     std::vector<InEdge> edges(15, InEdge{nullptr, 0});
     if (init) { edges[11] = InEdge{&src, 0}; }
     if (init_audio) { edges[14] = InEdge{&src, 0}; }
@@ -1360,16 +1386,29 @@ TEST(dwd_ultraframe, the_two_stages_book_what_they_run)
     c.as_object().insert("frames", FlexData::make_int(FR));
     c.as_object().insert("fps", FlexData::make_real(24.0));
     c.as_object().insert("dit_dir", FlexData::make_string(base));
+    if (out != nullptr) {
+      c.as_object().insert("dwd_output", FlexData::make_string(out));
+    }
     GenerateVideoStage gen(&sess, "gen",
                            init || init_audio ? edges : std::vector<InEdge>{},
                            c);
     FlexData mc = FlexData::make_object();
-    mc.as_object().insert("lora", FlexData::make_string(file));
+    if (adapted) {
+      mc.as_object().insert("lora", FlexData::make_string(file));
+    }
     gen.apply_constant(kModelCfgPort, mc);
     Plan p;
     p.head = gen.planned_dwd_head();
     const auto cs = gen.declare_resources();
-    p.arena = bytes_of(cs, "vae-decode");
+    p.arena = bytes_of(cs, gen.decode_arena_label());
+    // The refine's decode is booked apart from the draft's, whose decoder
+    // would set it to its own small figure.
+    EXPECT_TRUE(gen.decode_arena_label() ==
+                (init ? "vae-decode:gen" : "vae-decode"));
+    // ...and its decoder revises that one.
+    VaeDecodeStage dec(&sess, "dec", std::vector<InEdge>{{&gen, 0}},
+                       cfg(ref2va));
+    EXPECT_TRUE(dec.arena_label() == gen.decode_arena_label());
     p.latent = bytes_of(cs, "gen-latent");
     p.audio_decode = bytes_of(cs, "gen-audio-decode");
     p.pcm = bytes_of(cs, "gen-pcm");
@@ -1413,6 +1452,36 @@ TEST(dwd_ultraframe, the_two_stages_book_what_they_run)
               r.latent_last == model_memory::kPhaseDecode);
   EXPECT_TRUE(r.audio_decode > 0 && r.pcm > 0 && !r.audio_vae);
   EXPECT_TRUE(s.audio_decode == 0 && s.audio_vae);
+  // With NO adapter the soundtrack's port alone tells a second pass --
+  // its soundtrack decoded, no silence encoded -- from a 2K refine.
+  const Plan ps = plan(true, true, nullptr, false);
+  const Plan pr = plan(true, false, nullptr, false);
+  EXPECT_TRUE(ps.audio_decode == r.audio_decode && ps.pcm > 0 &&
+              !ps.audio_vae && ps.head.empty());
+  EXPECT_TRUE(pr.audio_decode == 0 && pr.audio_vae);
+  // `dwd_output`: a draft asked for as PIXELS (a pixel-space upscaler
+  // next) hands the head its features and books that decode, its
+  // soundtrack still the refine's; a refine asked for its LATENT hands the
+  // VAE one, and no head is asked for.
+  const Plan dp = plan(false, false, "pixels");
+  const Plan rl = plan(true, true, "latent");
+  std::printf("  draft as pixels: head %s, arena %zu MB, features %zu MB to "
+              "'%s'; refine as a latent: head '%s', latent %zu MB\n",
+              dp.head.empty() ? "NOT asked" : "asked", dp.arena >> 20,
+              dp.latent >> 20, dp.latent_last.c_str(), rl.head.c_str(),
+              rl.latent >> 20);
+  EXPECT_TRUE(dp.head == file && dp.arena == r.arena &&
+              dp.latent == r.latent &&
+              dp.latent_last == model_memory::kPhaseDecode &&
+              dp.audio_decode == 0 && dp.pcm == 0 && !dp.audio_vae);
+  EXPECT_TRUE(rl.head.empty() && rl.latent == d.latent &&
+              rl.latent_last == model_memory::kPhaseDecode);
+  {
+    FlexData c = cfg(ref2va);
+    c.as_object().insert("dwd_output", FlexData::make_string("frames"));
+    GenerateVideoStage bad(&sess, "bad", std::vector<InEdge>{}, c);
+    EXPECT_TRUE(!bad.config_error().empty());
+  }
 }
 
 // THE GPU'S TIERS UNDER THE ADAPTER, on two real blocks at 4,096 video
@@ -1802,4 +1871,159 @@ TEST(dwd_ultraframe, the_refine_counts_its_steps_after_the_drafts)
   }
   std::error_code ec;
   fs::remove(cut, ec);
+}
+
+namespace {
+
+// `n` beats of one tensor (0: its stream ends with none), then the end.
+class SpSource : public TypedStage<SpSource> {
+public:
+  static constexpr const char* kTypeName = "ut-sp-source";
+  using TypedStage::TypedStage;
+  TensorBeat beat;
+  int left = 1;
+  Job
+  process(RuntimeContext& ctx) override
+  {
+    if (left <= 0) { ctx.signal_done(); co_return; }
+    --left;
+    TensorBeat tb = beat;
+    co_await ctx.write(0, make_payload<TensorBeatPayload>(std::move(tb)));
+    co_return;
+  }
+};
+
+class SpCollector : public TypedStage<SpCollector> {
+public:
+  static constexpr const char* kTypeName = "ut-sp-collector";
+  using TypedStage::TypedStage;
+  std::vector<std::vector<float>> got;
+  Job
+  process(RuntimeContext& ctx) override
+  {
+    auto in = co_await ctx.read(0);
+    if (!in) { ctx.signal_done(); co_return; }
+    if (const auto* tb = dynamic_cast<const TensorBeatPayload*>(in.get())) {
+      const auto v = tb->as_f32();
+      got.emplace_back(v, v + tb->element_count());
+    }
+    co_return;
+  }
+};
+
+TensorBeat
+sp_f32_(std::vector<std::int64_t> shape, float k)
+{
+  TensorBeat t;
+  t.dtype = TensorBeat::DType::F32;
+  std::size_t n = 1;
+  for (auto d : shape) { n *= (std::size_t)d; }
+  t.shape.assign(shape.begin(), shape.end());
+  t.resize_contiguous(n * 4);
+  float* p = reinterpret_cast<float*>(t.data.data());
+  for (std::size_t i = 0; i < n; ++i) { p[i] = 0.8f * std::sin(k * i); }
+  return t;
+}
+
+}  // namespace
+
+// A SECOND PASS THROUGH THE STAGE, on no adapter: handed an init latent
+// and its draft's soundtrack, generate-video writes both, the soundtrack
+// stepped. The port wired and no soundtrack on it -- an empty tensor, a
+// source that ended -- makes no clip: the plan booked a second pass, and
+// a held refine in its place would drop the keyframes and the sound. Not
+// wired, it is that refine: a latent and no soundtrack.
+//
+// Env: VPIPE_MINIMAX_H3_TEST_MODEL_PATH + VPIPE_DWD_ULTRAFRAME_BASE.
+TEST(dwd_ultraframe, a_second_pass_needs_its_drafts_sound)
+{
+  const std::string root = env_("VPIPE_MINIMAX_H3_TEST_MODEL_PATH");
+  const std::string base = env_("VPIPE_DWD_ULTRAFRAME_BASE");
+  if (root.empty() || base.empty()) {
+    std::printf("  SKIP: VPIPE_MINIMAX_H3_TEST_MODEL_PATH / "
+                "VPIPE_DWD_ULTRAFRAME_BASE unset\n");
+    return;
+  }
+  H3::Config dc;
+  std::string cerr;
+  ASSERT_TRUE(H3::config_from_json(base, dc, &cerr));
+  // 22 frames at 128 x 128, its soundtrack's latents at 24 fps.
+  const int lt = 7, lh = 8, lw = 8;
+  const int na = h3::audio_latent_num_frames(22);
+  enum class Sound { kGiven, kEmpty, kEnded, kUnwired };
+  auto run = [&](Sound how, std::vector<std::vector<float>>* lat,
+                 std::vector<std::vector<float>>* snd) {
+    Session sess;
+    auto pl = std::make_unique<Pipeline>("p", &sess);
+    auto source = [&](const char* id, TensorBeat b, int n) {
+      auto u = std::make_unique<SpSource>(&sess, id, std::vector<InEdge>{},
+                                          FlexData::make_object());
+      u->beat = std::move(b);
+      u->left = n;
+      auto* s = static_cast<SpSource*>(pl->insert_stage(std::move(u)));
+      s->allocate_oports(1);
+      return s;
+    };
+    TensorBeat text = sp_f32_({8, dc.text_dim}, 0.005f);
+    TensorBeat cond;
+    cond.dtype = TensorBeat::DType::Bf16;
+    cond.shape = text.shape;
+    cond.resize_contiguous((std::size_t)8 * dc.text_dim * 2);
+    for (std::size_t i = 0; i < (std::size_t)8 * dc.text_dim; ++i) {
+      std::uint32_t u;
+      std::memcpy(&u, text.data.data() + i * 4, 4);
+      const std::uint16_t b = (std::uint16_t)(u >> 16);
+      std::memcpy(cond.data.data() + i * 2, &b, 2);
+    }
+    std::vector<InEdge> edges(15, InEdge{nullptr, 0});
+    edges[0] = InEdge{source("cond", std::move(cond), 1), 0};
+    edges[11] = InEdge{source("init", sp_f32_({dc.video_channels, lt, lh,
+                                               lw}, 0.37f), 1), 0};
+    if (how != Sound::kUnwired) {
+      edges[14] = InEdge{source(
+          "sound", sp_f32_({h3::kAudioChannels, dc.audio_channels,
+                            how == Sound::kEmpty ? 0 : na}, 0.11f),
+          how == Sound::kEnded ? 0 : 1), 0};
+    }
+    FlexData c = FlexData::make_object();
+    auto o = c.as_object();
+    o.insert("hf_dir", FlexData::make_string(root));
+    o.insert("dit_dir", FlexData::make_string(base));
+    o.insert("width", FlexData::make_int(lw * 16));
+    o.insert("height", FlexData::make_int(lh * 16));
+    o.insert("frames", FlexData::make_int(22));
+    o.insert("fps", FlexData::make_real(24.0));
+    o.insert("steps", FlexData::make_int(1));
+    auto gu = std::make_unique<GenerateVideoStage>(&sess, "gen", edges, c);
+    auto* gen = static_cast<GenerateVideoStage*>(
+        pl->insert_stage(std::move(gu)));
+    auto collect = [&](const char* id, unsigned port) {
+      return static_cast<SpCollector*>(pl->insert_stage(
+          std::make_unique<SpCollector>(
+              &sess, id, std::vector<InEdge>{{gen, port}},
+              FlexData::make_object())));
+    };
+    auto* v = collect("v", 0);
+    auto* a = collect("a", 1);
+    PipelineRuntime rt(pl.get(), &sess);
+    if (!rt.launch()) { return false; }
+    rt.wait_idle();
+    rt.stop();
+    *lat = v->got;
+    *snd = a->got;
+    return true;
+  };
+  std::vector<std::vector<float>> v, a;
+  ASSERT_TRUE(run(Sound::kGiven, &v, &a));
+  EXPECT_TRUE(v.size() == 1 && a.size() == 1);
+  if (a.size() == 1) {
+    EXPECT_TRUE(a[0].size() ==
+                (std::size_t)h3::kAudioChannels * dc.audio_channels * na);
+  }
+  ASSERT_TRUE(run(Sound::kEmpty, &v, &a));
+  EXPECT_TRUE(v.empty() && a.empty());
+  ASSERT_TRUE(run(Sound::kEnded, &v, &a));
+  EXPECT_TRUE(v.empty() && a.empty());
+  ASSERT_TRUE(run(Sound::kUnwired, &v, &a));
+  EXPECT_TRUE(v.size() == 1 && a.empty());
 }

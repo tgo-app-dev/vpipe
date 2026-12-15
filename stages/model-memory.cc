@@ -1135,6 +1135,12 @@ lm_claims(const SessionContextIntf* session, const std::string& dir,
       const std::size_t gr = genai::MetalQwenModel::held_growth_bytes(*w, qc);
       const std::size_t disk = dir_weights_bytes(dir);
       // the experts as held: a GGUF's in their own blocks where they run so
+      // (the checkpoint's own head's: a standalone MTP head laid over it
+      // -- text-chat's mtp_model, MetalQwenModel::Config::gguf_head -- is
+      // not seen here. Its experts set every slot's width only where they
+      // are a wider format than the stack's -- a Q8_0 head over a Q4_K
+      // stack, by up to ~1.9x of the expert cache; the load sizes its
+      // cache with the head. unsloth's own GGUFs carry the head already.)
       const std::size_t nat =
           w->is_gguf()
               ? genai::MetalQwenModel::gguf_native_expert_bytes(dir, qc)

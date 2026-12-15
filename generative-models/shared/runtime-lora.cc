@@ -92,7 +92,13 @@ scalar_f32(const MetalLlamaWeights& w, const std::string& name,
 // every module `transformer.<module>`) -- the format Krea-2's published
 // adapters ship in, which bound NOTHING before it was listed. Tried after
 // the bare name, so a model whose own names begin with it still matches.
-const char* const kPrefixes[] = {"", "diffusion_model.", "transformer."};
+// "base_model.model." is a PeftModel's own state_dict saved as it is
+// (torch.save of get_peft_model's weights), and "ema.base_model.model."
+// that state_dict kept under its EMA: AnyFlow 2.0's released adapters
+// are torch files of `{"ema": state_dict}`.
+const char* const kPrefixes[] = {"", "diffusion_model.", "transformer.",
+                                 "base_model.model.",
+                                 "ema.base_model.model."};
 
 // Three spellings of a factor tensor are in the wild and they differ by
 // an infix: `<module>.lora_A.weight`, peft's

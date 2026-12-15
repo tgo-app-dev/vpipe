@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <CommonCrypto/CommonDigest.h>
 #include <cctype>
 #include <fstream>
@@ -3477,6 +3478,32 @@ MetalMiniMaxH3Transformer::lora_apply_(ComputeEncoder& enc,
   }
 }
 
+void
+MetalMiniMaxH3Transformer::lora_apply_rows_(ComputeEncoder& enc,
+                                            const SharedBuffer& x,
+                                            std::size_t x_off,
+                                            const LoraStack& st,
+                                            const SharedBuffer& y,
+                                            std::size_t y_off, int M, int N,
+                                            int K)
+{
+  if (st.empty() || M <= 0) { return; }
+  const int piece =
+      _lora_scratch_rows > 0
+          ? (int)std::min<std::size_t>(_lora_scratch_rows, (std::size_t)M)
+          : M;
+  // Each piece reuses the slot's [rows, rank] region (a piece is at most
+  // _lora_scratch_rows, a use's rank at most the slot's max_rank): the
+  // encoder is SERIAL (DispatchTypeSerial, ComputeEncoder's default), so
+  // a piece's x A^T runs after the one before read it. Not to be called
+  // inside a concurrent_scope.
+  for (int m0 = 0; m0 < M; m0 += piece) {
+    const int m = std::min(piece, M - m0);
+    lora_apply_(enc, x, x_off + (std::size_t)m0 * (std::size_t)K, st, y,
+                y_off + (std::size_t)m0 * (std::size_t)N, m, N, K);
+  }
+}
+
 // PI-H3 ON FLASH (Config::curve_from): the stock pruned DiT checked --
 // its [knots, 8] curve table, the release's 50 blocks' AdaLN -- and the
 // config made the pruned form's (curve_grid, the AdaLN's 8 inputs).
@@ -4297,6 +4324,14 @@ MetalMiniMaxH3Transformer::lora_bytes() const
          sl.set_final_norm.byte_size() + sl.pset_final.byte_size();
     for (const SharedBuffer& d : sl.pset) { n += d.byte_size(); }
     n += sl.dwd_norm.size() * sizeof(float);
+    // AnyFlow 2.0's curvature heads: A on the GPU, the whole B f32 in
+    // CPU memory, and a step's folded B (its A the head's) a step of the
+    // run; a plain head LoRA's pair.
+    for (const LoraSlot::BasisHead* h : {&sl.basis_video, &sl.basis_audio}) {
+      n += fb(h->f) + h->b.size() * sizeof(float);
+      for (const LoraFactors& f : h->step) { n += f.b.byte_size(); }
+    }
+    n += fb(sl.head_video) + fb(sl.head_audio);
   }
   // ...and the set a streamed block's factors are read into.
   for (const BlockLora& bl : _lora_stream) {
@@ -4480,6 +4515,7 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
     return std::string::npos;
   };
   std::size_t main = 0;
+  int af_steps = -1, af_basis = 0;   // an AnyFlow 2.0 file's, read once
   std::map<std::string, std::size_t> per_role;   // largest across blocks
   std::map<std::string, int> fused;              // q|k|v ranks summed
   // On a RELEASED DiT an AdaLN module over the pruned form's 8-D point
@@ -4543,6 +4579,20 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
     // included): those stay f32 on the host (lora::HostFactors).
     const bool host = nm.find("time_embedder") != std::string::npos;
     std::size_t b = n * (host ? 4 : 2);
+    // AnyFlow 2.0's curvature heads (bind_basis_heads_): B [basis * N,
+    // rank] held whole in f32, and a step's mix of it, bf16 [N, rank], a
+    // step of the run -- booked at the release's step count; a longer run
+    // (`steps`, a config's sigmas) folds ~N x rank x 2 bytes more a step.
+    if (pb != std::string::npos &&
+        nm.find("proj_out.basis_proj") != std::string::npos) {
+      if (af_steps < 0) {
+        AnyFlow2 a;
+        af_steps = anyflow2_of(path, &a, nullptr) ? a.steps : 0;
+        af_basis = a.basis;
+      }
+      b = n * 4 + (af_basis > 0 ? n * 2 / (std::size_t)af_basis : 0) *
+                      (std::size_t)std::max(af_steps, 1);
+    }
     // A RANK's share of a split projection's factor (tp_cut_lora_), in a
     // main or refiner block: q|k|v's and fc1's B to its rows, the out
     // projection's and fc2's A to its columns -- whole multiples of the
@@ -6636,6 +6686,34 @@ MetalMiniMaxH3Transformer::bind_lora_(const LoraSpec& spec, LoraSlot& slot,
                       ad->has(b + "ff.net.2");
     if (i >= 3) { break; }
   }
+  // The heads in diffusers' names (`proj_out`, an AnyFlow 2.0 file's
+  // curvature heads) with no block module in either spelling: the
+  // diffusers branch binds them. Beside this model's own block names
+  // they would be one half of a file in two spellings: refused, not
+  // half dropped.
+  const bool d_heads = ad->has("proj_out") || ad->has("audio_proj_out") ||
+                       ad->has("proj_out.basis_proj") ||
+                       ad->has("audio_proj_out.basis_proj");
+  if (d_heads && !diffusers_names) {
+    bool own_blocks = false;
+    for (int i = 0; i < _cfg.n_layers && !own_blocks && i < 4; ++i) {
+      const std::string b = "blocks." + std::to_string(_cfg.src_layer(i)) +
+                            ".";
+      own_blocks = ad->has(b + "attn.qkv_proj") ||
+                   ad->has(b + "attn.out_proj") ||
+                   ad->has(b + "mlp.fc1") || ad->has(b + "mlp.fc2");
+    }
+    if (own_blocks) {
+      if (err != nullptr) {
+        *err = "minimax-h3 lora: '" + spec.path + "' names its blocks in "
+               "this model's spelling (`blocks.N.attn.qkv_proj`) and its "
+               "output heads in diffusers' (`proj_out`): one spelling a "
+               "file";
+      }
+      return false;
+    }
+    diffusers_names = true;
+  }
   // Overwrites in one spelling and factors in the other: one half would
   // bind and the other be dropped -- a model the distillation never saw.
   if (set_took) {
@@ -6776,11 +6854,18 @@ MetalMiniMaxH3Transformer::bind_lora_(const LoraSpec& spec, LoraSlot& slot,
     }
     ad->bind("norm_out.linear", 2 * H, c.time_dim, &slot.final_adaln);
     // The timestep MLP (diffusers' `time_embedder.linear_1/2`) and, for
-    // a flow-map adapter, its endpoint twin -- on the host, in f32.
+    // a flow-map adapter, its endpoint twin -- on the CPU, in f32.
     if (!bind_flow_map_(*ad, spec.path, slot, err)) { return false; }
+    // AnyFlow 2.0's curvature heads, the two output projections' own
+    // (or a plain LoRA on them).
+    if (!bind_basis_heads_(*ad, spec.path, slot, err)) { return false; }
     slot.modules  = ad->modules() + slot.curve.branches + slot.sets;
     slot.banded   = banded;
-    slot.max_rank = ad->max_rank();
+    // The heads' rank sizes the slot's scratch with the blocks': their
+    // x A^T lands in the same region (lora_apply_rows_).
+    slot.max_rank = std::max({ad->max_rank(), slot.basis_video.f.rank,
+                              slot.basis_audio.f.rank, slot.head_video.rank,
+                              slot.head_audio.rank});
     if (c.pruned() &&
         !bind_pruned_adaln_(ad.get(), spec.path, /*diffusers=*/true, slot,
                             err)) {
@@ -6839,9 +6924,32 @@ MetalMiniMaxH3Transformer::bind_lora_(const LoraSpec& spec, LoraSlot& slot,
   // in THIS spelling is bound whole or refused -- never bound as a plain
   // LoRA with its endpoint embedder silently left behind.
   if (!bind_flow_map_(*ad, spec.path, slot, err)) { return false; }
+  // A plain LoRA on an output head, in this model's names.
+  for (auto [name, f, n] :
+       {std::tuple{"final_layer.video_out", &slot.head_video,
+                   c.video_patch_elems()},
+        std::tuple{"final_layer.audio_out", &slot.head_audio,
+                   c.audio_channels}}) {
+    if (!ad->has(name)) { continue; }
+    if ((f == &slot.head_audio && !c.audio) || !ad->bind(name, n, H, f) ||
+        f->banded()) {
+      if (err != nullptr) {
+        *err = fmt("minimax-h3 lora: '{}': {}'s LoRA is not [{}, rank] by "
+                   "[rank, {}] on this DiT", spec.path, name, n, H)();
+      }
+      return false;
+    }
+    if (_mc->session() != nullptr) {
+      _mc->session()->info(fmt(
+          "MetalMiniMaxH3Transformer: '{}' carries a LoRA on {} -- applied "
+          "after its GEMM (before AnyFlow 2.0's support, such factors "
+          "were dropped)", spec.path, name));
+    }
+  }
 
   slot.modules  = ad->modules() + slot.curve.branches + slot.sets;
-  slot.max_rank = ad->max_rank();
+  slot.max_rank = std::max({ad->max_rank(), slot.head_video.rank,
+                            slot.head_audio.rank});
   // PRUNED: the AdaLN's `.diff` patches and full-model modules, as f32
   // deltas on the trunk's projections (counted into `modules`).
   if (c.pruned() &&
@@ -7428,7 +7536,8 @@ MetalMiniMaxH3Transformer::ultraframe_grid(std::string_view mode,
 std::vector<double>
 MetalMiniMaxH3Transformer::two_stage_sigmas(const SamplingContract& c,
                                             std::string_view mode,
-                                            int stage, double video_shift)
+                                            int stage, double video_shift,
+                                            double refine_start)
 {
 #pragma clang fp contract(off)
   std::vector<double> raw = c.sigmas;
@@ -7460,6 +7569,13 @@ MetalMiniMaxH3Transformer::two_stage_sigmas(const SamplingContract& c,
     out.push_back(0.0);
   } else {
     out.assign(full.begin() + split, full.end());
+    if (refine_start > 0.0 && refine_start <= 1.0) {
+      std::vector<double> from{refine_start};
+      for (std::size_t i = 1; i < out.size(); ++i) {
+        if (out[i] < refine_start) { from.push_back(out[i]); }
+      }
+      out = std::move(from);
+    }
   }
   return out;
 }
@@ -7545,8 +7661,596 @@ MetalMiniMaxH3Transformer::contract_of(const std::string& file,
     return true;
   }
   if (why.empty() && pi_flow_contract_of(file, out, &why)) { return true; }
+  if (why.empty() && anyflow2_contract_of(file, out, &why)) { return true; }
   if (err != nullptr) { *err = why; }
   return false;
+}
+
+// ---- AnyFlow 2.0 ------------------------------------------------------
+//
+// NVlabs/AnyFlow's AnyFlow 2.0 adapters for H3 T2VA and Ref2VA: a peft
+// LoRA (rank 256, alpha 256) on every block's attention and feed-forward
+// and the token refiner's, saved as a torch file `{"ema": state_dict}`,
+// and two CURVATURE HEADS (Anyflow2CurvatureHead) in place of the output
+// projections -- see basis_heads(). Their sampler is plain Euler on a
+// grid of the release's (H3FlowMapDiscreteScheduler), which the
+// release's `inference.yml` beside the file states.
+
+namespace {
+
+// The few keys of a release's inference.yml, by their dotted path
+// (`models.scheduler_cfg.shift`). Block mappings of scalars alone --
+// what the release writes; a flow list (`[4]`) is kept as its text.
+std::map<std::string, std::string>
+read_yaml_scalars(const std::string& path)
+{
+  std::map<std::string, std::string> out;
+  std::ifstream in(path);
+  if (!in) { return out; }
+  std::vector<std::pair<int, std::string>> stack;   // indent, key
+  std::string line;
+  auto trim = [](std::string v) {
+    const auto a = v.find_first_not_of(" \t\r");
+    if (a == std::string::npos) { return std::string(); }
+    const auto b = v.find_last_not_of(" \t\r");
+    return v.substr(a, b - a + 1);
+  };
+  while (std::getline(in, line)) {
+    // A comment: '#' at a line's start or after a space.
+    for (std::size_t i = 0; i < line.size(); ++i) {
+      if (line[i] == '#' && (i == 0 || line[i - 1] == ' ')) {
+        line.resize(i);
+        break;
+      }
+    }
+    if (trim(line).empty()) { continue; }
+    const int indent = (int)line.find_first_not_of(' ');
+    const auto colon = line.find(':', (std::size_t)indent);
+    if (colon == std::string::npos) { continue; }
+    const std::string key =
+        trim(line.substr((std::size_t)indent, colon - (std::size_t)indent));
+    const std::string val = trim(line.substr(colon + 1));
+    while (!stack.empty() && stack.back().first >= indent) {
+      stack.pop_back();
+    }
+    std::string full;
+    for (const auto& [ind, k] : stack) { full += k + "."; }
+    full += key;
+    if (val.empty()) {
+      stack.emplace_back(indent, key);
+    } else {
+      out[full] = val;
+    }
+  }
+  return out;
+}
+
+bool
+yaml_number(const std::map<std::string, std::string>& y,
+            const std::string& key, double* v)
+{
+  const auto it = y.find(key);
+  if (it == y.end()) { return false; }
+  std::string t = it->second;
+  // `[4]`: a flow list's first entry.
+  if (!t.empty() && t.front() == '[') {
+    t = t.substr(1, t.find_first_of(",]") - 1);
+  }
+  try {
+    std::size_t used = 0;
+    *v = std::stod(t, &used);
+    return used > 0;
+  } catch (...) {
+    return false;
+  }
+}
+
+}  // namespace
+
+// Read once a file as it is: every contract_of falls through to it, and
+// lora_footprint and the binder ask again. Keyed by the path and the
+// file's and its inference.yml's modification times (or absence).
+bool
+MetalMiniMaxH3Transformer::anyflow2_of(const std::string& file,
+                                       AnyFlow2* out, std::string* err)
+{
+  struct Read {
+    std::string key;
+    bool ok = false;
+    AnyFlow2 a;
+    std::string err;
+  };
+  static std::mutex mu;
+  static std::map<std::string, Read> cache;
+  namespace fs = std::filesystem;
+  auto stamp = [](const fs::path& f) {
+    std::error_code ec;
+    const auto t = fs::last_write_time(f, ec);
+    return ec ? std::string("-")
+              : std::to_string((long long)t.time_since_epoch().count());
+  };
+  const std::string key =
+      stamp(file) + "|" +
+      stamp(fs::path(file).parent_path() / "inference.yml");
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    const auto it = cache.find(file);
+    if (it != cache.end() && it->second.key == key) {
+      if (err != nullptr) { *err = it->second.err; }
+      if (it->second.ok && out != nullptr) { *out = it->second.a; }
+      return it->second.ok;
+    }
+  }
+  Read r;
+  r.key = key;
+  r.ok = anyflow2_read_(file, &r.a, &r.err);
+  if (err != nullptr) { *err = r.err; }
+  if (r.ok && out != nullptr) { *out = r.a; }
+  std::lock_guard<std::mutex> lk(mu);
+  cache[file] = std::move(r);
+  return cache[file].ok;
+}
+
+bool
+MetalMiniMaxH3Transformer::anyflow2_read_(const std::string& file,
+                                          AnyFlow2* out, std::string* err)
+{
+  if (err != nullptr) { err->clear(); }
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = "'" + file + "': " + m; }
+    return false;
+  };
+  // Told by its heads' factors, whatever else it holds -- or, ONE head
+  // for every basis (a plain `proj_out` LoRA, which the reference's
+  // expand_singlehead_lora repeats), by the inference.yml beside it
+  // stating its bases: a plain head LoRA alone says nothing.
+  bool heads = false, single = false;
+  {
+    const auto w = MetalLlamaWeights::open(file);
+    if (!w.has_value()) { return false; }
+    for (const std::string& t : w->tensor_names()) {
+      if (t.find("proj_out.basis_proj.lora_") != std::string::npos) {
+        heads = true;
+        break;
+      }
+      for (const char* pre : {"", "diffusion_model.", "transformer.",
+                              "base_model.model.",
+                              "ema.base_model.model."}) {
+        const std::string m = std::string(pre) + "proj_out.lora_";
+        single = single || t.compare(0, m.size(), m) == 0;
+      }
+    }
+    if (!heads && !single) { return false; }
+  }
+  AnyFlow2 a;
+  a.single_head = !heads;
+  const std::filesystem::path yml =
+      std::filesystem::path(file).parent_path() / "inference.yml";
+  std::error_code ec;
+  if (!heads && !std::filesystem::is_regular_file(yml, ec)) {
+    return false;
+  }
+  if (std::filesystem::is_regular_file(yml, ec)) {
+    const auto y = read_yaml_scalars(yml.string());
+    const std::string tc = "models.transformer_cfg.";
+    const std::string bc = tc + "continuous_basis_cfg.";
+    if (!heads) {
+      bool bases = false;
+      for (const auto& [k, v] : y) {
+        bases = bases || k.compare(0, bc.size(), bc) == 0;
+      }
+      if (!bases) { return false; }
+    }
+    if (const auto it = y.find(tc + "subfolder"); it != y.end()) {
+      a.trunk = it->second;
+    }
+    if (a.trunk != "transformer" && a.trunk != "transformer_ref") {
+      return fail(fmt("its inference.yml names the trunk '{}'; H3's are "
+                      "`transformer` and `transformer_ref`", a.trunk)());
+    }
+    double v = 0.0;
+    if (yaml_number(y, bc + "num_horizon_basis", &v)) { a.basis = (int)v; }
+    if (yaml_number(y, bc + "video_shift", &v)) { a.head_video_shift = v; }
+    if (yaml_number(y, bc + "audio_shift", &v)) { a.head_audio_shift = v; }
+    if (yaml_number(y, tc + "lora_config.lora_rank", &v)) {
+      a.lora_rank = (int)v;
+    }
+    if (yaml_number(y, tc + "lora_config.lora_alpha", &v)) {
+      a.lora_alpha = (int)v;
+    }
+    if (yaml_number(y, "models.scheduler_cfg.shift", &v)) {
+      a.video_shift = v;
+    }
+    if (yaml_number(y, "models.audio_scheduler_cfg.shift", &v)) {
+      a.audio_shift = v;
+    }
+    double fv = 1.0, fa = 1.0;
+    const bool hv = yaml_number(
+        y, "models.scheduler_cfg.final_step_size_scale", &fv);
+    const bool ha = yaml_number(
+        y, "models.audio_scheduler_cfg.final_step_size_scale", &fa);
+    if (hv && ha && fv != fa) {
+      return fail(fmt("its inference.yml scales the video's final step by "
+                      "{} and the audio's by {}; one grid runs both", fv,
+                      fa)());
+    }
+    a.final_step_size_scale = hv ? fv : ha ? fa : 1.0;
+    if (yaml_number(y, "val.sample_cfg.num_inference_steps", &v)) {
+      a.steps = (int)v;
+    }
+  } else {
+    // A file alone: the release's own facts by its path's names.
+    const std::string p = file;
+    std::string lower(p.size(), ' ');
+    std::transform(p.begin(), p.end(), lower.begin(),
+                   [](unsigned char ch) { return (char)std::tolower(ch); });
+    const std::string base =
+        std::filesystem::path(lower).filename().string();
+    if (lower.find("ref2va") != std::string::npos) {
+      a.trunk = "transformer_ref";
+      a.final_step_size_scale = 0.6;
+    } else if (lower.find("t2va") != std::string::npos) {
+      a.final_step_size_scale = 0.5;
+    } else {
+      return fail("an AnyFlow 2.0 adapter with no inference.yml beside it, "
+                  "and a name that says neither H3-T2VA nor H3-Ref2VA");
+    }
+    const auto st = base.rfind("step");
+    std::size_t d = st;
+    while (st != std::string::npos && d > 0 &&
+           std::isdigit((unsigned char)base[d - 1])) {
+      --d;
+    }
+    if (st != std::string::npos && d < st) {
+      a.steps = std::atoi(base.substr(d, st - d).c_str());
+    }
+  }
+  if (a.steps < 1) {
+    return fail("an AnyFlow 2.0 adapter that states no step count (its "
+                "inference.yml's `num_inference_steps`, or `<N>step` in "
+                "its name)");
+  }
+  if (a.basis < 1 || a.head_video_shift <= 0.0 || a.head_audio_shift <= 0.0 ||
+      a.video_shift <= 0.0 || a.audio_shift <= 0.0 ||
+      !(a.final_step_size_scale > 0.0) ||
+      !std::isfinite(a.final_step_size_scale)) {
+      return fail("its inference.yml states a basis count, a shift or a "
+                  "final step scale that is not positive");
+  }
+  if (out != nullptr) { *out = std::move(a); }
+  return true;
+}
+
+bool
+MetalMiniMaxH3Transformer::anyflow2_contract_of(const std::string& file,
+                                                SamplingContract* out,
+                                                std::string* err)
+{
+  AnyFlow2 a;
+  if (!anyflow2_of(file, &a, err)) { return false; }
+  SamplingContract c;
+  c.release = fmt("AnyFlow 2.0 {}-step", a.steps)();
+  c.trunk = a.trunk;
+  c.task = a.trunk == "transformer_ref" ? "ref2va" : "fl2va";
+  // get_raw_timesteps: linspace(1, 0, N + 1) in float64, the first N
+  // replaced by 1 - i / (N - 1 + scale), all cast to float32.
+  const int N = a.steps;
+  const double f = a.final_step_size_scale;
+  for (int i = 0; i < N; ++i) {
+    const double t = f != 1.0 ? 1.0 - (double)i / ((double)(N - 1) + f)
+                              : 1.0 - (double)i / (double)N;
+    c.sigmas.push_back((double)(float)t);
+  }
+  c.sigmas.push_back(0.0);
+  c.video_shift = a.video_shift;
+  c.audio_shift = a.audio_shift;
+  c.shift_f32 = true;
+  c.anyflow2 = true;
+  if (out != nullptr) { *out = std::move(c); }
+  return true;
+}
+
+std::vector<double>
+MetalMiniMaxH3Transformer::basis_weights(double t, double r, int basis,
+                                         double shift)
+{
+  std::vector<double> w((std::size_t)std::max(basis, 0), 0.0);
+  if (basis <= 0) { return w; }
+  const double k = shift - 1.0;
+  // H3 time is 1 - sigma(raw); the bases lie in 1 - raw.
+  auto raw = [&](double mt) { return (1.0 - mt) / (1.0 + k * mt); };
+  const double start = std::clamp(1.0 - raw(t), 0.0, 1.0);
+  const double end = std::clamp(1.0 - raw(r), 0.0, 1.0);
+  const double spacing = basis > 1 ? 1.0 / (double)(basis - 1) : 1.0;
+  auto center = [&](int i) { return (double)i * spacing; };
+  auto point = [&](double v) {
+    if (basis == 1) {
+      w[0] = 1.0;
+      return;
+    }
+    for (int i = 0; i < basis; ++i) {
+      w[(std::size_t)i] = std::max(
+          0.0, 1.0 - std::fabs(v - center(i)) * (double)(basis - 1));
+    }
+  };
+  const double interval = end - start;
+  if (basis == 1 || interval < 1e-6) {
+    point(start);
+    return w;
+  }
+  // The exact weighted mean of a linear piece against d(time)/du over
+  // [left, right]; its series where beta is small.
+  auto segment = [&](double left, double right, double slope,
+                     double at_left) {
+    const double length = std::max(0.0, right - left);
+    const double z_left = 1.0 + k * (1.0 - left);
+    const double z_right = z_left - k * length;
+    const double mass = shift * length / (z_left * z_right);
+    const double beta = k * length / z_left;
+    double frac;
+    if (std::fabs(beta) < 1e-3) {
+      frac = 0.5 + beta / 6.0 + beta * beta / 12.0 +
+             beta * beta * beta / 20.0;
+    } else {
+      frac = (beta + (1.0 - beta) * std::log1p(-beta)) / (beta * beta);
+    }
+    return mass * (at_left + slope * length * frac);
+  };
+  const double z_start = 1.0 + k * (1.0 - start);
+  const double z_end = 1.0 + k * (1.0 - end);
+  const double delta = shift * interval / (z_start * z_end);
+  const double safe = delta == 0.0 ? 1.0 : delta;
+  for (int i = 0; i < basis; ++i) {
+    const double c = center(i);
+    double left = std::max(start, c - spacing);
+    double right = std::min(end, c);
+    const double rising =
+        segment(left, right, 1.0 / spacing, 1.0 + (left - c) / spacing);
+    left = std::max(start, c);
+    right = std::min(end, c + spacing);
+    const double falling =
+        segment(left, right, -1.0 / spacing, 1.0 - (left - c) / spacing);
+    w[(std::size_t)i] = (rising + falling) / safe;
+  }
+  return w;
+}
+
+std::string
+MetalMiniMaxH3Transformer::basis_interval_refused(double t, double r,
+                                                  double shift)
+{
+  const double k = shift - 1.0;
+  auto raw = [&](double mt) { return (1.0 - mt) / (1.0 + k * mt); };
+  const double start = 1.0 - raw(t), end = 1.0 - raw(r);
+  // The reference's own (_coefficients: 1e-5; its 1e-6 is the empty
+  // interval's test, basis_weights').
+  constexpr double eps = 1e-5;
+  if (!std::isfinite(start) || !std::isfinite(end) || start < -eps ||
+      start > 1.0 + eps || end < -eps || end > 1.0 + eps) {
+    return fmt("the interval ({}, {}) lies outside [0, 1] in the bases' "
+               "time", t, r)();
+  }
+  if (start > end + eps) {
+    return fmt("the interval ({}, {}) runs backwards: a step that ends "
+               "noisier than it starts", t, r)();
+  }
+  return {};
+}
+
+std::string
+MetalMiniMaxH3Transformer::basis_base_replaced_(int out_head) const
+{
+  bool live = false;
+  for (const LoraSlot& sl : _lora) {
+    if (sl.scale != 0.0f && !sl.basis_video.b.empty()) { live = true; }
+  }
+  if (!live) { return {}; }
+  // The copies repeat the checkpoint's head WEIGHT: a fold over another
+  // (a per-step head, another adapter's head overwrite) is not the
+  // trained head. The rest refused here are few-step distillations of
+  // their own -- pi-H3's output AdaLN and norm, DWD's pixel head -- which
+  // do not compose with AnyFlow 2.0's, and are refused as that. What
+  // only ADDS (another slot's block or head LoRA, a final AdaLN LoRA, a
+  // ControlNet's hints) runs beside the heads.
+  if (out_head >= 0) {
+    return "a per-step output head (set_step_heads) replaces the head "
+           "the curvature heads repeat";
+  }
+  for (const LoraSlot& sl : _lora) {
+    if (sl.scale == 0.0f) { continue; }
+    if (!sl.set_video_out.w.empty() || !sl.set_audio_out.w.empty()) {
+      return "another adapter replaces an output head the curvature heads "
+             "repeat";
+    }
+    if (!sl.set_final_norm.empty() || !sl.pset_final.empty()) {
+      return "another adapter replaces the output AdaLN or norm the heads "
+             "read";
+    }
+    if (sl.dwd) {
+      return "a DWD adapter makes the frames by its pixel head";
+    }
+  }
+  return {};
+}
+
+bool
+MetalMiniMaxH3Transformer::anyflow2_live() const
+{
+  const SamplingContract* c = sampling_contract();
+  return basis_heads() || (c != nullptr && c->anyflow2);
+}
+
+bool
+MetalMiniMaxH3Transformer::basis_heads() const
+{
+  for (const LoraSlot& sl : _lora) {
+    if (sl.scale != 0.0f && !sl.basis_video.b.empty()) { return true; }
+  }
+  return false;
+}
+
+bool
+MetalMiniMaxH3Transformer::set_basis_steps(const std::vector<float>& vt,
+                                           const std::vector<float>& vr,
+                                           const std::vector<float>& at,
+                                           const std::vector<float>& ar,
+                                           std::string* err)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = "AnyFlow 2.0 heads: " + m; }
+    return false;
+  };
+  if (vr.size() != vt.size() || at.size() != vt.size() ||
+      ar.size() != vt.size()) {
+    return fail("the two modalities' timesteps and endpoints differ in "
+                "count");
+  }
+  if (const std::string why = basis_base_replaced_(-1); !why.empty()) {
+    return fail(why);
+  }
+  for (LoraSlot& sl : _lora) {
+    for (LoraSlot::BasisHead* h : {&sl.basis_video, &sl.basis_audio}) {
+      if (h->b.empty()) { continue; }
+      const bool vid = h == &sl.basis_video;
+      const std::vector<float>& T = vid ? vt : at;
+      const std::vector<float>& R = vid ? vr : ar;
+      const int rank = h->f.rank, N = h->n;
+      const std::size_t blk = (std::size_t)N * (std::size_t)rank;
+      h->step.clear();
+      h->step.resize(T.size());
+      std::vector<float> mix(blk);
+      for (std::size_t i = 0; i < T.size(); ++i) {
+        if (const std::string why = basis_interval_refused(
+                (double)T[i], (double)R[i], h->shift);
+            !why.empty()) {
+          return fail(fmt("step {}'s {} head: {}", i,
+                          vid ? "video" : "audio", why)());
+        }
+        const std::vector<double> w =
+            basis_weights((double)T[i], (double)R[i], h->basis, h->shift);
+        std::fill(mix.begin(), mix.end(), 0.0f);
+        for (int b = 0; b < h->basis; ++b) {
+          const float wb = (float)w[(std::size_t)b];
+          if (wb == 0.0f) { continue; }
+          const float* src = h->b.data() + (std::size_t)b * blk;
+          for (std::size_t j = 0; j < blk; ++j) { mix[j] += wb * src[j]; }
+        }
+        LoraFactors& f = h->step[i];
+        f.rank = rank;
+        f.a = h->f.a.subview(0, h->f.a.byte_size());
+        f.b = _mc->make_shared_buffer(blk * 2);
+        if (f.b.empty()) { return fail("a step's head cannot be allocated"); }
+        auto* d = static_cast<std::uint16_t*>(f.b.contents());
+        for (std::size_t j = 0; j < blk; ++j) { d[j] = f32_to_bf16_(mix[j]); }
+      }
+    }
+  }
+  return true;
+}
+
+bool
+MetalMiniMaxH3Transformer::bind_basis_heads_(lora::Adapter& ad,
+                                             const std::string& path,
+                                             LoraSlot& slot,
+                                             std::string* err)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = "minimax-h3 lora: '" + path + "': " + m; }
+    return false;
+  };
+  const Config& c = _cfg;
+  // A PLAIN LoRA on a head -- an AnyFlow 2.0 file with one head for
+  // every basis, or any adapter that trains the heads: one pair, on
+  // every forward.
+  const int VPE = c.video_patch_elems();
+  for (auto [name, f, n] :
+       {std::tuple{"proj_out", &slot.head_video, VPE},
+        std::tuple{"audio_proj_out", &slot.head_audio, c.audio_channels}}) {
+    if (!ad.has(name)) { continue; }
+    if (f == &slot.head_audio && !c.audio) {
+      return fail("a LoRA on the audio head, on a DiT with no audio "
+                  "branch");
+    }
+    if (!ad.bind(name, n, c.hidden, f) || f->banded()) {
+      return fail(fmt("{}'s LoRA is not [{}, rank] by [rank, {}]", name, n,
+                      c.hidden)());
+    }
+  }
+  if ((!slot.head_video.empty() || !slot.head_audio.empty()) &&
+      _mc->session() != nullptr) {
+    _mc->session()->info(fmt(
+        "MetalMiniMaxH3Transformer: '{}' carries a LoRA on the output "
+        "head{} -- applied after its GEMM (before AnyFlow 2.0's support, "
+        "such factors were dropped)", path,
+        !slot.head_video.empty() && !slot.head_audio.empty() ? "s" : ""));
+  }
+  const bool hv = ad.has("proj_out.basis_proj");
+  const bool ha = ad.has("audio_proj_out.basis_proj");
+  if (!hv && !ha) { return true; }
+  if (!slot.head_video.empty() || !slot.head_audio.empty()) {
+    return fail("an adapter with both a plain LoRA and curvature heads on "
+                "its output heads");
+  }
+  if (!hv || (c.audio && !ha)) {
+    return fail("an AnyFlow 2.0 adapter with one curvature head and not "
+                "the other");
+  }
+  if (ha && !c.audio) {
+    return fail("an AnyFlow 2.0 adapter with an audio head, on a DiT with "
+                "no audio branch");
+  }
+  if (c.pruned() || c.flash) {
+    return fail("an AnyFlow 2.0 adapter, trained on the released DiT; this "
+                "one is pruned");
+  }
+  AnyFlow2 a;
+  std::string why;
+  if (!anyflow2_of(path, &a, &why)) {
+    return fail(why.empty() ? "its curvature heads cannot be read" : why);
+  }
+  if (a.lora_rank > 0 && a.lora_alpha > 0 && a.lora_rank != a.lora_alpha) {
+    return fail(fmt("its inference.yml states lora_alpha {} at rank {}; "
+                    "this reader applies a peft file at alpha = rank",
+                    a.lora_alpha, a.lora_rank)());
+  }
+  const int H = c.hidden;
+  struct One {
+    const char* name;
+    LoraSlot::BasisHead* h;
+    int n;
+    double shift;
+  };
+  const One heads[] = {
+      {"proj_out.basis_proj", &slot.basis_video, c.video_patch_elems(),
+       a.head_video_shift},
+      {"audio_proj_out.basis_proj", &slot.basis_audio, c.audio_channels,
+       a.head_audio_shift}};
+  for (const One& o : heads) {
+    if (!ad.has(o.name)) { continue; }
+    LoraSlot::BasisHead& h = *o.h;
+    h.n = o.n;
+    h.basis = a.basis;
+    h.shift = o.shift;
+    if (!ad.bind(o.name, a.basis * o.n, H, &h.f) || h.f.banded()) {
+      return fail(fmt("{} is not [{} x {}, rank] by [rank, {}]", o.name,
+                      a.basis, o.n, H)());
+    }
+    const std::size_t nb = (std::size_t)a.basis * (std::size_t)o.n *
+                           (std::size_t)h.f.rank;
+    const auto* src = static_cast<const std::uint16_t*>(h.f.b.contents());
+    h.b.resize(nb);
+    for (std::size_t i = 0; i < nb; ++i) { h.b[i] = bf16_to_f32_(src[i]); }
+    // The whole B is the CPU's to mix; the GPU keeps A alone.
+    h.f.b = metal_compute::SharedBuffer{};
+  }
+  if (_mc->session() != nullptr) {
+    _mc->session()->info(fmt(
+        "MetalMiniMaxH3Transformer: '{}' carries AnyFlow 2.0 curvature "
+        "heads -- {} bases at rank {}, laid at shifts {}/{}, folded a step "
+        "at a time", path, a.basis, slot.basis_video.f.rank,
+        a.head_video_shift, a.head_audio_shift));
+  }
+  return true;
 }
 
 const MetalMiniMaxH3Transformer::SamplingContract*
@@ -11299,9 +12003,13 @@ MetalMiniMaxH3Transformer::release_forward_scratch()
   if (_i8) { _i8->release_scratch(); }
   // A ControlNet's stream and hint (control_scratch_bytes; booked apart
   // from scratch_bytes, as the stage books them).
-  freed += _ctl_x.byte_size() + _ctl_hint.byte_size();
+  freed += _ctl_x.byte_size() + _ctl_hint.byte_size() +
+           _ctl_tmp.byte_size();
+  for (const auto& b : _ctl_more_x) { freed += b.byte_size(); }
   _ctl_x = metal_compute::SharedBuffer{};
   _ctl_hint = metal_compute::SharedBuffer{};
+  _ctl_tmp = metal_compute::SharedBuffer{};
+  _ctl_more_x.clear();
   return freed;
 }
 
@@ -12643,6 +13351,38 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     return fail(fmt("output head {} asked for, {} loaded (set_step_heads)",
                     in.out_head, _step_out.size())());
   }
+  if (in.basis_step >= 0) {
+    for (const LoraSlot& sl : _lora) {
+      for (const LoraSlot::BasisHead* h :
+           {&sl.basis_video, &sl.basis_audio}) {
+        if (!h->b.empty() && in.basis_step >= (int)h->step.size()) {
+          return fail(fmt("curvature heads for step {} asked for, {} "
+                          "folded (set_basis_steps)", in.basis_step,
+                          h->step.size())());
+        }
+      }
+    }
+    if (const std::string why = basis_base_replaced_(in.out_head);
+        !why.empty()) {
+      return fail("AnyFlow 2.0 heads: " + why);
+    }
+  }
+  // A plain head LoRA over a per-step head (set_step_heads) is added to
+  // a weight it was not trained on -- as any LoRA over a replaced
+  // weight. Said once.
+  if (in.out_head >= 0 && !_head_lora_over_step_said &&
+      _mc->session() != nullptr) {
+    for (const LoraSlot& sl : _lora) {
+      if (sl.scale != 0.0f && !sl.head_video.empty()) {
+        _head_lora_over_step_said = true;
+        _mc->session()->info(fmt(
+            "MetalMiniMaxH3Transformer: a LoRA on the output head is added "
+            "over per-step head {}, which it was not trained on",
+            in.out_head));
+        break;
+      }
+    }
+  }
   // A layout with NO video rows is legal: TaoMate-H3's audio teacher is a
   // text + audio sequence, and the reference runs it as one.
   if (n_video > 0 && in.video == nullptr) {
@@ -12804,6 +13544,14 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       return fail("the control condition holds fewer rows than the "
                   "layout's video rows");
     }
+    for (const auto* m : in.more_controls) {
+      if (m == nullptr || m->byte_size() < want) {
+        return fail("a further control condition holds fewer rows than "
+                    "the layout's video rows");
+      }
+    }
+  } else if (!in.more_controls.empty()) {
+    return fail("further control conditions and no first one");
   }
   const int whole_max = whole_rows_max(c, vdn_on);
   if (band == 0 && seq > whole_max) {
@@ -15949,6 +16697,18 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     // to them, times the scale) is added after that main block.
     const bool ctl = in.control != nullptr;
     int ctl_next = 0;
+    // SEVERAL controls (a Step's more_controls): stream i its own, the
+    // first's _ctl_x; their hints summed into _ctl_hint at each place.
+    const int ctl_n = ctl ? 1 + (int)in.more_controls.size() : 0;
+    if (ctl && in.more_control_scales.size() != in.more_controls.size()) {
+      return fail("a strength each further control");
+    }
+    auto ctl_stream_x = [&](int i) -> SharedBuffer& {
+      return i == 0 ? _ctl_x : _ctl_more_x[(std::size_t)(i - 1)];
+    };
+    auto ctl_cond = [&](int i) -> const SharedBuffer& {
+      return i == 0 ? *in.control : *in.more_controls[(std::size_t)(i - 1)];
+    };
     // A step of rows the projections and adds run in: a band's, where the
     // forward is banded (s.nm is one band), else the whole sequence.
     const int ctl_step = band > 0 ? band : seq;
@@ -15981,7 +16741,16 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     };
     if (ctl) {
       const std::size_t xb = (std::size_t)seq * (std::size_t)H * 2;
-      for (SharedBuffer* b : {&_ctl_x, &_ctl_hint}) {
+      if (_ctl_more_x.size() != (std::size_t)(ctl_n - 1)) {
+        _ctl_more_x.resize((std::size_t)(ctl_n - 1));
+      }
+      // One control holds what control_scratch_bytes(seq, 1) books: a
+      // hint apart from a clip of several let go.
+      if (ctl_n == 1) { _ctl_tmp = SharedBuffer{}; }
+      std::vector<SharedBuffer*> bufs = {&_ctl_x, &_ctl_hint};
+      for (auto& b : _ctl_more_x) { bufs.push_back(&b); }
+      if (ctl_n > 1) { bufs.push_back(&_ctl_tmp); }
+      for (SharedBuffer* b : bufs) {
         if (b->byte_size() < xb) {
           *b = SharedBuffer{};
           *b = _mc->make_shared_buffer(xb);
@@ -15990,19 +16759,20 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
           }
         }
       }
-      ctl_copy(s.x, 0, _ctl_x, 0, seq);
-      std::size_t vo = 0;
-      for (const auto& run : L.video_runs) {
-        ctl_copy(*in.control, vo, _ctl_x, (std::size_t)run.start,
-                 run.count);
-        vo += (std::size_t)run.count;
-      }
-      for (int r0 = 0; r0 < seq; r0 += ctl_step) {
-        const int n = std::min(ctl_step, seq - r0);
-        gemm_(enc, _ctl_x, (std::size_t)r0 * H, _ctl_before, s.nm, 0, n, H,
-              H);
-        ctl_add(s.nm, 0, s.x, (std::size_t)r0, _ctl_x, (std::size_t)r0,
-                n);
+      for (int i = 0; i < ctl_n; ++i) {
+        SharedBuffer& cx = ctl_stream_x(i);
+        ctl_copy(s.x, 0, cx, 0, seq);
+        std::size_t vo = 0;
+        for (const auto& run : L.video_runs) {
+          ctl_copy(ctl_cond(i), vo, cx, (std::size_t)run.start, run.count);
+          vo += (std::size_t)run.count;
+        }
+        for (int r0 = 0; r0 < seq; r0 += ctl_step) {
+          const int n = std::min(ctl_step, seq - r0);
+          gemm_(enc, cx, (std::size_t)r0 * H, _ctl_before, s.nm, 0, n, H,
+                H);
+          ctl_add(s.nm, 0, s.x, (std::size_t)r0, cx, (std::size_t)r0, n);
+        }
       }
     }
     const bool kv_io = sattn && skv->on_disk();
@@ -16272,31 +17042,89 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
             _ctl_stream ? ctl_streamed : _ctl_blocks[(std::size_t)cn];
         const Linear& ca =
             _ctl_stream ? ctl_after_streamed : _ctl_after[(std::size_t)cn];
+        auto scale_rows = [&](const SharedBuffer& b, float k) {
+          enc.set_function(_fn_scale_inplace);
+          for (int e0 = 0; e0 < seq; e0 += elt_h) {
+            const int n = std::min(elt_h, seq - e0);
+            enc.set_buffer(0, b, (std::size_t)e0 * H * 2);
+            enc.set_constant(1, n * H);
+            enc.set_constant(2, k);
+            enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
+          }
+        };
+        // Each control's stream through this control block, its hint
+        // (the first's into _ctl_hint, a further one's beside it, scaled
+        // and added).
+        // The control block's AdaLN over the step's time embedding, once:
+        // a block reads s.mod and never writes it.
         mod_buf = &s.mod;
         mod_off = 0;
         gemm_(enc, s.temb, 0, cb.adaln, s.mod, 0, n_t, c.adaln_out(),
               c.time_dim);
-        ctl_mode = true;
-        if (band > 0) {
-          // The banded block reads and writes s.x by name: the control
-          // stream in its place for this block.
-          std::swap(s.x, _ctl_x);
-          _route_rows = seq;
-          block_banded(cb, Lx);
-          _route_rows = 0;
-          std::swap(s.x, _ctl_x);
-        } else {
-          block(cb, _ctl_x, seq, true, Lx);
+        for (int ci = 0; ci < ctl_n; ++ci) {
+          SharedBuffer& cx = ctl_stream_x(ci);
+          const SharedBuffer& hint = ci == 0 ? _ctl_hint : _ctl_tmp;
+          mod_buf = &s.mod;
+          mod_off = 0;
+          ctl_mode = true;
+          if (band > 0) {
+            // The banded block reads and writes s.x by name: the control
+            // stream in its place for this block.
+            std::swap(s.x, cx);
+            _route_rows = seq;
+            block_banded(cb, Lx);
+            _route_rows = 0;
+            std::swap(s.x, cx);
+          } else {
+            block(cb, cx, seq, true, Lx);
+          }
+          ctl_mode = false;
+          for (int r0 = 0; r0 < seq; r0 += ctl_step) {
+            const int n = std::min(ctl_step, seq - r0);
+            gemm_(enc, cx, (std::size_t)r0 * H, ca, hint,
+                  (std::size_t)r0 * H, n, H, H);
+          }
+          if (ci > 0) {
+            const float k = in.more_control_scales[(std::size_t)(ci - 1)];
+            if (k != 1.0f) { scale_rows(_ctl_tmp, k); }
+            ctl_add(_ctl_hint, 0, _ctl_tmp, 0, _ctl_hint, 0, seq);
+          } else if (ctl_n > 1 && in.control_scale != 1.0f) {
+            scale_rows(_ctl_hint, in.control_scale);
+          }
         }
-        ctl_mode = false;
-        for (int r0 = 0; r0 < seq; r0 += ctl_step) {
-          const int n = std::min(ctl_step, seq - r0);
-          gemm_(enc, _ctl_x, (std::size_t)r0 * H, ca, _ctl_hint,
-                (std::size_t)r0 * H, n, H, H);
-        }
-        if (!_ctl_audio) {
+        // The soundtrack's rows: none unless the ControlNet applies to
+        // them -- and never a CONDITION's (a reference soundtrack, a
+        // guide's audio: pinned rows, the leading
+        // num_condition_audio_rows of audio_indices, which the runs list
+        // in order), as a condition's video rows below.
+        {
           enc.set_function(_fn_fill_zero);
+          int cond_left = L.num_condition_audio_rows;
           for (const auto& run : L.audio_runs) {
+            const int cond = std::clamp(cond_left, 0, run.count);
+            cond_left -= cond;
+            const int zero = _ctl_audio ? cond : run.count;
+            for (int e0 = 0; e0 < zero; e0 += elt_h) {
+              const int n = std::min(elt_h, zero - e0);
+              enc.set_buffer(0, _ctl_hint,
+                             (std::size_t)(run.start + e0) * H * 2);
+              enc.set_constant(1, (std::uint32_t)(n * H));
+              enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
+            }
+          }
+        }
+        // No hint on a CONDITION's video rows -- a reference, a keyframe
+        // anchor, a guide's pinned frames, every run but the clip's own:
+        // a condition stays as given; its rows only steer the control
+        // blocks' attention (lay_beside_conditions).
+        {
+          bool zeroed = false;
+          for (const auto& run : L.video_runs) {
+            if (run.start == L.video_start) { continue; }
+            if (!zeroed) {
+              enc.set_function(_fn_fill_zero);
+              zeroed = true;
+            }
             for (int e0 = 0; e0 < run.count; e0 += elt_h) {
               const int n = std::min(elt_h, run.count - e0);
               enc.set_buffer(0, _ctl_hint,
@@ -16306,15 +17134,10 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
             }
           }
         }
-        if (in.control_scale != 1.0f) {
-          enc.set_function(_fn_scale_inplace);
-          for (int e0 = 0; e0 < seq; e0 += elt_h) {
-            const int n = std::min(elt_h, seq - e0);
-            enc.set_buffer(0, _ctl_hint, (std::size_t)e0 * H * 2);
-            enc.set_constant(1, n * H);
-            enc.set_constant(2, in.control_scale);
-            enc.dispatch({(unsigned)(n * H), 1, 1}, {256, 1, 1});
-          }
+        // One control: its strength after the rows' zeroing, as it
+        // always ran (several: each scaled before the sum).
+        if (ctl_n == 1 && in.control_scale != 1.0f) {
+          scale_rows(_ctl_hint, in.control_scale);
         }
         // The Neural Engine's split times its block's own work: the
         // control block's is drained first.
@@ -16835,21 +17658,54 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       const Linear& vout =
           in.out_head >= 0 ? _step_out[(std::size_t)in.out_head]
                            : set_video_out_();
+      // AnyFlow 2.0's curvature heads: the step's folded LoRA on each
+      // head (set_basis_steps), added after its GEMM.
+      // A plain head LoRA on every forward.
+      LoraStack vb;
+      for (const LoraSlot& sl : _lora) {
+        const std::size_t base =
+            _lora_scratch_rows * (std::size_t)sl.rank_prefix;
+        if (!sl.head_video.empty() && sl.scale != 0.0f) {
+          vb.add(sl.head_video, sl.scale, base);
+        }
+        if (in.basis_step >= 0 &&
+            (std::size_t)in.basis_step < sl.basis_video.step.size()) {
+          vb.add(sl.basis_video.step[(std::size_t)in.basis_step], sl.scale,
+                 base);
+        }
+      }
       std::size_t dst = 0;
       for (const h3::RowRun& r : L.video_runs) {
         if (r.count > 0) {
           gemm_(enc, s.proj, (std::size_t)r.start * H, vout, out.video,
                 dst * VPE, r.count, VPE, H);
+          lora_apply_rows_(enc, s.proj, (std::size_t)r.start * H, vb,
+                           out.video, dst * VPE, r.count, VPE, H);
         }
         dst += (std::size_t)r.count;
       }
     }
     if (n_audio > 0) {
+      LoraStack ab;
+      for (const LoraSlot& sl : _lora) {
+        const std::size_t base =
+            _lora_scratch_rows * (std::size_t)sl.rank_prefix;
+        if (!sl.head_audio.empty() && sl.scale != 0.0f) {
+          ab.add(sl.head_audio, sl.scale, base);
+        }
+        if (in.basis_step >= 0 &&
+            (std::size_t)in.basis_step < sl.basis_audio.step.size()) {
+          ab.add(sl.basis_audio.step[(std::size_t)in.basis_step], sl.scale,
+                 base);
+        }
+      }
       std::size_t dst = 0;
       for (const h3::RowRun& r : L.audio_runs) {
         if (r.count > 0) {
           gemm_(enc, s.proj, (std::size_t)r.start * H, set_audio_out_(),
                 out.audio, dst * AC, r.count, AC, H);
+          lora_apply_rows_(enc, s.proj, (std::size_t)r.start * H, ab,
+                           out.audio, dst * AC, r.count, AC, H);
         }
         dst += (std::size_t)r.count;
       }

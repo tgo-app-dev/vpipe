@@ -242,6 +242,12 @@ public:
   // loads no VAE), or empty. Plan-time, off the latched model config:
   // what vae-decode's plan asks of the stage that feeds it.
   std::string planned_dwd_head() const;
+
+  // The scratch label its clip's decode is booked under: "vae-decode", or
+  // its own where this stage REFINES an init latent -- a graph whose draft
+  // is decoded too has two decodes, and one's revision must not set the
+  // other's. By the wiring alone, so the decoder may ask at any time.
+  std::string decode_arena_label() const;
   // What a registered family's plan extension (video-host-ext.h) is told
   // beside the root: the latched model config, this stage's acceleration
   // bag and whether the box's GPU has matrix cores.
@@ -308,6 +314,12 @@ public:
   static bool h3_keyframes_beside_references(bool asked,
                                              bool have_references,
                                              bool h3_image);
+
+  // `pin_frames` / `pin_steps` as written: whole numbers apart by commas
+  // or spaces (brackets passed over). False, `*bad` the word that is not
+  // one. Public and static for the tests, as the rest here.
+  static bool parse_int_list(const std::string& text, std::vector<int>* out,
+                             std::string* bad);
   static std::vector<H3AnchorEnd> h3_anchor_ends(bool have_references,
                                                  int ref_frames,
                                                  bool last_only,
@@ -437,6 +449,10 @@ private:
   // An inpaint condition encoded with another recipe than the attached
   // release was trained on, said once a run.
   bool _ctl_recipe_said = false;
+  // ...and the control laid beside a request's other conditions.
+  bool _ctl_beside_said = false;
+  // How many controls the plan books: `controlnet_scales`' length, else 1.
+  int h3_control_count_() const;
 
   // The branch the CONFIG asks for, straight out of the beat.
   //
@@ -475,8 +491,12 @@ private:
   // (SamplingContract::split; DWD UltraFrame): this stage is its draft
   // without an init latent, its refine with one.
   bool h3_plan_two_stage_() const;
-  // The init_audio_latent port is wired (a two-stage refine's soundtrack).
+  // The init_audio_latent port is wired (a second pass's soundtrack).
   bool refines_audio_() const;
+  // This refine is the clip's SECOND PASS, its keyframes, pins and
+  // references its own: a two-stage adapter's, or any handed its
+  // draft's soundtrack.
+  bool h3_second_pass_() const;
   // The model config's DIALS (minimax-h3-dials.h) for one clip: the
   // constant rows set on the DiT (set_dials), the rows on a time curve
   // as `branches` over `lt` video latent frames and `alat` audio
@@ -549,13 +569,25 @@ private:
   GenerationInput _cond_in, _sampler_in, _scheduler_in, _cfg_in;
   GenerationInput _ref0_in, _ref1_in, _ref_video_in, _ref_audio_in,
                   _audio_cond_in, _init_in, _guide_in, _guide_audio_in,
-                  _init_audio_in, _control_in, _inpaint_in;
+                  _init_audio_in, _control_in, _inpaint_in, _controls_in,
+                  _pins_in, _soundtrack_in;
   std::unique_ptr<BeatPayloadIntf> _cond_beat, _neg_beat;
   std::unique_ptr<BeatPayloadIntf> _ref0_beat, _ref1_beat, _ref_video_beat,
                                    _ref_audio_beat, _audio_cond_beat,
                                    _init_beat, _guide_beat,
                                    _guide_audio_beat, _init_audio_beat,
-                                   _control_beat, _inpaint_beat;
+                                   _control_beat, _inpaint_beat,
+                                   _controls_beat, _pins_beat,
+                                   _soundtrack_beat;
+  // FURTHER CONTROLS (iport 17's list): this clip's, copied out of the
+  // list's items, and the ones run_h3_ lays beside the first.
+  std::vector<TensorBeatPayload> _ctl_more_items;
+  std::vector<const TensorBeatPayload*> _ctl_more_now;
+  // Each control's PLACE among all of them -- iport 15's 0 when a beat
+  // came there, the list's items after it, an empty item keeping its
+  // place -- the index of its strength in `controlnet_scales`.
+  int _ctl_first_index = 0;
+  std::vector<int> _ctl_more_index;
 
   // The last model-config beat, held UNPARSED. Which family's parser
   // reads it is not known until the checkpoint resolves, and a config
@@ -701,10 +733,22 @@ private:
   double      _keep_loaded = 0.0;
   // `keyframes_with_references`: anchors and a guide beside references.
   bool        _kf_with_refs = false;
+  // `pin_frames` / `pin_steps`: one a picture of iport 18's list.
+  std::vector<int> _pin_frames, _pin_steps;
+  // `dwd_output`: the pixel head's features or the latent on oport0 (auto:
+  // the features, but a two-stage adapter's draft its latent).
+  enum class DwdOut { kAuto, kLatent, kPixels };
+  DwdOut      _dwd_out = DwdOut::kAuto;
   std::string _h3_warm_key;
   bool        _h3_may_keep = false;
   // Kept warm now, if there was room: the DiT then is the manager's.
   bool keep_h3_warm_();
+  // The DiT and its adapters let go after a denoise finished or stopped --
+  // kept warm where the box has room, their phase claims'
+  // release reported; the preview's TAE with them.
+  void release_h3_denoiser_(LatentPreviewer::Scope* scope);
+  // The same for a plugin family's generator.
+  void release_plugin_gen_(LatentPreviewer::Scope* scope);
   // What a RANK holds (`tensor_parallel`; 0 when not split), as the
   // transformer books it (tp_held_bytes): at the int8 tier this stage
   // loads with, the bake's tables for four rows a step of the most steps
@@ -934,7 +978,8 @@ private:
     int frames = 0;                  // aligned pixel frames (17n + 5)
     std::vector<float>  audio_rows;  // [2 * alat, 32], DiT space
     std::vector<double> sigmas;
-    // A TWO-STAGE adapter's second stage (DWD UltraFrame): the keyframe
+    // A SECOND PASS -- a two-stage adapter's second stage (DWD
+    // UltraFrame), or any refine handed its draft's soundtrack: the keyframe
     // anchors are kept, and `audio_rows` is the draft's soundtrack,
     // re-noised to the audio's first sigma and STEPPED (else the silence
     // the refine is held at).
@@ -959,6 +1004,31 @@ private:
     int audio_latents = 0;
     int audio_stride  = 0;
   };
+  // A PIN (iport 18): one picture's latent frame, f32 [z, lh, lw],
+  // pinned at pixel frame `frame` of the clip for the first `steps`
+  // steps (0: all of them). Borrowed from the beat's list.
+  struct H3Pin {
+    int frame = 0;
+    int steps = 0;
+    const float* video = nullptr;
+  };
+  // This clip's pins and soundtrack, read by process() for run_h3_.
+  std::vector<H3Pin> _h3_pins_now;
+  std::vector<TensorBeatPayload> _h3_pin_items;
+  std::vector<float> _h3_soundtrack;   // DiT rows; empty: generated
+  bool _pins_ignored_said = false;
+  bool _soundtrack_ignored_said = false;
+  bool _pins_absent_said = false;       // wired, its source brought none
+  bool _soundtrack_absent_said = false;
+  // Read the pins' list against this clip's latent grid, `pin_frames`
+  // and `pin_steps`. False, having said why, when a pin does not fit: a
+  // clip asked to pass through a picture is not made without it.
+  bool parse_h3_pins_(const BeatPayloadIntf* list, int lh, int lw,
+                      int frames);
+  // The soundtrack latent [2, channels, m] as this clip's `alat` rows:
+  // cut to it, and a shorter one carried on with an encoded silence.
+  bool h3_soundtrack_rows_(const class TensorBeatPayload* t, int alat,
+                           int frames);
   // Read the guide beats against this clip: `frame` resolved (negative
   // from the end), the latent's geometry checked, the audio cut to the
   // soundtrack. False when there is no usable guide, after warning for

@@ -1,10 +1,16 @@
 #include "generative-models/qwen3/metal-qwen-model-exec.h"
 
 #include "generative-models/shared/dflash-drafter.h"
+#include "generative-models/lm-gguf-head.h"
+#include "generative-models/shared/gguf-dflash.h"
+#include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/weight-set.h"
 #include "common/flex-bag.h"
+#include "common/vpipe-format.h"
+#include "interfaces/session-context-intf.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 
 
@@ -32,8 +38,56 @@ MetalQwenModelExec::MetalQwenModelExec(
   // Through the session's manager, so a second stage naming this same
   // checkpoint gets the weights that are already resident instead of a
   // second copy of them.
-  _model = MetalQwenModel::load(open_weight_set(model_dir, session), mc,
-                                cfg);
+  // A standalone MTP head named as the MTP drafter (a qwen4exp GGUF's
+  // updated head published apart: gguf_qwen4exp_head_file) is laid over
+  // the checkpoint's own as its weights open, under a set of their own.
+  std::string head = cfg.gguf_head;
+  if (head.empty() && !cfg.mtp_dir.empty()) {
+    head = gguf_qwen4exp_head_file(cfg.mtp_dir);
+    std::string herr;
+    if (!head.empty() &&
+        !gguf_qwen4exp_head_fits(find_gguf_in_dir(model_dir), head, &herr)) {
+      if (session != nullptr) {
+        session->warn(fmt("MetalQwenModelExec('{}'): the MTP head {} is "
+                          "not this model's ({}); its own is used",
+                          model_dir, head, herr));
+      }
+      head.clear();
+    }
+  }
+  // One spelling of the head a set is keyed by: the folder named in one
+  // stage and the file in another are the same set.
+  if (!head.empty()) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(head, ec);
+    if (!ec) { head = canon.string(); }
+  }
+  std::shared_ptr<WeightSet> ws;
+  {
+    LmGgufHead scope(head);
+    MetalQwenModel::Config c = cfg;
+    c.gguf_head = head;
+    ws = open_weight_set(model_dir, session,
+                         head.empty() ? std::string() : "mtp-head=" + head);
+    _model = MetalQwenModel::load(ws, mc, c);
+  }
+  // The head did not take as the weights opened (its file replaced since
+  // it was checked: the set did not open): the model with its own head,
+  // said. Any other load failure is the model's, reported once as itself.
+  if (ws == nullptr && !head.empty()) {
+    if (session != nullptr) {
+      session->warn(fmt("MetalQwenModelExec('{}'): the MTP head {} did not "
+                        "load; its own is used", model_dir, head));
+    }
+    head.clear();
+    MetalQwenModel::Config c = cfg;
+    c.gguf_head.clear();
+    _model = MetalQwenModel::load(open_weight_set(model_dir, session), mc, c);
+  }
+  if (!head.empty() && _model != nullptr && session != nullptr) {
+    session->info(fmt("MetalQwenModelExec('{}'): its MTP head from {}",
+                      model_dir, head));
+  }
   _mc = mc;
   _session = session;
   // A language model's int8 prefill, however it is turned on (a stage's
@@ -554,7 +608,19 @@ MetalQwenModelExec::attach_drafter(const std::string& dir, int bits,
   const int kv_cap =
       _model->config().page_tokens * _model->config().max_pages;
   opt.max_context = kv_cap > 0 ? std::max(1024, kv_cap) : 32768;
-  auto d = MetalDFlashDrafter::load(open_weight_set(dir, _session), _mc,
+  // A drafter's GGUF named by its folder (no config.json): the file, as
+  // a GGUF's weights open by it.
+  std::string from = dir;
+  {
+    std::error_code ec;
+    if (std::filesystem::is_directory(dir, ec) &&
+        !std::filesystem::exists(dir + "/config.json", ec)) {
+      if (const std::string g = dflash_gguf_file(dir); !g.empty()) {
+        from = g;
+      }
+    }
+  }
+  auto d = MetalDFlashDrafter::load(open_weight_set(from, _session), _mc,
                                     opt, err);
   if (!d) { return false; }
   return _model->attach_dflash(std::move(d), err);

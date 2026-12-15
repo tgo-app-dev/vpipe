@@ -682,8 +682,8 @@ TEST(yue2, generate_audio_stage_surface)
   Session sess;
   EXPECT_TRUE(StageRegistry::get().spec("generate-audio") != nullptr);
   GenerateAudioStage st(&sess, "ga", {}, FlexData::make_object());
-  // hf_dir is required, but only at launch.
-  EXPECT_TRUE(st.spec().iports.size() == 1 && st.spec().oports.size() == 2);
+  // hf_dir is required, but only at launch. Ports: prompt, model_config.
+  EXPECT_TRUE(st.spec().iports.size() == 2 && st.spec().oports.size() == 2);
   FlexData bad = FlexData::make_object();
   bad.as_object().insert("hf_dir", FlexData::make_string("x"));
   bad.as_object().insert("cot", FlexData::make_string("sideways"));

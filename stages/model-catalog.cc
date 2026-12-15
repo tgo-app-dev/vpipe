@@ -629,8 +629,10 @@ builtin_catalog_()
     // sharing one are byte-identical there), the projector (mmproj, 0.9 GB:
     // the vision tower) at the repo's root, read from the folder above. The
     // record is the first file (`local_subdir`). Not the repo's other
-    // quantizations, its separate engram tables or MTP file (every quant
-    // carries its head).
+    // quantizations or its separate engram tables. Every quant carries its
+    // MTP head -- Qwen's updated one (2026-12-07: trained to draft
+    // several tokens) since unsloth grafted it in on that day; a download
+    // from before carries the earlier head, the same tensors.
     {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
      .variant = "GGUF UD-Q4_K_M, MTP (35.2 GB + 0.9 GB projector, unsloth)",
      .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
@@ -689,26 +691,76 @@ builtin_catalog_()
      .extra = local_subdir_aliases_extra_(
          "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", {"q8_0"}),
      .name = "unsloth/Qwen4-35B-A3B-GGUF-Q8_0"},
+    // The MTP head alone (MTP/mtp-*.gguf): Qwen's updated head (blocks
+    // 40's nextn tensors) beside a token table and head of its own -- a
+    // qwen4exp GGUF of one block -- a supplement (type "mtp"), never a
+    // model to load -- read as text-chat's `mtp_model`: laid
+    // over the head a model GGUF carries (gguf_qwen4exp_take_head), the
+    // same tensors in their place. The Q8_0 is the format AtomicChat's
+    // GGUFs hold their (earlier) head in. 2.0 GB, of which 1.1 the table
+    // and head the model has already (never read).
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF MTP head Q8_0, the updated head (2.0 GB, unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF",
+     .model_type = "mtp",
+     .parent_model_type = "qwen4", .parent_param_class = "35B-A3B",
+     .files = {"MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", {"mtp-q8_0"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-MTP-Q8_0"},
+    // RadixArk's DFlash 2 drafter as llama.cpp's GGUF (MTP/dflash-*.gguf,
+    // revision 162f0a55 of RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0):
+    // its config the metadata, its tensors decoded under the release's
+    // names (gguf-dflash.h). Q8_0, 0.43 GB.
+    {.family = "DFlash", .version = "2", .param_class = "35B-A3B",
+     .variant = "GGUF DFlash 2 drafter Q8_0 for Qwen4-35B-A3B (0.43 GB, "
+                "unsloth)",
+     .hf_path = "unsloth/Qwen4-35B-A3B-GGUF", .model_type = "dflash2",
+     .parent_model_type = "qwen4", .parent_param_class = "35B-A3B",
+     .files = {"MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", {"dflash-q8_0"}),
+     .name = "unsloth/Qwen4-35B-A3B-GGUF-DFlash2-Q8_0"},
     // AtomicChat's uncensored GGUFs of the same release (Apache-2.0): its
-    // weights edited (an abliteration LoRA merged at 1.1 into the bf16,
-    // then quantized; imatrix "AD" quants), the same llama.cpp layout as
-    // unsloth's -- block 40 the MTP head -- in one folder at the repo's
-    // root: each quantization one file or two splits, its n-gram table
-    // inside the first (Q5_0 in AD-Q4_K_M, Q8_0 in AD-Q6_K and Q8_0), the
+    // weights edited (an abliteration direction merged at 1.8 into the
+    // bf16 with their "v6" shared-expert update, then quantized; imatrix
+    // "AD" quants), the same llama.cpp layout as unsloth's -- block 40 the
+    // MTP head, the release's EARLIER one (byte for byte unsloth's before
+    // 2026-12-07: the updated head is unsloth's MTP Q8_0 above, in the same
+    // format) -- in one folder at the repo's root: each quantization two
+    // splits, the n-gram table alone in the second (since 2026-12-08), the
     // base release's BF16 projector (the vision tower) beside them. The
     // record is the first file (`local_subdir`). Not the repo's other
-    // quantizations, its F16 projector or its LoRA (for the bf16 release).
+    // quantizations, its F16 projector, its LoRAs (for the bf16 release,
+    // and a repair adapter), its safetensors or its recompute folder.
     {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
      .variant = "GGUF AD-Q4_K_M uncensored, MTP (38.6 GB + 0.9 GB "
                 "projector, AtomicChat)",
      .hf_path = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
      .model_type = "qwen4",
-     .files = {"Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+     .files = {"Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+               "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
                "mmproj-Qwen4-35B-A3B-BF16.gguf"},
      .needs_tokenizer_json = false,
      .extra = local_subdir_aliases_extra_(
-         "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf", {"ad-q4_k_m"}),
+         "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+         {"ad-q4_k_m"}),
      .name = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF-AD-Q4_K_M"},
+    {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
+     .variant = "GGUF AD-Q5_K_M uncensored, MTP (43.7 GB + 0.9 GB "
+                "projector, AtomicChat)",
+     .hf_path = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+     .model_type = "qwen4",
+     .files = {"Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf",
+               "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00002-of-00002.gguf",
+               "mmproj-Qwen4-35B-A3B-BF16.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf",
+         {"ad-q5_k_m"}),
+     .name = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF-AD-Q5_K_M"},
     {.family = "Qwen", .version = "4", .param_class = "35B-A3B",
      .variant = "GGUF AD-Q6_K uncensored, MTP (54.1 GB + 0.9 GB "
                 "projector, AtomicChat)",
@@ -926,7 +978,37 @@ builtin_catalog_()
     // attention with a two-level indexer, engram n-gram tables (read by
     // row), 384 FP4 experts a layer (289 GB, run from a cache on any box
     // smaller than the model), the FP8 projections held as stored. MIT.
-    // oMLX's oQ4e pack of the 1017 update first (432 GB): that release's
+    // The 1214 update: new weights, the same model -- DeepSeek's config,
+    // inference code and tokenizer are 1017's byte for byte, and oMLX's
+    // packs of it quantize the same modules at the same widths as their
+    // 1017 twins (below), so they load and run as those do. Sizes as the
+    // 1017 packs'. (Its encoding.py now tokenizes user text and tool
+    // results as plain text -- vpipe's template always did.)
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1214, MLX oQ4e, MTP (mlx-community)",
+     .hf_path = "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-mtp",
+     .model_type = "deepseek-v4.1", .needs_tokenizer_json = false},
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1214, MLX oQ2e, MTP (mlx-community)",
+     .hf_path = "mlx-community/DeepSeek-V4.1-Flash-1214-oQ2e-mtp",
+     .model_type = "deepseek-v4.1", .needs_tokenizer_json = false},
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1214, MLX oQ2.5e, MTP (mlx-community)",
+     .hf_path = "mlx-community/DeepSeek-V4.1-Flash-1214-oQ2.5e-mtp",
+     .model_type = "deepseek-v4.1", .needs_tokenizer_json = false},
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1214, MLX oQ3e, MTP (mlx-community)",
+     .hf_path = "mlx-community/DeepSeek-V4.1-Flash-1214-oQ3e-mtp",
+     .model_type = "deepseek-v4.1", .needs_tokenizer_json = false},
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1214, MLX oQ4e, FP8 n-gram, MTP (mlx-community)",
+     .hf_path = "mlx-community/DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp",
+     .model_type = "deepseek-v4.1", .needs_tokenizer_json = false},
+    {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
+     .variant = "1214, FP8 / FP4 (deepseek-ai)",
+     .hf_path = "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+     .model_type = "deepseek-v4.1", .needs_tokenizer_json = false},
+    // oMLX's oQ4e pack of the 1017 update (432 GB): that release's
     // FP4 experts and FP8 projections (MXFP4 / MXFP8, the same codes), the
     // n-gram tables affine at 4 bits (123 GB against 203).
     {.family = "DeepSeek", .version = "4.1", .param_class = "Flash",
@@ -1288,6 +1370,14 @@ builtin_catalog_()
      .variant = "bf16 (OpenMOSS-Team)",
      .hf_path = "OpenMOSS-Team/MOSS-TTS-Realtime",
      .model_type = "moss-tts-realtime", .needs_tokenizer_json = false},
+    // MOSS-SoundEffect v2: generate-audio (model_type "moss-soundeffect").
+    // A flow-matching audio DiT, a DAC VAE and a Qwen3 text encoder in
+    // one repo. Whole-repo fetch: the VAE is a torch .pth, and the text
+    // encoder is sharded.
+    {.family = "MOSS", .version = "SoundEffect", .param_class = "v2 1.3B",
+     .variant = "F32 DiT + bf16 text (OpenMOSS-Team)",
+     .hf_path = "OpenMOSS-Team/MOSS-SoundEffect-v2.0",
+     .model_type = "moss-soundeffect", .needs_tokenizer_json = false},
     // ---- Fish Audio Drama 3 (text-to-speech: speech LM + its codec) ---
     // The text-to-speech stage's hf_dir (model_type "fish-drama3"; the
     // stage reads config.json's "fish_omni"). ONE repo: a Qwen3.5-35B-A3B
@@ -1426,6 +1516,55 @@ builtin_catalog_()
                ".safetensors",
                "vocoder/config.json",
                "vocoder/diffusion_pytorch_model.safetensors"},
+     .needs_tokenizer_json = false},
+    // ---- ACE-Music V1 Flash (text-to-music: looped LM + DiT + decoder)
+    // The generate-audio stage's hf_dir (model_type "ace-music"), and
+    // audio-vae-decode's (the same root: its decoder/). A looped 2B LM
+    // (Qwen3.5-2B-Base's middle layers run up to three times a token)
+    // plans the song and writes 25 Hz music tokens, a DiT renders 25 Hz
+    // latents from them in overlapping windows, and decoder/ turns those
+    // into 48 kHz stereo. PINNED to what runs here (16 GB): the bf16 LM
+    // and both MLX affine packs of it (lm-mlx-8bit, lm-mlx-4bit), the
+    // DiT, the decoder, the drafter (fetched for a later speculative
+    // decode; nothing here reads it yet). The repo also lists lm-int8 /
+    // -int4 / -fp8 / -mxfp8 builds for other runtimes. ACE Music v1
+    // Flash Community License (TimeDomain): commercial use up to USD
+    // 500k annual revenue (then a written license); a music-generation
+    // SERVICE needs one whatever the revenue; products shown to others
+    // must display "ACE Music" linked to https://acemusic.ai; no
+    // training other models on it or its outputs.
+    {.family = "ACE-Music", .version = "V1 Flash", .param_class = "2B",
+     .variant = "bf16 + MLX 8/4-bit LM (ACE-Music)",
+     .hf_path = "ACE-Music/ACE-Music-V1-Flash",
+     .model_type = "ace-music",
+     .files = {"config.json", "LICENSE", "LICENSE-APACHE-2.0.txt",
+               "decoder/config.json", "decoder/weights.safetensors",
+               "dit/config.json", "dit/weights.safetensors",
+               "dit/tokenizer/merges.txt",
+               "dit/tokenizer/tokenizer_config.json",
+               "dit/tokenizer/tokenizer.json", "dit/tokenizer/vocab.json",
+               "drafter/config.json", "drafter/model.safetensors",
+               "lm/chat_template.jinja", "lm/config.json",
+               "lm/loop/config.json", "lm/loop/weights.safetensors",
+               "lm/model.safetensors", "lm/preprocessor_config.json",
+               "lm/processor_config.json", "lm/tokenizer_config.json",
+               "lm/tokenizer.json",
+               "lm-mlx-8bit/chat_template.jinja", "lm-mlx-8bit/config.json",
+               "lm-mlx-8bit/loop/config.json",
+               "lm-mlx-8bit/loop/weights.safetensors",
+               "lm-mlx-8bit/model.safetensors",
+               "lm-mlx-8bit/preprocessor_config.json",
+               "lm-mlx-8bit/processor_config.json",
+               "lm-mlx-8bit/tokenizer_config.json",
+               "lm-mlx-8bit/tokenizer.json",
+               "lm-mlx-4bit/chat_template.jinja", "lm-mlx-4bit/config.json",
+               "lm-mlx-4bit/loop/config.json",
+               "lm-mlx-4bit/loop/weights.safetensors",
+               "lm-mlx-4bit/model.safetensors",
+               "lm-mlx-4bit/preprocessor_config.json",
+               "lm-mlx-4bit/processor_config.json",
+               "lm-mlx-4bit/tokenizer_config.json",
+               "lm-mlx-4bit/tokenizer.json"},
      .needs_tokenizer_json = false},
     // ---- BS-RoFormer (music source separation) -----------------------
     // The audio-separate stage's hf_dir (model_type "bs-roformer"): an
@@ -2649,6 +2788,17 @@ builtin_catalog_()
                "transformer/diffusion_pytorch_model.safetensors",
                "vae/config.json",
                "vae/diffusion_pytorch_model.safetensors"},
+     .needs_tokenizer_json = false},
+    // ---- ESRGAN (image -> image) ----------------------------------------
+    // Kim2091/UltraSharp (CC-BY-NC-SA-4.0): a classic 4x RRDB, nearest
+    // upsample, 23 blocks. esrgan-upscale runs it and any checkpoint of
+    // that nearest layout. A pixel-shuffle upsampler is refused.
+    {.family = "ESRGAN", .version = "4x", .param_class = "17M",
+     .variant = "UltraSharp",
+     .hf_path = "Kim2091/UltraSharp",
+     .model_type = "esrgan",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"4x-UltraSharp.safetensors"},
      .needs_tokenizer_json = false},
     // ---- Depth Pro 2 (image / video -> metric depth) -------------------
     // Apple's Depth Pro 2 (apple-amlr: research use only, not
@@ -4097,6 +4247,37 @@ builtin_catalog_()
                "LICENSE", "NOTICE"},
      .needs_tokenizer_json = false,
      .name = "Pika-Labs/Pika-H3-Flex-ref2va"},
+    // AnyFlow 2.0 (NVlabs; dc-ai/AnyFlow2-LoRA-Collections): four-step
+    // distillations of both DiTs by distributional trajectory regression,
+    // published as torch files of a peft state_dict under its EMA (rank
+    // 256, alpha 256) -- every block's attention and feed-forward, the
+    // token refiner's, and the two output heads' CURVATURE heads (a LoRA
+    // over 128 copies of each head, mixed per step:
+    // MetalMiniMaxH3Transformer::basis_heads). Its `inference.yml` beside
+    // each states the trunk, the bases, and the grid -- Euler on 1 - i /
+    // (3 + final_step_size_scale), 0.5 for T2VA and 0.6 for Ref2VA, at
+    // shifts 12 / 3 -- which the DiT reads it from, so it is fetched with
+    // the adapter. A record per partition, each refused on the other DiT.
+    // NOT fetched: the FLUX.1, FLUX.3 and Wan2.1 adapters beside them.
+    // Apache-2.0.
+    {.family = "MiniMax", .version = "H3-FL2VA", .param_class = "LoRA",
+     .variant = "AnyFlow 2.0 4-step T2VA, rank 256 (NVlabs)",
+     .hf_path = "dc-ai/AnyFlow2-LoRA-Collections",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-fl2va",
+     .files = {"H3-T2VA-33B/AnyFlow2-H3-T2VA-33B-4step.pt",
+               "H3-T2VA-33B/inference.yml", "LICENSE"},
+     .needs_tokenizer_json = false,
+     .name = "dc-ai/AnyFlow2-LoRA-Collections-h3-t2va"},
+    {.family = "MiniMax", .version = "H3-Ref2VA", .param_class = "LoRA",
+     .variant = "AnyFlow 2.0 4-step Ref2VA, rank 256 (NVlabs)",
+     .hf_path = "dc-ai/AnyFlow2-LoRA-Collections",
+     .model_type = "minimax-h3-lora",
+     .parent_model_type = "minimax-h3-ref2va",
+     .files = {"H3-Ref2VA-33B/AnyFlow2-H3-Ref2VA-33B-4step.pt",
+               "H3-Ref2VA-33B/inference.yml", "LICENSE"},
+     .needs_tokenizer_json = false,
+     .name = "dc-ai/AnyFlow2-LoRA-Collections-h3-ref2va"},
     // HyperFlow H3 Flash (VideoRebirthAI/hyperflow-h3-flash; Video
     // Rebirth): MiniMax-H3 compressed and distilled to 4, 6 or 8 steps --
     // blocks left out (FL2VA 6, 21, 22; Ref2VA 9), low-rank projections,
@@ -4839,7 +5020,8 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
   } else if (mt == "moss-codec" || mt == "moss-codec-v2") {
     set({"audio"}, {"audio"});
   } else if (mt == "yue2" || mt == "fish-drama3" ||
-             mt == "minimax-music3") {
+             mt == "minimax-music3" || mt == "ace-music" ||
+             mt == "moss-soundeffect") {
     set({"text"}, {"audio"});
   } else if (mt == "yue2-vae") {
     set({"audio"}, {"audio"});
@@ -4860,6 +5042,10 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
   } else if (mt == "kandinsky-image-sr") {
     // Kandinsky ImageSR: a picture in, the same picture restored or
     // upscaled out (kandinsky-image-sr). No prompt.
+    set({"image"}, {"image"});
+  } else if (mt == "esrgan") {
+    // An RRDB ESRGAN: a picture in, the upscaled picture out
+    // (esrgan-upscale). No prompt.
     set({"image"}, {"image"});
   } else if (mt == "krea2" || mt == "flux2" || mt == "qwen-image-edit"
              || mt == "flux3" || mt == "fibo2" || mt == "ideogram46") {

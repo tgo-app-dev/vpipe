@@ -1185,9 +1185,11 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   const std::size_t ctxs = (std::size_t)std::max(contexts, 1);
   // a context's recurrent state: every linear layer's conv tail (f16) and
   // DeltaNet state (f32)
+  // (a looped stack's: every VISIT keeps its own)
   int full = 0;
-  for (int L = 0; L < c.n_layers; ++L) { full += c.layer_is_full(L); }
-  const std::size_t linear = (std::size_t)(c.n_layers - full);
+  const int nv = c.n_visits();
+  for (int V = 0; V < nv; ++V) { full += c.layer_is_full(c.visit_layer(V)); }
+  const std::size_t linear = (std::size_t)(nv - full);
   const std::size_t Cd = c.gdn_conv_dim;
   const std::size_t state =
       linear * ((std::size_t)std::max(c.gdn_conv_kernel - 1, 0) * Cd * 2 +
@@ -1455,7 +1457,7 @@ bool
 MetalQwenModel::hc_nax_rows_(ComputeEncoder& enc, const SharedBuffer& w,
                              const SharedBuffer& s, const SharedBuffer& b,
                              const SharedBuffer& xin, const SharedBuffer& yo,
-                             int K, int N, int rows)
+                             int K, int N, int rows, int dense)
 {
   const std::size_t nk = (std::size_t)N * (std::size_t)K;
   if (!_nax_rows || rows < 1 || rows > 16 || N % 16 != 0 || K < 64 ||
@@ -1472,13 +1474,16 @@ MetalQwenModel::hc_nax_rows_(ComputeEncoder& enc, const SharedBuffer& w,
     const char* e = std::getenv("VPIPE_QWEN_NAX_DENSE");
     return e != nullptr && std::atoi(e) != 0;
   }();
+  const bool dense_ok = dense < 0 ? kDense : dense != 0;
+  // (a looped stack's packs are at the checkpoint's group)
+  const int grp = _cfg.hc() ? _cfg.hc_group : _cfg.quant_group;
   int f = -1, G = 64;
   if (s.empty()) {
-    f = kDense && w.byte_size() == nk * 2 ? 3 : -1;
+    f = dense_ok && w.byte_size() == nk * 2 ? 3 : -1;
   } else if (w.byte_size() == nk / 2) {
-    f = 0;
+    f = _cfg.hc() || grp == 64 ? 0 : -1;
   } else if (w.byte_size() == nk) {
-    G = _cfg.hc_group;
+    G = grp;
     f = G == 64 ? 1 : G == 32 ? 2 : -1;
   }
   if (f == 3) { G = 128; }          // (the dense step; see the header)
@@ -1501,6 +1506,40 @@ MetalQwenModel::hc_nax_rows_(ComputeEncoder& enc, const SharedBuffer& w,
   enc.set_buffer(1, f == 3 ? w : s);   // (unread when dense)
   enc.set_buffer(2, f == 3 ? w : b);
   enc.set_buffer(3, xin); enc.set_buffer(4, yo);
+  enc.set_constant(5, K); enc.set_constant(6, N);
+  enc.set_constant(7, rows);
+  enc.dispatch({tg, (unsigned)((N + 31) / 32), 1}, {tg, 1, 1});
+  ++_nax_rows_count;
+  return true;
+}
+
+bool
+MetalQwenModel::encode_nax_rows(ComputeEncoder& enc, int bits, int group,
+                                const SharedBuffer& w, std::size_t woff,
+                                const SharedBuffer& s, const SharedBuffer& b,
+                                std::size_t sboff, const SharedBuffer& xin,
+                                std::size_t xoff, const SharedBuffer& yo,
+                                std::size_t yoff, int K, int N, int rows)
+{
+  if (!_nax_rows || rows < 1 || rows > 16 || N % 16 != 0 || K < 64 ||
+      (std::size_t)N * (std::size_t)K >= (std::size_t{1} << 31)) {
+    return false;
+  }
+  int f = bits == 4 && group == 64 ? 0
+        : bits == 8 && group == 64 ? 1
+        : bits == 8 && group == 32 ? 2
+        : bits == 0 ? 3 : -1;
+  const int G = f == 3 ? 128 : group;
+  if (f < 0 || K % G != 0) { return false; }
+  int sk = std::clamp(K / 512, 1, 8);
+  if (f == 3) { sk = std::clamp(std::min(sk, 4096 / ((N + 31) / 32)), 1, 8); }
+  const int ki = sk >= 8 ? 3 : sk >= 4 ? 2 : sk >= 2 ? 1 : 0;
+  const unsigned tg = 32u << ki;
+  enc.set_function(_fn_nax_rows[f][ki][rows > 8 ? 1 : 0]);
+  enc.set_buffer(0, w, woff);
+  enc.set_buffer(1, f == 3 ? w : s, f == 3 ? woff : sboff);
+  enc.set_buffer(2, f == 3 ? w : b, f == 3 ? woff : sboff);
+  enc.set_buffer(3, xin, xoff); enc.set_buffer(4, yo, yoff);
   enc.set_constant(5, K); enc.set_constant(6, N);
   enc.set_constant(7, rows);
   enc.dispatch({tg, (unsigned)((N + 31) / 32), 1}, {tg, 1, 1});

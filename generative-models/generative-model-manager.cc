@@ -239,6 +239,10 @@ pool_physical_ram_()
 
 }  // namespace
 
+// The least a release must give back to be a new answer from the box: a
+// language model's load, not a block shed or an adapter.
+constexpr std::size_t kReopenBytes = 512ull << 20;
+
 void
 GenerativeModelManager::set_wired_pool_pct(int pct)
 {
@@ -803,6 +807,11 @@ GenerativeModelManager::release_external_wired(std::size_t bytes)
   std::size_t was = _pool_used.load(std::memory_order_relaxed);
   while (!_pool_used.compare_exchange_weak(
       was, was > bytes ? was - bytes : 0, std::memory_order_relaxed)) {}
+  // A ceiling collapsed while these were held was the box's answer WITH
+  // them: a helper's 14 GB let go for a clip left the pool capped at what
+  // the helper and the clip's first buffers had come to. Only for a load's
+  // worth -- a small release is no new answer.
+  if (bytes >= kReopenBytes) { reopen_wired_pool(); }
 }
 
 std::size_t
@@ -1102,6 +1111,16 @@ GenerativeModelManager::clear_declarations()
           "promise were given memory this run never freed", dir));
     }
   }
+
+  // A NEW LAUNCH ASKS THE BOX AFRESH. A refusal is what the box said under
+  // the LAST launch's memory, all of it gone by now; kept, it held the
+  // next launch's loads, its plan and what may stay warm beside it to a
+  // ceiling with nothing under it -- MEASURED: a pool of 18431 MB left at
+  // 8040 with 0 MB in use, and lower again with each refusal after. The
+  // said-once lines with it, so each launch's log has its own.
+  reopen_wired_pool();
+  _pool_full_said.store(false, std::memory_order_relaxed);
+  _pool_refused_said.store(false, std::memory_order_relaxed);
 
   lock_guard<mutex> lk(_ws_mu);
   _declared.clear();

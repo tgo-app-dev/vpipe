@@ -106,6 +106,7 @@ private:
   // file's own spread) and whether its hints reach the soundtrack.
   std::string      _controlnet;
   double           _controlnet_scale = 1.0;
+  std::vector<double> _controlnet_scales;
   std::vector<int> _controlnet_places;
   bool             _controlnet_audio = false;
   // A two-stage adapter's mode (fast / cinema / draft); empty: its own.

@@ -113,6 +113,7 @@ private:
   bool plan_in_(const Configs& c, int* h, int* w,
                 std::string* why = nullptr) const;
   bool load_();
+  bool load_deferred_();
   // Whether `weights` (still to load) and a stream's `run` fit the box;
   // false: reported (a "memory" report) and the refusal's sentence in
   // *why, for the caller to raise -- session()->error() throws, so it
@@ -148,6 +149,11 @@ private:
   bool _sage_attn = false;       // asked; the configs take it on matrix
   bool _sage_pv8 = false;        // cores alone
   bool _autotune = true;
+  // `defer_load`: loaded at the first frame, booked in the condition phase.
+  bool _defer_load = false;
+  // `defer_load`: the files the plan booked, so a load that fails -- its
+  // files gone by then too -- still gives the bookings back.
+  std::string _booked_wan, _booked_flash;
 
   std::unique_ptr<Model> _m;
   int _loads = 0;

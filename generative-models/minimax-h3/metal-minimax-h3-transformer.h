@@ -799,6 +799,11 @@ class MetalMiniMaxH3Transformer {
     // (generate-video's init latent), its soundtrack carried. `sigmas`
     // is then the WHOLE grid. 0: one stage.
     int    split = 0;
+    // AnyFlow 2.0's (anyflow2_contract_of): its velocity is a step's
+    // mean over its interval (curvature heads) or what a few-step
+    // distillation learned on the release's grid (one head) -- Euler on
+    // that grid alone, no step's velocity reused for another's.
+    bool   anyflow2 = false;
     int    slot = -1;                  // which adapter slot states it
   };
   // A pi-Flow adapter's contract (pi-H3, Lakonik/pi-H3), which no
@@ -817,6 +822,40 @@ class MetalMiniMaxH3Transformer {
   // no grid for, a policy other than DX).
   static bool pi_flow_contract_of(const std::string& adapter_file,
                                   SamplingContract* out, std::string* err);
+  // An AnyFlow 2.0 adapter's facts (NVlabs/AnyFlow; told by its
+  // `proj_out.basis_proj` factors), read from the release's
+  // `inference.yml` beside the file -- its trunk (`subfolder`), the
+  // basis count and the heads' shifts (`continuous_basis_cfg`), each
+  // modality's scheduler shift and final_step_size_scale, the step
+  // count (`num_inference_steps`) -- else, for a file alone, the
+  // release's own by the path's names (`H3-T2VA` / `H3-Ref2VA`,
+  // `<N>step`).
+  struct AnyFlow2 {
+    std::string trunk = "transformer";
+    int    steps = 0;
+    int    basis = 128;
+    double head_video_shift = 12.0, head_audio_shift = 3.0;
+    double video_shift = 12.0, audio_shift = 3.0;
+    double final_step_size_scale = 1.0;
+    int    lora_rank = 0, lora_alpha = 0;   // 0: unstated
+    // ONE head for every basis (`proj_out.lora_A/B`, an inference.yml
+    // with `continuous_basis_cfg` beside it): the reference's
+    // expand_singlehead_lora repeats its B, which is the plain head LoRA
+    // it binds as (LoraSlot::head_video) -- its contract the release's.
+    bool   single_head = false;
+  };
+  // False with `err` empty for a file that is not one; false with a
+  // reason for one that is and cannot be run.
+  static bool anyflow2_of(const std::string& adapter_file, AnyFlow2* out,
+                          std::string* err);
+  // anyflow2_of's read, uncached.
+  static bool anyflow2_read_(const std::string& adapter_file, AnyFlow2* out,
+                             std::string* err);
+  // Its contract: Euler on the release's raw grid -- torch's float64
+  // 1 - i / (N - 1 + final_step_size_scale), cast to float32, then 0 --
+  // shifted in float32 (H3FlowMapDiscreteScheduler).
+  static bool anyflow2_contract_of(const std::string& adapter_file,
+                                   SamplingContract* out, std::string* err);
   // DWD UltraFrame's contract (Relic-Studios/DWD-UltraFrame), which
   // no manifest states either: told by its header's `pih3_perfected`
   // beside a DX `policy_config`. Trained on the Ref2VA DiT, shifts 12 /
@@ -837,11 +876,14 @@ class MetalMiniMaxH3Transformer {
   // contract's own grid), shifted in double at `video_shift`: the
   // draft's (`stage` 1: its first `split` sigmas, then 0) or the
   // refine's (`stage` 2: from sigma `split` to 0). Empty when the mode
-  // or the stage is not one.
+  // or the stage is not one. `refine_start` in (0, 1]: the level stage 2
+  // starts from in the contract's place, its later sigmas kept where they
+  // lie below it (every mode's refine is one step: {start, 0}).
   static std::vector<double> two_stage_sigmas(const SamplingContract& c,
                                               std::string_view mode,
                                               int stage,
-                                              double video_shift);
+                                              double video_shift,
+                                              double refine_start = -1.0);
   // The most steps ONE clip of a contract runs: its grid's, or for a
   // two-stage contract the longer stage of any mode (cinema's 3-step
   // draft) -- what a plan bounds the AdaLN bake by.
@@ -1109,6 +1151,10 @@ class MetalMiniMaxH3Transformer {
     // MiniMax-H3-Image's step i runs head i), or -1 for the checkpoint's
     // own `final_layer.video_out`.
     int out_head = -1;
+    // Which step of set_basis_steps() an AnyFlow 2.0 adapter's curvature
+    // heads are folded for (basis_heads()), or -1 for none: the step's
+    // own video and audio heads' LoRA, added after the heads' GEMMs.
+    int basis_step = -1;
     // DWD (dwd_slot()): also return the video rows' FEATURES for the
     // pixel head -- the last block's hidden states LayerNormed without an
     // affine and modulated, (1 + scale) x + shift, [scale | shift] =
@@ -1129,6 +1175,13 @@ class MetalMiniMaxH3Transformer {
     // the stock model, whatever is attached.
     const metal_compute::SharedBuffer* control = nullptr;
     float control_scale = 1.0f;
+    // FURTHER CONTROLS beside `control` (several control clips -- a
+    // depth and a pose -- chained as ComfyUI chains its ControlNets):
+    // each a condition of its own, laid as `control` is, run through the
+    // control blocks in a stream of its own; their hints, each at its own
+    // strength, are added to the first's. Needs `control`.
+    std::vector<const metal_compute::SharedBuffer*> more_controls;
+    std::vector<float> more_control_scales;
     // TaoMate-H3's STREAMING attention (minimax-h3-stream-kv.h). Set, and
     // every main block's attention splits in two:
     //   text rows   -> the text rows alone
@@ -1200,6 +1253,40 @@ class MetalMiniMaxH3Transformer {
   bool set_step_heads(std::shared_ptr<WeightSet> ws,
                       std::string* err = nullptr);
   int step_heads() const { return (int)_step_out.size(); }
+
+  // AnyFlow 2.0's CURVATURE HEADS (NVlabs/AnyFlow, its
+  // Anyflow2CurvatureHead): an adapter whose `proj_out.basis_proj` and
+  // `audio_proj_out.basis_proj` factors make each head `basis` copies of
+  // the checkpoint's, each with a LoRA of its own -- B is [basis * N,
+  // rank] over one A -- mixed by triangular bases in RAW time averaged
+  // over the step's interval (t, r). The copies' base weights are the
+  // checkpoint's head and the bases sum to 1, so a step's head is the
+  // checkpoint's plus ONE LoRA whose B is the bases' mix of the copies':
+  // folded here once a run, a step at a time, from each modality's
+  // timesteps and endpoints (H3 time, 1 clean), and applied where
+  // Step::basis_step names the step. True when a live slot has them.
+  bool basis_heads() const;
+  // AnyFlow 2.0 live: its curvature heads, or its contract (a
+  // single-head file has no basis heads and the same rules) -- Euler on
+  // its grid, no MotionCache.
+  bool anyflow2_live() const;
+  bool set_basis_steps(const std::vector<float>& video_t,
+                       const std::vector<float>& video_r,
+                       const std::vector<float>& audio_t,
+                       const std::vector<float>& audio_r,
+                       std::string* err = nullptr);
+  // The bases' weights for one interval, as the reference computes them
+  // (double, its series near a flat interval): `basis` triangles at
+  // linspace(0, 1) in raw time u, H3 time t = 1 - shift u / (1 + (shift
+  // - 1) u); each averaged over [1 - u(t), 1 - u(r)] against d(t)/du, a
+  // point value where the interval is empty. Public for its test.
+  static std::vector<double> basis_weights(double t, double r, int basis,
+                                           double shift);
+  // The reference's own check of an interval (_coefficients): its start
+  // and end in the bases' space (1 - raw time) within [0, 1] and the
+  // start not past the end, each to 1e-6. Empty with a reason refused.
+  static std::string basis_interval_refused(double t, double r,
+                                            double shift);
   // What the heads hold: derived entries of `ws`, whose manager sees
   // them as it sees any cached tensor.
   std::size_t step_heads_bytes() const;
@@ -1410,6 +1497,12 @@ class MetalMiniMaxH3Transformer {
   // (196 in the release: 24 control channels, the mask and 24 masked
   // latent channels, each over a 1 x 2 x 2 patch).
   int control_columns() const { return _ctl_cols; }
+  // Test-only: the hint the last control place added, bf16 [seq, hidden]
+  // (several controls: their sum), as the forward left it.
+  const metal_compute::SharedBuffer& control_hint_for_test() const
+  {
+    return _ctl_hint;
+  }
   const std::vector<int>& control_places() const { return _ctl_places; }
   // The control blocks the attached file holds (placed or not).
   int control_file_blocks() const { return _ctl_file_blocks; }
@@ -1429,14 +1522,16 @@ class MetalMiniMaxH3Transformer {
   // control block, read at its use). 0 when `path` holds no ControlNet.
   static std::size_t control_file_bytes(const std::string& path,
                                         bool stream, int blocks = -1);
-  // The two whole-sequence buffers a forward with a control condition
-  // adds (the control stream and its hint), bf16 [seq, hidden] each, at
-  // the 16 KB pages the device allocates them in.
-  static std::size_t control_scratch_bytes(const Config& cfg, int seq)
+  // The whole-sequence buffers a forward with a control condition adds
+  // (a control stream a condition, the hint, and with several a hint
+  // apart to add up), bf16 [seq, hidden] each, at the 16 KB pages the
+  // device allocates them in.
+  static std::size_t control_scratch_bytes(const Config& cfg, int seq,
+                                           int controls = 1)
   {
-    return seq <= 0 ? 0
-                    : 2 * pages_(
-                              (std::size_t)seq * (std::size_t)cfg.hidden * 2);
+    if (seq <= 0 || controls <= 0) { return 0; }
+    const std::size_t n = (std::size_t)controls + 1 + (controls > 1);
+    return n * pages_((std::size_t)seq * (std::size_t)cfg.hidden * 2);
   }
   // control_embedding's: its output, bf16 [rows, hidden] (a Step's
   // `control`, held through the denoise), and on the host a block of
@@ -2518,6 +2613,9 @@ class MetalMiniMaxH3Transformer {
   std::vector<float> _ctl_in_w, _ctl_in_b;
   // A forward's control stream and its hint, bf16 [seq, hidden].
   metal_compute::SharedBuffer _ctl_x, _ctl_hint;
+  // Several controls: the further ones' streams, and a hint apart.
+  std::vector<metal_compute::SharedBuffer> _ctl_more_x;
+  metal_compute::SharedBuffer _ctl_tmp;
   metal_compute::ComputeFunction _fn_scale_inplace;
   bool load_control_block_(WeightSet& ws, int n, Block& b, Linear& after,
                            Retain r);
@@ -2961,6 +3059,24 @@ class MetalMiniMaxH3Transformer {
     // load() then promotes it to `_contract` with this slot's index.
     bool             has_contract = false;
     SamplingContract contract;
+    // AnyFlow 2.0's curvature heads (basis_heads): a head's factors as
+    // bound -- A [rank, hidden], alpha folded -- its B in CPU memory, f32
+    // [basis * N, rank], and a step's folded pair (A shared, B the
+    // bases' mix) per step of the run (set_basis_steps). `shift` is the
+    // shift the bases are laid in, the head's own.
+    struct BasisHead {
+      LoraFactors f;
+      std::vector<float> b;
+      int n = 0, basis = 0;
+      double shift = 0.0;
+      std::vector<LoraFactors> step;
+    };
+    BasisHead basis_video, basis_audio;
+    // A plain LoRA on an output head (`proj_out`, `audio_proj_out`): an
+    // AnyFlow 2.0 file with ONE head for every basis (the reference's
+    // expand_singlehead_lora repeats its B), or any adapter that trains
+    // the heads -- added after each head's GEMM on every forward.
+    LoraFactors head_video, head_audio;
     // PRUNED: what this adapter adds to the AdaLN, per main block and
     // the final layer, f32 [D * 8 + D] = (dW, db) at strength 1 --
     // ComfyUI `.diff` / `.diff_b` patches as the file stores them, and a
@@ -3257,6 +3373,14 @@ class MetalMiniMaxH3Transformer {
   // embedder, or the reverse -- is refused.
   bool bind_flow_map_(lora::Adapter& ad, const std::string& path,
                       LoraSlot& slot, std::string* err);
+  // An AnyFlow 2.0 adapter's two curvature heads (basis_heads), or
+  // nothing for a file without them.
+  bool bind_basis_heads_(lora::Adapter& ad, const std::string& path,
+                         LoraSlot& slot, std::string* err);
+  // Why a live slot's curvature heads cannot run on this DiT as it is
+  // set up -- the head they repeat replaced, or what it reads -- or
+  // empty. `out_head`: the step's own head (set_step_heads), -1 none.
+  std::string basis_base_replaced_(int out_head) const;
   // Which matrix-core tile serves each half of the adapter, or nullptr
   // for "stay on steel". Split in two because the two GEMMs are skinny in
   // different dimensions and do not flip together -- see the measured
@@ -3290,6 +3414,15 @@ class MetalMiniMaxH3Transformer {
                    const LoraStack& st,
                    const metal_compute::SharedBuffer& y, std::size_t y_off,
                    int M, int N, int K);
+  // The same over `M` rows in pieces of the rows the LoRA scratch holds
+  // (_lora_scratch_rows): a whole run's rows on a banded forward -- the
+  // generated video's past a band at 2K -- where lora_apply_'s [M, rank]
+  // would run past the slot's region.
+  void lora_apply_rows_(metal_compute::ComputeEncoder& enc,
+                        const metal_compute::SharedBuffer& x,
+                        std::size_t x_off, const LoraStack& st,
+                        const metal_compute::SharedBuffer& y,
+                        std::size_t y_off, int M, int N, int K);
   // Whether the ff scratch still has to hold a [seq, 2*ffn] fc1 output.
   // True unless EVERY block that can run is interleaved -- a streaming
   // stack can present an unfused block at any step, and one such block
@@ -3389,6 +3522,8 @@ class MetalMiniMaxH3Transformer {
   int _attn_bandq_seq = -1, _attn_bandq_rows = -1, _attn_bandq_nax = -1;
   int _attn_bandq_sage = -1, _attn_bandq_nb = 0;
   int _last_band = 0;
+  // Said once: a plain head LoRA added over a per-step output head.
+  bool _head_lora_over_step_said = false;
   // The text refiner's bands (text_band_rows): a band of prompt queries
   // over every prompt key, dense -- [full band | last band], keyed by the
   // prompt's length, its band and the kernel.

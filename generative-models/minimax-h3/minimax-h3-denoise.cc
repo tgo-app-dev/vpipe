@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -240,6 +241,74 @@ blend_dial_velocity(float* out, const float* base,
   }
 }
 
+std::size_t
+drop_rows(void* rows, std::size_t row_bytes, std::size_t n_rows,
+          const std::vector<minimax_h3::RowRun>& drop)
+{
+  auto* p = static_cast<std::uint8_t*>(rows);
+  std::size_t to = 0, at = 0;
+  auto keep = [&](std::size_t end) {
+    if (end > at) {
+      std::memmove(p + to * row_bytes, p + at * row_bytes,
+                   (end - at) * row_bytes);
+      to += end - at;
+    }
+  };
+  for (const minimax_h3::RowRun& r : drop) {
+    keep((std::size_t)r.start);
+    at = (std::size_t)(r.start + r.count);
+  }
+  keep(n_rows);
+  return to;
+}
+
+bool
+plan_pin_releases(const std::vector<PinHold>& pins,
+                  const std::vector<minimax_h3::Guide>& own_guides,
+                  int rows_per_frame, const minimax_h3::PackedLayout& first,
+                  const PackGuides& pack,
+                  std::vector<minimax_h3::PackedLayout>* layouts,
+                  std::vector<LayoutChange>* changes)
+{
+  std::set<int> ends;
+  for (const PinHold& p : pins) {
+    if (p.steps > 0) { ends.insert(p.steps); }
+  }
+  layouts->clear();
+  changes->clear();
+  // Reserved, so the changes' borrowed layouts stay put.
+  layouts->reserve(ends.size());
+  for (int end : ends) {
+    LayoutChange ch;
+    ch.step = end;
+    std::vector<minimax_h3::Guide> gs = own_guides;
+    // Where the pins still held before this step begin: they are the last
+    // of the conditioning video rows.
+    int live = 0;
+    for (const PinHold& p : pins) {
+      live += p.steps == 0 || p.steps >= end ? 1 : 0;
+    }
+    const minimax_h3::PackedLayout& from =
+        layouts->empty() ? first : layouts->back();
+    int at = from.num_condition_video_rows - live * rows_per_frame;
+    for (const PinHold& p : pins) {
+      if (p.steps != 0 && p.steps < end) { continue; }
+      if (p.steps == end) {
+        ch.drop.push_back({at, rows_per_frame});
+      } else {
+        gs.push_back({p.frame, 1, 0});
+      }
+      at += rows_per_frame;
+    }
+    minimax_h3::PackedLayout next;
+    if (!pack(gs, &next)) { return false; }
+    layouts->push_back(std::move(next));
+    ch.layout = &layouts->back();
+    changes->push_back(std::move(ch));
+  }
+  return true;
+}
+
 bool
 denoise(const DenoiseRequest& req, std::string* err)
 {
@@ -277,6 +346,48 @@ denoise(const DenoiseRequest& req, std::string* err)
                 "reference + generated rows");
   }
   if (nvid <= 0) { return fail("denoise: nothing to generate"); }
+  // The layouts this one becomes: the same request less conditioning
+  // video rows, checked before anything is spent.
+  {
+    const minimax_h3::PackedLayout* p = &L;
+    int from = 0;
+    for (const LayoutChange& ch : req.layout_changes) {
+      if (ch.layout == nullptr || ch.step <= from) {
+        return fail("denoise: a layout change needs a layout and a step "
+                    "past the one before it");
+      }
+      int gone = 0, at = 0;
+      for (const minimax_h3::RowRun& r : ch.drop) {
+        if (r.start < at || r.count <= 0 ||
+            r.start + r.count > p->num_condition_video_rows) {
+          return fail("denoise: a layout change drops rows that are not "
+                      "conditioning rows");
+        }
+        at = r.start + r.count;
+        gone += r.count;
+      }
+      const minimax_h3::PackedLayout& n = *ch.layout;
+      if (gone == 0 ||
+          n.num_condition_video_rows != p->num_condition_video_rows - gone ||
+          n.num_video_rows != nvid || n.num_audio_rows != naud ||
+          n.num_condition_audio_rows != ncaud ||
+          n.num_text_rows != L.num_text_rows ||
+          n.video_indices.size() != p->video_indices.size() -
+                                        (std::size_t)gone) {
+        return fail("denoise: a changed layout is not the one before it "
+                    "less the rows it drops");
+      }
+      p = ch.layout;
+      from = ch.step;
+    }
+  }
+  auto layout_at = [&](int i) -> const minimax_h3::PackedLayout& {
+    const minimax_h3::PackedLayout* p = &L;
+    for (const LayoutChange& ch : req.layout_changes) {
+      if (i >= ch.step) { p = ch.layout; }
+    }
+    return *p;
+  };
 
   MiniMaxH3Scheduler sv(req.video_shift);
   MiniMaxH3Scheduler sa(req.audio_shift);
@@ -289,7 +400,7 @@ denoise(const DenoiseRequest& req, std::string* err)
   const bool refine = !req.refine_sigmas.empty();
   // A refine's audio is HELD (Open-H3-Regenerate-2K: an encoded
   // silence) unless it is a two-stage adapter's second stage.
-  const bool hold_audio = refine && !req.refine_audio;
+  const bool hold_audio = refine ? !req.refine_audio : req.hold_audio;
   // The video's sigmas as given, below a refine's (which are the same
   // thing for a refine) and above every other grid.
   const bool given = !refine && !req.video_sigmas.empty();
@@ -355,6 +466,15 @@ denoise(const DenoiseRequest& req, std::string* err)
                     "Euler; it cannot run {}", fm != nullptr ? fm->version
                                                              : "live",
                     step_update_name(req.update))());
+  }
+  // AnyFlow 2.0 alike: its curvature heads give the velocity's mean
+  // over (t, r), not dx/dt at t, and a single-head file learned the
+  // release grid's Euler steps (anyflow2_live).
+  if (req.dit->anyflow2_live() &&
+      (req.update == StepUpdate::kRenoise ||
+       req.update == StepUpdate::kResMultistep)) {
+    return fail(fmt("denoise: AnyFlow 2.0 steps by Euler on its grid; it "
+                    "cannot run {}", step_update_name(req.update))());
   }
   if (refine) {
     // A flow-map adapter runs here too (Open-H3-Regenerate-2K-IC: the
@@ -424,7 +544,7 @@ denoise(const DenoiseRequest& req, std::string* err)
   }
   // The audio's own sigmas as run, in place of what the branch above
   // gave it: as many points as the video's, so the steps pair.
-  if (!refine && !req.audio_sigmas.empty()) {
+  if (!refine && !hold_audio && !req.audio_sigmas.empty()) {
     std::string why;
     if (!MiniMaxH3Scheduler::sigmas_ok(req.audio_sigmas, &why)) {
       return fail("denoise: the audio's sigmas: " + why);
@@ -454,6 +574,7 @@ denoise(const DenoiseRequest& req, std::string* err)
   // grid points ITS shift happens to collide -- so the two schedules can
   // come back with different lengths from the same request. Step i of
   // one has to pair with step i of the other, so run the shorter.
+  // Held audio runs no schedule.
   const int steps = hold_audio ? sv.num_inference_steps()
                                : std::min(sv.num_inference_steps(),
                                           sa.num_inference_steps());
@@ -491,14 +612,40 @@ denoise(const DenoiseRequest& req, std::string* err)
       // Held audio stays where it is: r = t.
       const float ra = hold_audio ? ta : sa.endpoints()[(std::size_t)i];
       minimax_h3::build_row_time_pairs(
-          L, tv, sv.endpoints()[(std::size_t)i], ta, ra,
+          layout_at(i), tv, sv.endpoints()[(std::size_t)i], ta, ra,
           req.condition_timestep, u, ur, ri, req.condition_audio_timestep);
     } else {
-      minimax_h3::build_row_timesteps(L, tv, ta, req.condition_timestep, u,
-                                      ri, req.condition_audio_timestep);
+      minimax_h3::build_row_timesteps(layout_at(i), tv, ta,
+                                      req.condition_timestep, u, ri,
+                                      req.condition_audio_timestep);
       ur->clear();
     }
   };
+
+  // An AnyFlow 2.0 adapter's curvature heads, folded for each step's
+  // interval: the video's (t, r) and the audio's -- a held soundtrack's
+  // r = t, a point.
+  // VPIPE_H3_ANYFLOW2_HEADS=0 runs the checkpoint's heads in their place:
+  // the dev A/B of what the heads do.
+  bool basis = false;
+  const char* he = std::getenv("VPIPE_H3_ANYFLOW2_HEADS");
+  if (req.dit->basis_heads() && (he == nullptr || std::atoi(he) != 0)) {
+    std::vector<float> bvt, bvr, bat, bar;
+    for (int i = 0; i < steps; ++i) {
+      const std::size_t k = (std::size_t)i;
+      bvt.push_back(sv.timesteps()[k]);
+      bvr.push_back(sv.endpoints()[k]);
+      const float ta = hold_audio ? req.condition_audio_timestep
+                                  : sa.timesteps()[k];
+      bat.push_back(ta);
+      bar.push_back(hold_audio ? ta : sa.endpoints()[k]);
+    }
+    std::string berr;
+    if (!req.dit->set_basis_steps(bvt, bvr, bat, bar, &berr)) {
+      return fail("denoise: " + berr);
+    }
+    basis = true;
+  }
 
   // Precompute every step's modulation before the loop, which is the one
   // place that can: the two schedules are fully built by now and the
@@ -566,6 +713,18 @@ denoise(const DenoiseRequest& req, std::string* err)
     if (sess != nullptr) {
       sess->info(fmt("h3-denoise: MotionCache off on a rank of a split "
                      "DiT"));
+    }
+  }
+  // Nor where a step's velocity is its MEAN over the step's interval (a
+  // flow map; AnyFlow 2.0's curvature heads), or a few-step
+  // distillation's on its own grid (AnyFlow 2.0 with one head): a
+  // residual from one step's forward predicts another's wrongly.
+  if (mcfg.enabled && (two_time || req.dit->anyflow2_live())) {
+    mcfg.enabled = false;
+    if (sess != nullptr) {
+      sess->info(fmt("h3-denoise: MotionCache off -- {} steps by its "
+                     "own velocity a step",
+                     two_time ? "the flow-map adapter" : "AnyFlow 2.0"));
     }
   }
   // Sage's int8 P*V from this step on (sage::Config::pv8_from_step): the
@@ -803,7 +962,8 @@ denoise(const DenoiseRequest& req, std::string* err)
       }
       return r;
     };
-    const bool audio_given = !refine && !req.audio_sigmas.empty();
+    const bool audio_given =
+        !refine && !hold_audio && !req.audio_sigmas.empty();
     if (given) {
       on = audio_given
           ? fmt(", on the video's sigmas as given [{}], the audio's as "
@@ -821,7 +981,34 @@ denoise(const DenoiseRequest& req, std::string* err)
     sess->info(fmt("h3-denoise: {} steps {}, {}{}", steps, how, whose,
                    on));
   }
+  // The layout the steps run, and the row of `req.video` each of its video
+  // rows is: the request's own until a change lets some go.
+  const minimax_h3::PackedLayout* cur = &L;
+  std::vector<int> row_src((std::size_t)vrows);
+  for (int k = 0; k < vrows; ++k) { row_src[(std::size_t)k] = k; }
+  std::size_t next_change = 0;
   for (int i = 0; i < steps; ++i) {
+    while (next_change < req.layout_changes.size() &&
+           i >= req.layout_changes[next_change].step) {
+      const LayoutChange& ch = req.layout_changes[next_change++];
+      // Each control's rows go with the video's.
+      std::vector<const SharedBuffer*> ctl = req.more_controls;
+      if (req.control != nullptr) { ctl.push_back(req.control); }
+      for (const SharedBuffer* m : ctl) {
+        drop_rows(m->contents(), (std::size_t)cfg.hidden * 2,
+                  row_src.size(), ch.drop);
+      }
+      row_src.resize(drop_rows(row_src.data(), sizeof(int), row_src.size(),
+                               ch.drop));
+      cur = ch.layout;
+      if (sess != nullptr) {
+        sess->info(fmt("h3-denoise: from step {} of {} on, {} conditioning "
+                       "video rows let go: {} rows a forward", i + 1, steps,
+                       vrows - (int)row_src.size(), cur->seq_len));
+      }
+    }
+    const int cvrows = (int)row_src.size();
+    const int ccond  = cur->num_condition_video_rows;
     // Every row's timestep, this step. The conditioning rows keep their
     // own value while the generated video and audio rows walk their two
     // schedules -- that is what one forward over rows at DIFFERENT noise
@@ -838,13 +1025,13 @@ denoise(const DenoiseRequest& req, std::string* err)
     // are tagged VIDEO and would otherwise read as generated video.
     if (prof && (i == 0 || i + 1 == steps)) {
       enum { kText, kRefVid, kGenVid, kRefAud, kGenAud, kRoles };
-      std::vector<int> role((std::size_t)L.seq_len, kText);
-      for (int k = 0; k < vrows; ++k) {
-        role[(std::size_t)L.video_indices[(std::size_t)k]] =
-            k < ncond ? kRefVid : kGenVid;
+      std::vector<int> role((std::size_t)cur->seq_len, kText);
+      for (int k = 0; k < cvrows; ++k) {
+        role[(std::size_t)cur->video_indices[(std::size_t)k]] =
+            k < ccond ? kRefVid : kGenVid;
       }
       for (int k = 0; k < arows; ++k) {
-        role[(std::size_t)L.audio_indices[(std::size_t)k]] =
+        role[(std::size_t)cur->audio_indices[(std::size_t)k]] =
             k < ncaud ? kRefAud : kGenAud;
       }
       std::vector<std::array<int, kRoles>> cnt(uniq.size(),
@@ -897,8 +1084,10 @@ denoise(const DenoiseRequest& req, std::string* err)
     } else {
       {
         auto* d = static_cast<std::uint16_t*>(vb.contents());
-        for (std::size_t k = 0; k < (std::size_t)vrows * PE; ++k) {
-          d[k] = f32_to_bf16_(req.video[k]);
+        for (int r = 0; r < cvrows; ++r) {
+          const float* s =
+              req.video + (std::size_t)row_src[(std::size_t)r] * PE;
+          for (int e = 0; e < PE; ++e) { *d++ = f32_to_bf16_(s[e]); }
         }
       }
       if (arows > 0) {
@@ -918,7 +1107,9 @@ denoise(const DenoiseRequest& req, std::string* err)
       st.text   = req.text;
       st.control       = req.control;
       st.control_scale = req.control_scale;
-      st.layout = &L;
+      st.more_controls       = req.more_controls;
+      st.more_control_scales = req.more_control_scales;
+      st.layout = cur;
       st.timesteps          = &uniq;
       st.row_timestep_index = &row_idx;
       st.endpoints          = two_time ? &uniq_r : nullptr;
@@ -928,6 +1119,7 @@ denoise(const DenoiseRequest& req, std::string* err)
               ? req.step_head_of[std::min<std::size_t>(
                     (std::size_t)i, req.step_head_of.size() - 1)]
               : req.step_heads ? i : -1;
+      st.basis_step = basis ? i : -1;
       // The step's index in the schedule (schedule_step0).
       const int g = step0 + i;
       st.dense_attention    = g < req.sol_dense_steps || !sol_probe.empty();
@@ -964,7 +1156,7 @@ denoise(const DenoiseRequest& req, std::string* err)
       {
         const auto* g =
             static_cast<const std::uint16_t*>(v.video.contents()) +
-            (std::size_t)ncond * PE;
+            (std::size_t)ccond * PE;
         for (std::size_t k = 0; k < vel_v.size(); ++k) {
           vel_v[k] = bf16_to_f32_(g[k]);
         }
@@ -1007,7 +1199,7 @@ denoise(const DenoiseRequest& req, std::string* err)
         }
         const auto* g = static_cast<const std::uint16_t*>(
                             pv.video.contents()) +
-                        (std::size_t)ncond * PE;
+                        (std::size_t)ccond * PE;
         double dd = 0.0, nn = 0.0;
         for (std::size_t k = 0; k < vel_v.size(); ++k) {
           const double a = (double)bf16_to_f32_(g[k]) - (double)vel_v[k];
@@ -1049,7 +1241,7 @@ denoise(const DenoiseRequest& req, std::string* err)
           blend_dial_velocity(
               vel_v.data(), several ? base_v.data() : nullptr,
               static_cast<const std::uint16_t*>(dv.video.contents()) +
-                  (std::size_t)ncond * PE,
+                  (std::size_t)ccond * PE,
               (std::size_t)nvid, (std::size_t)PE, b.video, 1);
           if (have_aud && !dv.audio.empty() && !b.audio.empty()) {
             blend_dial_velocity(

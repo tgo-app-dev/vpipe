@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1420,6 +1421,7 @@ public:
   std::vector<std::uint8_t> px;
   int h = 0, w = 0;
   bool sent = false;
+  std::function<void()> before;   // run once, ahead of the picture
 
   void reset_run_state() override { sent = false; }
 
@@ -1427,6 +1429,7 @@ public:
   process(RuntimeContext& ctx) override
   {
     if (sent) { ctx.signal_done(); co_return; }
+    if (before) { before(); }
     auto b = std::make_unique<TensorBeatPayload>();
     b->dtype = TensorBeat::DType::U8;
     b->shape = {3, h, w};
@@ -1554,12 +1557,18 @@ TEST(kandinsky_image_sr, the_stage_upscales_a_picture)
   FlexData cfg = FlexData::make_object();
   cfg.as_object().insert_or_assign("hf_dir", FlexData::make_string(root));
   cfg.as_object().insert_or_assign("autotune", FlexData::make_bool(false));
+  // Loaded at the picture, as a pixel upscaler between a draft and its
+  // refine is: everything booked in the condition phase.
+  cfg.as_object().insert_or_assign("defer_load", FlexData::make_bool(true));
   auto* st = static_cast<KandinskyImageSrStage*>(pl->insert_stage(
       std::make_unique<KandinskyImageSrStage>(
           &sess, "ksr", std::vector<InEdge>{{src, 0}}, cfg)));
   auto* sink = static_cast<KsrSink*>(pl->insert_stage(
       std::make_unique<KsrSink>(&sess, "sink", std::vector<InEdge>{{st, 0}},
                                 FlexData::make_object())));
+  for (const ResourceClaim& c : st->declare_resources()) {
+    EXPECT_TRUE(c.phase == model_memory::kPhaseCondition);
+  }
   bool ok = false;
   {
     PipelineRuntime rt(pl.get(), &sess);
@@ -1758,4 +1767,77 @@ TEST(kandinsky_image_sr, tile_bench)
                 vae_flops / (sum.encode + sum.decode) / 1e9,
                 vae_flops / nt / 1e12, all / wall / 1e9);
   }
+}
+
+// A DEFERRED LOAD THAT FAILS gives back what the plan booked: the
+// transformer's config is unreadable by the picture (hard links: the
+// release is not touched).
+TEST(kandinsky_image_sr, a_deferred_load_that_fails_withdraws)
+{
+  namespace fs = std::filesystem;
+  const char* root = std::getenv("VPIPE_KANDINSKY_SR_TEST_MODEL_PATH");
+  if (root == nullptr || *root == '\0') { return; }
+  const fs::path dir = fs::temp_directory_path() / "ut-ksr-gone";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  for (const char* sub : {"transformer", "vae"}) {
+    fs::create_directories(dir / sub, ec);
+    for (const auto& f : fs::directory_iterator(fs::path(root) / sub, ec)) {
+      if (!f.is_regular_file()) { continue; }
+      fs::create_hard_link(fs::canonical(f.path()),
+                           dir / sub / f.path().filename(), ec);
+      if (ec) {
+        std::printf("[kandinsky_image_sr] no hard links into %s; "
+                    "skipping\n", dir.c_str());
+        fs::remove_all(dir, ec);
+        return;
+      }
+    }
+  }
+  fs::copy_file(fs::path(root) / "model_index.json",
+                dir / "model_index.json", ec);
+  ksr::Files fl;
+  std::string err;
+  ASSERT_TRUE(ksr::resolve(dir.string(), &fl, &err));
+  Session sess;
+  if (sess.metal_compute() == nullptr) { return; }
+  auto* mgr = sess.services()->generative_model_manager();
+  auto pl = std::make_unique<Pipeline>("p", &sess);
+  auto src_u = std::make_unique<KsrSource>(
+      &sess, "src", std::vector<InEdge>{}, FlexData::make_object());
+  src_u->h = src_u->w = 64;
+  src_u->px.assign(3 * 64 * 64, 90);
+  std::size_t booked = 0;
+  src_u->before = [&] {
+    booked = mgr->planned_weight_bytes(fl.transformer);
+    const fs::path c = dir / "transformer" / "config.json";
+    std::error_code e;
+    fs::remove(c, e);                      // the link alone
+    std::ofstream(c) << "gone";
+  };
+  src_u->allocate_oports(1);
+  auto* src = pl->insert_stage(std::move(src_u));
+  FlexData cfg = FlexData::make_object();
+  cfg.as_object().insert_or_assign("hf_dir",
+                                   FlexData::make_string(dir.string()));
+  cfg.as_object().insert_or_assign("defer_load", FlexData::make_bool(true));
+  auto* st = static_cast<KandinskyImageSrStage*>(pl->insert_stage(
+      std::make_unique<KandinskyImageSrStage>(
+          &sess, "ksr", std::vector<InEdge>{{src, 0}}, cfg)));
+  {
+    PipelineRuntime rt(pl.get(), &sess);
+    if (rt.launch()) {
+      rt.wait_idle();
+      rt.stop();
+    }
+  }
+  std::printf("[kandinsky_image_sr] a deferred load that fails: %zu MB "
+              "booked before it, %zu + %zu MB after\n", booked >> 20,
+              mgr->planned_weight_bytes(fl.transformer) >> 20,
+              mgr->planned_weight_bytes(fl.vae) >> 20);
+  EXPECT_TRUE(booked > 0 && st->loads() == 0);
+  EXPECT_TRUE(mgr->planned_weight_bytes(fl.transformer) == 0 &&
+              mgr->planned_weight_bytes(fl.vae) == 0 &&
+              mgr->declared_scratch("kandinsky-image-sr:ksr") == 0);
+  fs::remove_all(dir, ec);
 }

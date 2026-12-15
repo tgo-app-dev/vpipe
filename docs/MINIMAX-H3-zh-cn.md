@@ -39,6 +39,7 @@ vpipe 自己的 Metal kernel，前向计算中不使用 Python，也不使用第
     - [准备 Ref2VA 模型文件](#preparing-the-ref2va-checkpoint)
     - [类 Ref2VA——在 FL2VA 权重上使用参考图](#ref2va-like--references-on-the-fl2va-weights)
     - [参考旁的关键帧和引导](#keyframes-and-a-guide-beside-references)
+    - [按时间固定的图片与固定的音轨](#pictures-pinned-in-time-and-a-soundtrack-held)
   - [更长的片段——一个故事分四段](#longer-clips--one-story-in-four-parts)
     - [按顺序运行整条链](#running-the-chain)
     - [每一段如何取得它的引导片段](#how-a-part-takes-its-guide)
@@ -1094,6 +1095,51 @@ Turbo 适配器；Ref2VA 832x480、HyperFlow；注明处为三个种子）：
 - **单独的首帧保住主体，保不住场景。** FL2VA 在参考旁以一张图片开场：首帧与
   图片相差 12 dB，没有参考时是 30 dB。先只用这张图片做开场镜头，再带着参考
   通过它的结尾续接。
+
+<a id="pictures-pinned-in-time-and-a-soundtrack-held"></a>
+#### 按时间固定的图片与固定的音轨
+
+`generate-video` 的两种条件，两个分区都可用（特性 `minimax-h3-pins/1`），仿照
+[Viggle-Remake](https://huggingface.co/Viggle/Viggle-Remake) 的关键帧锁定和
+干净音频。两者都不需要它的 LoRA，见下。
+
+**固定图片。** 片段在自己的某些帧上经过的图片。每张按片段尺寸做 VAE 编码，作为
+一个潜帧放在片段的网格上，位于其帧的时间处，处于条件时间步：
+
+`[text | references | anchors | guide video | pins | guide audio | target audio | target video]`
+
+- 18 号输入端口 `pin_latents`：`vae-encode` 的潜变量列表（缩放后的图片组成的
+  `tensor-list`），或单个潜变量。
+- `pin_frames`：每张一个帧号，`"12, 60"`；负数从末尾数（`-1` 为最后一帧）。
+  每帧一张；任意帧都可以，不限于潜帧网格。
+- `pin_steps`：每张在去噪的前多少步中被固定，`"4, 0"`——0 为全部步骤，最后一个值
+  用于其后的图片。放开后，它的行会**离开**序列：此后的前向与没有它的请求相同，
+  开销也一样小。步数按本 stage 自己的计：两阶段的 refine 从它的第一步算起，所以
+  只有一步的 refine 不会放开。开着 MotionCache 时，放开后紧接着复用的一步仍由
+  固定期间测得的残差预测。
+
+它们可以放在参考（同一张图片可以两者兼是，Viggle 就是如此）、关键帧或引导旁边——
+接上端口就是在要求它，所以放在参考旁边不需要 `keyframes_with_references`——也可以
+放在控制旁边，这是未经训练的布局，stage 会警告一次。放不进片段的固定图片会使该片段被丢弃并给出警告；单纯的 refine、TaoMate
+流式、MiniMax-H3-Image 和 P-H3-Image 不接收，并会说明。
+
+**固定音轨。** 19 号输入端口 `soundtrack_latent`（来自 `audio-vae-encode`）把一段
+声音的潜变量放进**生成的**音轨自己的行里，每一步都保持干净：画面按它生成，它原样
+输出。按片段裁切；较短时其后为音频 VAE 编码的静音。（引导的声音，13 号端口，放在
+仍在生成的音轨旁边。）要保留原音质，请把原文件重新合入。
+
+在 M5 Ultra 上测得，832x480x73，lightx2v 的 8 步 Turbo 适配器，一次运镜中的两张
+图片固定在第 12 和 60 帧；这些帧与图片的 PSNR，**没有** Viggle 的 LoRA：
+
+| | 不固定 | 固定到结束 | 8 步中的 6 步 | 4 步 | 2 步 |
+|---|---|---|---|---|---|
+| Ref2VA，两张也作参考 | 22.2 / 25.3 | 32.2 / 32.0 | 31.9 / 31.6 | 31.4 / 31.2 | 29.2 / 30.7 |
+| FL2VA，两张也作参考 | 24.4 / 25.0 | 32.9 / 32.9 | | 32.4 / 32.5 | |
+| FL2VA，仅提示词 | 10.0 / 10.6 | 32.8 / 32.9 | 26.3 / 26.4 | 20.3 / 22.4 | 16.3 / 18.9 |
+
+可见固定来自序列布局，而不是适配器。提前放开时，同时作为参考的图片仍然接近；仅有
+提示词时，它留下构图，细节由模型自己生成。Viggle 的替换示例（其 r128 LoRA、一段
+源视频和两张参考、226 帧、6 步中固定 4 步）在固定处为 24.0 / 22.5。
 
 <a id="longer-clips--one-story-in-four-parts"></a>
 ### 更长的片段——一个故事分成四部分

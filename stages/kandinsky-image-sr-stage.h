@@ -100,6 +100,7 @@ private:
   // unless `output_dtype` says u8.
   std::uint64_t plan_bytes_(const Configs& c) const;
   bool load_();
+  bool load_deferred_();
   void release_();
   void revise_scratch_(int h, int w, bool f32_out);
 
@@ -114,6 +115,12 @@ private:
   bool _sage_attn = false;
   bool _sage_pv8 = false;
   bool _autotune = true;
+  // `defer_load`: loaded at the first picture, booked in the condition
+  // phase.
+  bool _defer_load = false;
+  // `defer_load`: the files the plan booked, so a load that fails -- its
+  // files gone by then too -- still gives the bookings back.
+  std::string _booked_dit, _booked_vae;
   bool _ane_ffn = false;
   bool _ane_qkv = false;          // with _ane_ffn
   bool _ane_int8 = false;         // with _ane_ffn

@@ -306,6 +306,44 @@ constexpr const char* kStages[] = {
 
 }  // namespace
 
+// A SOUNDTRACK given (iport 19) may be shorter than the clip, its tail an
+// encoded silence: the audio VAE that encodes it is booked, as a refine's.
+TEST(minimax_h3_parts, a_given_soundtracks_silence_is_booked)
+{
+  const fs::path t = fresh_("sound");
+  partition_(t / "FL2VA", "fl2va");
+  auto sess = session_();
+  auto keys = [&](bool sound, const char* root = "FL2VA") {
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir",
+                           FlexData::make_string((t / root).string()));
+    StagePtr up = StageRegistry::get().create("audio-vae-encode", sess.get(),
+                                              "up", {}, cfg);
+    std::vector<InEdge> edges(20, InEdge{nullptr, 0});
+    if (sound) { edges[19] = InEdge{up.get(), 0}; }
+    StagePtr st = StageRegistry::get().create(
+        "generate-video", sess.get(), "s", edges, std::move(cfg));
+    std::vector<std::string> out;
+    for (const ResourceClaim& c : st->declare_resources()) {
+      out.push_back(c.key);
+    }
+    return out;
+  };
+  const fs::path avae = t / "FL2VA" / "audio_vae";
+  EXPECT_TRUE(count_under_(keys(false), avae) == 0);
+  EXPECT_TRUE(count_under_(keys(true), avae) == 1);
+  // A root with no audio VAE -- an image model's, another family's: the
+  // port wired there books nothing more, the root itself least of all.
+  partition_(t / "bare", "fl2va");
+  fs::remove_all(t / "bare" / "audio_vae");
+  text_(t / "wan" / "model_index.json",
+        "{\"_class_name\": \"WanPipeline\"}");
+  placeholder_(t / "wan" / "transformer" / "model.safetensors");
+  for (const char* root : {"bare", "wan"}) {
+    EXPECT_TRUE(keys(true, root) == keys(false, root));
+  }
+}
+
 // Each key takes a component folder, a Comfy-Org single file and a root
 // that holds the part, and answers the part itself.
 TEST(minimax_h3_parts, text_encoder_dir_resolves_a_folder_a_file_or_a_root)

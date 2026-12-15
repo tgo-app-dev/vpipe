@@ -2,6 +2,7 @@
 
 #include "generative-models/bs-roformer/bs-roformer-config.h"
 #include "generative-models/depth-pro-2/metal-depth-pro2.h"
+#include "generative-models/esrgan/metal-esrgan.h"
 #include "generative-models/rtmw/metal-rtmw.h"
 #include "generative-models/sapiens/metal-sapiens-pose.h"
 #include "generative-models/kandinsky-sr/kandinsky-sr.h"
@@ -248,14 +249,17 @@ family_version_(const std::string& mt, std::string& family,
       {"moss-tts-realtime",      "MOSS",        "TTS-Realtime"},
       {"moss-codec",             "MOSS",        "Audio-Tokenizer"},
       {"moss-codec-v2",          "MOSS",        "Audio-Tokenizer"},
+      {"moss-soundeffect",       "MOSS",        "SoundEffect"},
       {"fish-drama3",            "Fish Audio",  "Drama 3"},
       {"yue2",                   "YuE",         "2"},
       {"minimax-music3",         "MiniMax",     "Music3"},
+      {"ace-music",              "ACE-Music",   "V1 Flash"},
       {"yue2-vae",               "YuE",         "2-Vae"},
       {"bs-roformer",            "BS-RoFormer", "MSST"},
       {"rife",                   "RIFE",        "Practical-RIFE 4"},
       {"relayvsr",               "RelayVSR",    "1.0"},
       {"kandinsky-image-sr",     "Kandinsky",   "ImageSR 2.0"},
+      {"esrgan",                 "ESRGAN",      "RRDB"},
       {"depth-pro2",             "Depth Pro",   "2"},
       {"sapiens-pose",           "Sapiens",     "pose"},
       {"rtmw",                   "RTMW",        "COCO-WholeBody"},
@@ -925,6 +929,21 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     d.detected_by = "kandinsky-image-sr-manifest";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
   }
+  // An RRDB ESRGAN (4x-UltraSharp and the same nearest layout), by its
+  // tensors: the file, or a folder holding one safetensors. A
+  // pixel-shuffle upsampler fails read_arch and stays untagged.
+  if (d.model_type.empty()) {
+    const std::string file = genai::MetalEsrgan::resolve_file(dir);
+    genai::EsrganArch arch;
+    std::string e;
+    if (!file.empty() &&
+        genai::MetalEsrgan::read_arch(file, &arch, &e)) {
+      d.model_type    = "esrgan";
+      d.detected_by   = "esrgan-tensors";
+      d.weight_format = "safetensors";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+    }
+  }
   // Depth Pro 2 (a depth model or the focal-length estimator), by its
   // tensors: no class name says so. Only a folder of config.json +
   // model.safetensors is asked.
@@ -986,6 +1005,20 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     d.model_type  = "minimax-h3-image";
     d.detected_by = "minimax-h3-image-manifest";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
+  }
+  // MOSS-SoundEffect, before the DiT probe: its transformer config's
+  // _class_name is WanAudioModel, which the video table would claim.
+  if (d.is_dir && d.model_type.empty()) {
+    const FlexData mi = read_json_(root / "model_index.json");
+    if (mi.is_object()) {
+      auto o = mi.as_object();
+      if (o.contains("_class_name") && o.at("_class_name").is_string() &&
+          o.at("_class_name").as_string() == "MossSoundEffectPipeline") {
+        d.model_type  = "moss-soundeffect";
+        d.detected_by = "model-index";
+        catalog_default_io(d.model_type, d.inputs, d.outputs);
+      }
+    }
   }
   const FlexData dit_cfg = read_json_(root / "transformer" / "config.json");
   if (dit_cfg.is_object() && d.model_type.empty()) {
@@ -1237,6 +1270,11 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
           d.category    = "component";
           d.detected_by = "diffusers-component";
         }
+      } else if (str_field_(cfg, "model") == "ace-music-v1-flash") {
+        // ACE-Music's repository root: its config.json names the release
+        // ("ace-music-v1-flash") and lists the components beside it.
+        d.model_type  = "ace-music";
+        d.detected_by = "ace-music-config";
       } else if (const std::string df = dflash_tag_(cfg); !df.empty()) {
         // A DFlash drafter reports model_type "qwen3" (its layers are
         // Qwen3's) but runs nothing on its own: a supplement of its
@@ -1291,6 +1329,11 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
                          : std::nullopt;
         // a projector ("clip") or a drafter ("dflash") is not the model
         if (!a || *a == "clip" || *a == "dflash") { continue; }
+        // ...nor a Qwen4 MTP head published alone (unsloth's
+        // MTP/mtp-*.gguf: its nextn block, no layer of the model)
+        if (*a == "qwen4exp" && genai::gguf_qwen4exp_is_head(*g)) {
+          continue;
+        }
         if (*a == "qwen35" || *a == "qwen35moe") { d.model_type = "qwen3.5"; }
         // Qwen3.8-Flash-Next as llama.cpp writes it -- and Qwen4, the
         // same architecture under its own protocol (gguf_is_qwen4).

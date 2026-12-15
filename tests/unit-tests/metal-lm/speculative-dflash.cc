@@ -121,6 +121,69 @@ constexpr const char* kDFlash1Config = R"({
 
 }  // namespace
 
+// A DFlash 2 drafter as llama.cpp's GGUF (unsloth's MTP/dflash-*.gguf)
+// reads to the same DFlashConfig as the release it was converted from
+// (RadixArk/Qwen4-35B-A3B-Dflash2's config.json), field by field -- the
+// taps 19 / 23 / 27 / 31 / 35 (the GGUF counts each layer's input: 20 ..
+// 36), the mask token, causal sliding layers, the block. Env
+// VPIPE_DFLASH_GGUF (the file) + VPIPE_DFLASH_RELEASE (the folder).
+TEST(dflash, a_gguf_drafter_reads_as_its_release) {
+  const char* gp = std::getenv("VPIPE_DFLASH_GGUF");
+  const char* rp = std::getenv("VPIPE_DFLASH_RELEASE");
+  if (gp == nullptr || rp == nullptr) { return; }
+  std::string ge, re;
+  const auto g = genai::DFlashConfig::from_dir(gp, &ge);
+  const auto r = genai::DFlashConfig::from_dir(rp, &re);
+  ASSERT_TRUE(g.has_value() && r.has_value());
+  if (!g || !r) {
+    std::printf("[dflash] gguf: %s; release: %s\n", ge.c_str(), re.c_str());
+    return;
+  }
+  auto ints = [](const std::vector<int>& v) {
+    std::string s;
+    for (int x : v) { s += std::to_string(x) + " "; }
+    return s;
+  };
+  auto bools = [](const std::vector<bool>& v) {
+    std::string s;
+    for (bool x : v) { s += x ? "1" : "0"; }
+    return s;
+  };
+  for (const auto* c : {&*g, &*r}) {
+    std::printf("[dflash] %s: hidden %d layers %d heads %d/%d d %d ffn %d "
+                "vocab %d eps %g theta %g block %d taps %s(of %d) mask %d "
+                "window %s causal %s conv %d/%d selector %d top %d emb %g "
+                "out %g cap %g\n", c == &*g ? "gguf   " : "release",
+                c->hidden, c->n_layers, c->n_heads, c->n_kv_heads,
+                c->head_dim, c->ffn, c->vocab, c->rms_eps, c->rope_theta,
+                c->block_size, ints(c->target_layer_ids).c_str(),
+                c->num_target_layers, c->mask_token_id,
+                ints(c->layer_window).c_str(), bools(c->layer_causal).c_str(),
+                c->conv_kernel, c->conv_group, c->selector_rank,
+                c->selector_top_k, c->input_embedding_scale,
+                c->output_multiplier, c->final_logit_softcap);
+  }
+  EXPECT_TRUE(g->target_layer_ids == r->target_layer_ids);
+  EXPECT_TRUE(g->target_layer_ids ==
+              std::vector<int>({19, 23, 27, 31, 35}));
+  EXPECT_TRUE(g->hidden == r->hidden && g->n_layers == r->n_layers &&
+              g->n_heads == r->n_heads && g->n_kv_heads == r->n_kv_heads &&
+              g->head_dim == r->head_dim && g->ffn == r->ffn &&
+              g->vocab == r->vocab);
+  EXPECT_TRUE(g->rms_eps == r->rms_eps && g->rope_theta == r->rope_theta);
+  EXPECT_TRUE(g->block_size == r->block_size);
+  EXPECT_TRUE(g->mask_token_id == r->mask_token_id);
+  EXPECT_TRUE(g->layer_window == r->layer_window);
+  EXPECT_TRUE(g->layer_causal == r->layer_causal);
+  EXPECT_TRUE(g->conv_kernel == r->conv_kernel &&
+              g->conv_group == r->conv_group &&
+              g->selector_rank == r->selector_rank &&
+              g->selector_top_k == r->selector_top_k);
+  EXPECT_TRUE(g->input_embedding_scale == r->input_embedding_scale &&
+              g->output_multiplier == r->output_multiplier &&
+              g->final_logit_softcap == r->final_logit_softcap);
+}
+
 // The config reader: what each field turns into, for both versions --
 // in particular the attention masks, which the reference derives from
 // layer_types and is_causal rather than stating.

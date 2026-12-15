@@ -76,6 +76,39 @@ bool build_rows(const float* control, const float* inpaint, int z, int lt,
                 int lh, int lw, int patch_h, int patch_w, int cols,
                 std::vector<float>* rows, std::string* err);
 
+
+// A clip's condition rows laid BESIDE the request's other conditions.
+// A packed sequence's video rows lead with CONDITION rows -- references,
+// keyframe anchors, a guide's pinned latent frames, in that order -- and
+// end with the clip's own; the ControlNet's stream reads one row a video
+// row, so the condition rows need rows too. A condition that stands for
+// one of the clip's latent frames (a first or last frame, a guide's
+// frame) takes that frame's control rows: the control describes the
+// frame it pins. One that stands for none (a reference, its own size and
+// clock) takes zeros, the release's dropped condition. The forward adds
+// no hint to any condition row (attach_control): a pinned latent stays
+// as given; these rows only steer the control blocks' attention.
+//
+// A run of condition rows: `rows` of them standing for the clip's latent
+// frame `frame` (rows_per_frame rows), or -- `frame` < 0 -- for none.
+struct ConditionRun {
+  int rows  = 0;
+  int frame = -1;
+};
+// `clip` f32 [lt * rows_per_frame, cols] (build_rows'), `runs` in the
+// sequence's order: f32 [sum(runs.rows) + clip rows, cols] -- the runs'
+// rows, then the clip's. False with *err when a frame lies outside the
+// clip or a framed run is not one frame's rows.
+bool lay_beside_conditions(const std::vector<float>& clip, int cols, int lt,
+                           const std::vector<ConditionRun>& runs,
+                           std::vector<float>* rows, std::string* err);
+
+// The clip's latent frame a guide starting at pixel frame `frame`
+// begins on: latent k covers pixel frames from guide_pixel_frames(k)
+// (1 + 4 + 4 + 4 + 4 a chunk), so the last k whose start is at or before
+// `frame`.
+int latent_of_pixel_frame(int frame);
+
 }  // namespace control
 }  // namespace minimax_h3
 }  // namespace genai

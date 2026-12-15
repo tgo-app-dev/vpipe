@@ -46,6 +46,29 @@ public:
                                            int width) const = 0;
 };
 
+// A STREAMED SOUNDTRACK, through AudioVaeDecoder::query_extension: a
+// family whose generator sends one song as several latent beats, each
+// joined to the last inside the decoder (ACE-Music's windows), answers
+// whether a song is open -- a beat decoded and its end not yet. The
+// stage keeps such a decoder loaded between those beats whatever its
+// idle policy says: unloading it would drop the join.
+//
+// What such a decoder hands back is set by set_pieces(): false (the
+// default) ONE PCM beat a song -- every piece decoded as it arrives, the
+// song's PCM handed back whole at its end, nothing before (a decode of
+// 0 samples, which the stage writes no beat for); true each piece's
+// stable PCM as it is decoded, for a live player. The two hand back the
+// same samples, joined.
+inline constexpr std::string_view kAudioStreamStateExt =
+    "vpipe.audio-stream-state/1";
+
+class AudioStreamState {
+public:
+  virtual ~AudioStreamState() = default;
+  virtual bool stream_open() const = 0;
+  virtual void set_pieces(bool pieces) = 0;
+};
+
 }  // namespace vpipe::genai
 
 #endif  // VPIPE_GENERATIVE_MODELS_VAE_HOST_EXT_H

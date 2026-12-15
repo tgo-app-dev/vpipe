@@ -1922,6 +1922,15 @@ const STRINGS = {
       + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
       + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
       + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
+  'cfg.audio-vae-decode.stream_pieces': ['',
+      '生成器分段送出的音轨（ACE-Music 的窗口）默认每首歌送出一个 PCM 节拍'
+      + '：每段到达即解码，整首歌在结束时一次交出。设为 true 则每段解码后就'
+      + '送出它已稳定的 PCM，供实时播放（拼接后是同样的采样）。其他模型族'
+      + '忽略此项',
+      '生成器分段送出的音軌（ACE-Music 的視窗）預設每首歌送出一個 PCM 節拍'
+      + '：每段到達即解碼，整首歌在結束時一次交出。設為 true 則每段解碼後就'
+      + '送出它已穩定的 PCM，供即時播放（拼接後是同樣的取樣）。其他模型族'
+      + '忽略此項'],
   'port.audio-vae-decode.latent': ['',
       'f32 [立体声, 潜通道数, 帧数] 的潜在音频（已白化）',
       'f32 [立體聲, 潛通道數, 影格數] 的潛在音訊（已白化）'],
@@ -2857,14 +2866,14 @@ const STRINGS = {
   // ---- Generate Image (generative) ----
   'stage.generate-audio.name': ['', '生成音频', '生成音訊'],
   'stage.generate-audio.doc': ['',
-      '根据风格提示词和歌词生成歌曲（YuE2 或 MiniMax-Music3'
-      + '，metal）：写出歌曲的 token——YuE2 会先规划 ABC 乐'
-      + '谱——再用流匹配生成供 audio-vae-decode 解码的潜空间音'
-      + '频。',
-      '根據風格提示詞和歌詞生成歌曲（YuE2 或 MiniMax-Music3'
-      + '，metal）：寫出歌曲的 token——YuE2 會先規劃 ABC 樂'
-      + '譜——再用流匹配生成供 audio-vae-decode 解碼的潛空間音'
-      + '訊。'],
+      '根据风格提示词和歌词生成歌曲（YuE2、MiniMax-Music3 或 ACE-Music '
+      + 'V1 Flash，metal）：写出歌曲的 token——YuE2 和 ACE-Music 会先规划 '
+      + 'ABC 乐谱——再用流匹配生成供 audio-vae-decode 解码的潜空间音频'
+      + '（ACE-Music 分窗口生成，边写边送出）。',
+      '根據風格提示詞和歌詞生成歌曲（YuE2、MiniMax-Music3 或 ACE-Music '
+      + 'V1 Flash，metal）：寫出歌曲的 token——YuE2 和 ACE-Music 會先規劃 '
+      + 'ABC 樂譜——再用流匹配生成供 audio-vae-decode 解碼的潛空間音訊'
+      + '（ACE-Music 分視窗生成，邊寫邊送出）。'],
   'cfg.generate-audio.autotune': ['',
       '模型的内核调优器是否实测（int8 split-K、GEMM 路由与分块、VAE 的卷积'
       + '路由与中间块注意力、骨干网络的注意力内核组）：false 时什么都不计时，'
@@ -2875,18 +2884,18 @@ const STRINGS = {
       + '也不讀取工作階段裡保存的調校結果，直接採用這塊 GPU 上被認為最快的選'
       + '擇，因此一次執行可以原樣重現（accel-keys.h kAutotune）。預設 true'],
   'cfg.generate-audio.hf_dir': ['',
-      '音频生成模型：models 数据库中的键或模型目录——YuE2（m-a-'
-      + 'p/YuE2-3B）或 MiniMax-Music3（MiniMaxAI'
-      + '/MiniMax-Music3）。VAE 不在这里——请把 audio_'
-      + 'latent 接到 audio-vae-decode，并在那里使用 m-'
-      + 'a-p/YuE2-Vae，或同一个 MiniMax-Music3 目录（'
-      + '其中的 vocoder/）',
-      '音訊生成模型：models 資料庫中的鍵或模型目錄——YuE2（m-a-'
-      + 'p/YuE2-3B）或 MiniMax-Music3（MiniMaxAI'
-      + '/MiniMax-Music3）。VAE 不在這裡——請把 audio_'
-      + 'latent 接到 audio-vae-decode，並在那裡使用 m-'
-      + 'a-p/YuE2-Vae，或同一個 MiniMax-Music3 目錄（'
-      + '其中的 vocoder/）'],
+      '音频生成模型：models 数据库中的键或模型目录——YuE2（m-a-p/YuE2-3B）'
+      + '、MiniMax-Music3（MiniMaxAI/MiniMax-Music3）或 ACE-Music V1 Flash'
+      + '（ACE-Music/ACE-Music-V1-Flash）。VAE 不在这里——请把 '
+      + 'audio_latent 接到 audio-vae-decode，并在那里使用 m-a-p/YuE2-Vae，'
+      + '或同一个 MiniMax-Music3 / ACE-Music 目录（其中的 vocoder/ / '
+      + 'decoder/）',
+      '音訊生成模型：models 資料庫中的鍵或模型目錄——YuE2（m-a-p/YuE2-3B）'
+      + '、MiniMax-Music3（MiniMaxAI/MiniMax-Music3）或 ACE-Music V1 Flash'
+      + '（ACE-Music/ACE-Music-V1-Flash）。VAE 不在這裡——請把 '
+      + 'audio_latent 接到 audio-vae-decode，並在那裡使用 m-a-p/YuE2-Vae，'
+      + '或同一個 MiniMax-Music3 / ACE-Music 目錄（其中的 vocoder/ / '
+      + 'decoder/）'],
   'cfg.generate-audio.style': ['',
       '风格提示词——曲风、情绪、乐器、人声（YuE2 的 [Tags] 段；M'
       + 'iniMax-Music3 的音乐描述，在那里是必填项，最好写成结构化描'
@@ -2989,7 +2998,7 @@ const STRINGS = {
       + ' GEMM 約 1e-2 的誤差。僅限矩陣核心——這是 M5 的路徑；其他機器維持稠密'
       + '。環境變數 VPIPE_I8_GEMM 可覆蓋'],
   'cfg.generate-audio.i8_gemm_tier': ['',
-      'i8_gemm 运行哪一种 int8 GEMM，仅用于 MiniMax-Music3（YuE2 始终为 '
+      'i8_gemm 运行哪一种 int8 GEMM，用于 MiniMax-Music3 与 ACE-Music 的 DiT（YuE2 始终为 '
       + 'accurate）：accurate（默认；流匹配 transformer 保持 16 位，权重'
       + '在每次调用时按 64 一组量化：在基础款 M5 上约为 16 位流匹配的 1.1 倍）'
       + '、fast（其各块权重以旋转后的 int8、512 一组常驻：约 1.4 倍）、'
@@ -2998,7 +3007,7 @@ const STRINGS = {
       + 'token_plain（同上但不旋转：不更快，且偏差大数倍）。后三者让 '
       + 'transformer 只占 2.5 GB（16 位为 4.9 GB），在加载时从检查点存储的'
       + '格式（F32、F16 或 BF16）一次转换而来。环境变量 VPIPE_I8_TIER 可覆盖',
-      'i8_gemm 執行哪一種 int8 GEMM，僅用於 MiniMax-Music3（YuE2 一律為 '
+      'i8_gemm 執行哪一種 int8 GEMM，用於 MiniMax-Music3 與 ACE-Music 的 DiT（YuE2 一律為 '
       + 'accurate）：accurate（預設；流匹配 transformer 維持 16 位元，'
       + '權重在每次呼叫時按 64 一組量化：在基本款 M5 上約為 16 位元流匹配的 '
       + '1.1 倍）、fast（其各區塊權重以旋轉後的 int8、512 一組常駐：約 '
@@ -3031,6 +3040,9 @@ const STRINGS = {
   'cfg.generate-audio.sage_dense_layers': ['',
       'sage_attn 保持原数据类型的前几层',
       'sage_attn 維持原資料型別的前幾層'],
+  'cfg.generate-audio.sage_pv8': ['',
+      '配合 sage_attn，P*V 也用 int8 计算（仅 ACE-Music 的 DiT；仅限矩阵核心）',
+      '配合 sage_attn，P*V 也以 int8 計算（僅 ACE-Music 的 DiT；僅限矩陣核心）'],
   'cfg.generate-audio.sol_attn': ['',
       '加速注意力（有损）：Sol-Attn 在流匹配注意力（[文本前缀 ; 歌曲 token ; '
       + '潜变量]）上按整块路由键：代理分数保留的块精确计算，其余用质心代替。'
@@ -3058,25 +3070,40 @@ const STRINGS = {
       '路由閾值的離散度估計：diag（預設）或 exact（key 質心的完整共變異數）；'
       + '同一個 tau 在兩者下保留的比例不同'],
   'port.generate-audio.prompt': ['',
-      '可选 FlexData：字符串（即歌词），或包含 style / tag'
-      + 's / caption、lyrics、abc、cot、seed、cfg_'
-      + 'scale 中任意键的对象；缺少的键回退到配置。每个节拍生成一首歌。未连'
-      + '接时，本阶段按配置生成一首歌',
-      '選用 FlexData：字串（即歌詞），或包含 style / tags'
-      + ' / caption、lyrics、abc、cot、seed、cfg_s'
-      + 'cale 中任意鍵的物件；缺少的鍵回退到設定。每個節拍生成一首歌。未連接'
-      + '時，本階段依設定生成一首歌'],
+      '可选 FlexData：字符串（即歌词），或包含 style / tags / caption、'
+      + 'lyrics、abc、cot、seed、cfg_scale 中任意键的对象（ACE-Music 另有 '
+      + 'language、duration、bpm、keyscale、timesignature、instrumental、'
+      + 'score）；缺少的键回退到配置。每个节拍生成一首歌。未连接时，本阶段'
+      + '按配置生成一首歌',
+      '選用 FlexData：字串（即歌詞），或包含 style / tags / caption、'
+      + 'lyrics、abc、cot、seed、cfg_scale 中任意鍵的物件（ACE-Music 另有 '
+      + 'language、duration、bpm、keyscale、timesignature、instrumental、'
+      + 'score）；缺少的鍵回退到設定。每個節拍生成一首歌。未連接時，本階段'
+      + '依設定生成一首歌'],
+  'port.generate-audio.model_config': ['',
+      '可选：模型自己的参数，来自其模型族的模型配置源'
+      + '（ace-music-model-config）。加载时生效：第一个节拍设置模型；之后不'
+      + '同的节拍会被报告但不应用。其他模型族的配置会被忽略。未连接：使用发布'
+      + '版的默认值',
+      '選用：模型自己的參數，來自其模型族的模型設定來源'
+      + '（ace-music-model-config）。載入時生效：第一個節拍設定模型；之後不'
+      + '同的節拍會被回報但不套用。其他模型族的設定會被忽略。未連接：使用發佈'
+      + '版的預設值'],
   'port.generate-audio.audio_latent': ['',
       'f32 潜空间音频（sideband 中的 latents_per_se'
       + 'cond）：YuE2 为 [1, 64, frames]，每秒 25 帧'
       + '；MiniMax-Music3 为 [1, 128, latents]，'
-      + '每秒 44100 / 512 帧；用 audio-vae-decode '
-      + '解码',
+      + '每秒 44100 / 512 帧；ACE-Music 为 [1, 128, frames]，每秒 25 帧，'
+      + '分为相互重叠的窗口（一首歌多个节拍，由 sideband 的 '
+      + 'ace_music_window 说明）；用 audio-vae-decode 解码，它每首歌送出'
+      + '一个 PCM 节拍',
       'f32 潛空間音訊（sideband 中的 latents_per_se'
       + 'cond）：YuE2 為 [1, 64, frames]，每秒 25 幀'
       + '；MiniMax-Music3 為 [1, 128, latents]，'
-      + '每秒 44100 / 512 幀；用 audio-vae-decode '
-      + '解碼'],
+      + '每秒 44100 / 512 幀；ACE-Music 為 [1, 128, frames]，每秒 25 幀，'
+      + '分為相互重疊的視窗（一首歌多個節拍，由 sideband 的 '
+      + 'ace_music_window 說明）；用 audio-vae-decode 解碼，它每首歌送出'
+      + '一個 PCM 節拍'],
   'port.generate-audio.score': ['',
       'FlexData 字符串：歌曲的 ABC 乐谱（模型规划的，或输入提供的）。cot=off '
       + '时不输出',
@@ -10844,6 +10871,115 @@ const STRINGS = {
       + '视频则按第一帧）缩放',
       'u8 [3, H, W]：逆深度經 Turbo 色圖上色，遠處深藍、近處深紅，按影像（'
       + '影片則按第一格）縮放'],
+
+  // ---- ACE-Music Model Config ----
+  'stage.ace-music-model-config.name': ['',
+      'ACE-Music 模型配置',
+      'ACE-Music 模型設定'],
+  'stage.ace-music-model-config.doc': ['',
+      '源：ACE-Music V1 Flash 自己的参数，供 generate-audio 使用——语言模型'
+      + '的精度与循环深度、乐谱规划、各阶段的采样器、DiT 的步数与窗口、流式'
+      + '生成、演唱语言、草稿模型。按发布方式运行时一个都不需要。发一个节拍即结束；若接'
+      + '了 trigger 输入端口，则每收到一个节拍发一次。',
+      '源：ACE-Music V1 Flash 自己的參數，供 generate-audio 使用——語言模型'
+      + '的精度與循環深度、樂譜規劃、各階段的取樣器、DiT 的步數與視窗、串流'
+      + '生成、演唱語言、草稿模型。按發佈方式執行時一個都不需要。發一個節拍即結束；若接'
+      + '了 trigger 輸入埠，則每收到一個節拍發一次。'],
+  'cfg.ace-music-model-config.lm': ['',
+      '语言模型的精度："lm"（bf16，3.7 GB）、"lm-mlx-8bit"（2.0 GB）或 '
+      + '"lm-mlx-4bit"（1.1 GB，参考实现的默认）。不设置：32 GB 及以上的机器'
+      + '用 8 位，否则 4 位；未安装的目录会退回到已安装的那个',
+      '語言模型的精度："lm"（bf16，3.7 GB）、"lm-mlx-8bit"（2.0 GB）或 '
+      + '"lm-mlx-4bit"（1.1 GB，參考實作的預設）。不設定：32 GB 及以上的機器'
+      + '用 8 位元，否則 4 位元；未安裝的目錄會退回到已安裝的那個'],
+  'cfg.ace-music-model-config.loop_depth': ['',
+      '语言模型的循环核心每个 token 运行几次：1、2 或 3。不设置：检查点的'
+      + '值（2）',
+      '語言模型的循環核心每個 token 執行幾次：1、2 或 3。不設定：檢查點的'
+      + '值（2）'],
+  'cfg.ace-music-model-config.score': ['',
+      '语言模型是否在音乐之前先写一份 ABC 乐谱（false：先计划，再写音乐）。'
+      + '不设置：开启，与发布版相同；请求自带的乐谱总会被使用',
+      '語言模型是否在音樂之前先寫一份 ABC 樂譜（false：先計畫，再寫音樂）。'
+      + '不設定：開啟，與發佈版相同；請求自帶的樂譜總會被使用'],
+  'cfg.ace-music-model-config.plan_temperature': ['',
+      '计划的采样温度，0.05 .. 2。不设置：发布版的值',
+      '計畫的取樣溫度，0.05 .. 2。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.plan_top_k': ['',
+      '计划的 top-k，1 .. 1000（1 = 贪心）。不设置：发布版的值',
+      '計畫的 top-k，1 .. 1000（1 = 貪婪）。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.plan_top_p': ['',
+      '计划的核采样质量，0.01 .. 1。不设置：发布版的值',
+      '計畫的核取樣質量，0.01 .. 1。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.score_temperature': ['',
+      '乐谱的采样温度，0.05 .. 2。不设置：发布版的值',
+      '樂譜的取樣溫度，0.05 .. 2。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.score_top_k': ['',
+      '乐谱的 top-k，1 .. 1000（1 = 贪心）。不设置：发布版的值',
+      '樂譜的 top-k，1 .. 1000（1 = 貪婪）。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.score_top_p': ['',
+      '乐谱的核采样质量，0.01 .. 1。不设置：发布版的值',
+      '樂譜的核取樣質量，0.01 .. 1。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.music_temperature': ['',
+      '音乐 token的采样温度，0.05 .. 2。不设置：发布版的值',
+      '音樂 token的取樣溫度，0.05 .. 2。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.music_top_k': ['',
+      '音乐 token的 top-k，1 .. 1000（1 = 贪心）。不设置：发布版的值',
+      '音樂 token的 top-k，1 .. 1000（1 = 貪婪）。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.music_top_p': ['',
+      '音乐 token的核采样质量，0.01 .. 1。不设置：发布版的值',
+      '音樂 token的核取樣質量，0.01 .. 1。不設定：發佈版的值'],
+  'cfg.ace-music-model-config.steps': ['',
+      'DiT 采样器的步数，1 .. 100。不设置：15',
+      'DiT 取樣器的步數，1 .. 100。不設定：15'],
+  'cfg.ace-music-model-config.redo': ['',
+      '流式窗口重新生成并交叉淡化的上下文行数：12、16 或 32。不设置：16',
+      '串流視窗重新生成並交叉淡化的上下文列數：12、16 或 32。不設定：16'],
+  'cfg.ace-music-model-config.fixed_window': ['',
+      '每个流式窗口都是 768 行潜变量（false：第一个窗口 256 行，之后每次前进'
+      + ' 512 行）。不设置：false',
+      '每個串流視窗都是 768 列潛變數（false：第一個視窗 256 列，之後每次前進'
+      + ' 512 列）。不設定：false'],
+  'cfg.ace-music-model-config.streaming': ['',
+      'true：语言模型仍在写音乐时就渲染并送出窗口（256 行潜变量之后送出第一'
+      + '个）；false：整首写完后由 DiT 一次渲染全曲。不设置：true',
+      'true：語言模型仍在寫音樂時就渲染並送出視窗（256 列潛變數之後送出第一'
+      + '個）；false：整首寫完後由 DiT 一次渲染全曲。不設定：true'],
+  'cfg.ace-music-model-config.language': ['',
+      '供 DiT 使用的歌词语言（ISO 639-1 代码：en、zh、ja……）。不设置：取计划'
+      + '中的；计划未给出语言的歌词按 "en" 演唱并给出警告（参考实现用 '
+      + 'py3langid 猜测，未移植）。纯器乐不需要',
+      '供 DiT 使用的歌詞語言（ISO 639-1 代碼：en、zh、ja……）。不設定：取計畫'
+      + '中的；計畫未給出語言的歌詞按 "en" 演唱並給出警告（參考實作用 '
+      + 'py3langid 猜測，未移植）。純器樂不需要'],
+  'cfg.ace-music-model-config.drafter': ['',
+      '用检查点自带的 DSpark 草稿模型（drafter/）做推测解码："auto"（仅为 bf16 语言模型加载——在 8 位和 4 位量化包上验证的代价高于节省；每轮'
+      + '的草稿数按本次运行实测，不划算时不起草）、"on"（每轮至少一个草稿）或 '
+      + '"off"。不设置：auto',
+      '用檢查點自帶的 DSpark 草稿模型（drafter/）做推測解碼："auto"（僅為 bf16 語言模型載入——在 8 位元和 4 位元量化包上驗證的代價高於節省；每輪'
+      + '的草稿數按本次執行實測，不划算時不起草）、"on"（每輪至少一個草稿）或 '
+      + '"off"。不設定：auto'],
+  'cfg.ace-music-model-config.draft_acceptance': ['',
+      '采样轮如何保留草稿模型的 token："rejection"（每个草稿从草稿模型自己的'
+      + '分布中采样，以 min(1, p / q) 的概率保留，其余重新抽取——歌曲服从模型的'
+      + '分布，但与普通解码的抽样结果不同）或 "exact"（模型自己的抽样等于草稿时'
+      + '才保留：同一种子下与普通解码逐 token 相同）。贪心采样两种方式都等于普通'
+      + '解码。不设置：rejection',
+      '取樣輪如何保留草稿模型的 token："rejection"（每個草稿從草稿模型自己的'
+      + '分佈中取樣，以 min(1, p / q) 的機率保留，其餘重新抽取——歌曲服從模型的'
+      + '分佈，但與一般解碼的取樣結果不同）或 "exact"（模型自己的取樣等於草稿時'
+      + '才保留：同一種子下與一般解碼逐 token 相同）。貪婪取樣兩種方式都等於一般'
+      + '解碼。不設定：rejection'],
+  'port.ace-music-model-config.trigger': ['',
+      '可选：控制重新发出配置的节拍。任意载荷——收到即是信号。未连接时，本阶段'
+      + '在整个运行中只发出一次',
+      '選用：控制重新發出設定的節拍。任意載荷——收到即是訊號。未連接時，本階段'
+      + '在整個執行中只發出一次'],
+  'port.ace-music-model-config.model_config': ['',
+      'ACE-Music 的参数，作为一个 FlexData 对象 {model_family: ace-music, '
+      + '以及每个已设置的键}，接到 generate-audio 的 model_config 输入端口',
+      'ACE-Music 的參數，作為一個 FlexData 物件 {model_family: ace-music, '
+      + '以及每個已設定的鍵}，接到 generate-audio 的 model_config 輸入埠'],
 
   // ---- Depth Pro 2 Model Config ----
   'stage.depth-pro2-model-config.name': ['',

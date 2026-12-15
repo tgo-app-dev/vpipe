@@ -230,11 +230,13 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         minimax-h3-train.cc
         minimax-h3-train-split.cc
         minimax-h3-guide.cc
+        minimax-h3-pins.cc
         pika-h3-flex.cc
         pi-h3.cc
         dwd-ultraframe.cc
         minimax-h3-sampler.cc
         minimax-h3-pruned.cc
+        minimax-h3-anyflow2.cc
         hyperflow-h3-flash.cc
         minimax-h3-whole.cc
         minimax-h3-dials.cc
@@ -289,11 +291,20 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         moss-image-pipeline.cc
         yue2.cc
         minimax-music3.cc
+        moss-sfx.cc
+        moss-sfx-stage.cc
+        ace-music-decoder.cc
+        ace-music-dit.cc
+        ace-music-lm.cc
+        ace-music-dspark.cc
+        ace-music-stage.cc
         bonsai.cc
         bs-roformer.cc
         rife.cc
         relayvsr.cc
         kandinsky-image-sr.cc
+        esrgan.cc
+        esrgan-stage.cc
         depth-pro2.cc
         pose-record.cc
         sapiens-pose.cc

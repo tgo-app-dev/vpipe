@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -165,6 +166,10 @@ public:
     // norm, pre_fc_norm_*), its norms TRUE weights, its fc quantized.
     // Probed before the model's own head.
     std::string mtp_dir;
+    // A STANDALONE MTP head GGUF laid over a qwen4exp GGUF's own
+    // (gguf_qwen4exp_take_head): the weights opened with it, and the
+    // expert reader reads the head's experts from it. "" none.
+    std::string gguf_head;
     // Quantization bit-width of the linear weights: 4 (Qwen3.5/Llama), 8
     // (Qwen3-ASR) or 2 (the ternary packs, group 128). Selects the
     // affine_qmv/affine_qmm_steel w4g64 / w8g64 / w2g128 kernel entry
@@ -355,6 +360,28 @@ public:
     // Attention is dense while a query sees <= budget + ratio - 1 tokens.
     int   qsa_heads = 0, qsa_head_dim = 0, qsa_budget = 0, qsa_ratio = 0;
 
+    // ---- A LOOPED stack (ACE-Music's language model) -----------------
+    // The visits a forward runs, in order: visit v runs physical layer
+    // visits[v] with a K/V or DeltaNet state of its own (the context
+    // manager keeps one layer of state a VISIT). Empty: every physical
+    // layer once. A loop runs the plain prefill and decode paths only
+    // (forward_embeddings_hidden*, decode_embedding_hidden); load()
+    // refuses it beside streaming, calibration, experts, hyper-
+    // connections and an MTP head, and the batched and speculative
+    // entry points refuse a looped model.
+    std::vector<int> visits;
+    bool looped() const { return !visits.empty(); }
+    int n_visits() const {
+      return visits.empty() ? n_layers : (int)visits.size();
+    }
+    int visit_layer(int v) const {
+      return visits.empty() ? v : visits[(std::size_t)v];
+    }
+    // The DeltaNet q / k L2 norm with its eps on the SUM of squares, as
+    // the reference (transformers, fla) writes it, rather than MLX's form
+    // on the mean (see _gdn_qk_eps). A 2-bit stack takes it regardless.
+    bool  gdn_l2_sum_eps = false;
+
     int key_dim()   const { return gdn_k_heads * gdn_k_dim; }   // 2048
     int value_dim() const { return gdn_v_heads * gdn_v_dim; }   // 4096
     int qd()        const { return n_heads * head_dim; }        // 4096
@@ -393,6 +420,34 @@ public:
   static Config config_from(const ModelConfig& c);
 
   ContextManager* context_manager() { return _ctx.get(); }
+  // Called before visit v's input norm on EVERY visit, inside the
+  // forward's own command buffer: `x` holds the forward's n rows of the
+  // residual stream from byte `xoff`, the first at sequence position
+  // pos0 (its K/V slot). A looped stack's boundary (ACE-Music) rewrites
+  // the rows in place there. Prefill and decode alike.
+  using VisitHook = std::function<void(
+      metal_compute::ComputeEncoder& enc, int v,
+      const metal_compute::SharedBuffer& x, std::size_t xoff, int n,
+      int pos0)>;
+  void set_visit_hook(VisitHook h) { _visit_hook = std::move(h); }
+  // A looped stack's speculative verify (ACE-Music's DSpark): `n` <= 8
+  // rows of `x` (the caller's embeddings, written by `prologue` or
+  // before) at the context's next positions, every row a decode row bit
+  // for bit -- dense projections the one-row GEMV a row, affine ones the
+  // verify's (decode's kernels) -- the GDN states through the context's
+  // ring (on, depth >= n: ContextManager::gdn_ring_begin), so a partial
+  // accept rolls back by the cursor; the final-normed rows [n, H] to
+  // `hidden_rows`, inside the same command buffer. False on failure.
+  bool verify_rows_hidden(
+      ContextId cid, const metal_compute::SharedBuffer& x, int n,
+      const std::function<void(metal_compute::ComputeEncoder&)>& prologue,
+      const std::function<void(metal_compute::ComputeEncoder&,
+                               const metal_compute::SharedBuffer&)>&
+          hidden_rows);
+  // VPIPE_MTP_VPROFILE: the verifies' ms in the stack, the hidden-rows
+  // callback (or the model's head) and the rest since the last call, and
+  // their count; zeroed by the call.
+  void take_verify_profile(double ms[3], long* n);
   // What the model keeps beside a context's KV (the MTP head's own KV on a
   // hyper-connection model), given back when the context is released.
   void forget_context(ContextId cid);
@@ -2506,6 +2561,12 @@ private:
     // The MTP head's THIRD chained application (depth 3, with mtp_preds2):
     // its drafts at each row. Not under Leviathan-Chen (no third q).
     std::vector<std::int32_t>* mtp_preds3 = nullptr;
+    // A backbone's own head (ACE-Music's stage rows): the final-normed
+    // rows [n, H] handed here, in the verify's encoder, in place of the
+    // model's head, sampling and MTP head (preds come back empty).
+    std::function<void(metal_compute::ComputeEncoder&,
+                       const metal_compute::SharedBuffer&)>
+        hidden_rows;
   };
 
   // Re-advance every GDN layer from ring slot 0 to slot 1 over the first
@@ -2866,6 +2927,7 @@ private:
   // The gated-DeltaNet q / k normalization's eps, inside rsqrt(sum / Dk +
   // eps) (MLX's rms form; the reference's l2norm adds its eps to the SUM).
   float _gdn_qk_eps = 1e-6f;
+  VisitHook _visit_hook;   // set_visit_hook
   // PRISM HADAMARD v1 (Ternary-Bonsai 2's GGUF; GgufQwen35Converter's
   // prism.hadamard.* tensors): every ternary projection was trained on a
   // ROTATED input, x' = H (s . x) -- H the normalized Sylvester Hadamard
@@ -2961,7 +3023,8 @@ private:
   // native kernels read (and the shapes they take); its types by layer.
   static bool gguf_native_experts_(
       const std::string& dir, int layers, int H, int I,
-      std::vector<std::array<std::uint32_t, 3>>* types);
+      std::vector<std::array<std::uint32_t, 3>>* types,
+      const std::string& head = {});
   std::unique_ptr<MoeExpertCache> _xc;
   // EVERY EXPERT IN PLACE (MoeExpertCache::fill_in_place): layer L's
   // experts at slot L * n_experts of each pool, so a step binds the pools
@@ -2971,6 +3034,13 @@ private:
   std::vector<metal_compute::SharedBuffer> _x_views;
   std::unique_ptr<SafetensorsRanges> _xranges;
   std::unique_ptr<WiredPool> _xwire;
+  // The buffers _xwire charged to the pool, by contents: unwired through it
+  // as the model goes. (The rest of what is wired came with the load, and
+  // is the model manager's to give back.)
+  std::unordered_set<const void*> _x_wired;
+  // Every buffer wire_for_experts_ wires, the cache's pools last.
+  void each_expert_wire_(
+      const std::function<void(metal_compute::SharedBuffer&)>& fn);
   // READING AHEAD (a decode step, a verify's few rows): the next layer's
   // router logits over this layer's input, a row each, and the experts
   // they rank highest -- up to _x_ahead a row, which the cache reads
@@ -3581,7 +3651,55 @@ private:
                     const metal_compute::SharedBuffer& b,
                     const metal_compute::SharedBuffer& xin,
                     const metal_compute::SharedBuffer& yo, int K, int N,
-                    int rows);
+                    int rows, int dense = -1);
+  // Loads the kernels above (qmv_nax_rows: one library only their users
+  // load); false where the GPU has no matrix units or one is missing.
+  bool load_nax_rows_(const std::string& sfx);
+  // A LOOPED STACK'S FEW ROWS ON THE MATRIX UNITS (ACE-Music's LM): its
+  // decode step and its verify (verify_rows_hidden) run every projection
+  // of a visit through hc_nax_rows_ alike -- q|k|v, o, the DeltaNet's in
+  // and out, gate|up (then swiglu_interleaved), down -- so a verify row
+  // is a decode row. A projection whose residual decode folded into the
+  // GEMV lands in a scratch and is added (_fn_residual), in both. Bits of
+  // _loop_nax: kLnQkv .. kLnDown (VPIPE_QWEN_LOOP_NAX=<mask>, read at
+  // load; default all for affine). A dense stack only under
+  // VPIPE_QWEN_LOOP_NAX_DENSE=1 (see hc_nax_rows_'s note). `rows` 1..8.
+  enum : unsigned {
+    kLnQkv = 1, kLnO = 2, kLnGdnIn = 4, kLnGdnOut = 8, kLnUp = 16,
+    kLnDown = 32
+  };
+  bool loop_nax_(metal_compute::ComputeEncoder& enc, unsigned which,
+                 const metal_compute::SharedBuffer& w,
+                 const metal_compute::SharedBuffer& s,
+                 const metal_compute::SharedBuffer& b,
+                 const metal_compute::SharedBuffer& xin,
+                 const metal_compute::SharedBuffer& yo, int K, int N,
+                 int rows);
+  unsigned _loop_nax = 0;
+  bool _loop_nax_dense = false;
+  // gate|up's interleaved rows before the SwiGLU: [8, 2 ffn]
+  metal_compute::SharedBuffer _loop_gu;
+ public:
+  // Projections a looped stack ran on the matrix units (tests).
+  std::uint64_t loop_nax_count() const noexcept { return _loop_nax_count; }
+  // The few-row matrix-unit GEMV (qmv_nax_rows) at offsets, for a
+  // caller's own head: bits 4 / 8 (affine, `group` 64 or 32 for 8) or 0
+  // (dense). False where it does not run here (no matrix units, a shape
+  // it does not take); the caller then runs its own kernel.
+  bool encode_nax_rows(metal_compute::ComputeEncoder& enc, int bits,
+                       int group, const metal_compute::SharedBuffer& w,
+                       std::size_t woff,
+                       const metal_compute::SharedBuffer& s,
+                       const metal_compute::SharedBuffer& b,
+                       std::size_t sboff,
+                       const metal_compute::SharedBuffer& xin,
+                       std::size_t xoff,
+                       const metal_compute::SharedBuffer& yo,
+                       std::size_t yoff, int K, int N, int rows);
+  // Whether a looped stack's projections take the matrix units.
+  bool loop_nax_on() const noexcept { return _loop_nax != 0; }
+ private:
+  std::uint64_t _loop_nax_count = 0;
   // [format: w4g64, w8g64, w8g32, dense (128 of K a step)][K split: 1,
   // 2, 4, 8 simdgroups][rows 1..8, 9..16]
   metal_compute::ComputeLibrary _lib_nax_rows;

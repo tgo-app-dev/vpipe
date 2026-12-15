@@ -2899,6 +2899,12 @@ constexpr std::string_view kDsv41ToolsHead =
 constexpr std::string_view kDsv41ToolsTail =
     "\n\nYou MUST strictly follow the above defined tool name and "
     "parameter schemas to invoke tool calls.\n";
+// The release's grounding markers (encoding.py's _GROUNDING_TOKENS).
+constexpr std::array<const char*, 8> kDsv41Grounding = {
+    "<\uff5c/polygon\uff5c>", "<\uff5cpolygon\uff5c>",
+    "<\uff5c/point\uff5c>",   "<\uff5cpoint\uff5c>",
+    "<\uff5c/box\uff5c>",     "<\uff5cbox\uff5c>",
+    "<\uff5c/ref\uff5c>",     "<\uff5cref\uff5c>"};
 constexpr std::string_view kDsv41CallsOpen = "<" VPIPE_DSML_ " calls>";
 constexpr std::string_view kDsv41CallsClose = "</" VPIPE_DSML_ " calls>";
 constexpr std::string_view kDsv41Invoke = "<" VPIPE_DSML_ " invoke";
@@ -3000,6 +3006,9 @@ public:
     , _dsml(sp_(tok, "\uff5cDSML\uff5c"))
     , _thinking(thinking)
   {
+    for (std::size_t i = 0; i < kDsv41Grounding.size(); ++i) {
+      _ground[i] = sp_(tok, kDsv41Grounding[i]);
+    }
     // the reference's spellings: an int 1..100 or low / high / max (and
     // Qwen's xhigh / medium, which the chat stages also pass)
     int budget = 75;
@@ -3241,19 +3250,27 @@ private:
   }
 
   // Text the template or the model wrote: its DSML and reasoning
-  // markers the single tokens HF's tokenizer splits them into.
+  // markers the single tokens HF's tokenizer splits them into, and the
+  // eight grounding markers (1214's encoding.py: control tokens in an
+  // assistant's content, reasoning and tool arguments only -- a user's
+  // or a tool result's text keeps them as text, as it keeps every
+  // marker).
   void append_marked_(std::string_view text,
                       std::vector<std::int32_t>* dst) const
   {
-    const AddedMark marks[] = {{"\uff5cDSML\uff5c", _dsml},
-                               {"<think>", _think},
-                               {"</think>", _unthink}};
+    AddedMark marks[3 + kDsv41Grounding.size()] = {
+        {"\uff5cDSML\uff5c", _dsml}, {"<think>", _think},
+        {"</think>", _unthink}};
+    for (std::size_t i = 0; i < kDsv41Grounding.size(); ++i) {
+      marks[3 + i] = {kDsv41Grounding[i], _ground[i]};
+    }
     append_split_(_tok, text, marks, dst);
   }
 
   const Tokenizer& _tok;
   const std::int32_t _bos, _eos, _user, _assistant, _system;
   const std::int32_t _think, _unthink, _image, _dsml;
+  std::array<std::int32_t, kDsv41Grounding.size()> _ground{};
   const bool _thinking;
   std::string _effort_text, _effort;
 };

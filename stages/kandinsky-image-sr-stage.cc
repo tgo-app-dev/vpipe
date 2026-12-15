@@ -145,6 +145,14 @@ constexpr ConfigKey kAttrs[] = {
    .doc = "which int8 ane_int8 runs: 'token' (default; Walsh-Hadamard "
           "rotated per 256) or 'token_plain' (unrotated)",
    .def_str = "token", .extra = kAneInt8TierChoices},
+  {.key = "defer_load", .type = ConfigType::Bool, .required = false,
+   .doc = "load the models at the first picture rather than at launch, and "
+          "book them (and the run's working set) in the CONDITION phase, as "
+          "latent-upscale does: for an upscaler standing between a draft "
+          "and its refine, whose models must not sit beside the other "
+          "stages' before it runs. They go back at the end of the stream "
+          "either way. False (default) loads at launch",
+   .def_bool = false},
   {.key = "autotune", .type = ConfigType::Bool,
    .doc = "whether the kernel tuners MEASURE (the int8 accurate tier's "
           "split-K, the VAE's conv route and mid-block attention): false "
@@ -262,6 +270,7 @@ KandinskyImageSrStage::KandinskyImageSrStage(const SessionContextIntf* s,
   _sage_attn = attr_bool("sage_attn");
   _sage_pv8 = _sage_attn && attr_bool("sage_pv8");
   _autotune = attr_bool("autotune");
+  _defer_load = attr_bool("defer_load");
   _ane_ffn = attr_bool("ane_ffn");
   // Only with the feed-forward: the two modules are one booking.
   _ane_qkv = _ane_ffn && attr_bool("ane_qkv");
@@ -402,20 +411,28 @@ KandinskyImageSrStage::declare_resources() const
   if (!configs_(&cf)) { return out; }
   // The transformer as held -- its projections at the int8 tier's layout
   // where one holds it -- and the VAE (bf16 on disk, f16 held: its size).
-  for (auto& c : model_memory::weight_claims({cf.files.transformer})) {
+  // Deferred (`defer_load`), it is the conditioning phase's: loaded at its
+  // first picture, before the refine it feeds, given back after its last.
+  const std::string_view phase =
+      _defer_load ? model_memory::kPhaseCondition : std::string_view();
+  auto weights = [&](const std::string& file) {
+    return _defer_load ? model_memory::weight_claims_in_phase({file}, phase)
+                       : model_memory::weight_claims({file});
+  };
+  for (auto& c : weights(cf.files.transformer)) {
     bag::set_integer(
         c.extra, model_memory::kClaimHeldBytes,
         (std::int64_t)genai::MetalKandinskySrDit::weight_bytes(cf.dit));
     out.push_back(std::move(c));
   }
-  for (auto& c : model_memory::weight_claims({cf.files.vae})) {
+  for (auto& c : weights(cf.files.vae)) {
     out.push_back(std::move(c));
   }
   // At a launch the picture's size is not known: booked at a 1024 x 1024
   // input, revised at each picture. Never at the last run's size -- the
   // plan is collected before reset_run_state().
   for (auto& c : model_memory::scratch_claims(
-           scratch_label_(), plan_bytes_(cf), {})) {
+           scratch_label_(), plan_bytes_(cf), phase)) {
     out.push_back(std::move(c));
   }
   // The ANE's modules, both as one unit: CoreML holds their bytes where no
@@ -425,7 +442,7 @@ KandinskyImageSrStage::declare_resources() const
       genai::MetalKandinskySrDit::ane_runtime_bytes(cf.dit);
   if (ane > 0) {
     for (auto& c : model_memory::coreml_claims(ane_label_(),
-                                               (std::size_t)ane, 1)) {
+                                               (std::size_t)ane, 1, phase)) {
       out.push_back(std::move(c));
     }
   }
@@ -580,13 +597,35 @@ KandinskyImageSrStage::book_ane_()
   }
 }
 
+// A load at the first picture: whatever it throws -- its own error, a config
+// gone unreadable -- what the plan booked for it is given back first.
+bool
+KandinskyImageSrStage::load_deferred_()
+{
+  try {
+    if (load_()) { return true; }
+  } catch (...) {
+    release_();
+    throw;
+  }
+  release_();
+  return false;
+}
+
 void
 KandinskyImageSrStage::release_()
 {
-  if (!_m) { return; }
-  const std::string dit = _m->cf.files.transformer, vae = _m->cf.files.vae;
-  _m->bar.finish();
-  _m.reset();
+  // Deferred and never loaded -- no picture came, or the load failed --
+  // the plan's bookings still stand.
+  std::string dit = _booked_dit, vae = _booked_vae;
+  if (_m) {
+    dit = _m->cf.files.transformer;
+    vae = _m->cf.files.vae;
+    _m->bar.finish();
+    _m.reset();
+  } else if (!_defer_load || dit.empty()) {
+    return;
+  }
   // Everything this stage booked given back: the weights' declarations
   // and the run's arena withdrawn, so a peer sizing after this stream ends
   // does not count them.
@@ -606,7 +645,15 @@ Job
 KandinskyImageSrStage::initialize(RuntimeContext& ctx)
 {
   (void)ctx;
-  load_();
+  if (!_defer_load) {
+    load_();
+    co_return;
+  }
+  Configs cf;
+  if (configs_(&cf)) {
+    _booked_dit = cf.files.transformer;
+    _booked_vae = cf.files.vae;
+  }
   co_return;
 }
 
@@ -630,7 +677,10 @@ KandinskyImageSrStage::process(RuntimeContext& ctx)
     ctx.signal_done();
     co_return;
   }
-  if (!_m || !_m->sr) { co_return; }     // its error was at launch
+  if (!_m || !_m->sr) {
+    // Deferred, the first picture loads it; else its error was at launch.
+    if (!_defer_load || !load_deferred_()) { co_return; }
+  }
   const auto* tb = dynamic_cast<const TensorBeatPayload*>(p.get());
   if (tb == nullptr || tb->shape.size() != 3 ||
       (tb->shape[0] != 3 && tb->shape[0] != 4) || tb->shape[1] <= 0 ||

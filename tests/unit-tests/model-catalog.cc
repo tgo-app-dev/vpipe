@@ -163,7 +163,8 @@ TEST(model_catalog, qwen4_ggufs_fetch_their_tower_and_select_by_quant) {
   const Want wants[] = {
       {"unsloth/Qwen4-35B-A3B-GGUF", "UD-Q4_K_M", 3},
       {"unsloth/Qwen4-35B-A3B-GGUF", "Q8_0", 3},
-      {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q4_K_M", 2},
+      {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q4_K_M", 3},
+      {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q5_K_M", 3},
       {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q6_K", 3},
       {"AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "Q8_0", 3}};
   for (const Want& w : wants) {
@@ -193,6 +194,42 @@ TEST(model_catalog, qwen4_ggufs_fetch_their_tower_and_select_by_quant) {
     EXPECT_TRUE(sub == e->files.front());
     EXPECT_TRUE(sub.size() > 5 &&
                 sub.compare(sub.size() - 5, 5, ".gguf") == 0);
+  }
+}
+
+// unsloth's MTP/ folder beside its Qwen4 GGUFs: the updated MTP head alone
+// and the DFlash 2 drafter's GGUF, each one file, picked by its handle
+// within the repo (never by a quantization's: "Q8_0" stays the model's).
+TEST(model_catalog, qwen4_heads_beside_the_ggufs) {
+  const auto all = catalog_all_by_path("unsloth/Qwen4-35B-A3B-GGUF");
+  struct Want { const char* alias; const char* file; const char* type; };
+  const Want wants[] = {
+      {"mtp-q8_0", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "mtp"},
+      {"dflash-q8_0", "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", "dflash2"}};
+  for (const Want& w : wants) {
+    std::vector<const ModelCatalogEntry*> hits;
+    const ModelCatalogEntry* e = catalog_pick_variant(all, w.alias, &hits);
+    ASSERT_TRUE(e != nullptr);
+    if (e == nullptr) { continue; }
+    EXPECT_TRUE(e->files.size() == 1 && e->files.front() == w.file);
+    EXPECT_TRUE(e->model_type == w.type);
+    // a supplement of Qwen4-35B-A3B, never a model to load
+    EXPECT_TRUE(e->parent_model_type == "qwen4" &&
+                e->parent_param_class == "35B-A3B");
+    EXPECT_TRUE(catalog_category(*e) == "supplement");
+  }
+  std::vector<const ModelCatalogEntry*> hits;
+  const ModelCatalogEntry* q8 = catalog_pick_variant(all, "Q8_0", &hits);
+  ASSERT_TRUE(q8 != nullptr);
+  if (q8 != nullptr) {
+    EXPECT_TRUE(q8->files.front() ==
+                "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf");
+  }
+  const ModelCatalogEntry* df = catalog_pick_variant(
+      all, "GGUF DFlash 2 drafter Q8_0", &hits);
+  ASSERT_TRUE(df != nullptr);
+  if (df != nullptr) {
+    EXPECT_TRUE(df->family == "DFlash" && df->parent_model_type == "qwen4");
   }
 }
 

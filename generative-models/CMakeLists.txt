@@ -49,6 +49,7 @@ set(LOCAL_SOURCES
   shared/gguf-read.cc
   shared/gguf-deepseek41.cc
   shared/gguf-inkling2.cc
+  shared/gguf-dflash.cc
   shared/ggml-blocks.cc
   shared/nvfp4.cc
   shared/grounded-encode-params.cc
@@ -133,6 +134,17 @@ set(LOCAL_SOURCES
   minimax-music3/metal-music3-dit.cc
   minimax-music3/metal-music3-ar.cc
   minimax-music3/music3-vae-family.cc
+  ace-music/metal-ace-music-decoder.cc
+  ace-music/ace-music-vae-family.cc
+  moss-sfx/moss-sfx-protocol.cc
+  moss-sfx/metal-moss-sfx-dit.cc
+  moss-sfx/metal-moss-sfx-vae.cc
+  moss-sfx/moss-sfx-vae-family.cc
+  ace-music/metal-ace-music-dit.cc
+  ace-music/metal-ace-music-lm.cc
+  ace-music/metal-ace-music-drafter.cc
+  ace-music/ace-music-lm-protocol.cc
+  ace-music/ace-music-params.cc
   bs-roformer/bs-roformer-config.cc
   bs-roformer/metal-bs-roformer.cc
   rife/metal-rife.cc
@@ -142,6 +154,7 @@ set(LOCAL_SOURCES
   relayvsr/relayvsr-stream.cc
   kandinsky-sr/metal-kandinsky-sr-dit.cc
   kandinsky-sr/kandinsky-sr.cc
+  esrgan/metal-esrgan.cc
   depth-pro-2/metal-depth-pro2.cc
   depth-pro-2/depth-pro2-stream.cc
   pose/pose-skeleton.cc
@@ -273,6 +286,7 @@ set(LOCAL_HEADERS
   shared/gguf-read.h
   shared/gguf-deepseek41.h
   shared/gguf-inkling2.h
+  shared/gguf-dflash.h
   shared/ggml-blocks.h
   shared/grounded-encode-params.h
   shared/torch-zip.h
@@ -296,6 +310,7 @@ set(LOCAL_HEADERS
   relayvsr/relayvsr-stream.h
   kandinsky-sr/metal-kandinsky-sr-dit.h
   kandinsky-sr/kandinsky-sr.h
+  esrgan/metal-esrgan.h
   depth-pro-2/metal-depth-pro2.h
   depth-pro-2/depth-pro2-stream.h
   pose/pose-skeleton.h

@@ -1823,6 +1823,11 @@ VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_up2_bn64_f16, 64, 64, 2, 0, 0)
 VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_up2_bn32_f16, 64, 32, 2, 0, 0)
 VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_up2_bn64_relu_f16, 64, 64, 2, 1, 0)
 VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_up2_bn32_relu_f16, 64, 32, 2, 1, 0)
+// ESRGAN's nearest x2 then LeakyReLU(0.2). Buffers 11 and 12 are unread.
+VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_up2_bn64_lrelu_f16,
+                               64, 64, 2, 3, 0)
+VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_up2_bn32_lrelu_f16,
+                               64, 32, 2, 3, 0)
 VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_s1_bn64_cat_relu_f16,
                                64, 64, 1, 1, 1)
 VPIPE_CONV3X3_GEMM_FUSED_ENTRY(conv3x3_gemm_s1_bn32_cat_relu_f16,

@@ -1,0 +1,74 @@
+{
+  "id": "ace-music-instrumental-4bit",
+  "stages": [
+    {
+      "id": "ace-music-config",
+      "type": "ace-music-model-config",
+      "iports": [],
+      "config": {
+        "lm": "lm-mlx-4bit"
+      }
+    },
+    {
+      "id": "generate-audio",
+      "type": "generate-audio",
+      "iports": [
+        {
+          "src": ""
+        },
+        {
+          "src": "ace-music-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "ACE-Music/ACE-Music-V1-Flash",
+        "style": "Genre: lo-fi hip hop. BPM: 84. Key: A minor. Mellow and late-night. Instrumental. Arrangement: dusty Rhodes chords, warm upright bass, soft swung drums, vinyl crackle, a muted trumpet line in the second half.",
+        "lyrics": "",
+        "max_seconds": 120.0,
+        "seed": 11
+      }
+    },
+    {
+      "id": "audio-vae-decode",
+      "type": "audio-vae-decode",
+      "iports": [
+        {
+          "src": "generate-audio",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "ACE-Music/ACE-Music-V1-Flash"
+      }
+    },
+    {
+      "id": "save-audio",
+      "type": "save-audio",
+      "iports": [
+        {
+          "src": "audio-vae-decode",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_path": "ace-music-instrumental.m4a",
+        "bitrate": 256000
+      }
+    },
+    {
+      "id": "save-score",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "generate-audio",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "path": "ace-music-instrumental.abc"
+      }
+    }
+  ],
+  "subpipelines": []
+}

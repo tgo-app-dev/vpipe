@@ -229,6 +229,15 @@ TEST(model_source, mirror_paths) {
   EXPECT_TRUE(out.empty());
   EXPECT_TRUE(mirror_repo("modelscope", "JunhaoZhuang/FlashVSR-v1.1", out)
               == MirrorStatus::Absent);
+  // AtomicChat's uncensored Qwen4 GGUFs are not on ModelScope; their
+  // like-named repo there is another line, not a mirror.
+  EXPECT_TRUE(mirror_repo("modelscope",
+                          "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", out)
+              == MirrorStatus::Absent);
+  // unsloth's Qwen4 GGUFs are mirrored as they are: every file pinned at
+  // HuggingFace's size (2026-12-14).
+  EXPECT_TRUE(mirror_repo("modelscope", "unsloth/Qwen4-35B-A3B-GGUF", out)
+              == MirrorStatus::Same);
 
   // The rename is per-SOURCE: on HuggingFace the upstream path stands.
   EXPECT_TRUE(mirror_repo("huggingface", "MiniMaxAI/MiniMax-H3", out)

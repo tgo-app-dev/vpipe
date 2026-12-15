@@ -1155,6 +1155,9 @@ TextChatStage::declare_resources() const
       (std::size_t)std::max<std::int64_t>(0, _expert_cache_mb) << 20,
       _ngram_resident, vision_dir_(dirs[0]));
   if (dirs.size() > 1) {
+    // (a drafter's GGUF is booked as served -- its tensors decoded to
+    // bf16, about twice its Q8_0 file -- though the drafter holds them
+    // re-encoded at draft_bits: over-booked, never short)
     for (auto& c : model_memory::weight_claims({dirs[1]})) {
       out.push_back(std::move(c));
     }

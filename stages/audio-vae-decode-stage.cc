@@ -2,6 +2,7 @@
 #include "stages/audio-vae-decode-stage.h"
 #include "common/beat-keys.h"
 #include "generative-models/generative-model-manager.h"
+#include "generative-models/vae-host-ext.h"
 #include "generative-models/minimax-h3/minimax-h3-diffusers-layout.h"
 #include "generative-models/weight-set.h"
 
@@ -44,7 +45,8 @@ constexpr ConfigKey kAttrs[] = {
    .doc = "model dir carrying an audio VAE (read from <hf_dir>/audio_vae). "
           "OPTIONAL: a model-select source on the model iport overrides it",
    .suggest_db = kModelRegistryDb,
-   .suggest_db_type = "minimax-h3-fl2va,yue2-vae,minimax-music3",
+   .suggest_db_type = "minimax-h3-fl2va,yue2-vae,minimax-music3,"
+                      "ace-music",
    .model_channel = "diffusion-model"},
   {.key = "vae_dir", .type = ConfigType::String, .required = false,
    .doc = "the audio VAE's WEIGHTS, when they are not hf_dir's own: a "
@@ -71,6 +73,14 @@ constexpr ConfigKey kAttrs[] = {
           "followed by dozens of blocks and a decode. It is settable so the "
           "trade can be MEASURED. Only a REGISTERED family reads it; the "
           "built-in codecs ignore it. Env VPIPE_I8_GEMM overrides",
+   .def_bool = false},
+  {.key = "stream_pieces", .type = ConfigType::Bool, .required = false,
+   .doc = "a soundtrack its generator streams in pieces (ACE-Music's "
+          "windows) goes out as ONE PCM beat a song by default: every "
+          "piece decoded as it arrives, the song handed on whole at its "
+          "end. true hands on each piece's stable PCM as it is decoded "
+          "instead, for a live player (the same samples, joined). Other "
+          "families ignore it",
    .def_bool = false},
 };
 const PortSpec kIports[] = {
@@ -174,6 +184,7 @@ AudioVaeDecodeStage::AudioVaeDecodeStage(const SessionContextIntf* s,
   _accel = FlexData::make_object();
   genai::accel::set_flag(&_accel, genai::accel::kI8Gemm,
                          attr_bool("i8_gemm"));
+  _stream_pieces = attr_bool("stream_pieces");
 #ifdef VPIPE_BUILD_APPLE_SILICON
   {
     bool bad = false;
@@ -453,6 +464,10 @@ AudioVaeDecodeStage::ensure_loaded_()
           "inert", this->id(), _family));
       return;
     }
+    if (auto* st = static_cast<genai::AudioStreamState*>(
+            _plugin_dec->query_extension(genai::kAudioStreamStateExt))) {
+      st->set_pieces(_stream_pieces);
+    }
     session()->info(fmt(
         "AudioVaeDecodeStage('{}'): audio VAE family '{}' loaded ({} Hz, "
         "{:.1f} MB)", this->id(), _family, _plugin_dec->sample_rate(),
@@ -706,6 +721,18 @@ AudioVaeDecodeStage::process(RuntimeContext& ctx)
     }
     const int ach = ashape[0], asamp = ashape[1];
     const int arate = _plugin_dec->sample_rate();
+    // A streamed soundtrack's beats join inside the decoder: between them
+    // it stays loaded whatever the idle policy says, and a beat that made
+    // nothing stable yet writes nothing.
+    bool stream_open = false;
+    if (auto* st = static_cast<genai::AudioStreamState*>(
+            _plugin_dec->query_extension(genai::kAudioStreamStateExt))) {
+      stream_open = st->stream_open();
+    }
+    if (asamp == 0) {
+      if (_unload_idle && !stream_open) { unload_vae_(); }
+      co_return;
+    }
     auto aout = std::make_unique<TensorBeatPayload>();
     aout->dtype = TensorBeat::DType::F32;
     aout->shape = {(std::int64_t)ach, (std::int64_t)asamp};
@@ -730,7 +757,7 @@ AudioVaeDecodeStage::process(RuntimeContext& ctx)
         "AudioVaeDecodeStage('{}'): family '{}' decoded clip #{} -- {} x {} "
         "samples ({:.2f} s at {} Hz)", this->id(), _family, _clips, ach,
         asamp, arate > 0 ? (double)asamp / arate : 0.0, arate));
-    if (_unload_idle) { unload_vae_(); }
+    if (_unload_idle && !stream_open) { unload_vae_(); }
     co_await ctx.write(0, std::move(aout));
     co_return;
   }

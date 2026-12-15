@@ -1,0 +1,19 @@
+{
+  "id": "prepare-esrgan",
+  "stages": [
+    {
+      "id": "fetch-esrgan",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Kim2091/UltraSharp",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

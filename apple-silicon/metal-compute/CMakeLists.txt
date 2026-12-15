@@ -131,6 +131,22 @@ add_vpipe_metal_kernel(fish_dac SRC ops/fish_dac.metal)
 add_vpipe_metal_kernel(minimax_music3 SRC ops/minimax_music3.metal)
 add_vpipe_metal_kernel(minimax_music3_bf16 SRC ops/minimax_music3.metal
                        DEFINES VPIPE_ELT=bfloat)
+# ACE-Music V1 Flash's audio decoder: its snakes, its transposed convs'
+# phases put in place with the block's shortcut, and its output conv into
+# the inverse STFT's layout (generative-models/ace-music/).
+add_vpipe_metal_kernel(ace_music SRC ops/ace_music.metal)
+# ACE-Music's DiT side: the towers' and backbone's non-GEMM ops and MLX's
+# normal sampler (bit for bit: no fast math).
+add_vpipe_metal_kernel(ace_music_dit SRC ops/ace_music_dit.metal
+                       FLAGS -fno-fast-math)
+add_vpipe_metal_kernel(ace_music_dit_bf16 SRC ops/ace_music_dit.metal
+                       DEFINES VPIPE_ELT=bfloat FLAGS -fno-fast-math)
+# ACE-Music's looped language model: the boundary in front of each visit
+# of its core (generative-models/ace-music/metal-ace-music-lm.h).
+add_vpipe_metal_kernel(ace_music_lm SRC ops/ace_music_lm.metal
+                       FLAGS -fno-fast-math)
+add_vpipe_metal_kernel(ace_music_lm_bf16 SRC ops/ace_music_lm.metal
+                       DEFINES VPIPE_ELT=bfloat FLAGS -fno-fast-math)
 # LFM3 / LFM3-VL: the gated short convolution, the vision tower's gated
 # 3x3 depthwise conv, the per-head attention gate and a few-row GEMV
 # (generative-models/lfm3/).
@@ -146,6 +162,10 @@ add_vpipe_metal_kernel(inkling2 SRC ops/inkling2.metal
 # Its convs are dense_gemm's gather conv, or conv2d_mma's hardware conv
 # on an M5.
 add_vpipe_metal_kernel(rife SRC ops/rife.metal)
+# ESRGAN / RRDB upscalers (generative-models/esrgan/): the dense block's
+# channel pack, the 0.2 residual and a LeakyReLU for the int8 route.
+# The 3x3s are dense_gemm's gather conv.
+add_vpipe_metal_kernel(esrgan SRC ops/esrgan.metal)
 # RelayVSR (generative-models/relayvsr/): the frame upload, the keyframe
 # DiT's source rows, f32 modulation, RoPE and one-step latent, and the
 # decoder's condition rows, per-head norms, RoPE, SwiGLU and output frame.

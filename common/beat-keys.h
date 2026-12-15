@@ -76,6 +76,10 @@ inline constexpr std::string_view kFpsDen = "fps_den";
 inline constexpr std::string_view kPtsUs = "pts_us";
 // Latent frames per second of an AUDIO latent. Real.
 inline constexpr std::string_view kLatentsPerSecond = "latents_per_second";
+// Samples of PCM to keep after a full-clip audio decode. Int. Absent:
+// the decoder's natural length. MOSS-SoundEffect denoises 30 s and
+// crops to this.
+inline constexpr std::string_view kPcmSamples = "pcm_samples";
 
 // ---- one SOURCE over several beats ---------------------------------------
 //

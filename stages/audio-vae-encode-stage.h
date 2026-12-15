@@ -67,7 +67,7 @@ namespace vpipe {
 // Config (FlexData object):
 //   hf_dir       (string, OPTIONAL) — the model root
 //   sample_rate  (int, default 0)   — fallback when a beat carries none
-//   max_seconds  (real, default 30) — refuse to buffer more than this
+//   max_seconds  (real, default 30) — keep the first this many, cut the rest
 //   unload_when_idle (string)       — auto|always|never
 //
 // ONE BUILT-IN FAMILY: MiniMax-H3's audio VAE, whose latents its own
@@ -127,6 +127,9 @@ private:
   std::vector<std::vector<float>> _pcm;
   int  _rate = 0;
   bool _overflowed = false;
+  // Samples offered a channel, those past max_seconds included: what a
+  // soundtrack cut there was cut from.
+  std::int64_t _offered = 0;
   // A BATCH (beat::kBatch on a beat's sideband: a training dataset's
   // soundtracks): every beat is a whole soundtrack, encoded and emitted
   // as it arrives, the encoder held until the stream ends.

@@ -169,9 +169,53 @@ struct DenoiseReport {
   double seconds         = 0.0;
 };
 
+// CONDITIONING ROWS LET GO part way: from step `step` on the forwards run
+// `layout` -- the one before it less the conditioning video rows `drop`
+// names (runs of that layout's `video_indices` order), everything else the
+// same: the prompt, the soundtrack's rows, the generated rows, and every
+// row's rotary position. How a picture pinned at a frame holds the clip
+// while its layout is settled and then leaves it free (generate-video's
+// `pin_steps`): the rows are cut out of the sequence, not merely given
+// another timestep, so the steps after are exactly the request without
+// them.
+struct LayoutChange {
+  int step = 0;
+  const minimax_h3::PackedLayout* layout = nullptr;   // borrowed
+  std::vector<minimax_h3::RowRun> drop;
+};
+
+// `n_rows` rows of `row_bytes` at `rows` with `drop`'s runs (rising, apart)
+// cut out in place, the rows after each moved up. Returns the rows left.
+std::size_t drop_rows(void* rows, std::size_t row_bytes, std::size_t n_rows,
+                      const std::vector<minimax_h3::RowRun>& drop);
+
+// PICTURES PINNED, each a guide of one latent frame after the request's
+// own, let go: from `first` -- the layout holding them all -- a change at
+// each step some of `pins` end, its layout packed by `pack` with the own
+// guides and the pins still held. `layouts` keeps what the changes borrow.
+// False when one does not pack.
+struct PinHold {
+  int frame = 0;
+  int steps = 0;   // the denoise's first so many; 0: all of them
+};
+using PackGuides = std::function<bool(const std::vector<minimax_h3::Guide>&,
+                                      minimax_h3::PackedLayout*)>;
+bool plan_pin_releases(const std::vector<PinHold>& pins,
+                       const std::vector<minimax_h3::Guide>& own_guides,
+                       int rows_per_frame,
+                       const minimax_h3::PackedLayout& first,
+                       const PackGuides& pack,
+                       std::vector<minimax_h3::PackedLayout>* layouts,
+                       std::vector<LayoutChange>* changes);
+
 struct DenoiseRequest {
   MetalMiniMaxH3Transformer*      dit    = nullptr;
   const minimax_h3::PackedLayout* layout = nullptr;
+  // ...and what it becomes (LayoutChange), by rising step. `video` keeps
+  // the first layout's rows throughout; the rows let go are only left out
+  // of what is uploaded. Not seen by anything that reads `layout` after
+  // the run but `dwd_features`, whose rows are the LAST layout's.
+  std::vector<LayoutChange> layout_changes;
   // Text conditioning [num_text_rows, text_dim] bf16 -- the Qwen3-VL
   // layer-50 tap, unchanged across steps.
   const metal_compute::SharedBuffer* text = nullptr;
@@ -179,8 +223,13 @@ struct DenoiseRequest {
   // embedding of the condition rows, bf16 [video rows, hidden] in the
   // layout's `video_indices` order, the same every step (and every
   // forward of a step: a guided pair's, a dial branch's). Null: none.
+  // Its rows are the layout's: where `layout_changes` drops some, theirs
+  // are cut out of the buffer in place, so it is the run's to spend.
   const metal_compute::SharedBuffer* control = nullptr;
   float control_scale = 1.0f;
+  // Further controls, each at its own strength (Step::more_controls).
+  std::vector<const metal_compute::SharedBuffer*> more_controls;
+  std::vector<float> more_control_scales;
 
   // Caller-owned f32 state, updated IN PLACE.
   //
@@ -278,6 +327,12 @@ struct DenoiseRequest {
   // allowed here (it is its own second stage), its grid not read: the
   // caller names the sigmas.
   bool refine_audio = false;
+  // The SOUNDTRACK GIVEN rather than made: every audio row rides clean at
+  // `condition_audio_timestep`, none is stepped, and the picture is made
+  // to it -- `audio`'s generated rows are the sound's own latents (the
+  // DiT's whitened rows) and come back as they went in. A refine holds
+  // its audio so whatever this says, unless `refine_audio`.
+  bool hold_audio = false;
   // The seed of the FRESH NOISE a re-noising sampler draws each step
   // (MetalMiniMaxH3Transformer::SamplingContract): the video's
   // generated rows, then the audio's, every step but the last. Its own
@@ -317,7 +372,8 @@ struct DenoiseRequest {
   // step's forward also returns the video rows' features for the pixel
   // head (Step::dwd_features), moved here -- [conditioning + generated
   // video rows, hidden] bf16, the generated ones from
-  // `layout->num_condition_video_rows`. That step always runs its
+  // `layout->num_condition_video_rows` -- the last of `layout_changes`'
+  // where any took place. That step always runs its
   // forward.
   metal_compute::SharedBuffer* dwd_features = nullptr;
   // Filled when set.
