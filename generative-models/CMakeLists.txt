@@ -60,6 +60,8 @@ set(LOCAL_SOURCES
   shared/torch-zip.cc
   shared/sol-attention.cc
   shared/metal-sol-attention.cc
+  shared/spark-attention.cc
+  shared/metal-spark-attention.cc
   shared/metal-sage-attention.cc
   shared/motion-cache.cc
   shared/wan-vae-names.cc
@@ -154,12 +156,24 @@ set(LOCAL_SOURCES
   relayvsr/relayvsr-stream.cc
   kandinsky-sr/metal-kandinsky-sr-dit.cc
   kandinsky-sr/kandinsky-sr.cc
+  trellis2/trellis2-voxels.cc
+  trellis2/metal-trellis2-decoder.cc
+  trellis2/metal-trellis2-dit.cc
+  trellis2/metal-dinov3.cc
+  trellis2/trellis2-pipeline.cc
+  triposplat/metal-triposplat-flow.cc
+  triposplat/metal-triposplat-decoder.cc
+  triposplat/triposplat-pipeline.cc
+  pixal3d/metal-pixal3d-condition.cc
   esrgan/metal-esrgan.cc
   depth-pro-2/metal-depth-pro2.cc
   depth-pro-2/depth-pro2-stream.cc
+  depth-anything-3/metal-depth-anything3.cc
   pose/pose-skeleton.cc
   sapiens/metal-sapiens-pose.cc
+  sapiens2/metal-sapiens2.cc
   rtmw/metal-rtmw.cc
+  personvit/metal-personvit.cc
   vidu-s3/metal-vidu-s3-backbone.cc
   vidu-s3/metal-vidu-s3-refiner.cc
   vidu-s3/metal-vidu-s3-vae.cc
@@ -238,6 +252,7 @@ set(LOCAL_SOURCES
   minimax-h3/minimax-h3-trainer.cc
   minimax-h3/minimax-h3-lora-trainer.cc
   minimax-h3/minimax-h3-dials.cc
+  minimax-h3/minimax-h3-video-attention.cc
   minimax-h3/minimax-h3-taomate.cc
   minimax-h3/minimax-h3-stream-kv.cc
   lora-fusion.cc
@@ -310,12 +325,21 @@ set(LOCAL_HEADERS
   relayvsr/relayvsr-stream.h
   kandinsky-sr/metal-kandinsky-sr-dit.h
   kandinsky-sr/kandinsky-sr.h
+  trellis2/trellis2-voxels.h
+  trellis2/metal-trellis2-decoder.h
+  trellis2/metal-trellis2-dit.h
+  trellis2/metal-dinov3.h
+  pixal3d/metal-pixal3d-condition.h
+  trellis2/trellis2-pipeline.h
   esrgan/metal-esrgan.h
   depth-pro-2/metal-depth-pro2.h
   depth-pro-2/depth-pro2-stream.h
+  depth-anything-3/metal-depth-anything3.h
   pose/pose-skeleton.h
   sapiens/metal-sapiens-pose.h
+  sapiens2/metal-sapiens2.h
   rtmw/metal-rtmw.h
+  personvit/metal-personvit.h
   vidu-s3/metal-vidu-s3-backbone.h
   vidu-s3/metal-vidu-s3-refiner.h
   vidu-s3/metal-vidu-s3-vae.h

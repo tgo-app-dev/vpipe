@@ -1,14 +1,17 @@
 #include "stages/vision/pose-family.h"
 
 #include "apple-silicon/metal-compute/metal-compute.h"
+#include "common/fs-scan.h"
 #include "common/vpipe-format.h"
 #include "generative-models/rtmw/metal-rtmw.h"
 #include "generative-models/sapiens/metal-sapiens-pose.h"
+#include "generative-models/sapiens2/metal-sapiens2.h"
 #include "generative-models/weight-set.h"
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <filesystem>
 #include <thread>
 
@@ -18,6 +21,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using genai::MetalRtmw;
+using genai::MetalSapiens2;
 using genai::MetalSapiensPose;
 using genai::RtmwPoseParams;
 using genai::SapiensPoseParams;
@@ -59,10 +63,31 @@ sapiens_host_bytes_(int keypoints, int batch)
                           MetalSapiensPose::kHeatW);
 }
 
+// The two releases' models: Sapiens' (a .pth) and Sapiens 2's (a
+// .safetensors), the same crop, heatmaps and decode.
+std::string
+size_of_(const MetalSapiensPose& m)
+{
+  return size_name_(m.config().dim);
+}
+
+std::string
+size_of_(const MetalSapiens2& m)
+{
+  return fmt("2 {}", MetalSapiens2::size_name(m.config().dim))();
+}
+
+static_assert(MetalSapiens2::kInH == MetalSapiensPose::kInH &&
+              MetalSapiens2::kInW == MetalSapiensPose::kInW &&
+              MetalSapiens2::kHeatH == MetalSapiensPose::kHeatH &&
+              MetalSapiens2::kHeatW == MetalSapiensPose::kHeatW,
+              "the two releases' crops and heatmaps are one geometry");
+
+template <typename M>
 class SapiensRunner final : public Runner {
 public:
   SapiensRunner(std::string file, std::shared_ptr<genai::WeightSet> ws,
-                std::unique_ptr<MetalSapiensPose> m, float padding)
+                std::unique_ptr<M> m, float padding)
     : _file(std::move(file)), _ws(std::move(ws)), _m(std::move(m)),
       _padding(padding)
   {
@@ -76,7 +101,7 @@ public:
     const int tier = _m->i8_tier();
     return fmt("Sapiens {} ({}, {} keypoints): {} blocks x {}, {} MB "
                "held, {}{}{}; flip test {}, {} a forward, boxes padded "
-               "{}x", size_name_(c.dim), skeleton_title_(skeleton().name),
+               "{}x", size_of_(*_m), skeleton_title_(skeleton().name),
                c.keypoints, c.depth, c.dim, _m->held_bytes() >> 20,
                _m->uses_matrix_cores() ? "on the matrix cores"
                                        : "on the steel tiles",
@@ -152,7 +177,7 @@ public:
 private:
   std::string _file;
   std::shared_ptr<genai::WeightSet> _ws;
-  std::unique_ptr<MetalSapiensPose> _m;
+  std::unique_ptr<M> _m;
   float _padding;
   std::vector<std::uint8_t> _crops;
   std::vector<float> _heat;
@@ -169,6 +194,10 @@ public:
   bool recognizes(const std::string& path) const override
   {
     std::string e;
+    if (!MetalSapiens2::checkpoint_file(path, MetalSapiens2::Head::kPose, &e)
+             .empty()) {
+      return true;
+    }
     // A folder of several checkpoints is Sapiens' too, whichever the
     // model config names.
     for (const char* k : {"", "goliath", "coco_wholebody", "coco"}) {
@@ -191,16 +220,35 @@ public:
             Plan* out, std::string* err) const override
   {
     SapiensPoseParams p;
-    MetalSapiensPose::Config c;
     std::string file;
+    if (is_v2_(path)) {
+      MetalSapiens2::Config c;
+      if (!resolve2_(path, cfg, a, &p, &c, &file, err)) { return false; }
+      const std::uint64_t held =
+          MetalSapiens2::weight_bytes(file, c.i8_tier, err);
+      if (held == 0) { return false; }
+      out->weights = {{file, held}};
+      // A load's largest read and what is built beside it, too: the
+      // load runs inside this arena's span.
+      const std::uint64_t tr =
+          MetalSapiens2::load_transient_bytes(file, c.i8_tier, nullptr);
+      out->run_bytes = [c, tr](int, int) {
+        return MetalSapiens2::scratch_bytes(c, c.batch) +
+               sapiens_host_bytes_(c.keypoints, c.batch) + tr;
+      };
+      return true;
+    }
+    MetalSapiensPose::Config c;
     if (!resolve_(path, cfg, a, &p, &c, &file, err)) { return false; }
     const std::uint64_t held =
         MetalSapiensPose::weight_bytes(file, c.i8_tier, err);
     if (held == 0) { return false; }
     out->weights = {{file, held}};
-    out->run_bytes = [c](int, int) {
+    const std::uint64_t tr =
+        MetalSapiensPose::load_transient_bytes(file, c.i8_tier, nullptr);
+    out->run_bytes = [c, tr](int, int) {
       return MetalSapiensPose::scratch_bytes(c, c.batch) +
-             sapiens_host_bytes_(c.keypoints, c.batch);
+             sapiens_host_bytes_(c.keypoints, c.batch) + tr;
     };
     return true;
   }
@@ -211,9 +259,14 @@ public:
                                std::string* err) const override
   {
     SapiensPoseParams p;
-    MetalSapiensPose::Config c;
     std::string file;
-    if (!resolve_(path, cfg, a, &p, &c, &file, err)) { return nullptr; }
+    const bool v2 = is_v2_(path);
+    MetalSapiensPose::Config c;
+    MetalSapiens2::Config c2;
+    if (v2 ? !resolve2_(path, cfg, a, &p, &c2, &file, err)
+           : !resolve_(path, cfg, a, &p, &c, &file, err)) {
+      return nullptr;
+    }
     auto* mc = s != nullptr ? s->services()->metal_compute() : nullptr;
     if (mc == nullptr) {
       if (err != nullptr) { *err = "no metal-compute backend"; }
@@ -224,13 +277,64 @@ public:
       if (err != nullptr) { *err = fmt("cannot open '{}'", file)(); }
       return nullptr;
     }
+    if (v2) {
+      auto m = MetalSapiens2::load(ws, mc, c2, err);
+      if (!m) { return nullptr; }
+      return std::make_unique<SapiensRunner<MetalSapiens2>>(
+          file, std::move(ws), std::move(m), p.box_padding);
+    }
     auto m = MetalSapiensPose::load(ws, mc, c, err);
     if (!m) { return nullptr; }
-    return std::make_unique<SapiensRunner>(file, std::move(ws),
-                                           std::move(m), p.box_padding);
+    return std::make_unique<SapiensRunner<MetalSapiensPose>>(
+        file, std::move(ws), std::move(m), p.box_padding);
   }
 
 private:
+  // A Sapiens 2 pose checkpoint (a .safetensors, or a folder holding one
+  // and no .pth).
+  static bool is_v2_(const std::string& path)
+  {
+    std::error_code ec;
+    if (fs::is_regular_file(path, ec)) {
+      MetalSapiens2::Head h;
+      return MetalSapiens2::is_checkpoint(path, &h) &&
+             h == MetalSapiens2::Head::kPose;
+    }
+    std::string e;
+    return !MetalSapiens2::checkpoint_file(path, MetalSapiens2::Head::kPose,
+                                           &e)
+                .empty() &&
+           files_with_extension(fs::path(path), ".pth").empty();
+  }
+
+  static bool resolve2_(const std::string& path, const FlexData& cfg,
+                        const Accel& a, SapiensPoseParams* p,
+                        MetalSapiens2::Config* c, std::string* file,
+                        std::string* err)
+  {
+    if (!SapiensPoseParams::from_flex(cfg, p, err)) { return false; }
+    *file = MetalSapiens2::checkpoint_file(path, MetalSapiens2::Head::kPose,
+                                           err);
+    if (file->empty()) { return false; }
+    if (!MetalSapiens2::config_from_file(*file, c, err)) { return false; }
+    if (!p->keypoints.empty() &&
+        p->keypoints != MetalSapiensPose::skeleton_of(c->keypoints)) {
+      if (err != nullptr) {
+        *err = fmt("'{}' is a {}-keypoint checkpoint (Sapiens 2 pose is "
+                   "Goliath's), and the model config asks for {}", *file,
+                   c->keypoints, p->keypoints)();
+      }
+      return false;
+    }
+    c->flip_test = p->flip_test;
+    c->batch = p->batch;
+    c->i8_tier = a.i8_tier;
+    c->autotune = a.autotune;
+    c->sage_attn = a.sage_attn;
+    c->sage_pv8 = a.sage_pv8;
+    return true;
+  }
+
   static bool resolve_(const std::string& path, const FlexData& cfg,
                        const Accel& a, SapiensPoseParams* p,
                        MetalSapiensPose::Config* c, std::string* file,

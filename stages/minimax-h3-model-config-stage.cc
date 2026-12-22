@@ -1,4 +1,6 @@
 #include "stages/minimax-h3-model-config-stage.h"
+
+#include "pipeline/spec-extra.h"
 #include "stages/latent-preview.h"
 #include "stages/model-registry.h"
 
@@ -17,6 +19,10 @@
 namespace vpipe {
 
 namespace {
+
+constexpr SpecExtra kPinsChoices[] = {
+  {spec_key::kChoices, "all,chunk"},
+};
 
 const ConfigKey kAttrs[] = {
   {.key = "video_shift", .type = ConfigType::Real, .required = false,
@@ -339,6 +345,62 @@ const ConfigKey kAttrs[] = {
           "folder). A directory or a registered model. Empty (default): "
           "names are paths or registry keys",
    .def_str = "", .is_path = true, .path_kind = "dir"},
+  // THE VIDEO TOKEN ATTENTION MAP (minimax-h3-video-attention.h), in
+  // LATENT frames: emitted as one `video_attention` object.
+  {.key = "video_attention_chunks", .type = ConfigType::Int,
+   .required = false,
+   .doc = "the VIDEO TOKEN ATTENTION MAP, simply: cut the generated clip "
+          "into this many near-equal runs of latent frames (chunks), each "
+          "attending only itself among the generated frames -- the prompt, "
+          "the soundtrack, keyframes, guides and references stay attended "
+          "by every frame and attend every frame. With "
+          "`video_attention_guide`, each pair of neighbouring chunks shares "
+          "that many latent frames both ways, a one-pass stand-in for "
+          "generating the chunks one after another, each continuing from "
+          "the last one's tail. Faster on long clips (fewer video pairs "
+          "attended). 0 (default): every frame attends every frame. Not "
+          "with `video_attention_map`, nor beside VDN or a streaming "
+          "(TaoMate) DiT; sol_attn, spark_attn and sage_attn run under it",
+   .def_int = 0},
+  {.key = "video_attention_guide", .type = ConfigType::Int,
+   .required = false,
+   .doc = "with `video_attention_chunks`: how many latent frames at the end "
+          "of each chunk the next chunk attends, and which attend it back "
+          "(both ways: attended one way only, the next chunk cut to a new "
+          "shot a few frames in, in every test). About 6 matches a 22-frame "
+          "continuation guide; at most the shortest chunk. 0: the chunks "
+          "share nothing (each a shot of its own)",
+   .def_int = 0},
+  {.key = "video_attention_map", .type = ConfigType::String,
+   .required = false,
+   .doc = "the VIDEO TOKEN ATTENTION MAP in full: a square 0/1 matrix over "
+          "N temporal chunks of the generated clip, as JSON rows -- "
+          "\"[[1,1,0],[1,1,1],[0,1,1]]\" -- row i the chunks chunk i's "
+          "frames attend. Any pattern: a chunk may attend chunks far from it "
+          "(keyframe groups as a reference to the scene) besides its "
+          "neighbours; the diagonal must be 1. Chunk lengths are "
+          "`video_attention_chunk_frames`, else N near-equal runs of the "
+          "clip's latent frames. Every row that is not generated video stays "
+          "dense both ways. Not with `video_attention_chunks`",
+   .def_str = ""},
+  {.key = "video_attention_chunk_frames", .type = ConfigType::String,
+   .required = false,
+   .doc = "with `video_attention_map`: each chunk's length in LATENT frames, "
+          "a JSON array or comma list (\"29,6,30,6,36\"), adding up to the "
+          "clip's latent frames (a clip of T frames has 1 + (T - 1) / 4 at "
+          "most; the log names the count). Empty: N near-equal runs",
+   .def_str = ""},
+  {.key = "video_attention_pins", .type = ConfigType::String,
+   .required = false,
+   .doc = "with a video token attention map: how generate-video's PINNED "
+          "PICTURES (pin_latents) take part in it. `all` (default): as every "
+          "conditioning row, attended by every generated frame and "
+          "attending every one -- so each chunk sees every pin, and chunks "
+          "before a pin copy it. `chunk`: a pin FOLLOWS ITS FRAME's chunk -- "
+          "the frames that may attend its latent frame attend it, and it "
+          "attends what that frame attends, as the chunk holding it would "
+          "see it generated on its own",
+   .def_str = "", .extra = kPinsChoices},
   // The live-preview keys every family's config source shares; see
   // stages/latent-preview.h. For H3 the TAE is madebyollin's `taeh3`
   // (temporal, 4x in time) or Kijai's 2D one (a frame per latent frame).
@@ -475,6 +537,47 @@ MiniMaxH3ModelConfigStage::MiniMaxH3ModelConfigStage(
     fail_config(fmt(
         "MiniMaxH3ModelConfigStage('{}'): two_stage_mode must be fast, "
         "cinema or draft (got '{}')", this->id(), _two_stage_mode));
+  }
+  {
+    // The video token attention map, checked here as it will be read.
+    FlexData va = FlexData::make_object();
+    auto vo = va.as_object();
+    if (attr_int("video_attention_chunks") != 0) {
+      vo.insert_or_assign("chunks", FlexData::make_int(
+                                        attr_int("video_attention_chunks")));
+    }
+    if (attr_int("video_attention_guide") != 0) {
+      vo.insert_or_assign("guide", FlexData::make_int(
+                                       attr_int("video_attention_guide")));
+    }
+    if (!attr_str("video_attention_pins").empty()) {
+      vo.insert_or_assign("pins", FlexData::make_string(
+                                      attr_str("video_attention_pins")));
+    }
+    std::string why;
+    auto json = [&](const char* key, std::string_view what) -> bool {
+      std::string t = attr_str(key);
+      if (t.empty()) { return true; }
+      // A comma list reads as a JSON array.
+      if (what == "list" && t.find('[') == std::string::npos) {
+        t = "[" + t + "]";
+      }
+      try {
+        vo.insert_or_assign(what == "list" ? "chunk_frames" : "map",
+                            FlexData::from_json(t));
+      } catch (const std::exception& e) {
+        why = fmt("{} is not JSON: {}", key, e.what())();
+        return false;
+      }
+      return true;
+    };
+    if (!json("video_attention_map", "map") ||
+        !json("video_attention_chunk_frames", "list") ||
+        !genai::minimax_h3::VideoAttention::from_flex(
+            va, &_video_attention, &why)) {
+      fail_config(fmt("MiniMaxH3ModelConfigStage('{}'): {}", this->id(),
+                      why));
+    }
   }
   {
     const std::string t = attr_str("sigmas");
@@ -624,6 +727,10 @@ MiniMaxH3ModelConfigStage::resolved_config() const
   if (_schedule_shift > 0.0) {
     o.insert_or_assign("schedule_shift",
                        FlexData::make_real(_schedule_shift));
+  }
+  // Emitted only when SET: absent is dense attention.
+  if (_video_attention.active()) {
+    o.insert_or_assign("video_attention", _video_attention.to_flex());
   }
   // Emitted only when SET: absent is the model's own grid.
   if (!_sigmas.empty()) {

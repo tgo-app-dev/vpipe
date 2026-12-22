@@ -1,5 +1,6 @@
 include(${CMAKE_SOURCE_DIR}/cmake/build-lmdb.cmake)
 include(${CMAKE_SOURCE_DIR}/cmake/build-pugixml.cmake)
+include(${CMAKE_SOURCE_DIR}/cmake/build-mesh-tools.cmake)
 
 # metal-cpp is a header-only Apache-2.0 wrapper around the Apple
 # Objective-C runtime. We use only its Foundation/* headers (NS::Object,

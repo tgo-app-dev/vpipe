@@ -470,7 +470,8 @@ class Ops {
       _lib_rms, _lib_lwa, _lib_attn;
   metal_compute::ComputeFunction _fn_gemm, _fn_gemm_bn64, _fn_gemm_mma,
       _fn_gemm_mma_wide, _fn_gemm_mma_b, _fn_gemm_mma_wide_b, _fn_bias_rows,
-      _fn_conv_s2_silu, _fn_conv_s1_silu, _fn_conv_s2, _fn_lwa64, _fn_lwa128;
+      _fn_conv_s2_silu, _fn_conv_s1_silu, _fn_conv_s1, _fn_conv_s2,
+      _fn_lwa64, _fn_lwa128;
   // The steel cross-attention, by (queries aligned, keys aligned), and
   // its matrix-core twins by [f16 | int8 QK | int8 QK and P*V][aligned].
   metal_compute::ComputeFunction _fn_xattn[4];

@@ -1,0 +1,58 @@
+{
+  "id": "sapiens2-normal-picture",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "photo.jpg"
+        ]
+      }
+    },
+    {
+      "id": "normal-estimate",
+      "type": "normal-estimate",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "facebook/sapiens2-normal-1b"
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "normal-estimate",
+          "oport": 1
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "normal-estimate",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "path": "sapiens2-normals.png"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

@@ -287,6 +287,16 @@ struct DenoiseRequest {
   // `refine_sigmas` take its place: they are the same thing for a
   // refine, the video's sigmas as run.
   std::vector<double> video_sigmas;
+  // The VIDEO TOKEN ATTENTION MAP (GenerationParams::video_attention):
+  // expanded here at the clip's latent frame count (generated rows /
+  // the grid) and handed to every forward. Needs video_grid_h / _w; a
+  // map that does not fit the clip fails the denoise, naming why.
+  minimax_h3::VideoAttention video_attention;
+  // The PINNED PICTURES (the last of the conditioning video rows, in this
+  // order -- plan_pin_releases' rule), read only where the map's pins
+  // follow their chunk (VideoAttention::pins_follow): each a copy of its
+  // latent frame in the map, for as long as it is held.
+  std::vector<PinHold> pins;
   // The AUDIO's sigmas AS RUN, terminal 0 included, in place of the
   // mapping above or the grid `audio_shift` makes -- installed verbatim
   // (MiniMaxH3Scheduler::set_sigmas_as_run). As many points as the
@@ -314,9 +324,16 @@ struct DenoiseRequest {
   // itself, (1 - sigma[0]) x + sigma[0] noise. Under a live flow-map
   // adapter (Open-H3-Regenerate-2K-IC: the tail of HyperFlow's grid)
   // step i jumps to sigma[i + 1]: the generated rows carry
-  // (1 - sigma[i], 1 - sigma[i + 1]), every held row r = t. A sampling
-  // contract is refused.
+  // (1 - sigma[i], 1 - sigma[i + 1]), every held row r = t. A one-stage
+  // sampling contract is refused, unless `refine_contract`.
   std::vector<double> refine_sigmas;
+  // A SECOND PASS of a clip under a one-stage contract (Pika H3 Flex,
+  // AnyFlow 2.0): kGrid, `refine_sigmas` are the last levels of its own
+  // grid, stepped as it says (re-noised, or Euler); kReplaced, they are
+  // the caller's in its place, Euler unless `update` names another -- as
+  // `video_sigmas` replace a contract on a whole denoise.
+  enum class RefineContract { kRefused, kGrid, kReplaced };
+  RefineContract refine_contract = RefineContract::kRefused;
   // A refine whose SOUNDTRACK IS STEPPED rather than held: a TWO-STAGE
   // adapter's second stage (DWD UltraFrame; SamplingContract::split).
   // The audio runs `refine_sigmas` mapped to the audio's shift
@@ -431,6 +448,7 @@ struct DenoiseRequest {
     condition_audio_timestep = (float)p.condition_audio_timestep;
     video_sigmas = p.sigmas;
     audio_sigmas = p.audio_sigmas;
+    video_attention = p.video_attention;
   }
 };
 

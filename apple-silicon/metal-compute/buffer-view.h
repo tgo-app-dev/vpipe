@@ -18,7 +18,8 @@ enum class DType : std::uint8_t {
   I8,
   Bf16,
   F32,
-  F16   // IEEE half. Appended last to keep ordinals == TensorBeat::DType.
+  F16,  // IEEE half. Appended last to keep ordinals == TensorBeat::DType.
+  U32   // Unsigned 32-bit. Appended last, as TensorBeat::DType::U32.
 };
 
 // Optional shape/stride/dtype metadata attached to a SharedBuffer.
@@ -46,6 +47,7 @@ element_size(DType t) noexcept
     case DType::Bf16: return 2;
     case DType::F16:  return 2;
     case DType::F32:  return 4;
+    case DType::U32:  return 4;
   }
   return 0;
 }

@@ -177,19 +177,52 @@ add_vpipe_metal_kernel(relayvsr_bf16 SRC ops/relayvsr.metal
 # cross-attention bias and the one step. bf16 only: the model runs bf16.
 add_vpipe_metal_kernel(kandinsky_sr_bf16 SRC ops/kandinsky_sr.metal
                        DEFINES VPIPE_ELT=bfloat)
+# TRELLIS.2 (generative-models/trellis2/): the submanifold sparse conv
+# over a neighbour map, channel-to-space, the row LayerNorms, the flow
+# models' f32 input / output layers and the q / k norm with the 3-D rotary
+# embedding. f16 for the decoders, bf16 for the flow models.
+add_vpipe_metal_kernel(trellis2 SRC ops/trellis2.metal)
+add_vpipe_metal_kernel(trellis2_bf16 SRC ops/trellis2.metal
+                       DEFINES VPIPE_ELT=bfloat)
+# ...and the decoders' sparse convolution on the matrix cores (metal4.0 +
+# MPP): a library of its own, loaded only where the GPU has them.
+add_vpipe_metal_kernel(trellis2_nax SRC ops/trellis2_nax.metal
+                       STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS})
+# TripoSplat (generative-models/triposplat/): the q / k rotary + RMSNorm,
+# the RePo layer's gated map (f16, as the reference runs).
+add_vpipe_metal_kernel(triposplat SRC ops/triposplat.metal)
+# Pixal3D (generative-models/pixal3d/): NAF's image encoder around the
+# shared convolutions, and the sampler lifting each voxel into the views
+# (the DINOv3 patch map and NAF's upsampled map, its four taps made at the
+# point). f16 maps, f32 after.
+add_vpipe_metal_kernel(pixal3d SRC ops/pixal3d.metal)
 # Depth Pro 2 (generative-models/depth-pro-2/): the picture's patch rows,
 # the DINOv3 token stream (f32 residual, LayerNorm, rotary embedding,
 # layer-scaled residual, SwiGLU), the cross-frame blocks' token moves and
 # key / value ring, the decoder's fusion input, the head's last layer and
 # the colour / gray pictures. f16 only: the model runs f16.
 add_vpipe_metal_kernel(depth_pro2 SRC ops/depth_pro2.metal)
+# Depth Anything 3 (generative-models/depth-anything-3/): the patch rows,
+# the DINOv2 token stream (f32 residual, LayerNorm, per-head q / k norm
+# with the 2-D rotary embedding, layer-scaled residual, SwiGLU, GELU), the
+# camera token and taps, the DPT heads' UV embedding, bilinear resize and
+# last 1x1, the Gaussian head's picture conv and the camera encoder's
+# attention across views. f16 only.
+add_vpipe_metal_kernel(depth_anything3 SRC ops/depth_anything3.metal)
 # Sapiens pose (generative-models/sapiens/): the crop's patch rows, the
 # ViT's small ops, the heatmap head's InstanceNorm and the heatmaps.
 add_vpipe_metal_kernel(sapiens SRC ops/sapiens.metal)
+# Sapiens 2 (generative-models/sapiens2/): the patch rows, the RMSNorms,
+# the per-head q / k norm with the bf16 rope, the LayerScale residual, the
+# SwiGLU, the normal head's picture in and normals out.
+add_vpipe_metal_kernel(sapiens2 SRC ops/sapiens2.metal)
 # RTMW pose (generative-models/rtmw/): every step of a forward -- the
 # crop (cv2's bilinear, bit for bit: no fast math), the NHWC convolutions,
 # the CSP layers' attention, the head and the SimCC decode.
 add_vpipe_metal_kernel(rtmw SRC ops/rtmw.metal FLAGS -fno-fast-math)
+# PersonViT re-identification (generative-models/personvit/): the crops'
+# patch rows, the token stream around a ViT block, the feature out.
+add_vpipe_metal_kernel(personvit SRC ops/personvit.metal)
 # MAGI-2-preview (generative-models/magi2/): its f32 GEMM (adapters, router,
 # hyper-connection projections), the hyper-connections' pre / post steps,
 # per-modality norms, q/k norm + element-wise rope, the attention gate,
@@ -222,6 +255,12 @@ add_vpipe_metal_kernel(sdpa_bf16 SRC attention/sdpa.metal
 # approximate half.
 add_vpipe_metal_kernel(sol_attn_mma SRC attention/sol_attn_mma.metal)
 add_vpipe_metal_kernel(sol_attn_mma_bf16 SRC attention/sol_attn_mma.metal
+                       DEFINES VPIPE_ELT=bfloat)
+# Spark-Attn (zechengtang/Spark-H3, arXiv:2611.24256) -- see
+# generative-models/shared/spark-attention.h: reblocking, routing and the
+# anchor summaries; both attention halves run on attn_steel above.
+add_vpipe_metal_kernel(spark_attn SRC attention/spark_attn.metal)
+add_vpipe_metal_kernel(spark_attn_bf16 SRC attention/spark_attn.metal
                        DEFINES VPIPE_ELT=bfloat)
 add_vpipe_metal_kernel(flashvsr_route SRC attention/flashvsr_route.metal)
 add_vpipe_metal_kernel(flashvsr_route_bf16 SRC attention/flashvsr_route.metal

@@ -52,7 +52,40 @@ public:
     return d;
   }
 
+  // ...and torch's SCALAR path, what a float tensor under 16 elements
+  // (or any non-contiguous one) draws: at::normal_distribution<double>
+  // an element -- two 53-bit uniforms from random64() (the first mt19937
+  // word the high half), r = sqrt(-2 log1p(-u2)), theta = 2 pi u1, the
+  // element r cos(theta) and r sin(theta) cached in the generator for the
+  // next. TripoSplat's camera noise (5 values) draws this way.
+  std::vector<float> randn_serial(std::size_t n)
+  {
+    std::vector<float> d(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (_has_next) {
+        _has_next = false;
+        d[i] = (float)_next;
+        continue;
+      }
+      const double u1 = uniform53_();
+      const double u2 = uniform53_();
+      const double r = std::sqrt(-2.0 * std::log1p(-u2));
+      const double theta = 2.0 * std::numbers::pi * u1;
+      _next = r * std::sin(theta);
+      _has_next = true;
+      d[i] = (float)(r * std::cos(theta));
+    }
+    return d;
+  }
+
 private:
+  double uniform53_()
+  {
+    const std::uint64_t hi = _gen(), lo = _gen();
+    const std::uint64_t x = (hi << 32) | lo;
+    return (double)(x & ((1ULL << 53) - 1)) * std::ldexp(1.0, -53);
+  }
+
   // uniform_real_distribution<float>: 24 random bits over 2^24.
   float uniform_()
   {
@@ -76,6 +109,8 @@ private:
   }
 
   std::mt19937 _gen;
+  bool _has_next = false;
+  double _next = 0.0;
 };
 
 }  // namespace genai

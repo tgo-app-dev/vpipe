@@ -1,6 +1,7 @@
 # stages: all pipeline stage implementations. Grouped on disk:
 #   audio-video/  -- multimedia (ffmpeg) capture / decode / encode / stream
 #   vision/       -- traditional computer vision (detection / tracking / overlay)
+#   mesh/         -- 3D meshes: the vpipe.mesh/1 format, glTF I/O
 #   (root)        -- generic, LM-driven, and CoreML audio-ML stages
 # Each stage keeps its original build gate (always / APPLE / VPIPE_BUILD_
 # APPLE_SILICON); the gate, not the directory, decides where its sources go.
@@ -30,6 +31,7 @@ set(LOCAL_SOURCES
   sampler-select-stage.cc
   save-image-stage.cc
   save-video-stage.cc
+  media-remux-stage.cc
   rgb-to-video-stage.cc
   generate-video-stage.cc
   latent-preview.cc
@@ -81,6 +83,24 @@ set(LOCAL_SOURCES
   tensor-buffer.cc
   text-prompt-stage.cc
   videos-db-cleanup-stage.cc
+  # mesh (always built)
+  mesh/mesh-format.cc
+  mesh/gltf-io.cc
+  mesh/load-mesh-stage.cc
+  mesh/png-codec.cc
+  mesh/save-mesh-stage.cc
+  mesh/generate-mesh-stage.cc
+  gaussians/gaussians-format.cc
+  gaussians/gaussians-family.cc
+  camera-record.cc
+  gaussians/depth-anything3-family.cc
+  gaussians/nopo4d-family.cc
+  gaussians/save-gaussians-stage.cc
+  gaussians/generate-gaussians-stage.cc
+  gaussians/triposplat-model-config-stage.cc
+  gaussians/nopo4d-model-config-stage.cc
+  mesh/pixal3d-views.cc
+  mesh/mesh-tools.cc
   # vision (always built)
   vision/byte-track-stage.cc
   vision/detection-overlay-stage.cc
@@ -144,6 +164,14 @@ set(LOCAL_HEADERS
   text-prompt-stage.h
   trigger-beat.h
   videos-db-cleanup-stage.h
+  # mesh
+  mesh/mesh-format.h
+  mesh/gltf-io.h
+  mesh/load-mesh-stage.h
+  mesh/png-codec.h
+  mesh/save-mesh-stage.h
+  mesh/mesh-tools.h
+  mesh/generate-mesh-stage.h
   # vision
   vision/byte-track-stage.h
   vision/detection-overlay-stage.h
@@ -255,8 +283,13 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_SOURCES vision/yolo-detection-stage.cc)
   list(APPEND LOCAL_SOURCES vision/depth-estimate-stage.cc
                             vision/depth-pro2-model-config-stage.cc
+                            vision/depth-pro2-family.cc
+                            vision/depth-anything3-depth-family.cc
+                            vision/depth-anything-3-model-config-stage.cc
                             vision/pose-estimate-stage.cc
                             vision/pose-family.cc
+                            vision/normal-family.cc
+                            vision/normal-estimate-stage.cc
                             vision/pose-record.cc
                             vision/pose-render.cc
                             vision/pose-topdown.cc
@@ -264,13 +297,20 @@ if(VPIPE_BUILD_APPLE_SILICON)
                             vision/sapiens-pose-model-config-stage.cc
                             vision/rtmw-pose-model-config-stage.cc
                             vision/edge-detect-stage.cc
-                            vision/canny-gpu.cc)
+                            vision/canny-gpu.cc
+                            vision/person-reid-stage.cc
+                            vision/reid-family.cc
+                            vision/reid-gallery.cc)
   list(APPEND LOCAL_HEADERS vision/yolo-detection-stage.h)
   list(APPEND LOCAL_HEADERS vision/depth-estimate-stage.h
                             vision/depth-pro2-model-config-stage.h
+                            vision/depth-anything-3-model-config-stage.h
+                            vision/depth-family.h
                             vision/turbo-colormap.h
                             vision/pose-estimate-stage.h
                             vision/pose-family.h
+                            vision/normal-family.h
+                            vision/normal-estimate-stage.h
                             vision/pose-record.h
                             vision/pose-render.h
                             vision/pose-topdown.h
@@ -278,7 +318,10 @@ if(VPIPE_BUILD_APPLE_SILICON)
                             vision/sapiens-pose-model-config-stage.h
                             vision/rtmw-pose-model-config-stage.h
                             vision/edge-detect-stage.h
-                            vision/canny-gpu.h)
+                            vision/canny-gpu.h
+                            vision/person-reid-stage.h
+                            vision/reid-family.h
+                            vision/reid-gallery.h)
 endif()
 
 list(TRANSFORM LOCAL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")

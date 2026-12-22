@@ -1213,8 +1213,8 @@ TEST(generate_video, family_generic_surface)
   EXPECT_TRUE(std::string(sp.iports[8].name) == "ref_audio_rows");
   EXPECT_TRUE(std::string(sp.iports[9].name) == "model_config");
   EXPECT_TRUE(std::string(sp.iports[10].name) == "audio_conditioning");
-  EXPECT_TRUE(sp.iports.size() == 18);
-  if (sp.iports.size() == 18) {
+  EXPECT_TRUE(sp.iports.size() == 20);
+  if (sp.iports.size() == 20) {
     // A MiniMax-H3 refine's clip (Open-H3-Regenerate-2K).
     EXPECT_TRUE(std::string(sp.iports[11].name) == "init_latent");
     // A MiniMax-H3 guide: latent frames and their soundtrack, pinned.
@@ -1228,6 +1228,9 @@ TEST(generate_video, family_generic_surface)
     EXPECT_TRUE(std::string(sp.iports[16].name) == "inpaint_condition");
     // Further control clips' latents, a list (several controls).
     EXPECT_TRUE(std::string(sp.iports[17].name) == "control_latents");
+    // Pictures pinned at frames, and a soundtrack held.
+    EXPECT_TRUE(std::string(sp.iports[18].name) == "pin_latents");
+    EXPECT_TRUE(std::string(sp.iports[19].name) == "soundtrack_latent");
   }
   // The tag is the whole compatibility check between a config source and
   // this port: the composer offers a source only if it matches.

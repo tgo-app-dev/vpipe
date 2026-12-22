@@ -68,6 +68,13 @@ struct TurnState {
   Gemma4UnifiedEmbedder*               unified = nullptr;
   std::vector<Frame>                   frames;
   int                                  tokens = 0;
+  // Frame pairs (a Qwen3-VL tower): the frame waiting for its partner,
+  // and every frame added since the last reply.
+  std::vector<std::uint8_t>            pending;
+  int                                  pending_h = 0;
+  int                                  pending_w = 0;
+  double                               pending_s = 0;
+  int                                  added = 0;
   FlexData                             stats = FlexData::make_object();
 };
 
@@ -129,6 +136,44 @@ encode(TurnState& m, const std::uint8_t* rgb, int h, int w, Frame* out)
   }
   return out->n_tokens > 0 &&
          (!out->embeddings.empty() || !out->embeddings_host.empty());
+}
+
+// `n` (1 or 2) consecutive frames through a Qwen3-VL tower as one
+// video block: its temporal patch, the processor's rule (a lone frame
+// repeated).
+bool
+encode_qwen_clip(TurnState& m, const std::uint8_t* rgb, int n, int h, int w,
+                 Frame* out)
+{
+  const int s = std::max(1, m.qwen->config().spatial_merge);
+  auto r = m.qwen->encode_video(rgb, n, h, w);
+  out->embeddings = std::move(r.embeddings);
+  out->n_tokens   = r.n_tokens;
+  out->mh         = r.grid_h / s;
+  out->mw         = r.grid_w / s;
+  return out->n_tokens > 0 && !out->embeddings.empty();
+}
+
+// The held frame encoded alone (its partner never came).
+bool
+flush_pending(TurnState& m)
+{
+  if (m.pending.empty()) { return true; }
+  Frame f;
+  const bool ok = encode_qwen_clip(m, m.pending.data(), 1, m.pending_h,
+                                   m.pending_w, &f);
+  f.seconds = m.pending_s;
+  m.pending.clear();
+  if (!ok) {
+    --m.added;  // counted when held, lost here
+    warn(m, fmt("VideoTurn: the tower returned nothing for the {}x{} "
+                "frame at {:.2f} s", m.pending_w, m.pending_h,
+                m.pending_s));
+    return false;
+  }
+  m.tokens += f.n_tokens;
+  m.frames.push_back(std::move(f));
+  return true;
 }
 
 // One branch decoded, as text-chat decodes a turn: the drafter the model
@@ -264,6 +309,46 @@ VideoTurn::add_frame(const std::uint8_t* rgb, int h, int w, double seconds)
     return false;
   }
   const auto t0 = clock::now();
+  TurnState& m = *_impl;
+  if (m.qwen) {
+    const std::size_t bytes = static_cast<std::size_t>(3) * h * w;
+    // A size changed: the held one goes alone.
+    if (!m.pending.empty() && (m.pending_h != h || m.pending_w != w)) {
+      (void)flush_pending(m);
+    }
+    if (m.pending.empty()) {
+      m.pending.assign(rgb, rgb + bytes);
+      m.pending_h = h;
+      m.pending_w = w;
+      m.pending_s = seconds;
+      ++m.added;
+      return true;
+    }
+    // Its partner: the two as one block, at their middle.
+    std::vector<std::uint8_t> two(2 * bytes);
+    std::copy(m.pending.begin(), m.pending.end(), two.begin());
+    std::copy(rgb, rgb + bytes, two.begin() + static_cast<long>(bytes));
+    const double first = m.pending_s;
+    m.pending.clear();
+    Frame f;
+    if (!encode_qwen_clip(m, two.data(), 2, h, w, &f)) {
+      --m.added;  // the held one, counted when held, lost with this one
+      warn(m, fmt("VideoTurn: the tower returned nothing for the {}x{} "
+                  "frames at {:.2f} and {:.2f} s", w, h, first, seconds));
+      return false;
+    }
+    f.seconds = 0.5 * (first + seconds);
+    if (m.session) {
+      m.session->log_normal(fmt(
+          "VideoTurn: frames at {:.2f} and {:.2f} s, {}x{} -> {} tokens "
+          "in {:.3f} s", first, seconds, w, h, f.n_tokens,
+          seconds_since(t0)));
+    }
+    ++m.added;
+    m.tokens += f.n_tokens;
+    m.frames.push_back(std::move(f));
+    return true;
+  }
   Frame f;
   if (!encode(*_impl, rgb, h, w, &f)) {
     warn(*_impl, fmt("VideoTurn: the tower returned nothing for a "
@@ -279,19 +364,28 @@ VideoTurn::add_frame(const std::uint8_t* rgb, int h, int w, double seconds)
   }
   _impl->tokens += f.n_tokens;
   _impl->frames.push_back(std::move(f));
+  ++_impl->added;
   return true;
 }
 
 int
 VideoTurn::frames() const noexcept
 {
-  return static_cast<int>(_impl->frames.size());
+  return _impl->added;
 }
 
 int
 VideoTurn::tokens() const noexcept
 {
-  return _impl->tokens;
+  // A held frame counted as the block it will be: paired or alone (n = 1
+  // pads to the temporal patch), the same canvas and tokens.
+  const TurnState& m = *_impl;
+  if (m.qwen && !m.pending.empty()) {
+    return m.tokens + MetalQwenVisionEncoder::grid_for(
+                          m.qwen->config(), 2, m.pending_h, m.pending_w,
+                          true).tokens;
+  }
+  return m.tokens;
 }
 
 void
@@ -299,6 +393,8 @@ VideoTurn::clear()
 {
   _impl->frames.clear();
   _impl->tokens = 0;
+  _impl->pending.clear();
+  _impl->added = 0;
 }
 
 FlexData
@@ -313,9 +409,12 @@ VideoTurn::reply(std::string_view before, std::string_view after,
                  const std::function<bool(std::string_view)>& piece)
 {
   TurnState& m = *_impl;
+  if (m.qwen) { (void)flush_pending(m); }
+  const int added = m.added;
   std::vector<Frame> frames = std::move(m.frames);
   m.frames.clear();
   m.tokens = 0;
+  m.added = 0;
   const ChatTemplate& tpl = *m.tpl;
   max_tokens = std::max(1, max_tokens);
 
@@ -421,8 +520,9 @@ VideoTurn::reply(std::string_view before, std::string_view after,
   const double decode_s = seconds_since(t1);
   if (m.session) {
     m.session->info(fmt(
-        "VideoTurn: {} frames, {} prompt tokens in {:.2f} s "
-        "({:.0f} tok/s); {} tokens decoded in {:.2f} s", frames.size(),
+        "VideoTurn: {} frames in {} blocks, {} prompt tokens in {:.2f} s "
+        "({:.0f} tok/s); {} tokens decoded in {:.2f} s", added,
+        frames.size(),
         refs.size(), prefill_s,
         prefill_s > 0 ? static_cast<double>(refs.size()) / prefill_s : 0.0,
         produced, decode_s));
@@ -434,6 +534,8 @@ VideoTurn::reply(std::string_view before, std::string_view after,
   o.insert("tokens",
            FlexData::make_uint(static_cast<std::uint64_t>(produced)));
   o.insert("frames",
+           FlexData::make_uint(static_cast<std::uint64_t>(added)));
+  o.insert("blocks",
            FlexData::make_uint(static_cast<std::uint64_t>(frames.size())));
   o.insert("prefill_s", FlexData::make_real(prefill_s));
   o.insert("decode_s", FlexData::make_real(decode_s));

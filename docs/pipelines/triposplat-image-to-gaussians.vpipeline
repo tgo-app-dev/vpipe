@@ -1,0 +1,74 @@
+{
+  "id": "triposplat-image-to-gaussians",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "object-cut-out.png"
+        ],
+        "alpha": "keep"
+      }
+    },
+    {
+      "id": "triposplat-model-config",
+      "type": "triposplat-model-config",
+      "iports": [],
+      "config": {
+        "steps": 20,
+        "guidance_scale": 3.0,
+        "gaussians": 262144
+      }
+    },
+    {
+      "id": "generate-gaussians",
+      "type": "generate-gaussians",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        null,
+        null,
+        {
+          "src": "triposplat-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "VAST-AI/TripoSplat",
+        "seed": 42
+      }
+    },
+    {
+      "id": "save-ply",
+      "type": "save-gaussians",
+      "iports": [
+        {
+          "src": "generate-gaussians",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "triposplat.ply"
+      }
+    },
+    {
+      "id": "save-splat",
+      "type": "save-gaussians",
+      "iports": [
+        {
+          "src": "generate-gaussians",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "triposplat.splat"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

@@ -30,6 +30,33 @@ constant bool has_spans_set [[function_constant(303)]];
 constant bool has_spans =
     is_function_constant_defined(has_spans_set) ? has_spans_set : false;
 
+// vpipe: a FRAME MAP in place of the window's one range per frame -- a
+// [num_frames x num_frames] byte table, nonzero where a query frame
+// attends a key frame (MiniMax-H3's video token attention map). Only
+// meaningful with has_spans: the same block list walks it and the same
+// "every non-video row and key is dense" rule holds; what changes is the
+// per-element test, which reads frame_map[qf * nf + kf] instead of the
+// frame's [lo, hi]. `frame_map_row0` is the query rows' first row in the
+// sequence (a band's start), added where qL_off would be: a banded
+// forward binds one list for the whole sequence and offsets into it.
+// Read through is_function_constant_defined: unset means false, so every
+// caller that never heard of it is unchanged.
+constant bool has_frame_map_set [[function_constant(312)]];
+constant bool has_frame_map =
+    is_function_constant_defined(has_frame_map_set) ? has_frame_map_set
+                                                    : false;
+
+// vpipe: PINNED FRAMES under the frame map (buffer 25: the pins' first
+// row and count). A constant of its own so a frame map without pins is
+// the code it was -- read inside the unrolled element test, the pins'
+// row and key branches cost every masked dispatch ~30% (M5 Ultra, a
+// 15 s clip's denoise 209 -> 269 s).
+constant bool has_frame_pins_set [[function_constant(313)]];
+constant bool has_frame_pins =
+    has_frame_map && (is_function_constant_defined(has_frame_pins_set)
+                          ? has_frame_pins_set
+                          : false);
+
 // vpipe: export this pass's online-softmax statistics, so a SECOND
 // partial attention over a disjoint key set can be merged with it.
 //
@@ -255,6 +282,14 @@ template <
     // vpipe: K's mean as the smoothing subtracted it (qk_sink_shift).
     const device float* k_mean [[buffer(22),
                                  function_constant(qk_sink_shift)]],
+    // vpipe: has_frame_map's table and the query rows' first row.
+    const device uchar* frame_map
+        [[buffer(23), function_constant(has_frame_map)]],
+    const constant int& frame_map_row0
+        [[buffer(24), function_constant(has_frame_map)]],
+    // vpipe: pinned frames under the frame map (see the ALU kernel).
+    const constant int2& frame_pins
+        [[buffer(25), function_constant(has_frame_pins)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -730,8 +765,19 @@ template <
       const int nf = span_params->num_frames;
       const int anc = span_params->anchors;
       const int ve = vs + nf * tpf;
-      const int base_row = tid.x * BQ + params->qL_off + tm;
+      // Pins (has_frame_map): frames nf.. of the table, rows [ps, pe).
+      const int np = has_frame_pins ? frame_pins.y : 0;
+      const int ps = has_frame_pins ? frame_pins.x : 0;
+      const int pe = ps + np * tpf;
+      const int nfa = nf + np;
+      // The frame map's rows are the sequence's from frame_map_row0 on.
+      const int base_row = tid.x * BQ + params->qL_off + tm +
+                           (has_frame_map ? frame_map_row0 : 0);
       const int base_col = kb * BK;
+      // A key block wholly inside the video, every one of whose frames a
+      // row's frame attends, needs no element test for that row.
+      const int c_hi = base_col + BK - 1;
+      const bool k_video = base_col >= vs && c_hi < ve && tpf > 0;
 
       STEEL_PRAGMA_UNROLL
       for (short iq = 0; iq < TQ; iq++) {
@@ -742,9 +788,43 @@ template <
           // A query row outside the video block is dense both ways, and
           // so is every row past the sequence -- those are already -inf
           // from the length mask and must not be revived here.
-          if (!(row_pos >= vs && row_pos < ve && tpf > 0)) { continue; }
-          int qf = (row_pos - vs) / tpf;
-          qf = qf < 0 ? 0 : (qf > nf - 1 ? nf - 1 : qf);
+          const bool q_pin =
+            has_frame_pins && row_pos >= ps && row_pos < pe;
+          if (!(row_pos >= vs && row_pos < ve && tpf > 0) && !q_pin) {
+            continue;
+          }
+          int qf = q_pin ? nf + (row_pos - ps) / tpf : (row_pos - vs) / tpf;
+          if (!q_pin) { qf = qf < 0 ? 0 : (qf > nf - 1 ? nf - 1 : qf); }
+          if (has_frame_map) {
+            const device uchar* fm = frame_map + size_t(qf) * size_t(nfa);
+            if (k_video) {
+              bool all = true;
+              for (int kf = (base_col - vs) / tpf; kf <= (c_hi - vs) / tpf;
+                   ++kf) {
+                all = all && fm[kf] != 0;
+              }
+              if (all) { continue; }
+            }
+            STEEL_PRAGMA_UNROLL
+            for (short ik = 0; ik < TK; ik++) {
+              thread auto& fg = Stile.frag_at(iq, ik);
+              STEEL_PRAGMA_UNROLL
+              for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+                const int c = base_col + ik * kU + jj + sn;
+                // One division whichever region: a pinned frame's key
+                // is frame nf + its offset in [ps, pe).
+                const bool iv = c >= vs && c < ve;
+                if (!iv && !(has_frame_pins && c >= ps && c < pe)) {
+                  continue;                        // a global key
+                }
+                const int kf = (c - (iv ? vs : ps)) / tpf + (iv ? 0 : nf);
+                if (fm[kf] == 0) {
+                  fg[ii * stile_t::kFragThrCols + jj] = neg_inf;
+                }
+              }
+            }
+            continue;
+          }
           const int2 b = span_bounds[qf];
           const bool q_anchor = (qf == 0) || (qf == nf - 1);
           // Anchor ROWS see everything, so the row is already right.

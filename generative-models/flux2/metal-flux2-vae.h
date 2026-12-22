@@ -156,9 +156,12 @@ class MetalFlux2Vae {
 
   // Encode an RGB image [3, H, W] (channel-first, in [-1,1]) into the DiT-facing
   // latent [dit_channels, H/(8*patch), W/(8*patch)] (patchified + whitened
-  // posterior mode).
+  // posterior mode). With `noise` (f32 [latent_channels, H/8, W/8],
+  // channel-first) the posterior is SAMPLED instead: mean + exp(logvar / 2)
+  // noise, before the patchify (TripoSplat's encode, deterministic=False).
   metal_compute::SharedBuffer
-  encode(const metal_compute::SharedBuffer& img, int H, int W);
+  encode(const metal_compute::SharedBuffer& img, int H, int W,
+         const float* noise = nullptr);
   bool has_encoder() const { return _has_encoder; }
 
   // The GPU arithmetic decode() and encode() have credited to the

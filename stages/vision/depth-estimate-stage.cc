@@ -7,7 +7,6 @@
 #include "common/host-report.h"
 #include "common/vpipe-format.h"
 #include "generative-models/depth-pro-2/depth-pro2-stream.h"
-#include "generative-models/depth-pro-2/metal-depth-pro2.h"
 #include "generative-models/generative-model-manager.h"
 #include "generative-models/relayvsr/relayvsr-ops.h"
 #include "generative-models/shared/stream-sizing.h"
@@ -17,6 +16,7 @@
 #include "stages/model-memory-host.h"
 #include "stages/model-config-source.h"
 #include "stages/model-memory.h"
+#include "stages/camera-record.h"
 #include "stages/model-registry.h"
 #include "stages/vision/turbo-colormap.h"
 
@@ -35,8 +35,6 @@ namespace {
 
 namespace fs = std::filesystem;
 using genai::DepthPro2Params;
-using genai::DepthPro2Stream;
-using genai::MetalDepthPro2;
 
 constexpr unsigned kModelCfgPort = 2;
 
@@ -54,11 +52,14 @@ constexpr SpecExtra kI8TierChoices[] = {
 };
 constexpr ConfigKey kAttrs[] = {
   {.key = "hf_dir", .type = ConfigType::String, .required = true,
-   .doc = "the depth model: a models-DB key or the path of its folder. "
-          "Depth Pro 2 today (apple/DepthPro2-S, -B, -L or -H: S the "
-          "fastest, H the most accurate); its own parameters come from a "
-          "depth-pro2-model-config source on the model_config iport",
-   .suggest_db = kModelRegistryDb, .suggest_db_type = "depth-pro2"},
+   .doc = "the depth model: a models-DB key or the path of its folder -- "
+          "Depth Pro 2 (apple/DepthPro2-S, -B, -L or -H: metric depth) or "
+          "Depth Anything 3 (depth-anything/DA3-SMALL .. DA3-GIANT-1.1: "
+          "relative depth, with confidence). Its own parameters come from "
+          "its family's model-config source on the model_config iport "
+          "(depth-pro2-model-config, depth-anything-3-model-config)",
+   .suggest_db = kModelRegistryDb,
+   .suggest_db_type = "depth-pro2,depth-anything-3"},
   {.key = "f_px", .type = ConfigType::Real, .required = false,
    .doc = "the focal length in pixels of the input, when known (a "
           "calibrated camera). 0 (default): from the picture's EXIF, else "
@@ -72,14 +73,15 @@ constexpr ConfigKey kAttrs[] = {
    .doc = "\"picture\" (default): every beat on its own, with its own "
           "focal length. \"video\": the beats are one video, read as the "
           "model reads one (Depth Pro 2: in cross-faded clips or a frame "
-          "at a time, its model config's video_mode, window and overlap), "
-          "with one focal length",
+          "at a time, its model config's video_mode, window and overlap; "
+          "Depth Anything 3: clips of window views, each scaled to the "
+          "one before), with one focal length",
    .def_str = "picture", .extra = kModeChoices},
   {.key = "i8_gemm", .type = ConfigType::Bool, .required = false,
-   .doc = "accelerated mode (LOSSY): the encoder's (and the focal-length "
-          "estimator's) block projections -- q|k|v, the attention's "
-          "output, the MLP's two -- on the int8 GEMM tiers; the patch "
-          "embedding and the decoder stay f16. Matrix cores only (M5 and "
+   .doc = "accelerated mode (LOSSY): the ViT's (and Depth Pro 2's "
+          "focal-length estimator's) block projections -- q|k|v, the "
+          "attention's output, the MLP's two -- on the int8 GEMM tiers; "
+          "the patch embedding and the heads stay f16. Matrix cores only (M5 and "
           "later): elsewhere it does nothing. Env VPIPE_I8_GEMM overrides",
    .def_bool = false},
   {.key = "i8_gemm_tier", .type = ConfigType::String, .required = false,
@@ -120,7 +122,8 @@ const PortSpec kIports[] = {
    .clock_group = 0},
   {.name = "model_config",
    .doc = "OPTIONAL: the model's own parameters from its family's "
-          "model-config source (depth-pro2-model-config). Load-time: the "
+          "model-config source (depth-pro2-model-config, "
+          "depth-anything-3-model-config). Load-time: the "
           "first beat configures the model; a later beat that differs is "
           "reported and not applied. Unwired: the release's defaults",
    .type = &typeid(FlexDataPayload), .tags = "model-config",
@@ -142,29 +145,43 @@ const PortSpec kOports[] = {
           "first frame)",
    .type = &typeid(TensorBeatPayload), .tags = "rgb-frames",
    .clock_group = 0},
+  {.name = "confidence",
+   .doc = "f32 [1, H, W]: each pixel's confidence, higher surer, where "
+          "the family gives one (Depth Anything 3); nothing otherwise",
+   .type = &typeid(TensorBeatPayload), .tags = "depth", .clock_group = 0},
+  {.name = "cameras",
+   .doc = "vpipe.cameras/1 {views: [{width, height, intrinsics [9], "
+          "extrinsics [16]}]}, one view a frame: the camera the family "
+          "estimated (Depth Anything 3), K in the picture's pixels, "
+          "world-to-camera row-major in OpenCV's axes, a video's world its "
+          "first frame's camera, translations in the depth's units. A "
+          "picture whose focal length is given (f_px, or EXIF) carries "
+          "that camera instead: K = [f, 0, W/2; 0, f, H/2; 0, 0, 1], the "
+          "identity world-to-camera (Depth Anything 3's any-view models "
+          "are conditioned on it; the mono / metric models predict no "
+          "camera). Nothing where there is no camera",
+   .type = &typeid(FlexDataPayload), .tags = "cameras", .clock_group = 0},
+  {.name = "sky",
+   .doc = "f32 [1, H, W]: each pixel's sky score, sky at 0.3 or more, "
+          "where the family gives one (Depth Anything 3's mono / metric "
+          "models; their depth there is set to far, as the reference "
+          "does); nothing otherwise",
+   .type = &typeid(TensorBeatPayload), .tags = "depth", .clock_group = 0},
 };
 const StageSpec kSpec = {
   .type_name = "depth-estimate",
-  .doc = "Metric depth: a picture's depth in metres at its own size, its "
-         "focal length from the caller, EXIF or the model's estimate. "
-         "Single pictures, or a video read as one. The model is chosen by "
-         "hf_dir (Depth Pro 2 today) and configured by its family's "
-         "model-config source on the model_config iport.",
+  .doc = "Depth: a picture's depth at its own size -- in metres (Depth "
+         "Pro 2, its focal length from the caller, EXIF or the model's "
+         "estimate) or in the model's own scale (Depth Anything 3, with "
+         "each pixel's confidence). Single pictures, or a video read as "
+         "one. The model is chosen by hf_dir and configured by its "
+         "family's model-config source on the model_config iport.",
   .display_name = "Depth Estimate",
   .category = StageCategory::Vision,
   .iports = kIports,
   .oports = kOports,
   .attrs = kAttrs,
 };
-
-bool
-is_focal_dir_(const std::string& d)
-{
-  MetalDepthPro2::Config c;
-  std::string e;
-  return !d.empty() && MetalDepthPro2::config_from_dir(d, &c, &e) &&
-         c.kind == MetalDepthPro2::Config::Kind::kFocal;
-}
 
 // The reference's fpx_from_f35: a 35mm-equivalent focal length in pixels
 // of a w x h picture.
@@ -203,10 +220,11 @@ plane_beat_(int h, int w, const FlexData& sb)
 }  // namespace
 
 struct DepthEstimateStage::Model {
-  Dirs dirs;
-  std::shared_ptr<genai::WeightSet> ws_d, ws_f;
-  std::unique_ptr<MetalDepthPro2> depth, focal;
-  std::unique_ptr<DepthPro2Stream> stream;
+  std::string path;
+  const depth::Family* fam = nullptr;
+  depth::Plan plan;
+  std::unique_ptr<depth::Runner> runner;
+  std::unique_ptr<depth::Stream> stream;
 };
 
 DepthEstimateStage::DepthEstimateStage(const SessionContextIntf* s, std::string id,
@@ -238,7 +256,7 @@ DepthEstimateStage::DepthEstimateStage(const SessionContextIntf* s, std::string 
   _autotune = attr_bool("autotune");
   if (_hf_dir.empty()) {
     fail_config(fmt("DepthEstimateStage('{}'): `hf_dir` must name the depth "
-                    "model (apple/DepthPro2-S, -B, -L or -H)", this->id()));
+                    "model (Depth Pro 2 or Depth Anything 3)", this->id()));
     return;
   }
   if (_mode != "picture" && _mode != "video") {
@@ -269,50 +287,23 @@ DepthEstimateStage::spec() const noexcept
 bool
 DepthEstimateStage::has_focal_model() const noexcept
 {
-  return _m && _m->focal != nullptr;
+  return _m && _m->runner && _m->runner->holdings().size() > 1;
 }
 
 bool
-DepthEstimateStage::dirs_(Dirs* out, std::string* err) const
+DepthEstimateStage::resolve_(std::string* path, const depth::Family** fam,
+                             std::string* err) const
 {
-  auto fail = [&](const std::string& m) {
-    if (err != nullptr) { *err = m; }
-    return false;
-  };
   const ResolvedModel rm = resolve_model(session(), _hf_dir);
-  out->depth = rm.dir.empty() ? _hf_dir : rm.dir;
-  MetalDepthPro2::Config c;
-  std::string e;
-  if (!MetalDepthPro2::config_from_dir(out->depth, &c, &e)) {
-    return fail(e);
+  *path = rm.dir.empty() ? _hf_dir : rm.dir;
+  *fam = depth::family_for(*path);
+  if (*fam != nullptr) { return true; }
+  if (err != nullptr) {
+    *err = "it is not a depth model of a family this stage runs (Depth Pro "
+           "2: apple/DepthPro2-S, -B, -L or -H; Depth Anything 3: "
+           "depth-anything/DA3-SMALL .. DA3-GIANT-1.1)";
   }
-  if (c.kind != MetalDepthPro2::Config::Kind::kDepth) {
-    return fail("it is the focal-length estimator: hf_dir names the depth "
-                "model (apple/DepthPro2-S, -B, -L or -H), the model "
-                "config's focal_dir the estimator");
-  }
-  out->focal.clear();
-  // Given a focal length, the estimator is never asked.
-  if (_p.focal_dir == "none" || _f_px > 0.0f) { return true; }
-  if (_p.focal_dir != "auto") {
-    const ResolvedModel fm = resolve_model(session(), _p.focal_dir);
-    out->focal = fm.dir.empty() ? _p.focal_dir : fm.dir;
-    if (!is_focal_dir_(out->focal)) {
-      return fail(fmt("focal_dir '{}' is not the Depth Pro 2 focal-length "
-                      "estimator (apple/DepthPro2-focal)", _p.focal_dir)());
-    }
-    return true;
-  }
-  // "auto": beside the depth model, else the models-DB's.
-  const std::string beside =
-      (fs::path(out->depth).parent_path() / "DepthPro2-focal").string();
-  if (is_focal_dir_(beside)) {
-    out->focal = beside;
-    return true;
-  }
-  const ResolvedModel fm = resolve_model(session(), "apple/DepthPro2-focal");
-  if (!fm.dir.empty() && is_focal_dir_(fm.dir)) { out->focal = fm.dir; }
-  return true;
+  return false;
 }
 
 bool
@@ -322,14 +313,38 @@ DepthEstimateStage::matrix_cores_() const
   return mc != nullptr && mc->supports_matrix_cores();
 }
 
-void
-DepthEstimateStage::accel_(MetalDepthPro2::Config* c) const
+depth::Accel
+DepthEstimateStage::accel_() const
 {
   const bool mx = matrix_cores_();
-  c->i8_tier = genai::relayvsr::effective_i8_tier(_i8_tier, mx);
-  c->autotune = _autotune;
-  c->sage_attn = _sage_attn && mx;
-  c->sage_pv8 = _sage_pv8 && mx;
+  depth::Accel a;
+  a.i8_tier = genai::relayvsr::effective_i8_tier(_i8_tier, mx);
+  a.autotune = _autotune;
+  a.sage_attn = _sage_attn && mx;
+  a.sage_pv8 = _sage_pv8 && mx;
+  return a;
+}
+
+depth::Use
+DepthEstimateStage::use_() const
+{
+  depth::Use u;
+  u.video = video_();
+  u.focal_given = _f_px > 0.0f;
+  return u;
+}
+
+bool
+DepthEstimateStage::plan_(depth::Plan* out, std::string* err) const
+{
+  std::string path;
+  const depth::Family* fam = nullptr;
+  if (!resolve_(&path, &fam, err)) { return false; }
+  // A config of another family is not this model's: the defaults.
+  const FlexData cfg =
+      model_config::family_of(_model_cfg) == fam->tag() ? _model_cfg
+                                                        : FlexData{};
+  return fam->plan(session(), path, cfg, accel_(), use_(), out, err);
 }
 
 std::string
@@ -338,54 +353,34 @@ DepthEstimateStage::scratch_label_() const
   return fmt("depth-estimate:{}", this->id())();
 }
 
-int
-DepthEstimateStage::clip_frames_() const
-{
-  return buffered_() ? _p.window : 1;
-}
-
 std::uint64_t
 DepthEstimateStage::run_bytes(int h, int w) const
 {
-  Dirs d;
-  if (!dirs_(&d, nullptr)) { return 0; }
-  MetalDepthPro2::Config cd, cf;
-  std::string e;
-  if (!MetalDepthPro2::config_from_dir(d.depth, &cd, &e)) { return 0; }
-  accel_(&cd);
-  const bool cached = cached_();
-  const int F = clip_frames_();
-  const std::uint64_t hw = (std::uint64_t)h * (std::uint64_t)w;
-  std::uint64_t b = MetalDepthPro2::scratch_bytes(cd, F, h, w, cached,
-                                                  _p.window);
-  // The estimator reads every clip until its focal length settles.
-  if (!d.focal.empty() && MetalDepthPro2::config_from_dir(d.focal, &cf, &e)) {
-    accel_(&cf);
-    b += MetalDepthPro2::scratch_bytes(cf, F, h, w);
+  depth::Plan pl;
+  const depth::Plan* p = &pl;
+  if (_m) {
+    p = &_m->plan;
+  } else if (!plan_(&pl, nullptr)) {
+    return 0;
   }
-  // The host: the frames a clip holds past their beat (f32 at most), the
-  // forward's predictions and those held for the next cross-fade, and the
-  // three output beats.
-  const std::uint64_t held = buffered_() ? (std::uint64_t)_p.window : 1u;
-  b += held * 3u * hw * 4u;
-  b += (std::uint64_t)F * hw * 4u + held * hw * 4u;
-  b += hw * 4u * 2u + hw * 3u;
-  return b;
+  if (!p->run_bytes) { return 0; }
+  const std::uint64_t hw = (std::uint64_t)h * (std::uint64_t)w;
+  // The family's, and the output beats: depth, inverse depth, the colour
+  // map and the confidence where the family gives one.
+  return p->run_bytes(h, w) + hw * 4u * 2u + hw * 3u +
+         (p->confidence ? hw * 4u : 0u) + (p->sky ? hw * 4u : 0u);
 }
 
 std::vector<ResourceClaim>
 DepthEstimateStage::declare_resources() const
 {
   std::vector<ResourceClaim> out;
-  Dirs d;
-  if (!dirs_(&d, nullptr)) { return out; }
-  std::vector<std::string> dirs = {d.depth};
-  if (!d.focal.empty()) { dirs.push_back(d.focal); }
-  for (const std::string& dir : dirs) {
+  depth::Plan pl;
+  if (!plan_(&pl, nullptr)) { return out; }
+  for (const auto& [dir, bytes] : pl.weights) {
     for (auto& c : model_memory::weight_claims({dir})) {
       bag::set_integer(c.extra, model_memory::kClaimHeldBytes,
-                       (std::int64_t)MetalDepthPro2::weight_bytes(
-                           dir, held_tier_()));
+                       (std::int64_t)bytes);
       out.push_back(std::move(c));
     }
   }
@@ -402,15 +397,14 @@ StageMemory
 DepthEstimateStage::declare_memory() const
 {
   StageMemory m;
-  Dirs d;
-  if (!dirs_(&d, nullptr)) { return m; }
-  m.hold(d.depth, _m && _m->depth
-                      ? _m->depth->held_bytes()
-                      : MetalDepthPro2::weight_bytes(d.depth, held_tier_()));
-  if (!d.focal.empty()) {
-    m.hold(d.focal, _m && _m->focal ? _m->focal->held_bytes()
-                                    : MetalDepthPro2::weight_bytes(
-                                          d.focal, held_tier_()));
+  if (_m && _m->runner) {
+    for (const auto& [dir, bytes] : _m->runner->holdings()) {
+      m.hold(dir, bytes);
+    }
+  } else {
+    depth::Plan pl;
+    if (!plan_(&pl, nullptr)) { return m; }
+    for (const auto& [dir, bytes] : pl.weights) { m.hold(dir, bytes); }
   }
   m.scratch = _scratch_stated > 0 ? _scratch_stated
                                   : run_bytes(kPlanH, kPlanW);
@@ -476,7 +470,7 @@ DepthEstimateStage::fits_(int h, int w, std::string* why)
 bool
 DepthEstimateStage::load_()
 {
-  if (_m && _m->depth) { return true; }
+  if (_m && _m->runner) { return true; }
   auto m = std::make_unique<Model>();
   std::string err;
   if (!_p_err.empty()) {
@@ -484,91 +478,50 @@ DepthEstimateStage::load_()
                          this->id(), _p_err));
     return false;
   }
-  if (!_p_note.empty()) {
-    session()->warn(fmt("DepthEstimateStage('{}'): {}", this->id(),
-                        _p_note));
-  }
-  if (!dirs_(&m->dirs, &err)) {
+  if (!resolve_(&m->path, &m->fam, &err)) {
     session()->error(fmt("DepthEstimateStage('{}'): '{}': {}", this->id(),
                          _hf_dir, err));
     return false;
   }
-  auto* mc = session()->services()->metal_compute();
-  if (mc == nullptr) {
-    session()->error(fmt("DepthEstimateStage('{}'): no metal-compute backend",
-                         this->id()));
-    return false;
+  if (!_p_note.empty()) {
+    session()->warn(fmt("DepthEstimateStage('{}'): {}", this->id(),
+                        _p_note));
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  auto open = [&](const std::string& dir,
-                  std::shared_ptr<genai::WeightSet>* ws)
-      -> std::unique_ptr<MetalDepthPro2> {
-    MetalDepthPro2::Config c;
-    if (!MetalDepthPro2::config_from_dir(dir, &c, &err)) { return nullptr; }
-    accel_(&c);
-    *ws = genai::open_weight_set(dir, session());
-    if (!*ws) {
-      err = "cannot open its weights";
-      return nullptr;
-    }
-    return MetalDepthPro2::load(*ws, mc, c, &err);
-  };
-  m->depth = open(m->dirs.depth, &m->ws_d);
-  if (!m->depth) {
+  const FlexData cfg =
+      model_config::family_of(_model_cfg) == m->fam->tag() ? _model_cfg
+                                                           : FlexData{};
+  if (!_model_cfg.is_null() && cfg.is_null()) {
+    session()->warn(fmt("DepthEstimateStage('{}'): the model config is for "
+                        "'{}', and this model is {} ('{}'); its keys are "
+                        "not applied", this->id(),
+                        model_config::family_of(_model_cfg),
+                        m->fam->name(), m->fam->tag()));
+  }
+  if (!m->fam->plan(session(), m->path, cfg, accel_(), use_(), &m->plan,
+                    &err)) {
     session()->error(fmt("DepthEstimateStage('{}'): '{}': {}", this->id(),
-                         m->dirs.depth, err));
+                         m->path, err));
     return false;
   }
-  if (!m->dirs.focal.empty()) {
-    m->focal = open(m->dirs.focal, &m->ws_f);
-    if (!m->focal) {
-      session()->error(fmt("DepthEstimateStage('{}'): '{}': {}", this->id(),
-                           m->dirs.focal, err));
-      return false;
-    }
+  m->runner = m->fam->load(session(), m->path, cfg, accel_(), use_(), &err);
+  if (!m->runner) {
+    session()->error(fmt("DepthEstimateStage('{}'): '{}': {}", this->id(),
+                         m->path, err));
+    return false;
   }
   if (auto* mgr = session()->services()->generative_model_manager()) {
-    mgr->revise_declaration(m->dirs.depth, m->depth->held_bytes());
-    if (m->focal) {
-      mgr->revise_declaration(m->dirs.focal, m->focal->held_bytes());
+    for (const auto& [dir, bytes] : m->runner->holdings()) {
+      mgr->revise_declaration(dir, bytes);
     }
   }
-  const auto& c = m->depth->config();
-  static const char* const kTierName[] = {"accurate", "fast", "token",
-                                          "token_plain"};
-  const int tier = m->depth->i8_tier();
-  const std::string accel =
-      (tier >= 0 ? fmt(", block projections int8 ({})",
-                       kTierName[tier])()
-                 : std::string()) +
-      (m->depth->sage_mode() == 2   ? ", attention int8 (QK and P*V)"
-       : m->depth->sage_mode() == 1 ? ", attention int8 (QK)"
-                                    : "");
-  session()->info(fmt(
-      "DepthEstimateStage('{}'): Depth Pro 2 {} loaded in {:.1f} s -- {} blocks "
-      "x {} ({} MB held), {}{}; the focal length {}; mode {}{}", this->id(),
-      c.preset.empty() ? std::string("") : c.preset,
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
-          .count(),
-      c.depth, c.dim, m->depth->held_bytes() >> 20,
-      m->depth->uses_matrix_cores() ? "on the matrix cores"
-                                    : "on the steel tiles",
-      accel,
-      _f_px > 0.0f ? fmt("given ({} px)", _f_px)()
-      : m->focal   ? std::string("from EXIF, else estimated")
-                   : std::string("from EXIF, else unknown (no estimator: "
-                                 "depth relative)"),
-      _mode,
-      !video_()     ? std::string()
-      : buffered_() ? fmt(" (clips of {} overlapping {})", _p.window,
-                          _p.overlap)()
-                    : fmt(" (a cache of {})", _p.window)()));
-  if (_i8_tier >= 0 && tier < 0) {
+  session()->info(fmt("DepthEstimateStage('{}'): {}; mode {}", this->id(),
+                      m->runner->describe(), _mode));
+  if (_i8_tier >= 0 && m->runner->i8_tier() < 0) {
     session()->info(fmt("DepthEstimateStage('{}'): i8_gemm asks for the matrix "
                         "cores' int8 pipe, which this GPU does not have; "
                         "the GEMMs stay f16", this->id()));
   }
-  if (_sage_attn && m->depth->sage_mode() == 0) {
+  if (_sage_attn && m->runner->sage_mode() == 0) {
     session()->info(fmt("DepthEstimateStage('{}'): sage_attn asks for the "
                         "matrix cores' attention, which this GPU does not "
                         "have; attention stays f16", this->id()));
@@ -582,15 +535,16 @@ void
 DepthEstimateStage::release_()
 {
   if (!_m) { return; }
-  const Dirs d = _m->dirs;
+  std::vector<std::string> dirs;
+  if (_m->runner) {
+    for (const auto& h : _m->runner->holdings()) { dirs.push_back(h.first); }
+  }
   _m.reset();
   _sidebands.clear();
   if (auto* mgr = session()->services()->generative_model_manager()) {
-    mgr->drop_weights(d.depth);
-    mgr->revise_declaration(d.depth, 0);
-    if (!d.focal.empty()) {
-      mgr->drop_weights(d.focal);
-      mgr->revise_declaration(d.focal, 0);
+    for (const std::string& d : dirs) {
+      mgr->drop_weights(d);
+      mgr->revise_declaration(d, 0);
     }
     mgr->revise_scratch(scratch_label_(), 0);
   }
@@ -646,20 +600,32 @@ DepthEstimateStage::apply_constant(unsigned iport, const FlexData& beat)
 void
 DepthEstimateStage::take_model_config_(const FlexData& beat)
 {
-  _model_cfg = beat;
-  _p = DepthPro2Params{};
+  _model_cfg = FlexData{};
+  _p2 = DepthPro2Params{};
   _p_err.clear();
   _p_note.clear();
   if (beat.is_null()) { return; }
   const std::string fam = model_config::family_of(beat);
-  if (!fam.empty() && fam != DepthPro2Params::kFamily) {
-    _p_note = fmt("the model config is for '{}', and this model is Depth "
-                  "Pro 2 ('{}'); its keys are not applied", fam,
-                  DepthPro2Params::kFamily)();
+  const depth::Family* f = nullptr;
+  for (const depth::Family* c : depth::families()) {
+    if (fam == c->tag()) { f = c; }
+  }
+  if (f == nullptr) {
+    _p_note = fmt("the model config is for '{}', a family depth-estimate "
+                  "does not run; its keys are not applied", fam)();
     return;
   }
-  if (!DepthPro2Params::from_flex(beat, &_p, &_p_err)) {
-    _p = DepthPro2Params{};
+  std::string err;
+  if (!f->check_config(beat, &err)) {
+    _p_err = err;
+    return;
+  }
+  _model_cfg = beat;
+  if (fam == DepthPro2Params::kFamily) {
+    std::string e;
+    if (!DepthPro2Params::from_flex(beat, &_p2, &e)) {
+      _p2 = DepthPro2Params{};
+    }
   }
 }
 
@@ -705,33 +671,45 @@ DepthEstimateStage::drain_model_config_(RuntimeContext& ctx)
 }
 
 Job
-DepthEstimateStage::emit_(RuntimeContext& ctx, std::vector<float> inv,
-                      float f_px, std::uint64_t tag)
+DepthEstimateStage::emit_(RuntimeContext& ctx, depth::Prediction pr)
 {
   const int h = _m->stream->h(), w = _m->stream->w();
   const std::size_t hw = (std::size_t)h * w;
   FlexData sb = FlexData::make_object();
-  if (auto it = _sidebands.find(tag); it != _sidebands.end()) {
+  if (auto it = _sidebands.find(pr.tag); it != _sidebands.end()) {
     if (it->second.is_object()) { sb = std::move(it->second); }
     _sidebands.erase(it);
   }
-  const bool metric = f_px > 0.0f;
+  if (pr.extra.is_object()) {
+    for (const auto& [k, v] : pr.extra.as_object()) {
+      sb.as_object().insert_or_assign(k, v);
+    }
+  }
+  const bool by_width =
+      pr.kind == depth::Prediction::Kind::kInverseOverWidth;
+  const float f_px = pr.f_px;
+  const bool metric = by_width ? f_px > 0.0f : pr.units == "m";
   sb.as_object().insert_or_assign(
-      "depth_units", FlexData::make_string(metric ? "m" : "relative"));
-  if (metric) {
+      "depth_units",
+      FlexData::make_string(by_width ? (metric ? "m" : "relative")
+                                     : pr.units));
+  if (f_px > 0.0f) {
     sb.as_object().insert_or_assign("focal_length_px",
                                     FlexData::make_real((double)f_px));
   }
-  // As the reference: depth = f_px / (W inv) and the inverse in 1/m =
-  // inv (W / f_px), in f32 (infinite and 0 where inv is 0). Without a
-  // focal length, 1 / inv and inv.
-  const float ws = metric ? (float)((double)w / (double)f_px) : 1.0f;
-  const float fw = metric ? f_px / (float)w : 1.0f;
+  // Depth Pro 2, as the reference: depth = f_px / (W inv) and the inverse
+  // in 1/m = inv (W / f_px), in f32 (infinite and 0 where inv is 0);
+  // without a focal length, 1 / inv and inv. A family that predicts depth:
+  // the inverse 1 / depth.
+  const std::vector<float>& pl = pr.plane;
+  const float ws = by_width && metric ? (float)((double)w / (double)f_px)
+                                      : 1.0f;
+  const float fw = by_width && metric ? f_px / (float)w : 1.0f;
   auto inv_m = plane_beat_(h, w, sb);
   float* im = inv_m->as_f32();
   float hi = 0.0f;
   for (std::size_t i = 0; i < hw; ++i) {
-    im[i] = inv[i] * ws;
+    im[i] = by_width ? pl[i] * ws : (pl[i] > 0.0f ? 1.0f / pl[i] : 0.0f);
     hi = std::max(hi, im[i]);
   }
   if (_scale <= 0.0f || !video_()) {
@@ -743,8 +721,13 @@ DepthEstimateStage::emit_(RuntimeContext& ctx, std::vector<float> inv,
     auto d = plane_beat_(h, w, sb);
     float* dp = d->as_f32();
     for (std::size_t i = 0; i < hw; ++i) {
-      dp[i] = inv[i] > 0.0f ? fw / inv[i]
-                            : std::numeric_limits<float>::infinity();
+      if (!by_width) {
+        dp[i] = pl[i] > 0.0f ? pl[i]
+                             : std::numeric_limits<float>::infinity();
+      } else {
+        dp[i] = pl[i] > 0.0f ? fw / pl[i]
+                             : std::numeric_limits<float>::infinity();
+      }
     }
     co_await ctx.write(0, std::move(d));
   }
@@ -765,10 +748,37 @@ DepthEstimateStage::emit_(RuntimeContext& ctx, std::vector<float> inv,
       c[2 * hw + i] = rgb[2];
     }
   }
-  std::vector<float>().swap(inv);
+  std::vector<float>().swap(pr.plane);
+  std::unique_ptr<TensorBeatPayload> conf;
+  if (ctx.num_oports() > 3 && ctx.has_consumers(3) &&
+      pr.confidence.size() == hw) {
+    conf = plane_beat_(h, w, sb);
+    std::copy(pr.confidence.begin(), pr.confidence.end(), conf->as_f32());
+  }
+  std::vector<float>().swap(pr.confidence);
   if (ctx.has_consumers(1)) { co_await ctx.write(1, std::move(inv_m)); }
   inv_m.reset();
   if (col) { co_await ctx.write(2, std::move(col)); }
+  col.reset();
+  if (conf) { co_await ctx.write(3, std::move(conf)); }
+  conf.reset();
+  if (ctx.num_oports() > 5 && ctx.has_consumers(5) && pr.sky.size() == hw) {
+    auto sk = plane_beat_(h, w, sb);
+    std::copy(pr.sky.begin(), pr.sky.end(), sk->as_f32());
+    std::vector<float>().swap(pr.sky);
+    co_await ctx.write(5, std::move(sk));
+  }
+  std::vector<float>().swap(pr.sky);
+  if (pr.camera && ctx.num_oports() > 4 && ctx.has_consumers(4)) {
+    camera_record::Camera c;
+    c.width = w;
+    c.height = h;
+    c.has_intrinsics = c.has_extrinsics = true;
+    std::copy(pr.K.begin(), pr.K.end(), c.K);
+    std::copy(pr.w2c.begin(), pr.w2c.end(), c.w2c);
+    co_await ctx.write(4, std::make_unique<FlexDataPayload>(
+                              camera_record::cameras_to_flex({c})));
+  }
   ++_emitted;
 }
 
@@ -776,18 +786,17 @@ Job
 DepthEstimateStage::finish_stream_(RuntimeContext& ctx)
 {
   if (!_m || !_m->stream) { co_return; }
-  std::vector<DepthPro2Stream::Prediction> out;
+  std::vector<depth::Prediction> out;
   std::string err;
   const bool ok = _m->stream->flush(&out, &err);
-  for (auto& p : out) {
-    co_await emit_(ctx, std::move(p.inv), p.f_px, p.tag);
-  }
+  for (auto& p : out) { co_await emit_(ctx, std::move(p)); }
   if (!ok && !ctx.stop_requested()) {
     session()->warn(fmt("DepthEstimateStage('{}'): {}; the video's last frames "
                         "are dropped", this->id(), err));
   }
   _m->stream.reset();
   _sidebands.clear();
+  if (_m->runner) { _m->runner->release_scratch(); }
 }
 
 Job
@@ -810,7 +819,7 @@ DepthEstimateStage::process(RuntimeContext& ctx)
       }
     }
   }
-  if (!_m || !_m->depth) { co_return; }    // its error was at launch
+  if (!_m || !_m->runner) { co_return; }  // its error was at launch
   const auto* tb = dynamic_cast<const TensorBeatPayload*>(p.get());
   if (tb == nullptr || tb->shape.size() != 3 ||
       (tb->shape[0] != 3 && tb->shape[0] != 4) || tb->shape[1] <= 0 ||
@@ -842,12 +851,7 @@ DepthEstimateStage::process(RuntimeContext& ctx)
     co_await finish_stream_(ctx);
     _scale = 0.0f;
   }
-  if (!_m->stream) {
-    const bool picture = !video_();
-    _m->stream = std::make_unique<DepthPro2Stream>(
-        _m->depth.get(), _m->focal.get(), picture ? 1 : _p.window,
-        picture ? 0 : _p.overlap, f_px, picture || _p.buffered);
-  }
+  if (!_m->stream) { _m->stream = _m->runner->open(use_(), f_px); }
   if (h != _stated_h || w != _stated_w) {
     std::string why;
     if (!fits_(h, w, &why)) {
@@ -858,7 +862,7 @@ DepthEstimateStage::process(RuntimeContext& ctx)
     }
   }
   revise_scratch_(h, w);
-  DepthPro2Stream::Frame fr;
+  depth::Frame fr;
   // A frame with padded rows (a decoder's line alignment) is copied packed
   // -- no larger than the f32 frame the plan books a clip holding.
   std::shared_ptr<AlignedVector<std::uint8_t>> packed;
@@ -866,12 +870,10 @@ DepthEstimateStage::process(RuntimeContext& ctx)
     packed = std::make_shared<AlignedVector<std::uint8_t>>(
         tb->materialize_contiguous());
   }
-  fr.pic.data = packed ? packed->data() : tb->as_u8();
-  fr.pic.kind = tb->dtype == TensorBeat::DType::U8
-                    ? MetalDepthPro2::Picture::Kind::kU8
-                : tb->dtype == TensorBeat::DType::F16
-                    ? MetalDepthPro2::Picture::Kind::kF16
-                    : MetalDepthPro2::Picture::Kind::kF32;
+  fr.data = packed ? packed->data() : tb->as_u8();
+  fr.kind = tb->dtype == TensorBeat::DType::U8    ? depth::Frame::Kind::kU8
+            : tb->dtype == TensorBeat::DType::F16 ? depth::Frame::Kind::kF16
+                                                  : depth::Frame::Kind::kF32;
   fr.tag = _next_tag++;
   _sidebands[fr.tag] = tb->sideband;
   // The frame is held as long as a clip may read it.
@@ -881,13 +883,11 @@ DepthEstimateStage::process(RuntimeContext& ctx)
   } else {
     fr.keep = std::shared_ptr<const void>(std::move(p));
   }
-  std::vector<DepthPro2Stream::Prediction> out;
+  std::vector<depth::Prediction> out;
   std::string err;
   bool ok = _m->stream->step(std::move(fr), h, w, &out, &err);
   if (ok && !video_()) { ok = _m->stream->flush(&out, &err); }
-  for (auto& pr : out) {
-    co_await emit_(ctx, std::move(pr.inv), pr.f_px, pr.tag);
-  }
+  for (auto& pr : out) { co_await emit_(ctx, std::move(pr)); }
   if (!video_()) {
     _m->stream.reset();
     _sidebands.clear();

@@ -127,6 +127,9 @@ constexpr SpecExtra kDwdOutputChoices[] = {
 constexpr SpecExtra kSolThreshChoices[] = {
   {spec_key::kChoices, "diag,exact"},
 };
+constexpr SpecExtra kSparkModeChoices[] = {
+  {spec_key::kChoices, "full,reblock_only,reweight_only,topk_only"},
+};
 constexpr SpecExtra kI8TierChoices[] = {
   {spec_key::kChoices, "accurate,fast,token,token_plain"},
 };
@@ -511,6 +514,43 @@ constexpr ConfigKey kAttrs[] = {
           "is not put to the vote. -1 routes even the query's own block, "
           "which is an ablation rather than a setting",
    .def_int = 1},
+  // ---- Spark-Attn (Spark-H3, arXiv:2611.24256) ---------------------
+  // Sol's ALTERNATIVE for the same attention, family-agnostic on the same
+  // terms; the two are exclusive.
+  {.key = "spark_attn", .type = ConfigType::Bool, .required = false,
+   .doc = "accelerated attention (LOSSY), the alternative to sol_attn: "
+          "Spark-Attn regroups the video's queries and keys per head so a "
+          "64-row block holds rows that attend alike (REBLOCK), attends a "
+          "fixed share of key blocks exactly (spark_topk), and stands in "
+          "for each other block with one term weighted around the mean "
+          "query (REWEIGHT). Prompt, soundtrack and conditioning rows "
+          "stay exact. Exclusive with sol_attn. minimax-h3; other "
+          "families ignore it",
+   .def_bool = false},
+  {.key = "spark_topk", .type = ConfigType::Real, .required = false,
+   .doc = "share of the video's key blocks each query block attends "
+          "exactly, (0, 1]; the release's default 0.1. The cost of the "
+          "exact half is proportional to it",
+   .def_real = 0.1},
+  {.key = "spark_dense_layers", .type = ConfigType::Int, .required = false,
+   .doc = "leading transformer blocks left dense by Spark-Attn (the "
+          "release: 0)",
+   .def_int = 0},
+  {.key = "spark_dense_steps", .type = ConfigType::Int, .required = false,
+   .doc = "leading denoising steps left dense by Spark-Attn; -1 "
+          "(default) the release's warm-up, a fifth of the steps rounded "
+          "up",
+   .def_int = -1},
+  {.key = "spark_min_tokens", .type = ConfigType::Int, .required = false,
+   .doc = "a forward of fewer rows than this stays dense (the release: "
+          "8192, where the sparse path starts to pay)",
+   .def_int = 8192},
+  {.key = "spark_mode", .type = ConfigType::String, .required = false,
+   .doc = "which of Spark-Attn's two components run: 'full' (default), "
+          "'reblock_only' (the tail a plain block mean), 'reweight_only' "
+          "(the sequence's own block order), 'topk_only' (neither: block "
+          "top-k with block means, the baseline)",
+   .def_str = "full", .extra = kSparkModeChoices},
   // ---- VDN's window (OpenVDN, with a `linear_branch` attached) -----
   {.key = "vdn_range", .type = ConfigType::Int, .required = false,
    .doc = "MiniMax-H3 with a VDN `linear_branch` only: how far the "
@@ -1075,6 +1115,7 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
     }
   }
   _sol_dense_steps  = std::max(0, (int)attr_int("sol_dense_steps"));
+  _spark_dense_steps = (int)attr_int("spark_dense_steps");
   _sol_tau_steps.clear();
   {
     const std::string t = attr_str("sol_tau_steps");
@@ -1174,6 +1215,36 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
       t += fmt("{}", _sol_tau_steps[i])();
     }
     genai::accel::set_text(&_accel, genai::accel::kSolTauSteps, t);
+  }
+  {
+    namespace a = genai::accel;
+    const bool on = attr_bool("spark_attn");
+    const double topk = attr_real("spark_topk");
+    const std::string mode = attr_str("spark_mode");
+    bool rb = true, rw = true;
+    if (on && _sol.enabled) {
+      fail_config(fmt("GenerateVideoStage('{}'): spark_attn and sol_attn "
+                      "are alternatives; set one", this->id()));
+    }
+    if (!(topk > 0.0 && topk <= 1.0)) {
+      fail_config(fmt("GenerateVideoStage('{}'): spark_topk must be in "
+                      "(0, 1] (got {})", this->id(), topk));
+    }
+    if (!mode.empty() && !genai::spark::parse_mode(mode, &rb, &rw)) {
+      fail_config(fmt("GenerateVideoStage('{}'): spark_mode must be full, "
+                      "reblock_only, reweight_only or topk_only (got '{}')",
+                      this->id(), mode));
+    }
+    a::set_flag(&_accel, a::kSparkAttn, on);
+    a::set_real(&_accel, a::kSparkTopk, topk);
+    a::set_integer(&_accel, a::kSparkDenseLayers,
+                   std::max(0, (int)attr_int("spark_dense_layers")));
+    a::set_integer(&_accel, a::kSparkMinTokens,
+                   std::max(0, (int)attr_int("spark_min_tokens")));
+    a::set_text(&_accel, a::kSparkMode, mode.empty() ? "full" : mode);
+    if (_spark_dense_steps >= 0) {
+      a::set_integer(&_accel, a::kSparkDenseSteps, _spark_dense_steps);
+    }
   }
   {
     const std::string t = attr_str("sol_threshold");
@@ -1282,6 +1353,7 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
   // key is ever written under one name and read under another, this is
   // where it stops being true rather than three plugins away.
   _sol  = genai::sol::config_from_flex(&_accel);
+  _spark = genai::spark::config_from_flex(&_accel);
   _sage = genai::sage::config_from_flex(&_accel);
   // The kernel tuners (kAutotune): into the accel the families read,
   // and back out below for the Configs this stage fills itself.
@@ -1885,7 +1957,7 @@ GenerateVideoStage::ane_claim_label_() const
 // longest text. The same geometry answers the claim and the grant, so the
 // two cannot book different numbers.
 int
-GenerateVideoStage::h3_plan_seq_(int* text) const
+GenerateVideoStage::h3_plan_seq_(int* text, int* video, int* tpf) const
 {
   int w = _width, h = _height, f = _frames;
   const std::string root = resolve_model_dir(session(), _hf_dir);
@@ -1918,6 +1990,8 @@ GenerateVideoStage::h3_plan_seq_(int* text) const
     const int vision = (int)((std::int64_t)genai::h3i::kVisionShortEdge *
                              genai::h3i::kVisionShortEdge / cell) + 16;
     if (text != nullptr) { *text = kTextRows + (edit ? vision : 0); }
+    if (video != nullptr) { *video = gh * gw; }
+    if (tpf != nullptr) { *tpf = gh * gw; }
     return gh * gw + (edit ? picture + vision : 0) + kTextRows;
   }
   if (genai::ph3::is_root(root)) {
@@ -1931,6 +2005,8 @@ GenerateVideoStage::h3_plan_seq_(int* text) const
     const int cell = genai::ph3::kCanvasMultiple * genai::ph3::kCanvasMultiple;
     const int picture =
         std::max(gh * gw, (int)(man.canvas_min_pixels / cell));
+    if (video != nullptr) { *video = gh * gw; }
+    if (tpf != nullptr) { *tpf = gh * gw; }
     if (text != nullptr) {
       *text = kTextRows + (edit ? kPictureTokens : 0);
     }
@@ -1996,6 +2072,9 @@ GenerateVideoStage::h3_plan_seq_(int* text) const
     }
   }
   if (text != nullptr) { *text = kTextRows + present; }
+  // The generated clip's rows: the segment a sparse attention regroups.
+  if (video != nullptr) { *video = std::max(0, lf) * gh * gw; }
+  if (tpf != nullptr) { *tpf = gh * gw; }
   return (std::max(0, lf) + (refine && !two_stage ? 0 : kCondFrames) +
           (guided ? kGuideFrames : 0) + (refine && !two_stage ? 0 : pins)) *
              gh * gw +
@@ -2097,14 +2176,15 @@ GenerateVideoStage::h3_forward_scratch_bytes_(const std::string& dit) const
   auto* mc = session() != nullptr ? session()->services()->metal_compute()
                                   : nullptr;
   const bool mx = mc != nullptr && mc->supports_matrix_cores();
-  int text = 0;
-  const int seq = h3_plan_seq_(&text);
+  int text = 0, video = 0, tpf = 0;
+  const int seq = h3_plan_seq_(&text, &video, &tpf);
   // THE BANDED FORWARD, as the DiT will decide it (band_for): the tiers
   // the graph asked for keep the whole sequence, and so do VDN's branch
   // and TaoMate-H3's streaming attention.
   c.ane_ffn = genai::accel::flag(&_accel, genai::accel::kAneFfn);
   c.ane_qkv = genai::accel::flag(&_accel, genai::accel::kAneQkv);
   c.sol = _sol;
+  c.spark = _spark;
   c.sage = _sage;
   // A RANK of a split DiT (`tensor_parallel`): its share's widths, and
   // the banding a rank takes -- every scratch below is the narrower
@@ -2141,14 +2221,63 @@ GenerateVideoStage::h3_forward_scratch_bytes_(const std::string& dit) const
   // them (run whole, they borrow the dead attention windows and stay the
   // preflight's): Sage's keys and V for every row and one band's
   // queries, Sol's calls per band size.
+  // Spark-Attn's scratch is its own whole or banded (it borrows none),
+  // and under it Sage's prologue quantizes the whole segment's queries.
+  // At the planned canvas's video segment, as forward() runs it; the
+  // per-clip preflight revises it at the real layout.
+  // A VIDEO TOKEN ATTENTION MAP (the model config's `video_attention`):
+  // its block list and frame table, at the planned clip's latent frames;
+  // and where Sol or Spark compose with it, their calls a run in place of
+  // the whole sequence's (video_map_sparse_bytes: the gathered queries,
+  // output, keys and values, and each method's own scratch).
+  std::vector<std::uint8_t> vm_table;
+  int vm_pins = 0;
+  {
+    const auto p = T::GenerationParams::from_flex(_model_cfg);
+    // Pictures pinned and following their chunk widen its table.
+    if (p.video_attention.pins_follow && iport_edges().size() > kPinsPort &&
+        iport_edges()[kPinsPort].v != nullptr) {
+      vm_pins = std::max<int>(1, (int)_pin_frames.size());
+    }
+    std::string why;
+    if (p.video_attention.active() && tpf > 0 && video > 0 &&
+        video % tpf == 0 &&
+        !p.video_attention.expand(video / tpf, &vm_table, &why)) {
+      vm_table.clear();
+    }
+  }
+  const bool vm_on = !vm_table.empty();
+  const bool vm_spark = vm_on && _spark.enabled &&
+                        _spark.dense_layers < c.n_layers &&
+                        seq >= _spark.min_tokens;
+  const bool vm_sol = vm_on && !vm_spark && _sol.enabled &&
+                      _sol.dense_layers < c.n_layers;
+  if (vm_on) {
+    n += T::video_map_bytes(seq, seq - video, tpf, vm_table, mx, vm_pins);
+  }
+  if (vm_sol || vm_spark) {
+    n += T::video_map_sparse_bytes(
+        c, seq, seq - video, tpf, vm_table, vm_spark, mx,
+        (std::size_t)rows * 3 * (std::size_t)c.inner() * 2);
+  }
+  const bool spark_on =
+      !vm_on && _spark.enabled && _spark.dense_layers < c.n_layers &&
+      seq >= _spark.min_tokens &&
+      genai::MetalSparkAttention::supports(seq, seq - video, video,
+                                           c.head_dim);
+  if (spark_on) {
+    n += genai::MetalSparkAttention::scratch_bytes(c.n_heads, seq, video,
+                                                   c.head_dim, mx);
+  }
   if (band > 0) {
     const int H = c.n_heads, HD = c.head_dim;
     if (mx && _sage.enabled && _sage.dense_layers < c.n_layers) {
       n += genai::MetalSageAttention::private_bytes(
-          H, H, band, seq, HD, genai::MetalSageAttention::nax_query_block(),
+          H, H, spark_on || vm_spark || vm_sol ? seq : band, seq, HD,
+          genai::MetalSageAttention::nax_query_block(),
           genai::MetalSageAttention::nax_key_block(), 0, 0, _sage.pv8);
     }
-    if (_sol.enabled && _sol.dense_layers < c.n_layers) {
+    if (!vm_on && _sol.enabled && _sol.dense_layers < c.n_layers) {
       const std::size_t lend = (std::size_t)band * 3 * c.inner() * 2;
       n += genai::MetalSolAttention::band_private_bytes(
           H, H, band, seq, HD, _sol.key_block, mx, lend, 0);
@@ -4586,6 +4715,7 @@ GenerateVideoStage::ensure_expert_(int which)
     _h3_cfg.i8_gemm = _i8_gemm;
     _h3_cfg.autotune = _autotune;
     _h3_cfg.sol     = _sol;
+    _h3_cfg.spark   = _spark;
     _h3_cfg.sage    = _sage;
     // A W4 PACK'S INT8 LAYOUT on the int8 tiers: held where the box has
     // room -- plan_streaming's own rule asked again with the layout's
@@ -5009,7 +5139,10 @@ GenerateVideoStage::ensure_expert_(int which)
       std::string ferr;
       // The audio's sigmas, with `steps` unsaid, ask for their count.
       const int asteps = h3_steps_said_() ? 0 : h3_audio_steps_();
-      const int fsteps = asteps > 0         ? asteps
+      // A refine's `steps` are how many of the grid's LAST it runs, not
+      // which grid: of the 8-step one, the finest.
+      const int fsteps = refines_()            ? 8
+                         : asteps > 0          ? asteps
                          : h3_flash_default_() ? 6
                                                : _steps;
       if (!_h3_dit->set_flash_steps(fsteps, &ferr)) {
@@ -5021,9 +5154,13 @@ GenerateVideoStage::ensure_expert_(int which)
       }
       const auto& fm = *_h3_dit->flow_map();
       session()->info(fmt(
-          "GenerateVideoStage('{}'): HyperFlow H3 Flash -- its {}-step grid, "
-          "two-time embedding at gate {:.4g}, shifts {:.4g}/{:.4g}",
-          this->id(), fsteps, fm.gate, _h3_params.video_shift,
+          "GenerateVideoStage('{}'): HyperFlow H3 Flash -- {}its {}-step "
+          "grid, two-time embedding at gate {:.4g}, shifts {:.4g}/{:.4g}",
+          this->id(),
+          refines_() ? fmt("a refine runs the last {} of ",
+                           std::min(_steps, fsteps))()
+                     : std::string(),
+          fsteps, fm.gate, _h3_params.video_shift,
           _h3_params.audio_shift));
       if (std::fabs(fm.video_shift - _h3_params.video_shift) > 1e-6 ||
           std::fabs(fm.audio_shift - _h3_params.audio_shift) > 1e-6) {
@@ -5129,6 +5266,14 @@ GenerateVideoStage::ensure_expert_(int which)
                            "its refine is a second generate-video fed the "
                            "upscaled latent on init_latent",
               _steps));
+        } else if (refines_()) {
+          session()->info(fmt(
+              "GenerateVideoStage('{}'): {} on lora slot {} -- a second "
+              "pass runs the last {} of its {}-step grid (`steps`){}",
+              this->id(), who, sc->slot,
+              std::min(_steps, (int)sc->sigmas.size() - 1),
+              (int)sc->sigmas.size() - 1,
+              sc->renoise ? ", fresh noise each step" : ""));
         } else {
           session()->info(fmt(
               "GenerateVideoStage('{}'): {} on lora slot {} -- its "
@@ -5515,15 +5660,48 @@ GenerateVideoStage::preflight_h3_scratch_(int seq, int text_rows,
   // while Sol runs -- so what comes back is the remainder, and it is
   // the real carve rather than a subtraction. Zero when Sol is off, and
   // zero before the DiT exists to be asked.
+  // Spark-Attn in its place where it is the attention: its own, at this
+  // layout's video segment (the rows outside it run dense in a scratch of
+  // their own, so the segment's length is the figure's, not the seq's).
+  // The video token attention map's block list and frame table, at the
+  // tiles the DiT's attention runs (built at its first forward, kept) --
+  // and where Sol or Spark compose with it, their calls a run in place of
+  // the whole sequence's (video_map_sparse_scratch_bytes).
+  std::size_t vmap = 0, vmap_sparse = 0;
+  bool vmap_on = false;
+  if (_h3_params.video_attention.active() && grid_h > 0 && grid_w > 0 &&
+      L.num_video_rows % (grid_h * grid_w) == 0) {
+    std::vector<std::uint8_t> table;
+    std::string why;
+    if (_h3_params.video_attention.expand(
+            L.num_video_rows / (grid_h * grid_w), &table, &why)) {
+      vmap_on = true;
+      // Pictures pinned and following their chunk widen the table.
+      const int pins = _h3_params.video_attention.pins_follow
+                           ? (int)_h3_pins_now.size()
+                           : 0;
+      vmap = genai::MetalMiniMaxH3Transformer::video_map_bytes(
+          seq, L.video_start, grid_h * grid_w, table,
+          _h3_dit ? _h3_dit->uses_nax_attention() : false, pins);
+      vmap_sparse =
+          _h3_dit ? _h3_dit->video_map_sparse_scratch_bytes(
+                        seq, text_rows, L.video_start, grid_h * grid_w,
+                        table)
+                  : 0;
+    }
+  }
   const std::size_t sol =
-      _h3_dit ? _h3_dit->sol_scratch_bytes(seq, text_rows) : 0;
+      vmap_on ? vmap_sparse
+      : _h3_dit ? _h3_dit->sol_scratch_bytes(seq, text_rows) +
+                      _h3_dit->spark_scratch_bytes(seq, L.num_video_rows)
+                : 0;
   // AND SAGE'S, which nothing counted until now: its int8 twins of q
   // and k are one byte per element where the tensors are two, so at
   // video geometry they are ~1.5 GB the plan had never heard of. Zero
   // when the setting is off, and reduced by whatever the forward arena
   // could lend -- see MetalMiniMaxH3Transformer::sage_lend_bytes_.
   const std::size_t sage =
-      _h3_dit ? _h3_dit->sage_scratch_bytes(seq, text_rows) : 0;
+      _h3_dit ? _h3_dit->sage_scratch_bytes(seq, text_rows, vmap_on) : 0;
   // AND THE INT8 CONTEXT'S: activation codes at the widest GEMM, the
   // per-call weight scratch and split-K's planes, grown inside the first
   // forward and kept. Zero when i8_gemm is off.
@@ -5571,7 +5749,7 @@ GenerateVideoStage::preflight_h3_scratch_(int seq, int text_rows,
                         _h3_cfg, (int)L.video_indices.size())
           : 0;
   const std::size_t gpu_need =
-      dit + vdn + sol + sage + i8 + lora + dwd + ctl;
+      dit + vdn + sol + vmap + sage + i8 + lora + dwd + ctl;
   // THE PLAN'S DENOISE FIGURE, SET TO THIS FORWARD'S. The launch booked
   // `<id>-h3-dit` at a planned sequence -- the canvas, two anchors, 512
   // text rows -- and the rows it could not know arrive only here: a
@@ -7231,8 +7409,9 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     }
     // An adapter's `bf16_conditioning_v1` (Pika H3 Flex's FL2VA): the
     // keyframe latents are rounded to bf16 before they are noised.
-    const auto* sc = refine == nullptr ? _h3_dit->sampling_contract()
-                                       : nullptr;
+    const auto* sc = refine == nullptr || refine->two_stage
+                         ? _h3_dit->sampling_contract()
+                         : nullptr;
     if (sc != nullptr && sc->bf16_conditioning) {
       round_to_bf16_(at, anchors.size() * per_anchor);
     }
@@ -7309,8 +7488,9 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     float* at = vid.data() +
                 (std::size_t)L.num_condition_video_rows * PE -
                 pins.size() * per;
-    const auto* sc = refine == nullptr ? _h3_dit->sampling_contract()
-                                       : nullptr;
+    const auto* sc = refine == nullptr || refine->two_stage
+                         ? _h3_dit->sampling_contract()
+                         : nullptr;
     std::string where;
     for (const H3Pin& p : pins) {
       h3::patchify_latent_frames(p.video, c.video_channels, 1, 0, 1, lh, lw,
@@ -7383,6 +7563,7 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   req.dit    = _h3_dit.get();
   req.layout = &L;
   req.layout_changes = layout_changes;
+  for (const H3Pin& p : pins) { req.pins.push_back({p.frame, p.steps}); }
   req.hold_audio = given_sound;
   req.text   = &tb;
   if (ctl_on) {
@@ -7398,6 +7579,7 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   req.num_steps   = _steps;
   if (refine != nullptr) {
     req.refine_sigmas = refine->sigmas;
+    req.refine_contract = refine->contract;
     req.refine_audio = refine->audio_stepped && !given_sound;
     req.num_steps = (int)refine->sigmas.size() - 1;
     req.schedule_step0 = refine->step0;
@@ -7648,6 +7830,14 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     }
   }
   req.sol_dense_steps = _sol_dense_steps;
+  // Spark's warm-up rides the same switch (the two are exclusive): the
+  // release's fifth of the steps, rounded up, unless the graph says.
+  if (_spark.enabled) {
+    const int n = req.schedule_steps > 0 ? req.schedule_steps
+                                         : req.num_steps;
+    req.sol_dense_steps =
+        _spark_dense_steps >= 0 ? _spark_dense_steps : (n + 4) / 5;
+  }
   req.sol_tau_steps = _sol_tau_steps;
   req.vdn_range_steps = _vdn_range_steps;
   // The bag, for the tiers the LOOP takes rather than the transformer --
@@ -8719,7 +8909,10 @@ GenerateVideoStage::process(RuntimeContext& ctx)
       // its second stage, the rest of its grid from the split.
       const genai::MetalMiniMaxH3Transformer::SamplingContract* tsc =
           _h3_dit ? _h3_dit->sampling_contract() : nullptr;
-      if (tsc != nullptr && tsc->split <= 0) { tsc = nullptr; }
+      // A ONE-STAGE contract (Pika H3 Flex, AnyFlow 2.0): a second pass
+      // runs its grid's last `steps` as it steps them.
+      const genai::MetalMiniMaxH3Transformer::SamplingContract* osc = nullptr;
+      if (tsc != nullptr && tsc->split <= 0) { std::swap(osc, tsc); }
       // Handed its draft's soundtrack, a refine on any adapters is a
       // SECOND PASS too, on its own sigmas. The port wired and nothing on
       // it -- a draft that failed, a source that ended, an empty tensor --
@@ -8738,6 +8931,12 @@ GenerateVideoStage::process(RuntimeContext& ctx)
         co_return;
       }
       refine.two_stage = tsc != nullptr || ia != nullptr;
+      using RefineContract = genai::DenoiseRequest::RefineContract;
+      if (osc != nullptr && refine.two_stage) {
+        refine.contract = _h3_params.sigmas.empty()
+                              ? RefineContract::kGrid
+                              : RefineContract::kReplaced;
+      }
       std::string sig_from = "the refine's rule";
       if (!_h3_params.sigmas.empty()) {
         refine.sigmas = _h3_params.sigmas;
@@ -8787,6 +8986,20 @@ GenerateVideoStage::process(RuntimeContext& ctx)
               "used under the flow-map adapter -- the refine starts at "
               "its grid point `steps` from the end", this->id(),
               _h3_params.refine_start_sigma));
+        }
+      } else if (refine.contract == RefineContract::kGrid) {
+        const int csteps = (int)osc->sigmas.size() - 1;
+        refine.sigmas = genai::MiniMaxH3Scheduler::contract_tail(
+            osc->sigmas, osc->shift_f32, _h3_params.video_shift, _steps);
+        sig_from = fmt("the last {} of {}'s {} steps at shift {:.4g}",
+                       std::min(_steps, csteps), osc->release, csteps,
+                       _h3_params.video_shift)();
+        if (_h3_params.refine_start_sigma >= 0.0) {
+          session()->warn(fmt(
+              "GenerateVideoStage('{}'): refine_start_sigma {:.4g} is not "
+              "used under {} -- the second pass starts at its grid point "
+              "`steps` from the end", this->id(),
+              _h3_params.refine_start_sigma, osc->release));
         }
       } else {
         refine.sigmas = genai::MiniMaxH3Scheduler::refine_sigmas(

@@ -12,6 +12,7 @@
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/session.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
+#include "generative-models/minimax-h3/minimax-h3-scheduler.h"
 #include "generative-models/minimax-h3/minimax-h3-denoise.h"
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/shared/accel-settings.h"
@@ -814,6 +815,58 @@ TEST(minimax_h3_anyflow2, the_denoise_keeps_its_rules)
                 !e.rep.motion_cache);
     EXPECT_TRUE(!rm.ok && rm.err.find("Euler") != std::string::npos);
     EXPECT_TRUE(!rn.ok && rn.err.find("Euler") != std::string::npos);
+
+    // A SECOND PASS over the grid's last 2 is the rest of the clip: its
+    // heads those of steps 2 and 3, folded by interval, not steps 0 and 1.
+    const auto* sc = m->sampling_contract();
+    ASSERT_TRUE(sc != nullptr);
+    std::vector<float> v0((std::size_t)vrows * VPE),
+        a0((std::size_t)L.num_audio_rows * AC);
+    for (std::size_t i = 0; i < v0.size(); ++i) {
+      v0[i] = 0.1f * (float)((int)(i * 31 % 19) - 9);
+    }
+    for (std::size_t i = 0; i < a0.size(); ++i) {
+      a0[i] = 0.1f * (float)((int)(i * 17 % 13) - 6);
+    }
+    auto go = [&](std::vector<float>* v, std::vector<float>* au, int stop,
+                  const std::vector<double>& tail) {
+      genai::DenoiseRequest q;
+      q.dit = m.get();
+      q.layout = &L;
+      q.text = &tb;
+      q.video = v->data();
+      q.audio = au->data();
+      q.num_steps = tail.empty() ? 4 : (int)tail.size() - 1;
+      q.video_grid_h = 12 / cfg.patch_h;
+      q.video_grid_w = 20 / cfg.patch_w;
+      if (!tail.empty()) {
+        q.refine_sigmas = tail;
+        q.refine_audio = true;
+        q.refine_contract = genai::DenoiseRequest::RefineContract::kGrid;
+      }
+      if (stop > 0) {
+        q.progress = [stop](int s, int) { return s < stop; };
+      }
+      std::string e2;
+      return genai::denoise(q, &e2);
+    };
+    auto wv = v0, wa = a0, sv = v0, sa = a0;
+    ASSERT_TRUE(go(&wv, &wa, 0, {}));
+    go(&sv, &sa, 2, {});
+    ASSERT_TRUE(go(&sv, &sa, 0, MiniMaxH3Scheduler::contract_tail(
+        sc->sigmas, sc->shift_f32, 12.0, 2)));
+    double d = 0, n = 0, da = 0, na = 0;
+    for (std::size_t i = 0; i < wv.size(); ++i) {
+      d += std::pow((double)sv[i] - wv[i], 2);
+      n += std::pow((double)wv[i], 2);
+    }
+    for (std::size_t i = 0; i < wa.size(); ++i) {
+      da += std::pow((double)sa[i] - wa[i], 2);
+      na += std::pow((double)wa[i], 2);
+    }
+    std::printf("  the grid's last 2 after a stop: picture %.2e, sound "
+                "%.2e off the whole\n", std::sqrt(d / n), std::sqrt(da / na));
+    EXPECT_TRUE(std::sqrt(d / n) < 1e-4 && std::sqrt(da / na) < 1e-4);
   }
   fs::remove_all(dir, ec);
 }

@@ -179,18 +179,22 @@ TEST(metal_lm_smoke, video_turn_is_the_turn_built_by_hand) {
                                        /*disable_thinking=*/true);
   ASSERT_TRUE(tpl != nullptr);
   if (!tpl) { return; }
+  // The two frames as ONE block -- the tower's temporal patch, as the
+  // processor reads a video -- at their middle.
   const int S = std::max(1, vis->config().spatial_merge);
+  std::vector<std::uint8_t> two(frames[0]);
+  two.insert(two.end(), frames[1].begin(), frames[1].end());
   std::vector<genai::MetalQwenVisionEncoder::Result> enc;
   std::vector<float> times;
   std::vector<int> counts;
   std::vector<std::pair<int, int>> grids;
-  for (int f = 0; f < 2; ++f) {
-    enc.push_back(vis->encode(frames[f].data(), H, W));
-    times.push_back((float)f);
-    counts.push_back(enc.back().n_tokens);
-    grids.emplace_back(enc.back().grid_h / S, enc.back().grid_w / S);
-  }
-  EXPECT_TRUE(counts[0] + counts[1] == tokens);
+  enc.push_back(vis->encode_video(two.data(), 2, H, W));
+  times.push_back(0.5f);
+  counts.push_back(enc.back().n_tokens);
+  grids.emplace_back(enc.back().grid_h / S, enc.back().grid_w / S);
+  EXPECT_TRUE(counts[0] == tokens);
+  EXPECT_TRUE(vpipe::bag::integer(turn->last_stats(), "frames") == 2);
+  EXPECT_TRUE(vpipe::bag::integer(turn->last_stats(), "blocks") == 1);
   std::vector<std::int32_t> ids;
   ASSERT_TRUE(tpl->render_video_prefix(times, counts, true, &ids));
   ASSERT_TRUE(tpl->render_vlm_completion(ask, &ids));
@@ -237,6 +241,97 @@ TEST(metal_lm_smoke, video_turn_is_the_turn_built_by_hand) {
                                         "What colour is the sky?", nullptr,
                                         8);
   EXPECT_TRUE(!words.empty());
+}
+
+// VideoTurn's FRAME PAIRS (a Qwen3-VL tower): three frames of one size
+// make two blocks -- a pair and the third padded alone -- each the tokens
+// grid_for gives two frames; a held frame counted by frames() and, as the
+// block it will be, by tokens(); a size changed mid-pair flushes the held
+// one alone; the reply's stats say frames and blocks, and the turn is
+// empty after it. Env: VPIPE_QWEN_OPTIQ_TEST_MODEL_PATH, else
+// VPIPE_METAL_VQA_SMOKE_MODEL.
+TEST(metal_lm_smoke, video_turn_pairs_its_frames) {
+  const char* path = std::getenv("VPIPE_QWEN_OPTIQ_TEST_MODEL_PATH");
+  if (!path || !*path) { path = std::getenv("VPIPE_METAL_VQA_SMOKE_MODEL"); }
+  if (!path || !*path) {
+    return;
+  }
+  ::setenv("VPIPE_LLM_BACKEND", "metal", 1);
+  Session sess;
+  auto* mc = sess.metal_compute();
+  auto* mgr = sess.generative_model_manager();
+  if (mc == nullptr || !mc->valid() || !mgr) {
+    ::unsetenv("VPIPE_LLM_BACKEND");
+    return;
+  }
+  genai::LoadSpec spec;
+  spec.hf_dir = path;
+  spec.compute_dtype = "f16";
+  spec.page_tokens = 16;
+  spec.max_pages = 256;
+  auto lm = mgr->load(spec);
+  ::unsetenv("VPIPE_LLM_BACKEND");
+  ASSERT_TRUE(lm != nullptr && lm->valid());
+  if (!lm || !lm->valid()) { return; }
+  auto* vis = lm->metal_vision_encoder();
+  ASSERT_TRUE(vis != nullptr);
+  if (!vis) { return; }
+  const auto frame = [](int H, int W, int f) {
+    std::vector<std::uint8_t> px((std::size_t)3 * H * W);
+    for (int c = 0; c < 3; ++c) {
+      for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+          px[((std::size_t)c * H + y) * W + x] =
+              (std::uint8_t)((x * (1 + f) + 2 * y + 70 * c) & 0xFF);
+        }
+      }
+    }
+    return px;
+  };
+  const auto block = [&](int H, int W) {
+    return genai::MetalQwenVisionEncoder::grid_for(vis->config(), 2, H, W,
+                                                   true).tokens;
+  };
+  const int H = 128, W = 192;
+  const int b = block(H, W);
+  ASSERT_TRUE(b > 0);
+
+  auto turn = genai::VideoTurn::make(lm, &sess);
+  ASSERT_TRUE(turn != nullptr);
+  if (!turn) { return; }
+  // One held: counted, as the block it will be.
+  ASSERT_TRUE(turn->add_frame(frame(H, W, 0).data(), H, W, 0.0));
+  EXPECT_TRUE(turn->frames() == 1);
+  EXPECT_TRUE(turn->tokens() == b);
+  // Its partner: one block.
+  ASSERT_TRUE(turn->add_frame(frame(H, W, 1).data(), H, W, 1.0));
+  EXPECT_TRUE(turn->frames() == 2);
+  EXPECT_TRUE(turn->tokens() == b);
+  // A third, held, then padded alone at the reply.
+  ASSERT_TRUE(turn->add_frame(frame(H, W, 2).data(), H, W, 2.0));
+  EXPECT_TRUE(turn->frames() == 3);
+  EXPECT_TRUE(turn->tokens() == 2 * b);
+  const std::string said = turn->reply("", "What changes?", nullptr, 8);
+  EXPECT_TRUE(!said.empty());
+  EXPECT_TRUE(vpipe::bag::integer(turn->last_stats(), "frames") == 3);
+  EXPECT_TRUE(vpipe::bag::integer(turn->last_stats(), "blocks") == 2);
+  EXPECT_TRUE(turn->frames() == 0);
+  EXPECT_TRUE(turn->tokens() == 0);
+
+  // A size changed mid-pair: the held one goes alone, the new one held.
+  const int H2 = 96, W2 = 160;
+  const int b2 = block(H2, W2);
+  ASSERT_TRUE(turn->add_frame(frame(H, W, 0).data(), H, W, 0.0));
+  ASSERT_TRUE(turn->add_frame(frame(H2, W2, 1).data(), H2, W2, 1.0));
+  EXPECT_TRUE(turn->frames() == 2);
+  EXPECT_TRUE(turn->tokens() == b + b2);
+  (void)turn->reply("", "What changes?", nullptr, 4);
+  EXPECT_TRUE(vpipe::bag::integer(turn->last_stats(), "blocks") == 2);
+  // Cleared, nothing held.
+  ASSERT_TRUE(turn->add_frame(frame(H, W, 0).data(), H, W, 0.0));
+  turn->clear();
+  EXPECT_TRUE(turn->frames() == 0);
+  EXPECT_TRUE(turn->tokens() == 0);
 }
 
 // MULTIMODAL MTP token-exactness: the spec-decode path on a POST-IMAGE context

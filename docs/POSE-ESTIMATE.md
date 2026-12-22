@@ -15,7 +15,11 @@ a model family's. Two families are in:
 - Meta's **Sapiens** pose
   ([facebookresearch/sapiens](https://github.com/facebookresearch/sapiens)),
   configured by **`sapiens-pose-model-config`**: large ViTs (0.3B-2B), the
-  most precise, ~1-3 s a person.
+  most precise, ~1-3 s a person. **Sapiens 2**
+  ([facebookresearch/sapiens2](https://github.com/facebookresearch/sapiens2))
+  is the same family: its pose checkpoints (0.4B-5B, 308 Goliath
+  keypoints) take the same model config and the same crop, heatmaps and
+  decode.
 - OpenMMLab's **RTMW**
   ([open-mmlab/mmpose](https://github.com/open-mmlab/mmpose)), configured
   by **`rtmw-pose-model-config`**: real-time whole-body pose (133
@@ -38,7 +42,7 @@ its keypoints to a median of 0.015–0.026 px; RTMW's every stage to
 | **Machine** | Apple Silicon Mac (M-series). An M5 or later runs the GEMMs and attention on the matrix cores, and can take the int8 and SageAttention settings. |
 | **Memory** | Sapiens weights in f16: 0.3B ~0.6 GB, 0.6B 1.6 GB, 1B 2.3 GB, 2B ~4.4 GB; working memory ~0.6 GB a person in a forward (flip test included), whatever the picture's size: every person is cropped to 1024×768. RTMW: 65-184 MB of weights, ~30 MB working memory for the first person and a few MB each more. |
 | **Disk** | Sapiens' published checkpoints are F32 torch files: 0.6B 2.6 GB, 1B 4.7 GB, 2B ~8.6 GB. RTMW's are F32 safetensors: 129 / 229 / 369 MB (m / l / x). |
-| **Licence** | The Sapiens weights are under Meta's **CC BY-NC 4.0**: non-commercial use. Read it before using them. RTMW (mmpose and its weights) is **Apache-2.0**. |
+| **Licence** | The Sapiens weights are under Meta's **CC BY-NC 4.0**: non-commercial use. Sapiens 2's are under Meta's **Sapiens2 License**, which forbids among other things surveillance, biometric identification and re-identification. Read each before using it. RTMW (mmpose and its weights) is **Apache-2.0**. |
 
 ## The models
 
@@ -49,6 +53,10 @@ its keypoints to a median of 0.015–0.026 px; RTMW's every stage to
 | `facebook/sapiens-pose-1b` | 1B (40 × 1536) | 308 (Goliath) |
 | `noahcao/sapiens-pose-coco` variant `1b-coco` / `2b-coco` | 1B / 2B | 17 (COCO) |
 | `noahcao/sapiens-pose-coco` variant `1b-coco-wholebody` / `2b-coco-wholebody` | 1B / 2B | 133 (COCO-WholeBody) |
+| `facebook/sapiens2-pose-0.4b` | Sapiens 2 0.4B (24 × 1024) | 308 (Goliath) |
+| `facebook/sapiens2-pose-0.8b` | Sapiens 2 0.8B (32 × 1280) | 308 (Goliath) |
+| `facebook/sapiens2-pose-1b` | Sapiens 2 1B (40 × 1536) | 308 (Goliath) |
+| `facebook/sapiens2-pose-5b` | Sapiens 2 5B (56 × 2432) | 308 (Goliath) |
 
 | `akore/rtmw-m-256x192` | RTMW-m, 256×192 crops | 133 (COCO-WholeBody) |
 | `akore/rtmw-l-256x192` | RTMW-l, 256×192 | 133 |
@@ -59,6 +67,23 @@ its keypoints to a median of 0.015–0.026 px; RTMW's every stage to
 The RTMW entries are Hugging Face ports of mmpose's released weights (a
 `config.json` with `model_type: "rtmw"` beside `model.safetensors`); their
 model cards give the COCO-WholeBody scores.
+
+**Sapiens 2** is a new backbone (a class token and 8 storage tokens, a
+2-D rotary position embedding computed in bf16 as the release computes
+it, RMSNorm, grouped-query attention in its middle blocks, a SwiGLU) with
+the same heatmap head and the same 308 Goliath keypoints -- the release's
+skeleton table is v1's, name for name. Its checkpoints are F32
+safetensors; each repository carries the checkpoint twice (its own name
+and Hugging Face's `model.safetensors`), and the catalogue fetches one.
+Its heatmaps match an fp32 restatement of the release to 0.10-0.14× the
+release's own bf16 distance (0.4B, 0.8B -- whose head dim of 80 runs
+padded to 128 -- and 1B). Weights held in f16: 0.4B 0.89 GB, 0.8B 1.9 GB,
+1B 3.1 GB; a person's forward (crop and its flip) ~0.58 GB beside them.
+One person on an M5 Ultra, 0.4B (crop and its flip): 100 ms f16, 79 ms
+with `i8_gemm` token (0.20× the bar); `sage_attn` 0.19×, with `sage_pv8`
+0.67×. On matrix cores the head's transposed convolutions run on the
+hardware convolution (144 ms without it). `sapiens-pose-model-config`'s
+`keypoints` may be empty or `goliath` for it.
 
 **Goliath**'s 308 keypoints are the release's own: the body and feet, 21
 on each hand, and the face in detail (eyes, brows, nose, lips, the

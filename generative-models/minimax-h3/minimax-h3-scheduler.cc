@@ -269,6 +269,21 @@ MiniMaxH3Scheduler::grid_tail(const std::vector<float>& raw, double shift,
   return std::vector<double>(g.end() - (std::ptrdiff_t)n, g.end());
 }
 
+std::vector<double>
+MiniMaxH3Scheduler::contract_tail(const std::vector<double>& raw, bool f32,
+                                  double shift, int steps)
+{
+  if (f32) {
+    return grid_tail(std::vector<float>(raw.begin(), raw.end()), shift,
+                     steps);
+  }
+  MiniMaxH3Scheduler s(shift);
+  if (steps < 1 || !s.set_sigmas_shifted(raw)) { return {}; }
+  const std::vector<float>& g = s.sigmas();
+  const std::size_t n = std::min(g.size(), (std::size_t)steps + 1);
+  return std::vector<double>(g.end() - (std::ptrdiff_t)n, g.end());
+}
+
 bool
 MiniMaxH3Scheduler::step_plain(const float* velocity, int step_index,
                                float* x, std::size_t n) const

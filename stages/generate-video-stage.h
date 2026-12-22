@@ -15,6 +15,8 @@
 #include "generative-models/krea2/flow-sampler.h"
 #include "generative-models/shared/sage-attention.h"
 #include "generative-models/shared/sol-attention.h"
+#include "generative-models/shared/metal-spark-attention.h"
+#include "generative-models/shared/spark-attention.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
 #include "generative-models/minimax-h3/minimax-h3-text-encoder.h"
@@ -401,6 +403,12 @@ public:
   // MiniMax-H3's packed sequence as the launch plan books it
   // (h3_plan_seq_).
   int planned_h3_rows() const { return h3_plan_seq_(); }
+  // ...of which the generated video's, and its rows a latent frame.
+  int planned_h3_video_rows(int* tpf = nullptr) const {
+    int v = 0;
+    (void)h3_plan_seq_(nullptr, &v, tpf);
+    return v;
+  }
   // ...and the prompt's rows within it.
   int planned_h3_text_rows() const
   {
@@ -472,7 +480,9 @@ private:
   // there -- the denoise phase's scratch in both ledgers. `text`: the
   // prompt's rows within it (the 512, and a presentation's tokens --
   // an edit's picture, an in-context refine's draft).
-  int h3_plan_seq_(int* text = nullptr) const;
+  // `tpf`: the generated video's rows a latent frame (its latent grid).
+  int h3_plan_seq_(int* text = nullptr, int* video = nullptr,
+                   int* tpf = nullptr) const;
   std::size_t h3_forward_scratch_bytes_(const std::string& dit) const;
   // The runtime adapters the model config names, resolved as the load
   // resolves them -- read off the pre-launch constant, so the plan books
@@ -522,6 +532,8 @@ private:
                                      // 2 token, 3 token_plain
   // Sol-Attn, family-agnostic beside _i8_gemm; see the config docs.
   genai::sol::Config _sol{};
+  genai::spark::Config _spark{};
+  int _spark_dense_steps = -1;
   // Leading denoising steps Sol leaves dense (minimax-h3's loop only).
   int _sol_dense_steps = 0;
   // `sol_tau_steps`: Sol-Attn's tau per denoising step; empty = sol_tau.
@@ -985,6 +997,10 @@ private:
     // the refine is held at).
     bool two_stage = false;
     bool audio_stepped = false;
+    // Under a one-stage adapter's contract (Pika H3 Flex, AnyFlow 2.0):
+    // whether `sigmas` are its grid's last or the caller's.
+    genai::DenoiseRequest::RefineContract contract =
+        genai::DenoiseRequest::RefineContract::kRefused;
     // Its place in the two stages' one schedule
     // (DenoiseRequest::schedule_step0 / schedule_steps): the draft's
     // steps before it, and both stages'. 0: a refine of its own.

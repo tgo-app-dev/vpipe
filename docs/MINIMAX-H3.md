@@ -1587,8 +1587,10 @@ grid, at the time of its frame and the condition timestep:
 
 `[text | references | anchors | guide video | pins | guide audio | target audio | target video]`
 
-- iport 18 `pin_latents`: `vae-encode`'s latent list (a `tensor-list` of the
-  resampled pictures), or one latent.
+- iport 18 `pin_latents`: `vae-encode`'s latent list (its oport 1
+  `latents`, from a `tensor-list` of the resampled pictures on its iport 2
+  `images`). One picture is a list of one: the port takes no single
+  latent.
 - `pin_frames`: a frame each, `"12, 60"`; negative from the end (`-1` the
   last). One a frame; any frame, not the latent grid's alone.
 - `pin_steps`: how many of the denoise's first steps each is held for,
@@ -2064,6 +2066,167 @@ Two things move the soundtrack by a fraction of a latent:
 - **`load-audio` is packet-accurate.** Re-encoding the tail's sound from
   a file starts at the packet that holds `start_s`. That was 68 ms early
   here (ALAC, 4096-sample packets). Keeping the audio latent avoids this.
+
+### Chunks in one pass — the video token attention map
+
+A clip of up to 15 seconds can also be made in **one** generation that
+behaves like several shorter ones. A **video token attention map** says
+which generated frames attend which. Cut the clip into chunks that
+attend only themselves and the cost of attention falls with the square
+of the chunk. Let neighbouring chunks share a few frames and the story
+still carries from one chunk to the next, the way a continuation's guide
+carries it. Every row that is not generated video stays attended by
+every frame and attends every frame: the prompt, the soundtrack,
+keyframes, guides and references. That is why the sound stays one sound
+and a reference holds across the chunks.
+
+Set it on **`minimax-h3-model-config`**, in **latent** frames. A clip of
+T frames has 1 + (T − 1) / 4 of them, and the log names the count.
+
+- **`video_attention_chunks`** + **`video_attention_guide`**: cut the
+  clip into that many near-equal chunks, each pair of neighbours sharing
+  `guide` latent frames **both ways**. The next chunk attends the last
+  `guide` frames of the one before, and those frames attend it back.
+  Both ways is not a detail. Attended one way only (the chunk reads its
+  guide, the guide does not read the chunk), the next chunk cut to a new
+  shot a few frames in, in every test. About 6 matches a 22-frame
+  continuation guide.
+- **`video_attention_map`** + **`video_attention_chunk_frames`**: any
+  pattern, as a square 0/1 matrix over the chunks, written as JSON rows
+  (`"[[1,1,0],[1,1,1],[0,1,1]]"`). Row i lists the chunks that chunk i's
+  frames attend, and the diagonal must be 1. A chunk may attend chunks
+  far from its own, so a later chunk can read a group of keyframes from
+  the start as a reference to the scene and the look, outside the region
+  its guide covers. The lengths are a JSON array or a comma list of
+  latent frames that adds up to the clip's count; left empty, the chunks
+  are near-equal.
+
+For example, the shorthand `chunks: 3, guide: 6` over a 15 s clip (107
+latent frames: chunks 0–34, 35–70, 71–106), with the first chunk's
+opening 4 frames as a reference the two later chunks read:
+
+```json
+"video_attention_map": "[[1,1,1,0,0,0],[1,1,1,0,0,0],[1,1,1,1,1,0],[1,0,1,1,1,0],[1,0,1,1,1,1],[1,0,0,0,1,1]]",
+"video_attention_chunk_frames": "4,25,6,30,6,36"
+```
+
+Here the six chunks are the reference group, the rest of chunk one, the
+first guide, chunk two, the second guide and chunk three. The guides are
+chunks of their own so that the map can say what the shorthand says.
+
+The map runs on both partitions (FL2VA and Ref2VA) and with
+SageAttention's int8 QK and P·V, on the banded forward a long clip takes
+and on the whole-sequence one a short clip or an ANE tier takes: the two
+agree bit for bit. It does not run beside VDN's hybrid or a
+streaming (TaoMate) DiT, since each of those replaces the same attention.
+A graph asks for one only where the host lists the feature
+`minimax-h3-video-attention/1`: an older host ignores the keys and
+attends densely.
+
+**Split across hosts.** A clip split by `tensor_parallel` runs the map
+on each rank's share of the heads: alone, with Sol or Spark, with Sage,
+and with pins following their chunk, whole and banded. The map, the
+runs and the routing are each head's own, so the two ranks come out bit
+for bit alike. They differ from the unsplit clip only by the rounding
+of two partial sums: 3.6e-3 to 6.3e-3 rel-L2 on the synthetic DiT,
+Sage included (M4 Pro and M5 Ultra), where each arm moves the clip by
+3.6e-2 to 0.22. Every peer must
+list `tensor-parallel-video-attention/1`, and
+`tensor-parallel-spark-attn/1` for Spark. A peer that predates the map attends its heads
+densely. It stays in step with its partner and reports no error, so the
+clip comes out wrong without a sign.
+
+**With `sol_attn` or `spark_attn`.** Either sparse method runs under the
+map and evaluates only what the map covers, as it would inside one
+generation of a chunked group. The clip is cut into runs of frames whose
+map rows agree: a chunk's own frames, and its shared guide frames, which
+also see the neighbour. Each run makes one sparse call. Its queries are
+the run's rows. Its keys are every row outside the generated video (the
+prompt, soundtrack, keyframes, pins, guides and references), then the
+frames it may attend, in order. Those outside rows are kept exact by
+either method: Sol's sink, and the rows outside Spark's segment. The
+rows outside the video attend everything, on the map's own masked
+kernel. Sage composes with the exact half as it does without a map.
+Sol's local band is measured among the gathered keys, so a far
+reference group gathered next to a run reads as near to it. Keeping
+every block, either method gives the map's own attention, up to its
+merge's rounding. The launch plan and the per-clip check both book
+the gathered operands and each method's scratch at the longest run.
+
+MEASURED on the M5 Ultra, the same 15 s clip (seed 6, Turbo LoRA at 6
+steps, int8 token tier), seconds of denoise:
+
+| | dense attention | `sol_attn` | `spark_attn` |
+|---|---|---|---|
+| no map | 405 | 163 (21% of key blocks kept) | 248 (10%) |
+| 3 chunks, 6-frame guides | 209 | 122 (25%) | 182 (10%) |
+
+The map's joins read 1.37× an ordinary frame step at worst on its own,
+1.22× with Sol and 1.44× with Spark: no cuts. With Spark the clip stays
+close to the map alone (19.8 dB PSNR), as Spark without a map stays
+close to dense (21.3 dB). Sol moves the composition about as far
+with the map (11.4 dB) as without it (13.9 dB): another clean take of
+the prompt.
+
+MEASURED on the M5 Ultra, the Turbo LoRA at 6 steps, 960 × 544 × 362
+frames (15 s, 55,823 rows): dense 405 s of denoise, 3 chunks with a
+6-frame guide both ways 209 s (1.94×, 43.7% of key blocks), and with the
+opening 4 frames read by the later chunks 234 s (46.0%). The joins read ≤ 1.09× an ordinary frame-to-frame step on
+seed 6, and on seed 7 1.04× and 1.07×, with one camera re-tilt inside the
+second overlap. With no guide the joins were hard cuts. Seams no longer
+show, but a clip made this way is not a continuation made in three runs:
+each chunk sees its neighbours' shared frames and nothing else of them.
+With the opening frames as a reference, the joins read at most 1.42×,
+against 1.39× in the dense clip. That clip's subject and scene hold
+across all three chunks with or without the reference, so it shows that
+the reference costs no seam, not that it helps a scene drift less.
+
+**A pinned picture under a map is every chunk's.** A pin's rows lie
+outside the generated video (see
+[Pictures pinned in time](#pictures-pinned-in-time-and-a-soundtrack-held)),
+so like the prompt and a reference they attend every frame and every
+frame attends them, whatever the map says. Chunks before the pin cannot
+see the frames that carry the story to it, and they copy it. MEASURED on
+the same clip (seed 6, 3 chunks, 6-frame guides) with one picture pinned
+at frame 300, PSNR against the picture:
+
+| | frame 300 | closest frame of chunk 1 / 2 / 3 |
+|---|---|---|
+| dense, not pinned | 9.4 dB | 13.3 / 11.8 / 10.5 dB |
+| dense, pinned | 27.9 dB | 10.0 / 16.8 / 27.9 dB |
+| map, not pinned | 9.5 dB | 11.8 / 11.2 / 11.7 dB |
+| map, pinned | 26.6 dB | 19.0 / 16.8 / 26.6 dB |
+
+The pin holds at its frame either way. Dense, the clip opens on another
+shot and arrives at the picture. Under the map the clip takes the
+picture's composition from its first frame and holds it for 15 s. A
+real group of chunked generations would show the picture to the chunk it
+falls in alone.
+
+**`video_attention_pins: chunk` makes a pin follow its frame's chunk.**
+Each pinned picture becomes a copy of its latent frame in the map: the
+frames that may attend that frame attend the pin, and the pin attends
+what that frame attends (the other pins included, by their frames). A
+pin let go part way leaves the map with its rows. `all`, the default,
+is the behaviour above. Sol and Spark under the map gather a run's own
+pins with the rows outside the video and leave the others out.
+
+| | frame 300 | closest frame of chunk 1 / 2 / 3 |
+|---|---|---|
+| map, pin attended by all | 26.6 dB | 19.0 / 16.8 / 26.6 dB |
+| map, pin following its chunk | 27.7 dB | 14.9 / 15.6 / 27.7 dB |
+
+Following its chunk, the pin holds at its frame as closely as dense
+(27.9 dB), and the first chunk opens on a shot of its own: another
+framing and horizon, the dog lower in the frame. The clip arrives at
+the picture in the last chunk. Some pull is left: the prompt and
+soundtrack rows attend every frame and the pin, and every frame attends
+them, so what the pin holds reaches the other chunks through them, which
+is why chunk 1 still sits 5 dB closer to the picture than dense does. A
+pin that follows its chunk costs time: the masked attention tests each
+key against the pins' rows as well as the video's. The clip took 244 s
+of denoise against the map alone's 220 s; `all` costs nothing over the
+map.
 
 ### The released weights, either partition
 
@@ -3580,6 +3743,28 @@ measured clean (one shot, one seed). The second pass steps as the rest of
 a one-pass clip does (a reference and a pin, a first frame, a first and a
 last), so the adapter off the noise levels it was distilled at is the
 likely cause; that is not proved.
+
+**An adapter with a grid of its own** (feature
+`minimax-h3-second-pass-grid/1`) runs the LAST `steps` of that grid as the
+second pass, so it stays on the levels it was distilled at:
+`refine_start_sigma` is not read (a warning says so), and the grid's first
+kept level is the noise the enlarged draft is given.
+
+| adapter | its grid | a second pass |
+|---|---|---|
+| HyperFlow, HyperFlow H3 Flash | 8 steps, each its flow-map jump | 3 steps from 0.8349 |
+| Pika H3 Flex | 6 steps, re-noised | 3 steps from 0.8 |
+| AnyFlow 2.0 | 4 steps | 2 steps from 0.9 |
+
+(at video shift 12; Flash's draft may run its 4 or 6 steps; any refine on
+Flash, `init_audio_latent` wired or not, runs the last `steps` of the 8.)
+Pika's fresh noise in a second pass comes from its seed on a stream of its
+own, so a draft and a second pass given one seed do not share it.
+`sigmas` on the second pass's config replace the grid:
+Euler, as on a whole clip. A listing without the feature refuses a
+second pass under Pika or AnyFlow, and one on Flash. TaoMate's adapter as a
+plain LoRA (`taomate: off`) has no grid: `refine_start_sigma` and `steps`
+as any; its streaming has no second pass.
 
 #### The three modes
 
@@ -5339,6 +5524,89 @@ switching Sol on does not amplify what `i8_gemm` costs.
 > their claim, not a reproduction. Generate both at a seed you like before
 > committing a long job to it, and raise `sol_tau` only against output you
 > have looked at.
+
+### Faster attention — Spark-Attn, Sol's alternative
+
+[**Spark-Attn**](https://github.com/zechengtang/Spark-H3) (arXiv
+2611.24256) is a second training-free sparse attention for H3, offered as
+an alternative to Sol-Attn on the same attention. Turn on one or the other,
+not both:
+
+```json
+"spark_attn": true
+```
+
+The host lists the feature `minimax-h3-spark-attn/1` where generate-video
+takes these keys. An older libvpipe ignores them and runs dense, so ask for
+Spark only where it is listed -- on a split clip only where every peer
+lists it: a rank without it runs its heads dense beside one running them
+sparse, with no error. On a split DiT each rank runs Spark on its own
+heads, whole or banded, with Sage on the exact half. Each head reblocks
+and routes as the unsplit model's same head does. A host asks every peer
+for `tensor-parallel-spark-attn/1` first.
+
+**What it does differently.** Sol keeps the sequence's own 64-token blocks
+and summarises a skipped block by its centroid. Spark changes both what a
+block *is* and what a skipped block *says*:
+
+- **Reblock.** Per head, the video's queries and keys are each regrouped so
+  that a 64-row block holds rows that attend alike. Queries are compared
+  under the keys' second moment and keys under the queries', so a distance
+  is a difference in attention scores rather than in raw geometry. The
+  splits are recursive and exact to block capacity. Queries and keys get
+  their own orders; values follow keys, and outputs go back to the
+  original rows.
+- **Top-k.** Each query block attends a fixed share of the key blocks
+  exactly (`spark_topk`, 10% by default), chosen by block-mean scores.
+  There is no local band: after regrouping there is no locality left to
+  protect.
+- **Reweight.** Every other key block enters the same softmax as **one**
+  term built around the mean query `a`. Its key and value are the
+  `softmax(a·k)`-weighted means, and its weight carries the block's log
+  mass, so at `q = a` it is the block's exact contribution.
+
+The prompt, soundtrack and conditioning rows are exact keys for every
+query and dense query rows, as under Sol. So are the few video rows a
+whole number of blocks cannot place: the `rows % 64` of largest norm, on
+each side.
+
+| key | shipped | notes |
+|---|---|---|
+| `spark_attn` | `false` | Off. Exclusive with `sol_attn` — the stage refuses both. |
+| `spark_topk` | `0.1` | Share of the video's key blocks each query block keeps exactly. The exact half's cost is proportional to it. |
+| `spark_dense_layers` | `0` | Leading blocks left dense. |
+| `spark_dense_steps` | `-1` | Leading denoising steps left dense; `-1` is the release's warm-up, a fifth of the steps rounded up. |
+| `spark_min_tokens` | `8192` | A forward shorter than this stays dense. |
+| `spark_mode` | `full` | `reblock_only` (the plain block mean as the tail), `reweight_only` (the sequence's own order), `topk_only` (neither: the baseline the release compares against). |
+
+**With Sage.** On an M5, `sage_attn` (and `sage_pv8`) composes with it
+as with Sol: Spark's exact half (the kept blocks and the exact keys) runs
+the int8 QK, and the int8 P*V, over Spark's regrouped Q, K and V; K is
+quantized without its mean shift, because the row's softmax is split
+between the two halves. The anchor summaries and the dense prompt rows
+stay 16-bit.
+
+**What it costs.** The attention itself runs on the same flash kernels as
+Sol. The exact half walks the kept blocks, and the summary half runs over
+one row per block with the log mass as a per-key bias. The regrouping is
+extra work Sol does not do. Measured on the M4 Pro, 8 heads of 128 with
+random clustered data, against the dense kernel:
+
+| rows | dense | `full`, 10% | `topk_only`, 10% |
+|---|---|---|---|
+| 16,384 | 163 ms | 52 ms (3.1×) | 34 ms (4.8×) |
+| 32,768 | 657 ms | 143 ms (4.6×) | 107 ms (6.1×) |
+
+It **does take memory**, unlike Sol: about five of the attention's q
+windows, for the regrouped copies of Q, K and V and the two partial
+outputs. That is ~1.1 GB at 832 × 480 × 124. It is booked with the
+forward's scratch and given back with it.
+
+> **Not yet measured on a real clip.** The figures above are kernel
+> timings on synthetic data. Inside the stack the method is checked for
+> wiring (it runs, changes the answer, reproduces, and the banded forward
+> equals the whole one), and against a CPU restatement of itself to
+> ~1e-3. Neither is a quality comparison with Sol on a clip.
 
 ### Fewer forwards — MotionCache
 

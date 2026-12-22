@@ -3494,6 +3494,103 @@ TEST(model_memory, generate_video_books_h3_s_activations)
   }
 }
 
+// A VIDEO TOKEN ATTENTION MAP IS IN THE LAUNCH PLAN, and so is Sol's or
+// Spark's composition with it: the model config's `video_attention`
+// (delivered before launch, as a constant) adds the map's block list and
+// frame table to the denoise phase's `-h3-dit` arena, exactly; with
+// `sol_attn` / `spark_attn` beside it the per-run calls' gathered
+// operands and scratch take the place of the whole-sequence method's.
+//
+// Env: VPIPE_MINIMAX_H3_TEST_MODEL_PATH. Loads no weights.
+TEST(model_memory, generate_video_books_a_video_attention_map)
+{
+  const char* h3 = std::getenv("VPIPE_MINIMAX_H3_TEST_MODEL_PATH");
+  if (h3 == nullptr || *h3 == '\0') { return; }
+  Session sess;
+  auto* mc = sess.metal_compute();
+  const bool mx = mc != nullptr && mc->supports_matrix_cores();
+  struct Plan {
+    std::size_t scratch = 0;
+    int rows = 0;
+  };
+  auto plan = [&](bool map, const char* method) {
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(h3));
+    cfg.as_object().insert("width", FlexData::make_int(960));
+    cfg.as_object().insert("height", FlexData::make_int(544));
+    cfg.as_object().insert("frames", FlexData::make_int(61));
+    cfg.as_object().insert("fps", FlexData::make_real(24.0));
+    if (method != nullptr) {
+      cfg.as_object().insert(std::string(method) + "_attn",
+                             FlexData::make_bool(true));
+      cfg.as_object().insert(std::string(method) + "_dense_layers",
+                             FlexData::make_int(0));
+    }
+    if (method != nullptr && std::string(method) == "spark") {
+      cfg.as_object().insert("spark_min_tokens", FlexData::make_int(0));
+    }
+    GenerateVideoStage st(&sess, "gen", std::vector<InEdge>{},
+                          std::move(cfg));
+    if (map) {
+      FlexData mcfg = FlexData::make_object();
+      FlexData va = FlexData::make_object();
+      va.as_object().insert("chunks", FlexData::make_int(2));
+      va.as_object().insert("guide", FlexData::make_int(2));
+      mcfg.as_object().insert("video_attention", std::move(va));
+      st.apply_constant(9, mcfg);   // model_config
+    }
+    Plan p;
+    p.rows = st.planned_h3_rows();
+    for (const ResourceClaim& c : st.declare_resources()) {
+      if (c.kind == model_memory::kScratchKind &&
+          c.phase == model_memory::kPhaseDenoise &&
+          c.key.find("-h3-dit|") != std::string::npos) {
+        p.scratch = std::strtoull(
+            c.key.substr(c.key.rfind('|') + 1).c_str(), nullptr, 10);
+      }
+    }
+    return p;
+  };
+  const Plan base = plan(false, nullptr), with = plan(true, nullptr);
+  const Plan sol = plan(false, "sol"), sol_map = plan(true, "sol");
+  const Plan spark = plan(false, "spark"), spark_map = plan(true, "spark");
+  // The planned clip (the checkpoint's frame rule), the video last.
+  int tpf = 0, video = 0;
+  {
+    FlexData cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(h3));
+    cfg.as_object().insert("width", FlexData::make_int(960));
+    cfg.as_object().insert("height", FlexData::make_int(544));
+    cfg.as_object().insert("frames", FlexData::make_int(61));
+    cfg.as_object().insert("fps", FlexData::make_real(24.0));
+    GenerateVideoStage st(&sess, "gen", std::vector<InEdge>{},
+                          std::move(cfg));
+    video = st.planned_h3_video_rows(&tpf);
+  }
+  ASSERT_TRUE(tpf == 17 * 30 && video > 0 && video % tpf == 0);
+  std::vector<std::uint8_t> table;
+  genai::minimax_h3::VideoAttention va;
+  va.chunks = 2;
+  va.guide = 2;
+  std::string why;
+  ASSERT_TRUE(va.expand(video / tpf, &table, &why));
+  const std::size_t map_bytes =
+      genai::MetalMiniMaxH3Transformer::video_map_bytes(
+          base.rows, base.rows - video, tpf, table, mx);
+  std::printf("[model_memory] H3 denoise scratch at %d rows: %zu MB; with a "
+              "map +%zu KB (the map's %zu KB); sol %zu -> %zu MB under the "
+              "map; spark %zu -> %zu MB under the map\n",
+              base.rows, base.scratch >> 20,
+              (with.scratch - base.scratch) >> 10, map_bytes >> 10,
+              sol.scratch >> 20, sol_map.scratch >> 20, spark.scratch >> 20,
+              spark_map.scratch >> 20);
+  EXPECT_TRUE(base.scratch > 0 && with.rows == base.rows);
+  EXPECT_TRUE(map_bytes > 0 && with.scratch == base.scratch + map_bytes);
+  // The composition books its own operands and scratch beside the map's.
+  EXPECT_TRUE(sol_map.scratch > with.scratch + 4 * (std::size_t)video);
+  EXPECT_TRUE(spark_map.scratch > with.scratch + 4 * (std::size_t)video);
+}
+
 // MiniMax-H3's DiT asks its two memory questions of the manager and names
 // no peer's directory (GenerateVideoStage::h3_stream_plan,
 // ::h3_box_bounded). The geometry is a split's rank on a 64 GB box: its

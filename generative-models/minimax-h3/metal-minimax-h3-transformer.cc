@@ -2,6 +2,7 @@
 #include "common/memory-owner.h"
 #include "generative-models/minimax-h3/minimax-h3-scheduler.h"
 #include "generative-models/minimax-h3/minimax-h3-stream-kv.h"
+#include "generative-models/minimax-h3/minimax-h3-video-attention.h"
 
 #include "common/flex-data.h"
 #include "common/temp-root.h"
@@ -519,6 +520,14 @@ MetalMiniMaxH3Transformer::GenerationParams::from_flex(const FlexData& fd,
   }
   if (o.contains("refine_shift")) {
     p.refine_shift = o.at("refine_shift").as_real(p.refine_shift);
+  }
+  if (o.contains("video_attention")) {
+    std::string why;
+    if (!minimax_h3::VideoAttention::from_flex(o.at("video_attention"),
+                                               &p.video_attention, &why) &&
+        err != nullptr) {
+      *err = why + "; the clip attends densely";
+    }
   }
   if (o.contains("two_stage_mode")) {
     const std::string m(o.at("two_stage_mode").as_string(""));
@@ -9191,6 +9200,32 @@ MetalMiniMaxH3Transformer::load(std::shared_ptr<WeightSet> ws_in,
     }
   }
 
+  // SPARK, on Sol's terms -- and never beside it: both would claim the
+  // same attention.
+  if (cfg.spark.enabled) {
+    std::string serr;
+    if (cfg.sol.enabled) {
+      serr = "spark_attn and sol_attn are alternatives; choose one";
+    } else {
+      m->_spark = MetalSparkAttention::load(mc, /*bf16=*/true, &serr);
+    }
+    if (!m->_spark) {
+      if (mc->session() != nullptr) {
+        mc->session()->log_normal(fmt(
+            "MetalMiniMaxH3Transformer: spark_attn requested but {}", serr));
+      }
+      return nullptr;
+    }
+    if (mc->session() != nullptr) {
+      mc->session()->log_normal(fmt(
+          "MetalMiniMaxH3Transformer: Spark-Attn ON -- top-k {:.3f}, "
+          "reblock {}, reweight {}, layers {}+, from {} rows",
+          (double)cfg.spark.topk_ratio, cfg.spark.reblock ? "on" : "off",
+          cfg.spark.reweight ? "on" : "off", cfg.spark.dense_layers,
+          cfg.spark.min_tokens));
+    }
+  }
+
   // SAGE, on the same terms as Sol above: a run that asked for it and
   // quietly got dense attention would be reported as a Sage run and its
   // numbers believed. The three-way answer (and the one case that is
@@ -11966,13 +12001,39 @@ MetalMiniMaxH3Transformer::release_forward_scratch()
   for (const auto* sol : {_sol.get(), _sol_tail.get()}) {
     if (sol != nullptr) { freed += sol->resident_bytes(); }
   }
+  for (const auto& sol : _vm_sols) { freed += sol->resident_bytes(); }
+  for (metal_compute::SharedBuffer* b :
+       {&_vm_qr, &_vm_or, &_vm_kr, &_vm_vr, &_vm_sol_arena, &_vm_p_glob}) {
+    freed += b->byte_size();
+    *b = metal_compute::SharedBuffer{};
+  }
+  // The video attention map's block list and table: rebuilt at the next
+  // forward that runs a map (ensure_video_map_ sees no geometry).
+  freed += video_map_held_bytes();
+  for (metal_compute::SharedBuffer* b :
+       {&_vm_qb_off, &_vm_qb_blocks, &_vm_table, &_vm_sp_bounds}) {
+    *b = metal_compute::SharedBuffer{};
+  }
+  _vm_seq = -1;
+  _vm_map.clear();
+  _vm_runs.clear();
+  // The rows outside the video's parameters lived in _vm_p_glob: written
+  // again with its pipeline at the next forward.
+  _attn_vm_glob_tag = -1;
   if (_sage) { freed += _sage->private_held(); }
+  if (_spark) {
+    freed += _spark->resident_bytes();
+    _spark->release_scratch();
+  }
   // The windows over the arena first, as ensure_scratch_ takes them back:
   // each holds it alive.
   if (_vdn) { _vdn->set_arena(metal_compute::SharedBuffer{}); }
   if (_sage) {
     _sage->set_arena(metal_compute::SharedBuffer{},
                      metal_compute::SharedBuffer{});
+    // A banded forward lent it nothing, and then the call above keeps
+    // what it allocated of its own: given back here, as counted above.
+    _sage->release_scratch();
   }
   if (_sol) {
     _sol->set_arena(metal_compute::SharedBuffer{},
@@ -11982,6 +12043,12 @@ MetalMiniMaxH3Transformer::release_forward_scratch()
     _sol_tail->set_arena(metal_compute::SharedBuffer{},
                          metal_compute::SharedBuffer{});
   }
+  for (auto& o : _vm_sols) {
+    o->set_arena(metal_compute::SharedBuffer{},
+                 metal_compute::SharedBuffer{});
+  }
+  // The map's Sol objects, rebuilt at the next forward that runs them.
+  _vm_sols.clear();
   // Sol's prepared keys are its own, not the arena's.
   for (auto* sol : {_sol.get(), _sol_tail.get()}) {
     if (sol != nullptr) { sol->release_prepared_keys(); }
@@ -12358,6 +12425,10 @@ MetalMiniMaxH3Transformer::ensure_scratch_(int seq, int n_text, int n_t,
     _sol_tail->set_arena(metal_compute::SharedBuffer{},
                          metal_compute::SharedBuffer{});
   }
+  for (auto& o : _vm_sols) {
+    o->set_arena(metal_compute::SharedBuffer{},
+                 metal_compute::SharedBuffer{});
+  }
   _vdn_proj = metal_compute::SharedBuffer{};
   const Config& c = _cfg;
   const std::size_t S = (std::size_t)seq, H = (std::size_t)c.hidden;
@@ -12580,8 +12651,7 @@ MetalMiniMaxH3Transformer::sol_kept_fraction() const
       _sol_routed_total > 0
           ? _sol_routed_total
           : _sol->total_blocks() * (layers > 0 ? layers : 1);
-  const long long got =
-      _sol->exact_blocks() + (_sol_tail ? _sol_tail->exact_blocks() : 0);
+  const long long got = sol_kept_now_();
   return tot > 0 && got > 0 ? (double)got / (double)tot : -1.0;
 }
 
@@ -12594,7 +12664,67 @@ MetalMiniMaxH3Transformer::sol_held_bytes() const
       n += o->resident_bytes() + MetalSolAttention::pinned_bytes();
     }
   }
+  if (_spark) { n += _spark->resident_bytes(); }
+  // Under a video attention map: an object a run, the shared arena and
+  // the gathered operands.
+  for (const auto& o : _vm_sols) {
+    n += o->resident_bytes() + MetalSolAttention::pinned_bytes();
+  }
+  for (const metal_compute::SharedBuffer* b :
+       {&_vm_qr, &_vm_or, &_vm_kr, &_vm_vr, &_vm_sol_arena, &_vm_p_glob}) {
+    n += b->byte_size();
+  }
   return n;
+}
+
+std::size_t
+MetalMiniMaxH3Transformer::video_map_held_bytes() const
+{
+  std::size_t n = 0;
+  for (const metal_compute::SharedBuffer* b :
+       {&_vm_qb_off, &_vm_qb_blocks, &_vm_table, &_vm_sp_bounds}) {
+    n += b->byte_size();
+  }
+  return n;
+}
+
+std::size_t
+MetalMiniMaxH3Transformer::sage_held_bytes() const
+{
+  return _sage ? _sage->private_held() : 0;
+}
+
+// What one Spark call ran, counted: the exact half (each sparse query's
+// kept blocks plus every exact key), the summary half (a key a block),
+// and the dense rows over every key.
+void
+MetalMiniMaxH3Transformer::spark_count_(int heads, int tokens, int n,
+                                        int hd)
+{
+  const long long nb = n / spark::kBlock;
+  const long long P = nb * spark::kBlock, T = tokens;
+  const long long kk = spark::topk_count(_spark_fwd.topk_ratio, (int)nb);
+  const long long pairs = P * (kk * spark::kBlock + (T - P) + nb) +
+                          (T - P) * T;
+  _flops.attention(heads, pairs, hd);
+  _spark_exact += (long long)heads * nb * kk;
+  _spark_total += (long long)heads * nb * nb;
+}
+
+std::size_t
+MetalMiniMaxH3Transformer::spark_scratch_bytes(int seq, int video_rows) const
+{
+  // forward()'s own condition (spark_on): a forward that stays dense
+  // allocates nothing for Spark.
+  if (!_spark || seq <= 0 || _cfg.spark.dense_layers >= _cfg.n_layers ||
+      seq < _cfg.spark.min_tokens ||
+      !MetalSparkAttention::supports(seq, seq - video_rows, video_rows,
+                                     _cfg.head_dim)) {
+    return 0;
+  }
+  return MetalSparkAttention::scratch_bytes(_cfg.n_heads, seq, video_rows,
+                                            _cfg.head_dim,
+                                            _spark->uses_matrix_cores());
 }
 
 std::size_t
@@ -12644,7 +12774,8 @@ MetalMiniMaxH3Transformer::sage_lend_bytes_(int seq) const
 }
 
 std::size_t
-MetalMiniMaxH3Transformer::sage_scratch_bytes(int seq, int n_text) const
+MetalMiniMaxH3Transformer::sage_scratch_bytes(int seq, int n_text,
+                                              bool video_map) const
 {
   if (!_sage || seq <= 0) { return 0; }
   // The same condition forward() applies: every layer dense means the
@@ -12656,8 +12787,13 @@ MetalMiniMaxH3Transformer::sage_scratch_bytes(int seq, int n_text) const
   // whole sequence's keys (and V), lent nothing -- those outlive every
   // band of a layer.
   const int band = forward_band(seq, n_text);
+  // Under Spark the prologue runs inside its call over the whole
+  // segment's (regrouped) queries, banded forward or not.
+  const bool spark = _spark && _cfg.spark.dense_layers < _cfg.n_layers;
+  const bool runs = video_map && _sol && _cfg.sol.dense_layers < _cfg.n_layers;
   return MetalSageAttention::private_bytes(
-      _cfg.n_heads, _cfg.n_heads, band > 0 ? band : seq, seq,
+      _cfg.n_heads, _cfg.n_heads, band > 0 && !spark && !runs ? band : seq,
+      seq,
       _cfg.head_dim, MetalSageAttention::nax_query_block(),
       MetalSageAttention::nax_key_block(),
       band > 0 ? 0 : sage_lend_bytes_(seq), 0,
@@ -12742,6 +12878,493 @@ MetalMiniMaxH3Transformer::vdn_scratch_bytes(const minimax_h3::PackedLayout& L,
     *arena_floor = minimax_h3::MetalVdnBranch::arena_bytes(dims, _vdn_cfg, g);
   }
   return ro + minimax_h3::MetalVdnBranch::pinned_bytes(dims, _vdn_cfg);
+}
+
+std::size_t
+MetalMiniMaxH3Transformer::video_map_bytes(
+    int seq, int video_start, int tpf, const std::vector<std::uint8_t>& map,
+    bool matrix_cores, int pins)
+{
+  if (map.empty() || tpf <= 0) { return 0; }
+  int frames = 0;
+  while ((std::size_t)(frames + 1) * (std::size_t)(frames + 1) <= map.size())
+  {
+    ++frames;
+  }
+  if ((std::size_t)frames * (std::size_t)frames != map.size()) { return 0; }
+  const int bq = matrix_cores ? 64 : 32;
+  const int bk = matrix_cores ? 32 : 16;
+  const minimax_h3::FrameMapSpans sp = minimax_h3::build_frame_map_spans(
+      seq, video_start, tpf, frames, map, bq, bk);
+  // + the (never read) span bounds the has_spans slot binds.
+  return minimax_h3::frame_map_bytes(sp, frames, pins) + 16384;
+}
+
+bool
+MetalMiniMaxH3Transformer::ensure_video_map_(
+    const minimax_h3::PackedLayout& L, int tpf,
+    const std::vector<std::uint8_t>& map, int pins, int pin_row, int bq,
+    int bk, std::string* err)
+{
+  const int frames = L.num_video_rows / tpf;
+  if (_vm_seq == L.seq_len && _vm_bq == bq && _vm_bk == bk &&
+      _vm_vstart == L.video_start && _vm_tpf == tpf && _vm_pins == pins &&
+      _vm_pin_row == pin_row && _vm_map == map) {
+    return true;
+  }
+  // The generated frames' part: the block list and the runs are its (a
+  // pin's rows and keys lie outside the video, which every block list
+  // visits both ways; the kernel's element test reads the whole table).
+  std::vector<std::uint8_t> video;
+  if (pins > 0) {
+    video = minimax_h3::video_part(map, frames, pins);
+  }
+  const std::vector<std::uint8_t>& vt = pins > 0 ? video : map;
+  const minimax_h3::FrameMapSpans bs = minimax_h3::build_frame_map_spans(
+      L.seq_len, L.video_start, tpf, frames, vt, bq, bk);
+  auto ib = [&](const void* p, std::size_t n) {
+    metal_compute::SharedBuffer b =
+        _mc->make_shared_buffer(std::max<std::size_t>(n, 16));
+    if (!b.empty() && n > 0) { std::memcpy(b.contents(), p, n); }
+    return b;
+  };
+  _vm_qb_off    = ib(bs.off.data(), bs.off.size() * sizeof(int));
+  _vm_qb_blocks = ib(bs.blocks.data(), bs.blocks.size() * sizeof(int));
+  _vm_table     = ib(map.data(), map.size());
+  if (_vm_sp_bounds.empty()) {
+    _vm_sp_bounds = _mc->make_shared_buffer(16);
+  }
+  if (_vm_qb_off.empty() || _vm_qb_blocks.empty() || _vm_table.empty() ||
+      _vm_sp_bounds.empty()) {
+    if (err != nullptr) {
+      *err = "cannot allocate the video attention map's block list";
+    }
+    return false;
+  }
+  _vm_map = map;
+  _vm_video = vt;
+  _vm_frames = frames;
+  _vm_pins = pins;
+  _vm_pin_row = pin_row;
+  _vm_runs.clear();
+  _vm_off = bs.off;
+  _vm_seq = L.seq_len; _vm_bq = bq; _vm_bk = bk;
+  _vm_vstart = L.video_start; _vm_tpf = tpf;
+  _vm_kb_sparse = bs.blocks.size();
+  _vm_kb_dense = (bs.off.size() - 1) * (std::size_t)((L.seq_len + bk - 1) /
+                                                     bk);
+  if (_mc->session() != nullptr) {
+    std::size_t on = 0;
+    for (std::uint8_t v : vt) { on += v != 0; }
+    _mc->session()->log_normal(fmt(
+        "[h3-dit] video attention map: {} latent frames x {} tokens, {:.1f}% "
+        "of video frame pairs attended, {:.1f}% of key blocks visited{}",
+        frames, tpf,
+        100.0 * (double)on / (double)std::max<std::size_t>(1, vt.size()),
+        _vm_kb_dense > 0 ? 100.0 * (double)_vm_kb_sparse /
+                               (double)_vm_kb_dense
+                         : 100.0,
+        pins > 0 ? fmt("; {} pinned picture{} following {} chunk{}", pins,
+                       pins == 1 ? "" : "s", pins == 1 ? "its" : "their",
+                       pins == 1 ? "" : "s")()
+                 : std::string()));
+  }
+  return true;
+}
+
+namespace {
+
+// The map's runs as sparse calls: a run's query rows, its gathered key
+// count (the rows outside the video, then the frames it attends) and how
+// many of those keys are rows outside the video (`glob`, Sol's sink and
+// Spark's exact keys). PINS THAT FOLLOW THEIR CHUNK (`ext`, the kernels'
+// table with `pins` columns past the `frames` video ones): a run gathers
+// the pins its row allows and leaves the others out of the rows outside
+// the video; `pin` says which, in order.
+struct VmCall {
+  int q0, nr, kn, glob;
+  std::vector<int> pin;
+};
+
+std::vector<VmCall>
+vm_calls(const std::vector<minimax_h3::MapRun>& runs, int seq,
+         int video_start, int tpf,
+         const std::vector<std::uint8_t>* ext = nullptr, int pins = 0)
+{
+  std::vector<VmCall> v;
+  const int frames = runs.empty() ? 0 : runs.back().f1;
+  const int outside = seq - frames * tpf;
+  const std::size_t fa = (std::size_t)frames + (std::size_t)pins;
+  for (const minimax_h3::MapRun& r : runs) {
+    VmCall c{video_start + r.f0 * tpf, (r.f1 - r.f0) * tpf, 0, outside, {}};
+    if (ext != nullptr && pins > 0) {
+      for (int p = 0; p < pins; ++p) {
+        if ((*ext)[(std::size_t)r.f0 * fa + (std::size_t)(frames + p)]) {
+          c.pin.push_back(p);
+        }
+      }
+      c.glob = outside - (pins - (int)c.pin.size()) * tpf;
+    }
+    c.kn = c.glob + r.key_frames * tpf;
+    v.push_back(std::move(c));
+  }
+  return v;
+}
+
+std::size_t
+vm_page(std::size_t b)
+{
+  return (std::max<std::size_t>(b, 16) + 16383) / 16384 * 16384;
+}
+
+}  // namespace
+
+std::size_t
+MetalMiniMaxH3Transformer::video_map_sparse_bytes(
+    const Config& c, int seq, int video_start, int tpf,
+    const std::vector<std::uint8_t>& map, bool spark, bool matrix_cores,
+    std::size_t qkv_lend)
+{
+  if (map.empty() || tpf <= 0) { return 0; }
+  int frames = 0;
+  while ((std::size_t)(frames + 1) * (std::size_t)(frames + 1) <= map.size())
+  {
+    ++frames;
+  }
+  if ((std::size_t)frames * (std::size_t)frames != map.size()) { return 0; }
+  const std::vector<VmCall> calls = vm_calls(
+      minimax_h3::map_runs(frames, map), seq, video_start, tpf);
+  const std::size_t H = (std::size_t)c.n_heads, D = (std::size_t)c.head_dim;
+  int nr = 0, kn = 0;
+  for (const VmCall& v : calls) {
+    nr = std::max(nr, v.nr);
+    kn = std::max(kn, v.kn);
+  }
+  // The gathered queries and output, keys and values; and the global
+  // rows' parameters.
+  std::size_t b = 2 * vm_page(H * (std::size_t)nr * D * 2) +
+                  2 * vm_page(H * (std::size_t)kn * D * 2) + vm_page(0);
+  if (spark) {
+    std::vector<std::pair<MetalSparkAttention::Side,
+                          MetalSparkAttention::Side>> sides;
+    for (const VmCall& v : calls) {
+      sides.push_back({{v.nr, 0, v.nr}, {v.kn, video_start,
+                                         v.kn - video_start}});
+    }
+    b += MetalSparkAttention::rect_scratch_max(c.n_heads, sides, c.head_dim,
+                                               matrix_cores);
+    return b;
+  }
+  // Sol: the shared arena at the largest remainder past the lend, what
+  // each object still keeps of its own past both, and its pinned bytes.
+  std::size_t arena = 0;
+  for (const VmCall& v : calls) {
+    arena = std::max(arena, MetalSolAttention::band_private_bytes(
+                                c.n_heads, c.n_heads, v.nr, v.kn, c.head_dim,
+                                c.sol.key_block, matrix_cores, qkv_lend, 0));
+  }
+  b += arena > 0 ? vm_page(arena) : 0;
+  for (const VmCall& v : calls) {
+    b += MetalSolAttention::band_private_bytes(
+             c.n_heads, c.n_heads, v.nr, v.kn, c.head_dim, c.sol.key_block,
+             matrix_cores, qkv_lend, arena > 0 ? vm_page(arena) : 0) +
+         MetalSolAttention::pinned_bytes();
+  }
+  return b;
+}
+
+std::size_t
+MetalMiniMaxH3Transformer::video_map_sparse_scratch_bytes(
+    int seq, int n_text, int video_start, int tpf,
+    const std::vector<std::uint8_t>& map) const
+{
+  const bool sol = _sol && _cfg.sol.dense_layers < _cfg.n_layers;
+  const bool spark = _spark && _cfg.spark.dense_layers < _cfg.n_layers &&
+                     seq >= _cfg.spark.min_tokens;
+  if ((!sol && !spark) || seq <= 0) { return 0; }
+  const int band = forward_band(seq, n_text);
+  const std::size_t lend = (std::size_t)(band > 0 ? band : seq) * 3 *
+                           (std::size_t)_cfg.inner() * 2;
+  const bool nax = spark ? _spark->uses_matrix_cores()
+                         : _sol->uses_matrix_cores();
+  return video_map_sparse_bytes(_cfg, seq, video_start, tpf, map, spark, nax,
+                                lend);
+}
+
+bool
+MetalMiniMaxH3Transformer::ensure_vm_sparse_(const VmSparseArgs& a,
+                                             int frames, std::string* err)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = m; }
+    return false;
+  };
+  const int NH = _cfg.n_heads, HD = _cfg.head_dim;
+  const std::size_t H = (std::size_t)NH, D = (std::size_t)HD;
+  if (_vm_runs.empty() || _vm_runs.back().f1 != frames) {
+    _vm_runs = minimax_h3::map_runs(frames, _vm_video);
+  }
+  const std::vector<VmCall> calls =
+      vm_calls(_vm_runs, a.seq, a.video_start, a.tpf, &_vm_map, _vm_pins);
+  int nr = 0, kn = 0;
+  for (const VmCall& v : calls) {
+    nr = std::max(nr, v.nr);
+    kn = std::max(kn, v.kn);
+    if (a.spark) {
+      std::string why;
+      if (!MetalSparkAttention::supports_rect(
+              {v.nr, 0, v.nr}, {v.kn, v.glob, v.kn - v.glob}, HD, &why)) {
+        return fail(fmt("spark_attn under the video attention map: the run "
+                        "at row {} ({} queries, {} keys): {}", v.q0, v.nr,
+                        v.kn, why)());
+      }
+    }
+  }
+  auto grow = [&](metal_compute::SharedBuffer& b, std::size_t bytes) {
+    if (b.empty() || b.byte_size() < bytes) {
+      b = _mc->make_shared_buffer(bytes);
+    }
+    return !b.empty();
+  };
+  if (!grow(_vm_qr, H * (std::size_t)nr * D * 2) ||
+      !grow(_vm_or, H * (std::size_t)nr * D * 2) ||
+      !grow(_vm_kr, H * (std::size_t)kn * D * 2) ||
+      !grow(_vm_vr, H * (std::size_t)kn * D * 2) ||
+      !grow(_vm_p_glob, sizeof(float) * 64)) {
+    return fail("cannot allocate the video attention map's sparse scratch");
+  }
+  if (a.spark) {
+    for (const VmCall& v : calls) {
+      if (!_spark->reserve_rect(NH, {v.nr, 0, v.nr},
+                                {v.kn, v.glob, v.kn - v.glob}, HD, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // Sol: an object a run, every one lent the dead projection and the
+  // shared arena (sized, as the booking is, for the largest remainder).
+  const bool nax = _sol->uses_matrix_cores();
+  const std::size_t lend = _s.qkv.byte_size();
+  std::size_t arena = 0;
+  for (const VmCall& v : calls) {
+    arena = std::max(arena, MetalSolAttention::band_private_bytes(
+                                NH, NH, v.nr, v.kn, HD, _cfg.sol.key_block,
+                                nax, lend, 0));
+  }
+  if (arena > 0 && !grow(_vm_sol_arena, vm_page(arena))) {
+    return fail("cannot allocate the video attention map's Sol arena");
+  }
+  while (_vm_sols.size() < calls.size()) {
+    std::string serr;
+    auto so = MetalSolAttention::load(_mc, /*bf16=*/true, &serr);
+    if (!so) { return fail("sol_attn under the video attention map: " + serr); }
+    _vm_sols.push_back(std::move(so));
+  }
+  const metal_compute::SharedBuffer none;
+  for (auto& so : _vm_sols) {
+    so->set_arena(_s.qkv, arena > 0 ? _vm_sol_arena : none);
+  }
+  return true;
+}
+
+bool
+MetalMiniMaxH3Transformer::encode_vm_sparse_(ComputeEncoder& enc,
+                                             const VmSparseArgs& a,
+                                             std::string* err)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = m; }
+    return false;
+  };
+  const int NH = _cfg.n_heads, HD = _cfg.head_dim;
+  const int seq = a.seq, vs = a.video_start, tpf = a.tpf;
+  const int frames = _vm_tpf > 0 ? _vm_frames : 0;
+  if (frames <= 0 || vs + frames * tpf != seq) {
+    return fail("the video attention map under Sol / Spark needs the "
+                "generated video as the sequence's last rows");
+  }
+  if (!ensure_vm_sparse_(a, frames, err)) { return false; }
+  // 1. The rows outside the video -- every key, as under the map alone --
+  //    on the masked kernel, their own query extent so the partial last
+  //    block writes nothing past them.
+  if (vs > 0) {
+    const long long tag = ((long long)vs << 32) ^ ((long long)seq << 2) ^
+                          (_vm_pins > 0 ? 2 : 0) ^ (_attn_nax ? 1 : 0);
+    if (_attn_vm_glob_tag != tag) {
+      metal_compute::FunctionConstants fc;
+      fc.set_bool(200, (vs % a.bq) == 0).set_bool(201, (seq % a.bk) == 0)
+          .set_bool(300, false).set_bool(301, false).set_bool(302, false)
+          .set_bool(303, true).set_bool(312, true)
+          .set_bool(313, _vm_pins > 0);
+      _fn_attn_vm_glob =
+          _attn_nax
+              ? _lib_attn_nax.function("attn_steel_nax_h_bd128_bf16", fc)
+              : _lib_attn.function("attn_steel_h_bd128_bf16", fc);
+      if (!_fn_attn_vm_glob.valid()) {
+        return fail("the video attention map's steel pipeline (the rows "
+                    "outside the video) did not build");
+      }
+      struct P {
+        int B, H, D, qL, kL, gqa_factor;
+        float scale;
+        int NQ, NK, NQ_aligned, NK_aligned, qL_rem, kL_rem, qL_off;
+        std::int64_t Q_strides[3], K_strides[3], V_strides[3],
+            O_strides[3];
+      };
+      auto* p = static_cast<P*>(_vm_p_glob.contents());
+      std::memset(p, 0, sizeof(P));
+      p->B = 1; p->H = NH; p->D = HD; p->qL = vs; p->kL = seq;
+      p->gqa_factor = 1; p->scale = a.scale;
+      p->NQ = (vs + a.bq - 1) / a.bq;
+      p->NK = (seq + a.bk - 1) / a.bk;
+      p->NQ_aligned = vs / a.bq; p->NK_aligned = seq / a.bk;
+      p->qL_rem = vs - p->NQ_aligned * a.bq;
+      p->kL_rem = seq - p->NK_aligned * a.bk;
+      const std::int64_t hm[3] = {(std::int64_t)NH * seq * HD,
+                                  (std::int64_t)seq * HD, HD};
+      for (int i = 0; i < 3; ++i) {
+        p->Q_strides[i] = p->K_strides[i] = p->V_strides[i] =
+            p->O_strides[i] = hm[i];
+      }
+      _attn_vm_glob_tag = tag;
+    }
+    struct VmSpan { int vs, tpf, nf, anc, qb_stride; };
+    const VmSpan span{vs, tpf, frames, 0, 0};
+    enc.set_function(_fn_attn_vm_glob);
+    enc.set_buffer(0, *a.q); enc.set_buffer(1, *a.k);
+    enc.set_buffer(2, *a.v); enc.set_buffer(3, *a.out);
+    enc.set_buffer(4, _vm_p_glob);
+    enc.set_buffer(8, _vm_qb_off);
+    enc.set_buffer(9, _vm_qb_blocks);
+    enc.set_constant(10, span);
+    enc.set_buffer(11, _vm_sp_bounds);
+    enc.set_buffer(23, _vm_table);
+    enc.set_constant(24, 0);
+    const int pins[2] = {_vm_pin_row, _vm_pins};
+    enc.set_constant(25, pins);
+    enc.dispatch({32u * (unsigned)((vs + a.bq - 1) / a.bq),
+                  4u * (unsigned)NH, 1}, {32, 4, 1});
+    _flops.attention(NH, (long long)vs * seq, HD);
+  }
+  // 2. Each run: its queries, and the keys it may read, gathered; one
+  //    rectangular sparse call; its output back to its rows.
+  const std::vector<VmCall> calls =
+      vm_calls(_vm_runs, seq, vs, tpf, &_vm_map, _vm_pins);
+  // The rows outside the video a run gathers, as [first, count) runs of
+  // the sequence: all of them, or -- pins following their chunk -- those
+  // before the pins, the run's own pins, those after.
+  auto outside_runs = [&](const VmCall& v) {
+    std::vector<std::pair<int, int>> o;
+    if (_vm_pins <= 0) {
+      o.push_back({0, vs});
+      return o;
+    }
+    const int ps = _vm_pin_row, pe = _vm_pin_row + _vm_pins * tpf;
+    if (ps > 0) { o.push_back({0, ps}); }
+    for (int p : v.pin) { o.push_back({ps + p * tpf, tpf}); }
+    if (pe < vs) { o.push_back({pe, vs - pe}); }
+    return o;
+  };
+  for (std::size_t i = 0; i < calls.size(); ++i) {
+    const VmCall& v = calls[i];
+    const minimax_h3::MapRun& r = _vm_runs[i];
+    _head_rows.encode(enc, *a.q, 0, seq, v.q0, _vm_qr, 0, v.nr, 0, NH, HD,
+                      v.nr);
+    const std::vector<std::pair<int, int>> outside = outside_runs(v);
+    for (int side = 0; side < 2; ++side) {
+      const metal_compute::SharedBuffer& src = side == 0 ? *a.k : *a.v;
+      const metal_compute::SharedBuffer& dst = side == 0 ? _vm_kr : _vm_vr;
+      int at = 0;
+      for (const auto& g : outside) {
+        _head_rows.encode(enc, src, 0, seq, g.first, dst, 0, v.kn, at, NH,
+                          HD, g.second);
+        at += g.second;
+      }
+      for (const auto& kr : r.keys) {
+        const int n = (kr.second - kr.first) * tpf;
+        _head_rows.encode(enc, src, 0, seq, vs + kr.first * tpf, dst, 0,
+                          v.kn, at, NH, HD, n);
+        at += n;
+      }
+    }
+    std::string serr;
+    if (a.spark) {
+      _spark->set_sage(a.sage, a.sage_cfg);
+      if (!_spark->encode_rect(enc, _vm_qr, _vm_kr, _vm_vr, _vm_or, NH, HD,
+                               {v.nr, 0, v.nr}, {v.kn, v.glob, v.kn - v.glob},
+                               a.scale, _spark_fwd, &serr)) {
+        return fail("spark_attn under the video attention map: " + serr);
+      }
+      spark_count_rect_(NH, v.nr, v.kn, v.kn - v.glob, HD);
+    } else {
+      MetalSolAttention* so = _vm_sols[i].get();
+      bool sage_ok = false;
+      if (a.sage != nullptr && so->uses_matrix_cores()) {
+        const MetalSageAttention::Operand qo{&_vm_qr, 0, HD, v.nr * HD};
+        const MetalSageAttention::Operand ko{&_vm_kr, 0, HD, v.kn * HD};
+        const MetalSageAttention::Operand vo{&_vm_vr, 0, HD, v.kn * HD};
+        std::string gerr;
+        sage_ok = a.sage->prepare(enc, qo, ko, NH, NH, v.nr, v.kn, HD,
+                                  so->query_block(), so->key_block_unit(),
+                                  MetalSolAttention::compose(a.sage_cfg),
+                                  &gerr, &vo);
+        if (!sage_ok) { return fail("sage_attn: " + gerr); }
+      }
+      so->set_sage(sage_ok ? a.sage : nullptr);
+      sol::Config sc = _sol_fwd;
+      sc.sink_start = 0;
+      sc.sink_tokens = v.glob;
+      MetalSolAttention::Band bd;
+      bd.q_tokens = v.nr;
+      bd.k_tokens = v.kn;
+      bd.q_rows = v.nr;
+      bd.k_rows = v.kn;
+      // Where the run's queries sit among the gathered keys: the local
+      // band is measured there (a far key frame gathered beside them
+      // reads as near -- the band is the run's neighbourhood in what it
+      // may attend, not in the clip).
+      bd.q_off = v.glob + r.before * tpf;
+      bd.q_row0 = 0;
+      if (!so->encode(enc, _vm_qr, _vm_kr, _vm_vr, _vm_or, NH, NH, bd, HD,
+                      a.scale, sc, &serr)) {
+        return fail("sol_attn under the video attention map: " + serr);
+      }
+      _flops.add(_sol_flops.routed(
+          attention_flops(NH, (long long)v.nr * v.kn, HD),
+          so->total_blocks()));
+      _sol_routed_total += so->total_blocks();
+    }
+    _head_rows.encode(enc, _vm_or, 0, v.nr, 0, *a.out, 0, seq, v.q0, NH, HD,
+                      v.nr);
+  }
+  return true;
+}
+
+void
+MetalMiniMaxH3Transformer::spark_count_rect_(int heads, int nq, int kn,
+                                             int nk, int hd)
+{
+  const long long nbq = nq / spark::kBlock, nbk = nk / spark::kBlock;
+  const long long P = nbq * spark::kBlock, Pk = nbk * spark::kBlock;
+  const long long kk = spark::topk_count(_spark_fwd.topk_ratio, (int)nbk);
+  const long long pairs =
+      P * (kk * spark::kBlock + ((long long)kn - Pk) + nbk) +
+      ((long long)nq - P) * kn;
+  _flops.attention(heads, pairs, hd);
+  _spark_exact += (long long)heads * nbq * kk;
+  _spark_total += (long long)heads * nbq * nbk;
+}
+
+long long
+MetalMiniMaxH3Transformer::sol_kept_now_() const
+{
+  long long got = 0;
+  for (const MetalSolAttention* o : {_sol.get(), _sol_tail.get()}) {
+    if (o != nullptr) { got += o->exact_blocks(); }
+  }
+  for (const auto& o : _vm_sols) { got += o->exact_blocks(); }
+  return got;
 }
 
 bool
@@ -13272,7 +13895,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // int8 QK alone. `sage8` is the config the prologues are handed,
   // saying so.
   const bool pv8_on =
-      _sage && _sage->pv8_for(c.sage) && !in.sage_pv8_off;
+      _sage && _sage->pv8_for(c.sage) && !in.sage_pv8_off && !in.sage_off;
   sage::Config sage8 = c.sage;
   sage8.pv8 = pv8_on;
   if (in.layout == nullptr || in.timesteps == nullptr ||
@@ -13509,6 +14132,60 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // cuts the bands it cuts.
   int band = forward_band(seq, n_text);
   if (sattn) { band = 0; }
+  // THE VIDEO TOKEN ATTENTION MAP (Step::video_map). Banded where the
+  // forward bands -- every band's attention over every key, its query
+  // blocks walking the map's block list -- else on the whole sequence.
+  // VDN's window and streaming attention each replace the same
+  // attention, so neither runs beside it. SOL-ATTN AND SPARK-ATTN COMPOSE
+  // with it: each evaluates only what the map covers -- one rectangular
+  // call a run of frames whose map rows agree, over the rows outside the
+  // video and the frames the run may attend (encode_vm_sparse_), the
+  // rows outside the video on the masked kernel -- as each would inside
+  // one generation of a chunked group.
+  const bool vmask_on = in.video_map != nullptr && !in.video_map->empty();
+  // Pins following their chunk (Step::video_map_pins): the masked
+  // pipelines built with has_frame_pins (313), and only then -- a map
+  // without them runs the frame map's own code.
+  const bool vm_pins = vmask_on && in.video_map_pins > 0;
+  const int vm_tpf = in.video_grid_h * in.video_grid_w;
+  if (vmask_on) {
+    if (vm_tpf <= 0 || L.num_video_rows <= 0 ||
+        L.num_video_rows % vm_tpf != 0) {
+      return fail("a video attention map needs the generated video's "
+                  "latent grid");
+    }
+    const std::size_t F = (std::size_t)(L.num_video_rows / vm_tpf);
+    const int np = in.video_map_pins;
+    const std::size_t FA = F + (std::size_t)std::max(0, np);
+    if (np < 0 || in.video_map->size() != FA * FA) {
+      return fail(fmt("the video attention map is {} entries for {} latent "
+                      "frames and {} pins ({} x {})", in.video_map->size(),
+                      F, np, FA, FA)());
+    }
+    // A pin's rows are a run of rows outside the generated video, one
+    // latent frame's each, in the pins' order.
+    if (np > 0 &&
+        (in.video_map_pin_row < 0 ||
+         (long long)in.video_map_pin_row + (long long)np * vm_tpf >
+             (long long)L.video_start)) {
+      return fail(fmt("the video attention map's {} pins at row {} do not "
+                      "lie before the generated video (row {})", np,
+                      in.video_map_pin_row, L.video_start)());
+    }
+    if (sattn || _vdn) {
+      return fail("a video attention map runs with neither streaming "
+                  "attention nor VDN's hybrid attention: each replaces the "
+                  "same attention");
+    }
+    if (_spark && !_spark->rect_available()) {
+      return fail("spark_attn under a video attention map needs the "
+                  "rectangular Spark kernels (spark_route_rect), which this "
+                  "host's library does not carry");
+    }
+    if (!_steel_ok) {
+      return fail("a video attention map needs the steel flash kernel");
+    }
+  }
   const int tband = text_band_rows(c, n_text, band);
   // THE WHOLE-SEQUENCE BLOCK'S LONGEST SEQUENCE (whole_rows_max). Its
   // thread-an-element passes -- modulation, gate, residual, the
@@ -13849,6 +14526,62 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   const int A_BQ = _attn_nax ? 64 : 32;
   const int A_BK = _attn_nax ? 32 : 16;
   if (vdn_on && !ensure_vdn_(in, L, A_BQ, A_BK, err)) { return {}; }
+  if (vmask_on &&
+      !ensure_video_map_(L, vm_tpf, *in.video_map, in.video_map_pins,
+                         in.video_map_pin_row, A_BQ, A_BK, err)) {
+    return {};
+  }
+  // The whole-sequence block's masked attention, at the tiles chosen.
+  const int vm_tag = (seq << 2) | (vm_pins ? 2 : 0) | (_attn_nax ? 1 : 0);
+  if (vmask_on && band == 0 && _attn_vm_nax != vm_tag) {
+    metal_compute::FunctionConstants fc;
+    // The alignment flags are re-specialised per sequence below
+    // (_attn_vm built for one is wrong for another), so the tag is the
+    // sequence too.
+    fc.set_bool(200, (seq % A_BQ) == 0).set_bool(201, (seq % A_BK) == 0)
+        .set_bool(300, false).set_bool(301, false).set_bool(302, false)
+        .set_bool(303, true).set_bool(312, true).set_bool(313, vm_pins);
+    _fn_attn_vm = _attn_nax
+                      ? _lib_attn_nax.function("attn_steel_nax_h_bd128_bf16",
+                                               fc)
+                      : _lib_attn.function("attn_steel_h_bd128_bf16", fc);
+    _attn_vm_nax = vm_tag;
+  }
+  if (vmask_on && band == 0 && !_fn_attn_vm.valid()) {
+    return fail("the video attention map's steel pipeline did not build");
+  }
+  // Binds the map to a masked dispatch whose first query row is `row0`
+  // of the sequence (a band's, or 0): the block list from that row's
+  // query block, the span parameters (no anchors, one list for every
+  // head), the unread bounds slot, the table and the row.
+  struct VmSpan { int vs, tpf, nf, anc, qb_stride; };
+  const VmSpan vm_span{L.video_start, vm_tpf,
+                       vm_tpf > 0 ? L.num_video_rows / vm_tpf : 0, 0, 0};
+  auto bind_vm = [&](ComputeEncoder& e, int row0) {
+    e.set_buffer(8, _vm_qb_off, (std::size_t)(row0 / A_BQ) * sizeof(int));
+    e.set_buffer(9, _vm_qb_blocks);
+    e.set_constant(10, vm_span);
+    e.set_buffer(11, _vm_sp_bounds);
+    e.set_buffer(23, _vm_table);
+    e.set_constant(24, row0);
+    const int pins[2] = {_vm_pin_row, _vm_pins};
+    e.set_constant(25, pins);
+  };
+  // The key blocks a dispatch of the query rows [row0, row0 + n) visits
+  // under the map, against the dense count.
+  auto vm_attention_pairs = [&](int row0, int n) -> long long {
+    const long long dense = (long long)n * seq;
+    if (_vm_off.empty() || _vm_kb_dense == 0) { return dense; }
+    const int q0 = row0 / A_BQ;
+    const int q1 = std::min((int)_vm_off.size() - 1,
+                            (row0 + n + A_BQ - 1) / A_BQ);
+    const long long nk = (seq + A_BK - 1) / A_BK;
+    const long long vis = (long long)_vm_off[(std::size_t)q1] -
+                          _vm_off[(std::size_t)q0];
+    const long long all = (long long)(q1 - q0) * nk;
+    return all > 0 ? (long long)((double)dense * (double)vis / (double)all)
+                   : dense;
+  };
   const bool vdn_linear = vdn_on && !_vdn_full_cover;
   // SOL-ATTN AND THE VDN LINEAR BRANCH ARE EXCLUSIVE, and it is a
   // correctness rule rather than a policy. VDN's two halves PARTITION
@@ -13864,9 +14597,45 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // different rounding. `dense_layers >= n_layers` is a legitimate
   // setting (it is the ablation that says the filter works), so it has
   // to mean "unchanged model", not "same answer, different kernel".
-  const bool sol_on = (bool)_sol && !vdn_linear && !in.dense_attention &&
+  const bool sol_on = (bool)_sol && !vdn_linear && !vmask_on &&
+                      !in.dense_attention &&
                       c.sol.dense_layers < c.n_layers && !sattn &&
                       in.train == nullptr;
+  // SPARK, on Sol's terms, plus its own floor: a forward shorter than
+  // min_tokens, or one whose video segment the kernels cannot place,
+  // stays dense (the release's crossover; a model that asked for it gets
+  // the dense answer it would have got there anyway).
+  const bool spark_on =
+      (bool)_spark && !vdn_linear && !vmask_on && !in.dense_attention &&
+      c.spark.dense_layers < c.n_layers && !sattn && in.train == nullptr &&
+      seq >= c.spark.min_tokens &&
+      MetalSparkAttention::supports(seq, L.video_start, L.num_video_rows,
+                                    c.head_dim);
+  // ...AND UNDER A VIDEO ATTENTION MAP, on the same terms: the map's runs
+  // through Sol or Spark (encode_vm_sparse_) on their routed layers, the
+  // map's masked kernel on the rest. `sol_on` / `spark_on` stay false
+  // there, so nothing of their whole-sequence paths runs.
+  const bool vm_sol =
+      vmask_on && (bool)_sol && !in.dense_attention &&
+      c.sol.dense_layers < c.n_layers && in.train == nullptr;
+  const bool vm_spark =
+      vmask_on && (bool)_spark && !in.dense_attention &&
+      c.spark.dense_layers < c.n_layers && in.train == nullptr &&
+      seq >= c.spark.min_tokens;
+  const bool vm_sparse = vm_sol || vm_spark;
+  const int vm_dense_layers =
+      vm_spark ? c.spark.dense_layers : c.sol.dense_layers;
+  if (_spark) {
+    if (_spark_total > 0 && _mc->session() != nullptr) {
+      _mc->session()->log_normal(fmt(
+          "[h3-dit] Spark-Attn kept {} of {} key blocks exact ({:.1f}%) "
+          "over the PREVIOUS forward", _spark_exact, _spark_total,
+          100.0 * (double)_spark_exact / (double)_spark_total));
+    }
+    _spark_exact = _spark_total = 0;
+  }
+  _spark_fwd = c.spark;
+  if (in.spark_routing) { _spark_fwd.topk_ratio = in.spark_topk; }
   _sol_fwd = c.sol;
   if (in.sol_routing) {
     _sol_fwd.tau = in.sol_tau;
@@ -13877,7 +14646,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // matrix-core steel entry, because the int8 fragment MMA only exists
   // there. `_attn_nax` is resolved further down, so this is re-tested at
   // the point the functions are built rather than assumed here.
-  const bool sage_want = (bool)_sage && c.sage.enabled &&
+  const bool sage_want = (bool)_sage && c.sage.enabled && !in.sage_off &&
                          c.sage.dense_layers < c.n_layers && !sattn &&
                          in.train == nullptr;
   // THE QUERY TILE, once the three specialisations that own the tile size are
@@ -13885,7 +14654,9 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // Sol's blocks are each built for one query tile, so a forward using any of
   // them stays at BQ 64. The probe itself runs at most once per model, on the
   // first forward long enough for the wide tile to matter.
-  const bool tile_dense = !vdn_on && !sol_on && !sage_want && !sattn;
+  const bool tile_dense =
+      !vdn_on && !vmask_on && !sol_on && !spark_on && !sage_want &&
+      !sattn;
   tune_attn_tile_(seq, tile_dense);
   // BUILT whenever the wide tile may run: latched to 128, or still probing,
   // which alternates whole blocks between the two and so needs both pairs.
@@ -13937,7 +14708,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // clustered synthetic fixture routes to 14% where a real H3 block
   // routes to 26% at the same tau, and that gap is the difference
   // between a projection and a measurement.
-  if (sol_on && _sol) {
+  if ((sol_on || vm_sol) && _sol) {
     const long long layers = c.n_layers - c.sol.dense_layers;
     // A banded forward routes several calls a layer, so the total is
     // what the calls themselves routed; a whole one, one call a layer.
@@ -13945,8 +14716,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         _sol_routed_total > 0
             ? _sol_routed_total
             : _sol->total_blocks() * (layers > 0 ? layers : 1);
-    const long long got =
-        _sol->exact_blocks() + (_sol_tail ? _sol_tail->exact_blocks() : 0);
+    const long long got = sol_kept_now_();
     if (tot > 0 && got > 0 && _mc->session() != nullptr) {
       _mc->session()->log_normal(fmt(
           "[h3-dit] Sol-Attn kept {} of {} key blocks exact ({:.1f}%) over "
@@ -13955,6 +14725,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     }
     _sol->reset_counts();
     if (_sol_tail) { _sol_tail->reset_counts(); }
+    for (auto& o : _vm_sols) { o->reset_counts(); }
   }
   _sol_routed_total = 0;
   if (_sol) { _sol_flops.begin(); }
@@ -13995,7 +14766,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // slow.
   // The streaming split reads HEAD-MAJOR q/k/v and writes a head-major
   // o, exactly as Sol does, so it unfuses the same way.
-  const int fused_attn = (sol_on || sattn) ? 0 : _fused_attn;
+  const int fused_attn =
+      (sol_on || spark_on || sattn || vm_sparse) ? 0 : _fused_attn;
   // The FUNCTIONS depend on the sequence lengths alone; the PARAMS also
   // depend on which layout attention is reading, and the A/B setter
   // flips that between forwards. Kept apart so toggling the layout does
@@ -14004,7 +14776,12 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // Resolved HERE and not where sage_want was: the int8 QK exists only
   // in the matrix-core entry point, and `_attn_nax` is settled above.
   const bool sage_on = sage_want && _attn_nax;
+  // Sage under the map on the whole sequence: the whole sequence's int8
+  // pipelines are built MASKED (has_spans + has_frame_map), as a banded
+  // forward's are. Nothing else reads them while the map is on.
+  const int vm_i8 = vmask_on && band == 0 ? (vm_pins ? 2 : 1) : 0;
   const bool attn_dirty = _attn_seq != seq || _attn_text != n_text
+                          || _attn_vm_i8_built != vm_i8
                           || _attn_nax_built != (_attn_nax ? 1 : 0)
                           || _attn_sage_built != (sage_on ? 1 : 0)
                           || _attn_pv8_built != (pv8_on ? 1 : 0)
@@ -14080,11 +14857,12 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     fill(_attn_p_main, seq);
     fill(_attn_p_text, n_text);
     _attn_fused = fused_attn;
-    auto build = [&](int qL, bool spans, bool i8) {
+    auto build = [&](int qL, bool spans, bool i8, bool vm = false) {
       metal_compute::FunctionConstants fc;
       fc.set_bool(200, (qL % A_BQ) == 0).set_bool(201, (qL % A_BK) == 0)
           .set_bool(300, false).set_bool(301, false).set_bool(302, false)
-          .set_bool(303, spans)
+          .set_bool(303, spans || vm).set_bool(312, vm)
+          .set_bool(313, vm && vm_pins)
           .set_bool(sage::kQkInt8Constant, i8);
       // The int8 P*V rides on the int8 QK's function only: its operands
       // come from the same prologue, and only when it ran.
@@ -14128,8 +14906,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         _fn_attn_main_bq128 = metal_compute::ComputeFunction{};
         _attn_bq128_seq = -1;
       }
-      _fn_attn_main_i8 =
-          sage_on ? build(seq, false, true) : metal_compute::ComputeFunction{};
+      _fn_attn_main_i8 = sage_on ? build(seq, false, true, vm_i8 != 0)
+                                 : metal_compute::ComputeFunction{};
       // The int8 P*V's band (see _fn_attn_main_i8_qk): the prefix rows'
       // own function, and the video rows' params from their first block.
       _fn_attn_main_i8_qk = metal_compute::ComputeFunction{};
@@ -14141,7 +14919,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
         metal_compute::FunctionConstants fq;
         fq.set_bool(200, (seq % A_BQ) == 0).set_bool(201, (seq % A_BK) == 0)
             .set_bool(300, false).set_bool(301, false).set_bool(302, false)
-            .set_bool(303, false)
+            .set_bool(303, vm_i8 != 0).set_bool(312, vm_i8 != 0)
+            .set_bool(313, vm_i8 == 2)
             .set_bool(sage::kQkInt8Constant, true);
         MetalSageAttention::pv8_constants(fq, false);
         fq.set_bool(sage::kQTokenScaleConstant, true);
@@ -14174,6 +14953,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       _attn_sage_built = sage_on ? 1 : 0;
       _attn_pv8_built = pv8_on ? 1 : 0;
       _attn_wide_built = wide_tile ? 1 : 0;
+      _attn_vm_i8_built = vm_i8;
     }
   }
   // THE BANDED ATTENTION: a band's queries -- head-major in the whole-
@@ -14201,7 +14981,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   if (band > 0 && (_attn_bandq_seq != seq || _attn_bandq_rows != band ||
                    _attn_bandq_nax != (_attn_nax ? 1 : 0) ||
                    _attn_bandq_sage != (sage_on ? 1 : 0) ||
-                   _attn_bandq_nb != band_nb)) {
+                   _attn_bandq_nb != band_nb ||
+                   _attn_bandq_vm != (vmask_on ? (vm_pins ? 2 : 1) : 0))) {
     struct P {
       int B, H, D, qL, kL, gqa_factor;
       float scale;
@@ -14236,7 +15017,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       metal_compute::FunctionConstants fc;
       fc.set_bool(200, (qL % A_BQ) == 0).set_bool(201, (seq % A_BK) == 0)
           .set_bool(300, false).set_bool(301, false).set_bool(302, false)
-          .set_bool(303, false)
+          .set_bool(303, vmask_on).set_bool(312, vmask_on)
+          .set_bool(313, vm_pins)
           .set_bool(sage::kQkInt8Constant, variant >= 1);
       MetalSageAttention::pv8_constants(fc, variant == 3);
       if (variant == 2) { fc.set_bool(sage::kQTokenScaleConstant, true); }
@@ -14274,6 +15056,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
     _attn_bandq_nax = _attn_nax ? 1 : 0;
     _attn_bandq_sage = sage_on ? 1 : 0;
     _attn_bandq_nb = band_nb;
+    _attn_bandq_vm = vmask_on ? (vm_pins ? 2 : 1) : 0;
   }
   if (band > 0 &&
       (!_fn_attn_bandv[0][0].valid() ||
@@ -14855,10 +15638,10 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // attends -- the window's share of them on the windowed arms.
       const long long dense = (long long)rows * rows;
       auto windowed = [&]() {
-        return _vdn_kb_dense > 0
-                   ? (long long)((double)dense * (double)_vdn_kb_sparse /
-                                 (double)_vdn_kb_dense)
-                   : dense;
+        const std::size_t sp = vmask_on ? _vm_kb_sparse : _vdn_kb_sparse;
+        const std::size_t dn = vmask_on ? _vm_kb_dense : _vdn_kb_dense;
+        return dn > 0 ? (long long)((double)dense * (double)sp / (double)dn)
+                      : dense;
       };
       // TaoMate-H3's split, on the main blocks. The refiner below is text
       // alone either way.
@@ -14902,6 +15685,39 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // attends over the prompt alone. There is no video sequence there
       // to be sparse in, and the published profile likewise leaves
       // everything but video self-attention dense.
+      // SOL OR SPARK UNDER THE VIDEO ATTENTION MAP: a call a run of
+      // frames over what the map lets it attend, the rows outside the
+      // video on the masked kernel (encode_vm_sparse_).
+      if (vm_sparse && main && !ctl_mode && layer >= vm_dense_layers) {
+        VmSparseArgs va;
+        va.q = &s.qh; va.k = &s.kh; va.v = &s.vh; va.out = &s.oh;
+        va.seq = rows; va.video_start = L.video_start; va.tpf = vm_tpf;
+        va.bq = A_BQ; va.bk = A_BK; va.scale = scale; va.spark = vm_spark;
+        va.sage = sage_on && _sage && layer >= c.sage.dense_layers
+                      ? _sage.get() : nullptr;
+        va.sage_cfg = sage8;
+        std::string serr;
+        if (!encode_vm_sparse_(enc, va, &serr)) { sol_err = serr; }
+        return;
+      }
+      // SPARK on the main blocks' video segment: everything else (prompt,
+      // soundtrack, conditioning) exact keys and dense query rows.
+      if (spark_on && main && !ctl_mode && layer >= c.spark.dense_layers) {
+        // Sage on Spark's exact half, as on Sol's (the prologue runs
+        // inside, over Spark's regrouped operands).
+        _spark->set_sage(sage_on && _sage && layer >= c.sage.dense_layers
+                             ? _sage.get() : nullptr,
+                         sage8);
+        std::string serr;
+        if (!_spark->encode(enc, s.qh, s.kh, s.vh, s.oh, NH, rows, HD,
+                            L.video_start, L.num_video_rows, scale,
+                            _spark_fwd, &serr)) {
+          sol_err = "spark_attn: " + serr;
+        } else {
+          spark_count_(NH, rows, L.num_video_rows, HD);
+        }
+        return;
+      }
       if (sol_on && main && !ctl_mode && layer >= c.sol.dense_layers) {
         // The SINK is the layout's, not the config's: everything below
         // video_start is prompt and soundtrack, and those rows have to
@@ -14951,6 +15767,106 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
           _flops.add(_sol_flops.routed(attention_flops(NH, dense, HD),
                                        _sol->total_blocks()));
         }
+        return;
+      }
+      // The video token attention map, on the whole sequence: the same
+      // block-sparse kernel, its per-element test the frame table -- under
+      // Sage (int8 QK, and the int8 P*V on the video rows) on the whole
+      // sequence's int8 pipelines, built masked for it (vm_i8).
+      if (vmask_on && main && !ctl_mode) {
+        bool i8_ok = false;
+        if (sage_on && _fn_attn_main_i8.valid() && vm_i8 != 0 &&
+            layer >= c.sage.dense_layers) {
+          MetalSageAttention::Operand qo, ko, vo;
+          if (fused_qkv) {
+            qo = {&s.qkv, (std::size_t)Q_OFF, 3 * I, QKV_HSTRIDE};
+            ko = {&s.qkv, (std::size_t)K_OFF, 3 * I, QKV_HSTRIDE};
+            vo = {&s.qkv, (std::size_t)V_OFF, 3 * I, QKV_HSTRIDE};
+          } else {
+            qo = {&s.qh, 0, HD, rows * HD};
+            ko = {&s.kh, 0, HD, rows * HD};
+            vo = {&s.vh, 0, HD, rows * HD};
+          }
+          std::string gerr;
+          i8_ok = _sage->prepare(enc, qo, ko, NH, NH, rows, rows, HD, A_BQ,
+                                 A_BK, sage8, &gerr, &vo);
+          if (i8_ok && pv8_on != _sage->pv8_ready()) {
+            i8_ok = false;
+            gerr = "the int8 P*V's operands were not made";
+          }
+          if (!i8_ok && sol_err.empty()) { sol_err = "sage_attn: " + gerr; }
+        }
+        if (i8_ok) {
+          const int nq_all = (rows + A_BQ - 1) / A_BQ;
+          const bool split = pv8_on && _attn_band_nb > 0 &&
+                             _attn_band_nb < nq_all &&
+                             _fn_attn_main_i8_qk.valid();
+          if (fused_qkv) {
+            enc.set_buffer(0, s.qkv, (std::size_t)Q_OFF * 2);
+            enc.set_buffer(1, s.qkv, (std::size_t)K_OFF * 2);
+            enc.set_buffer(2, s.qkv, (std::size_t)V_OFF * 2);
+          } else {
+            enc.set_buffer(0, s.qh); enc.set_buffer(1, s.kh);
+            enc.set_buffer(2, s.vh);
+          }
+          enc.set_buffer(3, fused_out ? s.ob : s.oh);
+          enc.set_buffer(4, _attn_p_main);
+          _sage->bind(enc);
+          bind_vm(enc, 0);
+          if (!split) {
+            enc.set_function(_fn_attn_main_i8);
+            enc.dispatch({32 * (unsigned)nq_all, 4 * (unsigned)NH, 1},
+                         {32, 4, 1});
+            _flops.attention(NH, windowed(), HD);
+            return;
+          }
+          // The prompt's, conditioning's and soundtrack's query blocks on
+          // the int8 QK alone, the video's on the P*V from their first
+          // block, as without the map.
+          const int nb = _attn_band_nb;
+          const std::size_t r0 = (std::size_t)nb * A_BQ;
+          enc.set_function(_fn_attn_main_i8_qk);
+          enc.dispatch({32u * (unsigned)nb, 4u * (unsigned)NH, 1},
+                       {32, 4, 1});
+          enc.set_function(_fn_attn_main_i8);
+          const std::size_t qrow = fused_qkv ? (std::size_t)3 * I
+                                             : (std::size_t)HD;
+          const std::size_t orow = fused_out ? (std::size_t)I
+                                             : (std::size_t)HD;
+          if (fused_qkv) {
+            enc.set_buffer(0, s.qkv, ((std::size_t)Q_OFF + r0 * qrow) * 2);
+          } else {
+            enc.set_buffer(0, s.qh, r0 * qrow * 2);
+          }
+          enc.set_buffer(3, fused_out ? s.ob : s.oh, r0 * orow * 2);
+          enc.set_buffer(4, _attn_p_band);
+          bind_vm(enc, (int)r0);
+          if (!_sage->bind(enc, (int)r0)) {
+            if (sol_err.empty()) {
+              sol_err = "sage_attn: the video rows' operands did not bind";
+            }
+            return;
+          }
+          enc.dispatch({32u * (unsigned)(nq_all - nb), 4u * (unsigned)NH,
+                        1}, {32, 4, 1});
+          _flops.attention(NH, windowed(), HD);
+          return;
+        }
+        enc.set_function(_fn_attn_vm);
+        if (fused_qkv) {
+          enc.set_buffer(0, s.qkv, (std::size_t)Q_OFF * 2);
+          enc.set_buffer(1, s.qkv, (std::size_t)K_OFF * 2);
+          enc.set_buffer(2, s.qkv, (std::size_t)V_OFF * 2);
+        } else {
+          enc.set_buffer(0, s.qh); enc.set_buffer(1, s.kh);
+          enc.set_buffer(2, s.vh);
+        }
+        enc.set_buffer(3, fused_out ? s.ob : s.oh);
+        enc.set_buffer(4, _attn_p_main);
+        bind_vm(enc, 0);
+        enc.dispatch({32 * (unsigned)((rows + A_BQ - 1) / A_BQ),
+                      4 * (unsigned)NH, 1}, {32, 4, 1});
+        _flops.attention(NH, windowed(), HD);
         return;
       }
       // The hybrid's softmax half: exact attention, but (video, video)
@@ -15984,7 +16900,44 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       // band's queries before each band.
       const bool sol_here =
           sol_on && !ctl_mode && layer >= c.sol.dense_layers;
+      // SPARK attends the whole layer at once, into the q window (dead
+      // once Spark has gathered it), and each band copies its rows out.
+      const bool spark_here =
+          spark_on && !ctl_mode && layer >= c.spark.dense_layers;
+      if (spark_here) {
+        _spark->set_sage(sage_on && _sage && layer >= c.sage.dense_layers
+                             ? _sage.get() : nullptr,
+                         sage8);
+        std::string serr;
+        if (!_spark->encode(enc, s.qh, s.kh, s.vh, s.qh, NH, seq, HD,
+                            L.video_start, L.num_video_rows, scale,
+                            _spark_fwd, &serr)) {
+          if (sol_err.empty()) { sol_err = "spark_attn: " + serr; }
+        } else {
+          spark_count_(NH, seq, L.num_video_rows, HD);
+        }
+      }
+      // SOL OR SPARK UNDER THE MAP, likewise the whole layer at once into
+      // the q window (each run's queries are gathered before its output
+      // lands; the rows outside the video, written in place, are read by
+      // their own dispatch alone).
+      const bool vm_here =
+          vm_sparse && !ctl_mode && layer >= vm_dense_layers;
+      if (vm_here) {
+        VmSparseArgs va;
+        va.q = &s.qh; va.k = &s.kh; va.v = &s.vh; va.out = &s.qh;
+        va.seq = seq; va.video_start = L.video_start; va.tpf = vm_tpf;
+        va.bq = A_BQ; va.bk = A_BK; va.scale = scale; va.spark = vm_spark;
+        va.sage = sage_on && _sage && layer >= c.sage.dense_layers
+                      ? _sage.get() : nullptr;
+        va.sage_cfg = sage8;
+        std::string serr;
+        if (!encode_vm_sparse_(enc, va, &serr) && sol_err.empty()) {
+          sol_err = serr;
+        }
+      }
       const bool sage_here =
+          !spark_here && !vm_here &&
           sage_on && !ctl_mode && _sage && layer >= c.sage.dense_layers &&
           (sol_here ? _sol->uses_matrix_cores()
                     : _fn_attn_bandv[0][pv8_on ? 3 : 1].valid());
@@ -16035,7 +16988,16 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
             sol_err = "sage_attn: " + gerr;
           }
         }
-        if (sol_here) {
+        if (spark_here || vm_here) {
+          _head_rows.encode(enc, s.qh, (std::size_t)r0 * HD * 2, seq, 0,
+                            s.oh, 0, n, 0, NH, HD, n);
+          enc.set_function(_fn_transpose);
+          enc.set_buffer(0, s.oh); enc.set_buffer(1, s.ob);
+          enc.set_constant(2, NH); enc.set_constant(3, n);
+          enc.set_constant(4, HD);
+          enc.dispatch({(unsigned)HD, (unsigned)n, (unsigned)NH},
+                       {(unsigned)HD, 1, 1});
+        } else if (sol_here) {
           // Sol reads and writes a band's rows in ONE layout, so the
           // band's queries are gathered into their own [H, n, D]. 64-bit
           // offsets (HeadRowCopy): a head's start in the whole window is
@@ -16088,6 +17050,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
           enc.set_buffer(3, s.ob);
           enc.set_buffer(4, full ? _attn_p_bandq : _attn_p_bandq_tail);
           _sage->bind(enc);
+          if (vmask_on) { bind_vm(enc, r0); }
           enc.dispatch({32u * (unsigned)pre, 4u * (unsigned)NH, 1},
                        {32, 4, 1});
           if (pre < nqb) {
@@ -16097,6 +17060,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
             enc.set_buffer(2, s.vh);
             enc.set_buffer(3, s.ob, qr * I * 2);
             enc.set_buffer(4, _attn_p_bandq_rest);
+            if (vmask_on) { bind_vm(enc, r0 + (int)qr); }
             if (!_sage->bind(enc, (int)qr)) {
               if (sol_err.empty()) {
                 sol_err = "sage_attn: the video rows' operands did not bind";
@@ -16106,7 +17070,8 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
                             4u * (unsigned)NH, 1}, {32, 4, 1});
             }
           }
-          _flops.attention(NH, (long long)n * seq, HD);
+          _flops.attention(NH, vmask_on ? vm_attention_pairs(r0, n)
+                                         : (long long)n * seq, HD);
         } else {
           enc.set_function(
               _fn_attn_bandv[fi][sage_ok ? (pv8_on ? 3 : 1) : 0]);
@@ -16116,9 +17081,11 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
           enc.set_buffer(3, s.ob);
           enc.set_buffer(4, full ? _attn_p_bandq : _attn_p_bandq_tail);
           if (sage_ok) { _sage->bind(enc); }
+          if (vmask_on) { bind_vm(enc, r0); }
           enc.dispatch({32 * (unsigned)nqb, 4 * (unsigned)NH, 1},
                        {32, 4, 1});
-          _flops.attention(NH, (long long)n * seq, HD);
+          _flops.attention(NH, vmask_on ? vm_attention_pairs(r0, n)
+                                         : (long long)n * seq, HD);
         }
         psplit(t_attn);
         gemm_(enc, s.ob, 0, b.out, out, 0, n, H, I, &lo_out);
@@ -17779,9 +18746,7 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
   // Every routed layer has run, so Sol's count is this forward's whole.
   // (The log at the next forward's start reads the same count.)
   if (_sol) {
-    const long long kept =
-        _sol->exact_blocks() + (_sol_tail ? _sol_tail->exact_blocks() : 0);
-    _sol_late += _sol_flops.finish(kept);
+    _sol_late += _sol_flops.finish(sol_kept_now_());
   }
   // An FP8 weight that could not be widened left its projection
   // unwritten: the forward ran and its output is not the model's.

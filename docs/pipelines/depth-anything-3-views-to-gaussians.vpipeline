@@ -1,0 +1,75 @@
+{
+  "id": "depth-anything-3-views-to-gaussians",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "view-000.png",
+          "view-001.png",
+          "view-002.png",
+          "view-003.png"
+        ]
+      }
+    },
+    {
+      "id": "stack-views",
+      "type": "temporal-stack",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "mode": "video"
+      }
+    },
+    {
+      "id": "depth-anything-3-model-config",
+      "type": "depth-anything-3-model-config",
+      "iports": [],
+      "config": {
+        "process_res": 504,
+        "depth_percentile": 0.9,
+        "prune_border": true
+      }
+    },
+    {
+      "id": "generate-gaussians",
+      "type": "generate-gaussians",
+      "iports": [
+        {
+          "src": "stack-views",
+          "oport": 0
+        },
+        null,
+        null,
+        {
+          "src": "depth-anything-3-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "depth-anything/DA3-GIANT-1.1"
+      }
+    },
+    {
+      "id": "save-ply",
+      "type": "save-gaussians",
+      "iports": [
+        {
+          "src": "generate-gaussians",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "depth-anything-3.ply"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

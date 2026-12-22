@@ -143,6 +143,11 @@ class MetalSageAttention {
   void set_arena(const metal_compute::SharedBuffer& a,
                  const metal_compute::SharedBuffer& b);
 
+  // Give back every scratch buffer, lent windows and its own alike (the
+  // next prepare() makes them again). set_arena({}, {}) does not when
+  // nothing was lent: it returns early, the arena unchanged.
+  void release_scratch();
+
   // What this object is holding, arena windows included.
   std::size_t resident_bytes() const;
 

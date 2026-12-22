@@ -18,15 +18,17 @@
 
 namespace vpipe::genai {
 
-enum class PilFilter { kBicubic, kLanczos };
+enum class PilFilter { kBicubic, kLanczos, kBilinear };
 
 // `threads` <= 0: up to 8, by the hardware.
 void pil_resize_bicubic_u8(const std::uint8_t* src, int channels, int sh,
                            int sw, std::uint8_t* dst, int dh, int dw,
                            int threads = 0);
 
-// The same for any of the two filters: LANCZOS is Pillow's sinc-windowed
-// sinc of support 3 (Resample.c's lanczos_filter) on the same integers.
+// The same for any of the filters: LANCZOS is Pillow's sinc-windowed
+// sinc of support 3 (Resample.c's lanczos_filter), BILINEAR its triangle
+// of support 1 (bilinear_filter; what torchvision's T.Resize does to a PIL
+// picture by default), on the same integers.
 void pil_resize_u8(const std::uint8_t* src, int channels, int sh, int sw,
                    std::uint8_t* dst, int dh, int dw, PilFilter filter,
                    int threads = 0);

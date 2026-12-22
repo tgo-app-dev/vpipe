@@ -1309,6 +1309,13 @@ TEST(dwd_ultraframe, the_split_feature_is_listed)
   EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MINIMAX_H3_SECOND_PASS) ==
               "minimax-h3-second-pass/1");
   EXPECT_TRUE(host_has_feature("minimax-h3-second-pass/1"));
+  EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MINIMAX_H3_SECOND_PASS_GRID) ==
+              "minimax-h3-second-pass-grid/1");
+  EXPECT_TRUE(host_has_feature("minimax-h3-second-pass-grid/1"));
+  // ...and Spark-Attn on its generate-video.
+  EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MINIMAX_H3_SPARK_ATTN) ==
+              "minimax-h3-spark-attn/1");
+  EXPECT_TRUE(host_has_feature("minimax-h3-spark-attn/1"));
 }
 
 // The two stages' PLAN, configs only. The draft decodes nothing: no VAE

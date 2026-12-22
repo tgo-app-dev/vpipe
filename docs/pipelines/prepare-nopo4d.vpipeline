@@ -1,0 +1,19 @@
+{
+  "id": "prepare-nopo4d",
+  "stages": [
+    {
+      "id": "fetch-nopo4d",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "bralani01/nopo4d",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

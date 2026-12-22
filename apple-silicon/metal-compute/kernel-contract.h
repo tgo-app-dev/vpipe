@@ -294,6 +294,29 @@ inline constexpr ToolkitKernel kToolkitKernels[] = {
   // built with, and a slot added later reads whatever the dispatch
   // before it left bound -- a new slot is a new entry.
   {"sol_attn_mma", "sol_merge_ml_sinks_mma"},
+  // Spark-Attn (shared/metal-spark-attention.h): reblocking, routing and
+  // the anchor summaries; its two attention halves run on the steel
+  // kernels and Sol's merge above. Optional: a toolkit on a host older
+  // than these fails MetalSparkAttention::load() and the family refuses
+  // spark_attn by name.
+  {"spark_attn", "spark_m2"},
+  {"spark_attn", "spark_ridge"},
+  {"spark_attn", "spark_norm"},
+  {"spark_attn", "spark_init"},
+  {"spark_attn", "spark_fit"},
+  {"spark_attn", "spark_split"},
+  {"spark_attn", "spark_gather"},
+  {"spark_attn", "spark_means"},
+  {"spark_attn", "spark_anchor"},
+  {"spark_attn", "spark_reweight"},
+  {"spark_attn", "spark_route"},
+  {"spark_attn", "spark_scatter"},
+  // ...and its RECTANGULAR call (MetalSparkAttention::encode_rect: queries
+  // that are not its keys, MiniMax-H3's video attention map). Optional: a
+  // toolkit on a host older than these finds rect_available() false and
+  // the caller keeps Spark off under a map.
+  {"spark_attn", "spark_route_rect"},
+  {"spark_attn", "spark_means_side"},
   // ...and its "exact" threshold: the key centroids' covariance, the
   // thresholds, and the two routes that read them. Optional: a toolkit
   // on a host older than these finds them invalid and refuses "exact" by

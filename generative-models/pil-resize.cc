@@ -44,13 +44,25 @@ pil_lanczos_(double x)
   return 0.0;
 }
 
+// Resample.c's bilinear_filter, support 1.
+double
+pil_bilinear_(double x)
+{
+  if (x < 0.0) { x = -x; }
+  if (x < 1.0) { return 1.0 - x; }
+  return 0.0;
+}
+
 PilTaps
 pil_taps_(int in_size, int out_size, PilFilter f)
 {
   PilTaps t;
-  double (*filter)(double) =
-      f == PilFilter::kLanczos ? pil_lanczos_ : pil_bicubic_;
-  const double fsupport = f == PilFilter::kLanczos ? 3.0 : 2.0;
+  double (*filter)(double) = f == PilFilter::kLanczos   ? pil_lanczos_
+                             : f == PilFilter::kBilinear ? pil_bilinear_
+                                                         : pil_bicubic_;
+  const double fsupport = f == PilFilter::kLanczos    ? 3.0
+                          : f == PilFilter::kBilinear ? 1.0
+                                                      : 2.0;
   const double scale = (double)in_size / (double)out_size;
   const double fscale = std::max(scale, 1.0);
   const double support = fsupport * fscale;

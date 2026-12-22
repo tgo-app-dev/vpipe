@@ -4037,6 +4037,40 @@ const STRINGS = {
       + '異數——即已發佈的 Sol-Attn 的兩種形式。同一個 tau 在兩者下保留的 key '
       + '塊比例不同，所以為其中一種選定的 tau 不能直接沿用到另一種。'
       + 'Open-H3-Regenerate-2K 自己的引擎在精修階段使用 exact'],
+  'cfg.generate-video.spark_attn': ['',
+      '加速注意力（有损），sol_attn 的替代：Spark-Attn 按头把视频的查询与键'
+      + '重新分组，使每个 64 行块内的行注意力相近（重分块），每个查询块精确'
+      + '关注固定比例的键块（spark_topk），其余每块以围绕平均查询加权的一项'
+      + '代替（重加权）。提示词、音轨与条件行保持精确。与 sol_attn 互斥。仅 '
+      + 'minimax-h3；其他系列忽略',
+      '加速注意力（有損），sol_attn 的替代：Spark-Attn 按頭把影片的查詢與鍵'
+      + '重新分組，使每個 64 列區塊內的列注意力相近（重分塊），每個查詢區塊'
+      + '精確關注固定比例的鍵區塊（spark_topk），其餘每塊以圍繞平均查詢加權'
+      + '的一項代替（重加權）。提示詞、音軌與條件列保持精確。與 sol_attn 互'
+      + '斥。僅 minimax-h3；其他系列忽略'],
+  'cfg.generate-video.spark_topk': ['',
+      '每个查询块精确关注的视频键块比例，(0, 1]；发布版默认 0.1。精确部分的'
+      + '开销与之成正比',
+      '每個查詢區塊精確關注的影片鍵區塊比例，(0, 1]；發布版預設 0.1。精確部'
+      + '分的開銷與之成正比'],
+  'cfg.generate-video.spark_dense_layers': ['',
+      'Spark-Attn 保持稠密的前若干个 Transformer 块（发布版：0）',
+      'Spark-Attn 保持稠密的前若干個 Transformer 區塊（發布版：0）'],
+  'cfg.generate-video.spark_dense_steps': ['',
+      'Spark-Attn 保持稠密的前若干去噪步；-1（默认）为发布版的预热：步数的'
+      + '五分之一，向上取整',
+      'Spark-Attn 保持稠密的前若干去噪步；-1（預設）為發布版的預熱：步數的'
+      + '五分之一，向上取整'],
+  'cfg.generate-video.spark_min_tokens': ['',
+      '行数少于此值的前向保持稠密（发布版：8192，稀疏路径从这里开始划算）',
+      '列數少於此值的前向保持稠密（發布版：8192，稀疏路徑從這裡開始划算）'],
+  'cfg.generate-video.spark_mode': ['',
+      '运行 Spark-Attn 的哪些部分：\'full\'（默认）、\'reblock_only\'（尾部'
+      + '用普通块均值）、\'reweight_only\'（沿用序列自身的块顺序）、'
+      + '\'topk_only\'（两者都不用：块 top-k 加块均值，即基线）',
+      '執行 Spark-Attn 的哪些部分：\'full\'（預設）、\'reblock_only\'（尾部'
+      + '用普通區塊均值）、\'reweight_only\'（沿用序列自身的區塊順序）、'
+      + '\'topk_only\'（兩者都不用：區塊 top-k 加區塊均值，即基線）'],
   'cfg.generate-video.sol_local_radius': ['',
       '在 query 自身所在块的两侧，各有多少个 key 块始终精确、从不被路由。块'
       + '质心最不具代表性的地方，恰恰就是 query 区分度最高的地方，所以对角线'
@@ -7194,6 +7228,60 @@ const STRINGS = {
       + 'generate-video（未接 init_latent）跑網格的前一部分，精修的（接了 '
       + 'init_latent）跑其餘部分。不設：適配器自己的（fast）。其他適配器忽'
       + '略此項'],
+  'cfg.minimax-h3-model-config.video_attention_chunks': ['',
+      '视频 token 注意力图的简写：把生成的片段按潜在帧切成这么多段（chunk），'
+      + '每段在生成帧之间只关注自己——提示词、音轨、关键帧、引导和参考仍被所有'
+      + '帧关注、也关注所有帧。配合 `video_attention_guide`，相邻两段共享那么多'
+      + '潜在帧（双向），相当于一次生成里模拟逐段续写、每段接着上一段的尾巴。'
+      + '长片段更快（关注的视频帧对更少）。0（默认）：所有帧互相关注。不能与 '
+      + '`video_attention_map` 同用，也不能与 VDN 或流式（TaoMate）DiT 同用；'
+      + 'sol_attn、spark_attn 与 sage_attn 可在其下运行',
+      '影片 token 注意力圖的簡寫：把生成的片段按潛在影格切成這麼多段（chunk），'
+      + '每段在生成影格之間只關注自己——提示詞、音軌、關鍵影格、引導和參考仍被所'
+      + '有影格關注、也關注所有影格。配合 `video_attention_guide`，相鄰兩段共享'
+      + '那麼多潛在影格（雙向），相當於一次生成裡模擬逐段續寫、每段接著上一段的'
+      + '尾巴。長片段更快（關注的影片影格對更少）。0（預設）：所有影格互相關注。'
+      + '不能與 `video_attention_map` 同用，也不能與 VDN 或串流（TaoMate）DiT '
+      + '同用；sol_attn、spark_attn 與 sage_attn 可在其下執行'],
+  'cfg.minimax-h3-model-config.video_attention_guide': ['',
+      '配合 `video_attention_chunks`：每段末尾有多少潜在帧被下一段关注，并反过来'
+      + '关注下一段（双向：只单向关注时，每次测试里下一段在几帧后都切到新镜头）。'
+      + '约 6 相当于 22 帧的续写引导；至多为最短一段。0：各段互不共享（各自成镜）',
+      '配合 `video_attention_chunks`：每段末尾有多少潛在影格被下一段關注，並反'
+      + '過來關注下一段（雙向：只單向關注時，每次測試裡下一段在幾格後都切到新鏡'
+      + '頭）。約 6 相當於 22 格的續寫引導；至多為最短一段。0：各段互不共享'
+      + '（各自成鏡）'],
+  'cfg.minimax-h3-model-config.video_attention_map': ['',
+      '完整的视频 token 注意力图：在生成片段的 N 个时间段上的 0/1 方阵，按 JSON '
+      + '行书写——"[[1,1,0],[1,1,1],[0,1,1]]"——第 i 行是第 i 段的帧所关注的段。'
+      + '任意模式：一段除相邻段外也可关注远处的段（作为场景参考的关键帧组）；'
+      + '对角线必须为 1。段长由 `video_attention_chunk_frames` 给出，否则为片段'
+      + '潜在帧的 N 个近似等长段。非生成视频的行都保持全关注。不能与 '
+      + '`video_attention_chunks` 同用',
+      '完整的影片 token 注意力圖：在生成片段的 N 個時間段上的 0/1 方陣，按 JSON '
+      + '列書寫——"[[1,1,0],[1,1,1],[0,1,1]]"——第 i 列是第 i 段的影格所關注的段。'
+      + '任意模式：一段除相鄰段外也可關注遠處的段（作為場景參考的關鍵影格組）；'
+      + '對角線必須為 1。段長由 `video_attention_chunk_frames` 給出，否則為片段'
+      + '潛在影格的 N 個近似等長段。非生成影片的列都保持全關注。不能與 '
+      + '`video_attention_chunks` 同用'],
+  'cfg.minimax-h3-model-config.video_attention_chunk_frames': ['',
+      '配合 `video_attention_map`：每段的长度（潜在帧），JSON 数组或逗号列表'
+      + '（"29,6,30,6,36"），总和须等于片段的潜在帧数（T 帧的片段至多 1 + '
+      + '(T - 1) / 4；日志会给出）。空：N 个近似等长段',
+      '配合 `video_attention_map`：每段的長度（潛在影格），JSON 陣列或逗號列表'
+      + '（"29,6,30,6,36"），總和須等於片段的潛在影格數（T 格的片段至多 1 + '
+      + '(T - 1) / 4；日誌會給出）。空：N 個近似等長段'],
+  'cfg.minimax-h3-model-config.video_attention_pins': ['',
+      '配合视频 token 注意力图：generate-video 的钉住画面（pin_latents）如何参与。'
+      + '`all`（默认）：与所有条件行一样，被每个生成帧关注、也关注每个生成帧——'
+      + '于是每段都看得到每张钉住画面，钉住画面之前的段会照搬它。`chunk`：钉住'
+      + '画面跟随它所在帧的段——能关注它所在潜在帧的帧才关注它，它也只关注那一帧'
+      + '所关注的，就像那一段单独生成时看到它一样',
+      '配合影片 token 注意力圖：generate-video 的釘住畫面（pin_latents）如何參與。'
+      + '`all`（預設）：與所有條件列一樣，被每個生成影格關注、也關注每個生成影格'
+      + '——於是每段都看得到每張釘住畫面，釘住畫面之前的段會照搬它。`chunk`：釘'
+      + '住畫面跟隨它所在影格的段——能關注它所在潛在影格的影格才關注它，它也只'
+      + '關注那一格所關注的，就像那一段單獨生成時看到它一樣'],
   'cfg.minimax-h3-model-config.refine_shift': ['',
       '仅用于精修：从 `refine_start_sigma` 往后各步所遵循的 shift，即在均匀'
       + '间隔的未平移 sigma 上取 s x / (1 + (s - 1) x)。6 为发布版的取值',
@@ -10769,31 +10857,240 @@ const STRINGS = {
       '修復（x1）或放大（x2、x4）後的影像，平面 RGB [3, sH, sW]，每輸入一張'
       + '輸出一張，帶著輸入的邊帶'],
 
+  // ---- meshes (visual) ----
+  'stage.generate-mesh.name': ['', '生成网格', '生成網格'],
+  'stage.generate-mesh.doc': ['',
+      '图片生成 3D：输入抠好的物体图片，输出带纹理的三角网格（vpipe.mesh/1）'
+      + '——TRELLIS.2（先生成稀疏结构，再在其上生成形状与纹理潜变量，解码为'
+      + '对偶网格的网格），或 Pixal3D：多视角带位姿图片上的 TRELLIS.2'
+      + '（`views`）。save-mesh 把它写成 GLB。',
+      '影像生成 3D：輸入去背好的物體影像，輸出帶紋理的三角網格（vpipe.mesh/1）'
+      + '——TRELLIS.2（先生成稀疏結構，再在其上生成形狀與紋理潛變量，解碼為'
+      + '對偶網格的網格），或 Pixal3D：多視角帶位姿影像上的 TRELLIS.2'
+      + '（`views`）。save-mesh 把它寫成 GLB。'],
+  'cfg.generate-mesh.hf_dir': ['',
+      '图片生成 3D 模型：模型库中的键（microsoft/TRELLIS.2-4B，带位姿的'
+      + '多视角用 TencentARC/Pixal3D），或其目录（pipeline.json——Pixal3D 为 '
+      + 'pipeline_mv.json——与 ckpts/ 并列）',
+      '影像生成 3D 模型：模型庫中的鍵（microsoft/TRELLIS.2-4B，帶位姿的'
+      + '多視角用 TencentARC/Pixal3D），或其目錄（pipeline.json——Pixal3D 為 '
+      + 'pipeline_mv.json——與 ckpts/ 並列）'],
+  'cfg.generate-mesh.family': ['',
+      '模型家族；auto 从检查点判断（trellis2：单张图片；pixal3d：带位姿的'
+      + '多视角，见 `views`）',
+      '模型家族；auto 從檢查點判斷（trellis2：單張影像；pixal3d：帶位姿的'
+      + '多視角，見 `views`）'],
+  'cfg.generate-mesh.ss_decoder': ['',
+      'TRELLIS.2 的稀疏结构解码器：microsoft/TRELLIS-image-large（模型库键'
+      + '或目录），或其 ckpts/ss_dec_conv3d_16l8_fp16.safetensors。留空：'
+      + 'Pixal3D 用其自带的，否则在模型树中 hf_dir 旁边寻找',
+      'TRELLIS.2 的稀疏結構解碼器：microsoft/TRELLIS-image-large（模型庫鍵'
+      + '或目錄），或其 ckpts/ss_dec_conv3d_16l8_fp16.safetensors。留空：'
+      + 'Pixal3D 用其自帶的，否則在模型樹中 hf_dir 旁邊尋找'],
+  'cfg.generate-mesh.image_encoder': ['',
+      '图片编码器：facebook/dinov3-vitl16-pretrain-lvd1689m（在 Hugging Face '
+      + '上需申请；DINOv3 许可）。留空：在模型树中 hf_dir 旁边寻找',
+      '影像編碼器：facebook/dinov3-vitl16-pretrain-lvd1689m（在 Hugging Face '
+      + '上需申請；DINOv3 授權）。留空：在模型樹中 hf_dir 旁邊尋找'],
+  'cfg.generate-mesh.pipeline': ['',
+      'auto（默认）：发布版的——TRELLIS.2 为 1024_cascade，Pixal3D 为 '
+      + '1536_cascade。1024_cascade：先在 512 生成形状，再在其上采样的结构上'
+      + '以 1024 生成，网格位于 1024^3 网格上；1536_cascade（Pixal3D）：同样'
+      + '做到最高 1536，结构达到 49,152 个体素或更多时每次降 128；512'
+      + '（TRELLIS.2）：单阶段，512^3 网格——更快、更粗',
+      'auto（預設）：發布版的——TRELLIS.2 為 1024_cascade，Pixal3D 為 '
+      + '1536_cascade。1024_cascade：先在 512 生成形狀，再在其上取樣的結構上'
+      + '以 1024 生成，網格位於 1024^3 網格上；1536_cascade（Pixal3D）：同樣'
+      + '做到最高 1536，結構達到 49,152 個體素或更多時每次降 128；512'
+      + '（TRELLIS.2）：單階段，512^3 網格——更快、更粗'],
+  'cfg.generate-mesh.views': ['',
+      'Pixal3D：带位姿的多视角——含 transforms.json 的目录（camera_angle_x、'
+      + 'mesh_scale、frames [{file_path, transform_matrix}]，矩阵为 Blender 坐标'
+      + '系下的相机到世界，第一帧为正面）及其列出的图片，每张都须去背（带 '
+      + 'alpha）。图片端口不接时，本阶段在这些视角上运行一次后结束',
+      'Pixal3D：帶位姿的多視角——含 transforms.json 的目錄（camera_angle_x、'
+      + 'mesh_scale、frames [{file_path, transform_matrix}]，矩陣為 Blender 座標'
+      + '系下的相機到世界，第一幀為正面）及其列出的影像，每張都須去背（帶 '
+      + 'alpha）。影像端口不接時，本階段在這些視角上執行一次後結束'],
+  'cfg.generate-mesh.num_views': ['',
+      'Pixal3D：只取 `views` 的前这么多帧；0（默认）取全部',
+      'Pixal3D：只取 `views` 的前這麼多幀；0（預設）取全部'],
+  'cfg.generate-mesh.naf': ['',
+      'Pixal3D：NAF 上采样器（valeoai/NAF 的 naf_release.pth，或其目录）。'
+      + '留空：在模型树中 hf_dir 旁边寻找',
+      'Pixal3D：NAF 上取樣器（valeoai/NAF 的 naf_release.pth，或其目錄）。'
+      + '留空：在模型樹中 hf_dir 旁邊尋找'],
+  'cfg.generate-mesh.texture': ['',
+      'uv（默认）：网格简化、展开 UV（xatlas），把纹理模型的颜色、金属度与粗糙度'
+      + '烘焙进纹理，与发布版导出的一样；vertex：逐顶点颜色与 _METALLIC / '
+      + '_ROUGHNESS 属性，没有 UV；none：只要形状（不运行纹理模型——省约三分之一'
+      + '时间）',
+      'uv（預設）：網格簡化、展開 UV（xatlas），把紋理模型的顏色、金屬度與粗糙度'
+      + '烘焙進紋理，與發布版匯出的一樣；vertex：逐頂點顏色與 _METALLIC / '
+      + '_ROUGHNESS 屬性，沒有 UV；none：只要形狀（不執行紋理模型——省約三分之一'
+      + '時間）'],
+  'cfg.generate-mesh.faces': ['',
+      '把网格简化到至多这么多三角形（meshoptimizer）。0（默认）：`texture: uv` '
+      + '时 1,000,000（发布版的导出），其他情况保留所有面；-1：从不简化',
+      '把網格簡化到至多這麼多三角形（meshoptimizer）。0（預設）：`texture: uv` '
+      + '時 1,000,000（發布版的匯出），其他情況保留所有面；-1：從不簡化'],
+  'cfg.generate-mesh.texture_size': ['',
+      '烘焙纹理的边长（纹素），256 .. 8192（`texture: uv`）',
+      '烘焙紋理的邊長（紋素），256 .. 8192（`texture: uv`）'],
+  'cfg.generate-mesh.seed': ['',
+      '噪声的种子（torch 的 CPU 生成器，按参考实现的顺序抽取）：同一张图片'
+      + '与种子得到同一个网格',
+      '雜訊的種子（torch 的 CPU 產生器，按參考實作的順序抽取）：同一張影像'
+      + '與種子得到同一個網格'],
+  'cfg.generate-mesh.steps': ['',
+      '每个流阶段的采样步数；0（默认）取发布版的（12）',
+      '每個流階段的取樣步數；0（預設）取發布版的（12）'],
+  'cfg.generate-mesh.i8_gemm': ['',
+      '加速模式（有损）：流模型各块的投影——q|k|v、两个注意力的输出、交叉'
+      + '查询、MLP 的两层——走 int8 GEMM 档位；条件投影、输入/输出/时间层、'
+      + '图像编码器和解码器保持原样。仅矩阵核心（M5 及之后）：其他 GPU 上'
+      + '不起作用。环境变量 VPIPE_I8_GEMM 优先',
+      '加速模式（有損）：流模型各區塊的投影——q|k|v、兩個注意力的輸出、交叉'
+      + '查詢、MLP 的兩層——走 int8 GEMM 檔位；條件投影、輸入/輸出/時間層、'
+      + '影像編碼器和解碼器保持原樣。僅矩陣核心（M5 及之後）：其他 GPU 上'
+      + '不起作用。環境變數 VPIPE_I8_GEMM 優先'],
+  'cfg.generate-mesh.i8_gemm_tier': ['',
+      'i8_gemm 用哪种 int8：accurate（默认）每次调用以 64 为组量化 bf16 '
+      + '权重；fast 和 token 以旋转分组或逐通道把投影常驻为 int8（约为其'
+      + '字节数的一半）；token_plain 同 token 但不旋转',
+      'i8_gemm 用哪種 int8：accurate（預設）每次呼叫以 64 為組量化 bf16 '
+      + '權重；fast 和 token 以旋轉分組或逐通道把投影常駐為 int8（約為其'
+      + '位元組數的一半）；token_plain 同 token 但不旋轉'],
+  'cfg.generate-mesh.sage_attn': ['',
+      '加速模式（有损）：流模型的注意力用 SageAttention 的 int8 QK（每个'
+      + '查询行数 4096 及以上的调用：结构模型的 4096 个体素、形状与纹理模型'
+      + '的 token；Q、K 逐 token，K 以其均值平滑）。仅矩阵核心（M5 及之'
+      + '后）：其他 GPU 上不起作用',
+      '加速模式（有損）：流模型的注意力用 SageAttention 的 int8 QK（每個'
+      + '查詢列數 4096 及以上的呼叫：結構模型的 4096 個體素、形狀與紋理模型'
+      + '的 token；Q、K 逐 token，K 以其均值平滑）。僅矩陣核心（M5 及之'
+      + '後）：其他 GPU 上不起作用'],
+  'cfg.generate-mesh.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8',
+      '配合 sage_attn：P*V 也用 int8'],
+  'cfg.generate-mesh.autotune': ['',
+      'int8 accurate 档位的 split-K 调优器是否实测：false 取认为最快的'
+      + '选择、不计时，使运行逐位可重复。默认 true',
+      'int8 accurate 檔位的 split-K 調優器是否實測：false 取認為最快的'
+      + '選擇、不計時，使執行逐位元可重現。預設 true'],
+  'port.generate-mesh.in.image': ['',
+      '抠好的物体：平面 RGBA [4, H, W]（load-image `alpha: keep`），u8 或 '
+      + '[0, 1] 的 f16 / f32；或 RGB [3, H, W] 并在 iport1 给遮罩。Pixal3D '
+      + '时不接：输入为 `views`',
+      '去背好的物體：平面 RGBA [4, H, W]（load-image `alpha: keep`），u8 或 '
+      + '[0, 1] 的 f16 / f32；或 RGB [3, H, W] 並在 iport1 給遮罩。Pixal3D '
+      + '時不接：輸入為 `views`'],
+  'port.generate-mesh.in.mask': ['',
+      '可选：RGB 图片的透明度，[1, H, W] 或 [H, W]，每张图片一个节拍',
+      '可選：RGB 影像的透明度，[1, H, W] 或 [H, W]，每張影像一個節拍'],
+  'port.generate-mesh.in.text': ['',
+      '为文本生成 3D 的家族保留：目前没有家族接受提示词',
+      '為文字生成 3D 的家族保留：目前沒有家族接受提示詞'],
+  'port.generate-mesh.out.mesh': ['',
+      '每张图片一个网格（vpipe.mesh/1）：位置与索引；`texture: uv` 时还有法线、'
+      + 'UV 与基础色 / 金属粗糙度纹理，`texture: vertex` 时有颜色与 _METALLIC '
+      + '/ _ROUGHNESS；glTF 的坐标系',
+      '每張影像一個網格（vpipe.mesh/1）：位置與索引；`texture: uv` 時還有法線、'
+      + 'UV 與基礎色 / 金屬粗糙度紋理，`texture: vertex` 時有顏色與 _METALLIC '
+      + '/ _ROUGHNESS；glTF 的座標系'],
+  'stage.save-mesh.name': ['', '保存网格', '儲存網格'],
+  'stage.save-mesh.doc': ['',
+      '终点：把网格（vpipe.mesh/1）写成 GLB 文件——glTF 2.0 二进制，纹理内嵌。'
+      + 'load-mesh 的搭档，也是 generate-mesh 图的终点。',
+      '終點：把網格（vpipe.mesh/1）寫成 GLB 檔案——glTF 2.0 二進位，紋理內嵌。'
+      + 'load-mesh 的搭檔，也是 generate-mesh 圖的終點。'],
+  'cfg.save-mesh.path': ['',
+      '要写的 .glb 文件。开启 `numbered` 时它是模板：节拍的序号插在扩展名前',
+      '要寫的 .glb 檔案。開啟 `numbered` 時它是範本：節拍的序號插在副檔名前'],
+  'cfg.save-mesh.numbered': ['',
+      '每个网格一个文件，从 1 编号——`x.glb` 变为 `x-000001.glb`。关闭（默认）'
+      + '时每个网格都写到 `path`，最后一个留下',
+      '每個網格一個檔案，從 1 編號——`x.glb` 變為 `x-000001.glb`。關閉（預設）'
+      + '時每個網格都寫到 `path`，最後一個留下'],
+  'cfg.save-mesh.texture_format': ['',
+      '已解码的纹理在文件中的存储方式：png（无损，默认）或 jpeg（更小；带透明'
+      + '度的纹理仍为 png）。以编码形式到达的纹理（load-mesh 的默认）原样写入',
+      '已解碼的紋理在檔案中的儲存方式：png（無損，預設）或 jpeg（更小；帶透明'
+      + '度的紋理仍為 png）。以編碼形式到達的紋理（load-mesh 的預設）原樣寫入'],
+  'cfg.save-mesh.jpeg_quality': ['', 'JPEG 质量，0..1', 'JPEG 品質，0..1'],
+  'cfg.save-mesh.compute_normals': ['',
+      '网格没有法线时按面计算逐顶点法线；没有法线时查看器会平面着色，体素提取'
+      + '的网格会露出每个面片',
+      '網格沒有法線時按面計算逐頂點法線；沒有法線時檢視器會平面著色，體素擷取'
+      + '的網格會露出每個面片'],
+  'port.save-mesh.in.mesh': ['',
+      '网格（vpipe.mesh/1：张量列表，位置 F32 [V, 3] 与索引 U32 [F, 3]，可选'
+      + '法线、uv、颜色与纹理），由 generate-mesh 与 load-mesh 发出',
+      '網格（vpipe.mesh/1：張量清單，位置 F32 [V, 3] 與索引 U32 [F, 3]，可選'
+      + '法線、uv、顏色與紋理），由 generate-mesh 與 load-mesh 發出'],
+  'stage.load-mesh.name': ['', '加载网格', '載入網格'],
+  'stage.load-mesh.doc': ['',
+      '来源：读取 glTF 2.0 文件（.glb / .gltf），把每个三角形图元作为一个网格'
+      + '（vpipe.mesh/1）发出，节点变换已应用。纹理默认保持编码。save-mesh 的'
+      + '搭档。',
+      '來源：讀取 glTF 2.0 檔案（.glb / .gltf），把每個三角形圖元作為一個網格'
+      + '（vpipe.mesh/1）發出，節點變換已套用。紋理預設保持編碼。save-mesh 的'
+      + '搭檔。'],
+  'cfg.load-mesh.path': ['',
+      '一个 .glb 或 .gltf 文件，或它们的数组，按顺序读取',
+      '一個 .glb 或 .gltf 檔案，或它們的陣列，依序讀取'],
+  'cfg.load-mesh.decode_textures': ['',
+      '把内嵌纹理解码为平面 U8 图片。关闭（默认）时保持编码字节，load -> '
+      + 'save 往返无损',
+      '把內嵌紋理解碼為平面 U8 影像。關閉（預設）時保持編碼位元組，load -> '
+      + 'save 往返無損'],
+  'cfg.load-mesh.merge': ['',
+      '把文件的所有三角形图元合并为一个网格。一个网格只有一种材质，所以图元'
+      + '材质不同的文件会被拒绝；关闭（默认）时每个图元一个网格',
+      '把檔案的所有三角形圖元合併為一個網格。一個網格只有一種材質，所以圖元'
+      + '材質不同的檔案會被拒絕；關閉（預設）時每個圖元一個網格'],
+  'port.load-mesh.in.trigger': ['',
+      '可选的节奏节拍；每拍读下一个文件。未连接时读完所有文件后结束',
+      '可選的節奏節拍；每拍讀下一個檔案。未連接時讀完所有檔案後結束'],
+  'port.load-mesh.out.mesh': ['',
+      '文件中每个三角形图元一个网格（vpipe.mesh/1），位于场景坐标系（节点变换'
+      + '已应用），材质系数在表头，纹理作为条目',
+      '檔案中每個三角形圖元一個網格（vpipe.mesh/1），位於場景座標系（節點變換'
+      + '已套用），材質係數在表頭，紋理作為條目'],
+
   // ---- Depth Estimate (vision) ----
   'stage.depth-estimate.name': ['', '深度估计', '深度估計'],
   'stage.depth-estimate.doc': ['',
-      '度量深度：以图片自身的尺寸给出每个像素以米为单位的深度，焦距来自调用'
-      + '方、EXIF 或模型的估计。可处理单张图片，也可把节拍当作一段视频。模型'
-      + '由 hf_dir 选定（目前为 Depth Pro 2），并由其家族在 model_config 输入'
-      + '端口上的模型配置源设置。',
-      '度量深度：以影像自身的尺寸給出每個像素以公尺為單位的深度，焦距來自呼'
-      + '叫方、EXIF 或模型的估計。可處理單張影像，也可把節拍當作一段影片。模'
-      + '型由 hf_dir 選定（目前為 Depth Pro 2），並由其家族在 model_config 輸'
-      + '入埠上的模型設定源設定。'],
+      '深度：以图片自身的尺寸给出每个像素的深度——以米为单位（Depth Pro 2，'
+      + '焦距来自调用方、EXIF 或模型的估计），或以模型自己的尺度（Depth '
+      + 'Anything 3，附每个像素的置信度）。可处理单张图片，也可把节拍当作一段'
+      + '视频。模型由 hf_dir 选定，并由其家族在 model_config 输入端口上的模型'
+      + '配置源设置。',
+      '深度：以影像自身的尺寸給出每個像素的深度——以公尺為單位（Depth Pro 2，'
+      + '焦距來自呼叫方、EXIF 或模型的估計），或以模型自己的尺度（Depth '
+      + 'Anything 3，附每個像素的信賴度）。可處理單張影像，也可把節拍當作一段'
+      + '影片。模型由 hf_dir 選定，並由其家族在 model_config 輸入埠上的模型'
+      + '設定源設定。'],
   'cfg.depth-estimate.hf_dir': ['',
-      '深度模型：模型库中的键或其目录的路径。目前为 Depth Pro 2'
-      + '（apple/DepthPro2-S、-B、-L 或 -H：S 最快，H 最准确）；它自己的参'
-      + '数来自 model_config 输入端口上的 depth-pro2-model-config 源',
-      '深度模型：模型庫中的鍵或其目錄的路徑。目前為 Depth Pro 2'
-      + '（apple/DepthPro2-S、-B、-L 或 -H：S 最快，H 最準確）；它自己的參'
-      + '數來自 model_config 輸入埠上的 depth-pro2-model-config 源'],
+      '深度模型：模型库中的键或其目录的路径——Depth Pro 2（apple/DepthPro2-S'
+      + '、-B、-L 或 -H：度量深度）或 Depth Anything 3（depth-anything/'
+      + 'DA3-SMALL … DA3-GIANT-1.1：相对深度，附置信度）。它自己的参数来自其'
+      + '家族在 model_config 输入端口上的模型配置源（depth-pro2-model-config'
+      + '、depth-anything-3-model-config）',
+      '深度模型：模型庫中的鍵或其目錄的路徑——Depth Pro 2（apple/DepthPro2-S'
+      + '、-B、-L 或 -H：度量深度）或 Depth Anything 3（depth-anything/'
+      + 'DA3-SMALL … DA3-GIANT-1.1：相對深度，附信賴度）。它自己的參數來自其'
+      + '家族在 model_config 輸入埠上的模型設定源（depth-pro2-model-config'
+      + '、depth-anything-3-model-config）'],
   'cfg.depth-estimate.mode': ['',
       '"picture"（默认）：每个节拍各自独立，焦距各自求。"video"：所有节拍是'
       + '同一段视频，按模型读视频的方式处理（Depth Pro 2：交叉淡化的片段或逐'
-      + '帧，见其模型配置的 video_mode、window 与 overlap），只用一个焦距',
+      + '帧，见其模型配置的 video_mode、window 与 overlap；Depth Anything 3：'
+      + '每 window 个视角一个片段，各自缩放到前一个片段），只用一个焦距',
       '"picture"（預設）：每個節拍各自獨立，焦距各自求。"video"：所有節拍是'
       + '同一段影片，按模型讀影片的方式處理（Depth Pro 2：交叉淡化的片段或逐'
-      + '格，見其模型設定的 video_mode、window 與 overlap），只用一個焦距'],
+      + '格，見其模型設定的 video_mode、window 與 overlap；Depth Anything 3：'
+      + '每 window 個視角一個片段，各自縮放到前一個片段），只用一個焦距'],
   'cfg.depth-estimate.f_px': ['',
       '输入的焦距（像素），已知时填写（标定过的相机）。0（默认）：取自图片'
       + ' EXIF，否则估计',
@@ -10805,12 +11102,12 @@ const STRINGS = {
       '中繼資料輸入埠的 EXIF 帶有 FocalLengthIn35mmFilm 時，用它求焦距（與'
       + '參考實作相同）。預設 true'],
   'cfg.depth-estimate.i8_gemm': ['',
-      '加速模式（有损）：编码器（及焦距估计器）各块的投影——q|k|v、注意力'
-      + '输出、MLP 的两层——走 int8 GEMM 档位；图块嵌入和解码器保持 f16。'
+      '加速模式（有损）：ViT（及 Depth Pro 2 焦距估计器）各块的投影——q|k|v、注意力'
+      + '输出、MLP 的两层——走 int8 GEMM 档位；图块嵌入和各个头保持 f16。'
       + '仅矩阵核心（M5 及之后）：其他 GPU 上不起作用。环境变量 '
       + 'VPIPE_I8_GEMM 优先',
-      '加速模式（有損）：編碼器（及焦距估計器）各區塊的投影——q|k|v、注意力'
-      + '輸出、MLP 的兩層——走 int8 GEMM 檔位；圖塊嵌入和解碼器保持 f16。'
+      '加速模式（有損）：ViT（及 Depth Pro 2 焦距估計器）各區塊的投影——q|k|v、注意力'
+      + '輸出、MLP 的兩層——走 int8 GEMM 檔位；圖塊嵌入和各個頭保持 f16。'
       + '僅矩陣核心（M5 及之後）：其他 GPU 上不起作用。環境變數 '
       + 'VPIPE_I8_GEMM 優先'],
   'cfg.depth-estimate.i8_gemm_tier': ['',
@@ -10851,10 +11148,10 @@ const STRINGS = {
       + 'FocalLengthIn35mmFilm 給出焦距'],
   'port.depth-estimate.in.model_config': ['',
       '可选：模型自己的参数，来自其家族的模型配置源'
-      + '（depth-pro2-model-config）。加载时生效：第一个节拍设置模型；之后不'
+      + '（depth-pro2-model-config、depth-anything-3-model-config）。加载时生效：第一个节拍设置模型；之后不'
       + '同的节拍会被报告且不生效。未接时用发布时的默认值',
       '選用：模型自己的參數，來自其家族的模型設定源'
-      + '（depth-pro2-model-config）。載入時生效：第一個節拍設定模型；之後不'
+      + '（depth-pro2-model-config、depth-anything-3-model-config）。載入時生效：第一個節拍設定模型；之後不'
       + '同的節拍會被回報且不生效。未接時用發佈時的預設值'],
   'port.depth-estimate.out.depth': ['',
       'f32 [1, H, W]：每个像素以米为单位的深度（模型看不到深度处为无穷大，'
@@ -10871,6 +11168,29 @@ const STRINGS = {
       + '视频则按第一帧）缩放',
       'u8 [3, H, W]：逆深度經 Turbo 色圖上色，遠處深藍、近處深紅，按影像（'
       + '影片則按第一格）縮放'],
+  'port.depth-estimate.out.confidence': ['',
+      'f32 [1, H, W]：每个像素的置信度，越高越可靠，模型家族提供时才有'
+      + '（Depth Anything 3）',
+      'f32 [1, H, W]：每個像素的信賴度，越高越可靠，模型家族提供時才有'
+      + '（Depth Anything 3）'],
+  'port.depth-estimate.out.cameras': ['',
+      'vpipe.cameras/1 {views: [{width, height, intrinsics [9], extrinsics '
+      + '[16]}]}，每帧一个视图：模型家族估计的相机（Depth Anything 3），K 以图片'
+      + '像素为单位，世界到相机按行存储、OpenCV 坐标轴，视频的世界为其第一帧的相'
+      + '机，平移与深度同单位；家族不估计相机时没有输出。给定焦距（f_px 或 EXIF）的图片'
+      + '改为输出该相机：K = [f, 0, W/2; 0, f, H/2; 0, 0, 1]，世界到相机为单位矩阵'
+      + '（Depth Anything 3 的任意视图模型以其为条件；单目 / 度量模型不估计相机）',
+      'vpipe.cameras/1 {views: [{width, height, intrinsics [9], extrinsics '
+      + '[16]}]}，每格一個視圖：模型家族估計的相機（Depth Anything 3），K 以影像'
+      + '像素為單位，世界到相機按列存放、OpenCV 座標軸，影片的世界為其第一格的相'
+      + '機，平移與深度同單位；家族不估計相機時沒有輸出。給定焦距（f_px 或 EXIF）的圖片'
+      + '改為輸出該相機：K = [f, 0, W/2; 0, f, H/2; 0, 0, 1]，世界到相機為單位矩陣'
+      + '（Depth Anything 3 的任意視圖模型以其為條件；單目 / 度量模型不估計相機）'],
+  'port.depth-estimate.out.sky': ['',
+      'f32 [1, H, W]：每个像素的天空分数，0.3 及以上为天空，模型家族提供时才有'
+      + '（Depth Anything 3 的单目 / 度量模型；其天空处的深度按参考实现设为远处）',
+      'f32 [1, H, W]：每個像素的天空分數，0.3 及以上為天空，模型家族提供時才有'
+      + '（Depth Anything 3 的單目 / 度量模型；其天空處的深度依參考實作設為遠處）'],
 
   // ---- ACE-Music Model Config ----
   'stage.ace-music-model-config.name': ['',
@@ -11034,6 +11354,67 @@ const STRINGS = {
       + 'model_config 輸入埠使用'],
 
   // ---- Pose Estimate (vision) ----
+  'stage.normal-estimate.name': ['', '法线估计', '法線估計'],
+  'stage.normal-estimate.doc': ['',
+      '表面法线：每个像素在相机坐标系中的单位法线，与图片同尺寸。模型由 hf_dir 选定'
+      + '（Sapiens 2 normal）。',
+      '表面法線：每個像素在相機座標系中的單位法線，與影像同尺寸。模型由 hf_dir 選定'
+      + '（Sapiens 2 normal）。'],
+  'cfg.normal-estimate.hf_dir': ['',
+      '法线模型：模型库中的键，或其目录或检查点的路径：Sapiens 2 normal'
+      + '（facebook/sapiens2-normal-0.4b、-0.8b、-1b、-5b）',
+      '法線模型：模型庫中的鍵，或其目錄或檢查點的路徑：Sapiens 2 normal'
+      + '（facebook/sapiens2-normal-0.4b、-0.8b、-1b、-5b）'],
+  'cfg.normal-estimate.background': ['',
+      '彩色图中遮罩（iport1）标为背景之处：\'black\'（默认，原版演示的做法）或'
+      + ' \'picture\'（图片自己的像素）。法线保留每个像素',
+      '彩色圖中遮罩（iport1）標為背景之處：\'black\'（預設，原版示範的做法）或'
+      + ' \'picture\'（影像自己的像素）。法線保留每個像素'],
+  'cfg.normal-estimate.i8_gemm': ['',
+      '加速模式（有损）：主干各块的投影——q|k|v、注意力输出、MLP 的两层——'
+      + '走 int8 GEMM 档位；图块嵌入与头部保持 f16。仅限矩阵核心（M5 及以后）：'
+      + '其他设备上不起作用。环境变量 VPIPE_I8_GEMM 优先',
+      '加速模式（有損）：主幹各區塊的投影——q|k|v、注意力輸出、MLP 的兩層——'
+      + '走 int8 GEMM 檔位；圖塊嵌入與頭部保持 f16。僅限矩陣核心（M5 及以後）：'
+      + '其他裝置上不起作用。環境變數 VPIPE_I8_GEMM 優先'],
+  'cfg.normal-estimate.i8_gemm_tier': ['',
+      'i8_gemm 运行哪一档 int8：\'accurate\'（默认）每次调用按 64 一组量化 f16 '
+      + '权重；\'fast\' 与 \'token\' 把投影以 int8 保存，分别按旋转分组或按通道；'
+      + '\'token_plain\' 同上但不旋转',
+      'i8_gemm 執行哪一檔 int8：\'accurate\'（預設）每次呼叫按 64 一組量化 f16 '
+      + '權重；\'fast\' 與 \'token\' 把投影以 int8 保存，分別按旋轉分組或按通道；'
+      + '\'token_plain\' 同上但不旋轉'],
+  'cfg.normal-estimate.sage_attn': ['',
+      '加速模式（有损）：每个块的注意力在矩阵核心上用 SageAttention 的 int8 QK'
+      + '（3081 个 token）。仅限矩阵核心（M5 及以后）：其他设备上不起作用',
+      '加速模式（有損）：每個區塊的注意力在矩陣核心上用 SageAttention 的 int8 QK'
+      + '（3081 個 token）。僅限矩陣核心（M5 及以後）：其他裝置上不起作用'],
+  'cfg.normal-estimate.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8',
+      '配合 sage_attn：P*V 也用 int8'],
+  'cfg.normal-estimate.autotune': ['',
+      'int8 accurate 档的 split-K 调优器是否实测：false 时取认为最快的选择、'
+      + '不计时，使运行逐位可重复。默认 true',
+      'int8 accurate 檔的 split-K 調校器是否實測：false 時取認為最快的選擇、'
+      + '不計時，使執行逐位元可重複。預設 true'],
+  'port.normal-estimate.in.image': ['',
+      '每个节拍一张图片或视频帧：平面 RGB TensorBeat [3, H, W]（RGBA [4, H, W]：'
+      + '取其颜色平面），u8，或 [0, 1] 内的 f16 / f32',
+      '每個節拍一張影像或影片格：平面 RGB TensorBeat [3, H, W]（RGBA [4, H, W]：'
+      + '取其顏色平面），u8，或 [0, 1] 內的 f16 / f32'],
+  'port.normal-estimate.in.mask': ['',
+      '可选：每张图片一个前景遮罩，[H, W] 或 [C, H, W]（取第一个平面），u8 / f16 / '
+      + 'f32，大于 0 为前景（尺寸不同时缩放到图片）。只有彩色图的背景依它',
+      '可選：每張影像一個前景遮罩，[H, W] 或 [C, H, W]（取第一個平面），u8 / f16 / '
+      + 'f32，大於 0 為前景（尺寸不同時縮放到影像）。只有彩色圖的背景依它'],
+  'port.normal-estimate.out.normals': ['',
+      'f32 [3, H, W]：每个像素的单位表面法线（x 向右、y 向上、z 朝向相机），'
+      + 'sideband normal_frame \'camera\'',
+      'f32 [3, H, W]：每個像素的單位表面法線（x 向右、y 向上、z 朝向相機），'
+      + 'sideband normal_frame \'camera\''],
+  'port.normal-estimate.out.color': ['',
+      'u8 [3, H, W]：法线画成图片，(n + 1) / 2 * 255——x 为红、y 为绿、z 为蓝',
+      'u8 [3, H, W]：法線畫成影像，(n + 1) / 2 * 255——x 為紅、y 為綠、z 為藍'],
   'stage.pose-estimate.name': ['', '姿态估计', '姿態估計'],
   'stage.pose-estimate.doc': ['',
       '人体姿态：图片中每个人的关键点，人物来自检测器的框（或整张图片）。模型由'
@@ -11049,13 +11430,15 @@ const STRINGS = {
   'cfg.pose-estimate.hf_dir': ['',
       '姿态模型：模型库中的键，或其目录或检查点的路径：Sapiens pose'
       + '（facebook/sapiens-pose-0.3b、-0.6b、-1'
-      + 'b 以及 2B）或 RTMW（akore/rtmw-m-256x192、'
+      + 'b 以及 2B；Sapiens 2：facebook/sapiens2-pose-0.4b、'
+      + '-0.8b、-1b、-5b）或 RTMW（akore/rtmw-m-256x192、'
       + '-l-、-x-、-x-384x288 等）；它自己的参数来自 model'
       + '_config 输入端口上其家族的模型配置源（sapiens-pose-'
       + 'model-config、rtmw-pose-model-config）',
       '姿態模型：模型庫中的鍵，或其目錄或檢查點的路徑：Sapiens pose'
       + '（facebook/sapiens-pose-0.3b、-0.6b、-1'
-      + 'b 以及 2B）或 RTMW（akore/rtmw-m-256x192、'
+      + 'b 以及 2B；Sapiens 2：facebook/sapiens2-pose-0.4b、'
+      + '-0.8b、-1b、-5b）或 RTMW（akore/rtmw-m-256x192、'
       + '-l-、-x-、-x-384x288 等）；它自己的參數來自 model'
       + '_config 輸入埠上其家族的模型設定源（sapiens-pose-m'
       + 'odel-config、rtmw-pose-model-config）'],
@@ -11128,10 +11511,12 @@ const STRINGS = {
       '每個節拍一張影像或影片格：平面 RGB TensorBeat [3, H, W]（RGBA [4, H,'
       + ' W]：取其顏色平面），u8，或 [0, 1] 內的 f16 / f32'],
   'port.pose-estimate.in.boxes': ['',
-      '可选：yolo-detection（或 byte-track）的记录，每张图片一条：其中的人物'
-      + '框即为要估计姿态的人。未接时，整张图片视为一个人',
-      '可選：yolo-detection（或 byte-track）的記錄，每張影像一條：其中的人物'
-      + '框即為要估計姿態的人。未接時，整張影像視為一個人'],
+      '可选：yolo-detection（或 byte-track、person-reid）的记录，每张图片一条：'
+      + '其中的人物框即为要估计姿态的人，框的其他字段（person_id 等）随之带到'
+      + '人物上。未接时，整张图片视为一个人',
+      '可選：yolo-detection（或 byte-track、person-reid）的記錄，每張影像一條：'
+      + '其中的人物框即為要估計姿態的人，框的其他欄位（person_id 等）隨之帶到'
+      + '人物上。未接時，整張影像視為一個人'],
   'port.pose-estimate.in.model_config': ['',
       '可选：模型自己的参数，来自其家族的模型配置源（sapiens-pose-'
       + 'model-config、rtmw-pose-model-config）'
@@ -11276,6 +11661,102 @@ const STRINGS = {
       'u8 [output_channels, H, W]：邊緣處 255，其餘 0（invert 時相反），附帶'
       + '影像的 sideband'],
 
+  // ---- Person Re-ID ----
+  'stage.person-reid.name': ['', '人物重识别', '人物重識別'],
+  'stage.person-reid.doc': ['',
+      '人物重识别：每个人的外观特征和一个持久的身份，人离开又回来、或跟踪器跟丢时仍保持不变。人物来自检测器或跟踪器的框，或姿态记录（用其关键点评判每个裁剪）；记录原样传下，每个人加上 person_id。模型由 hf_dir 选择（PersonViT）。',
+      '人物重識別：每個人的外觀特徵和一個持久的身分，人離開又回來、或追蹤器跟丟時仍保持不變。人物來自偵測器或追蹤器的框，或姿態記錄（用其關鍵點評判每個裁切）；記錄原樣傳下，每個人加上 person_id。模型由 hf_dir 選擇（PersonViT）。'],
+  'cfg.person-reid.hf_dir': ['',
+      '重识别模型：models-DB 键，或其文件夹或检查点的路径——PersonViT（lakeAGI/PersonViTReID-msmt-vitb、-msmt-vits、-market-vitb 等）',
+      '重識別模型：models-DB 鍵，或其資料夾或檢查點的路徑——PersonViT（lakeAGI/PersonViTReID-msmt-vitb、-msmt-vits、-market-vitb 等）'],
+  'cfg.person-reid.feature': ['',
+      '用哪个特征指认一个人："bnneck"（默认）模型 BNNeck 之后的特征，可用固定的相似度区分身份；"backbone" 之前的特征，即原版评测所用（适合排序，不适合阈值）',
+      '用哪個特徵指認一個人："bnneck"（預設）模型 BNNeck 之後的特徵，可用固定的相似度區分身分；"backbone" 之前的特徵，即原版評測所用（適合排序，不適合閾值）'],
+  'cfg.person-reid.match_threshold': ['',
+      '框的外观与已知身份的余弦相似度达到此值即认作该身份。0（默认）：按特征而定（BNNeck 之后 0.5，之前 0.88）',
+      '框的外觀與已知身分的餘弦相似度達到此值即認作該身分。0（預設）：按特徵而定（BNNeck 之後 0.5，之前 0.88）'],
+  'cfg.person-reid.switch_threshold': ['',
+      '跟踪中的框沿用其轨迹的身份，除非其裁剪足以评判且与该身份的相似度低于此值——此时跟踪器已把轨迹带到另一人身上（剪辑切换、交错），该框重新匹配。0（默认）：0.6 x match_threshold',
+      '追蹤中的框沿用其軌跡的身分，除非其裁切足以評判且與該身分的相似度低於此值——此時追蹤器已把軌跡帶到另一人身上（剪輯切換、交錯），該框重新匹配。0（預設）：0.6 x match_threshold'],
+  'cfg.person-reid.trust_tracks': ['',
+      '轨迹 id（来自 byte-track）已被命名的框沿用该身份，不再询问其外观。默认 true',
+      '軌跡 id（來自 byte-track）已被命名的框沿用該身分，不再詢問其外觀。預設 true'],
+  'cfg.person-reid.bank_size': ['',
+      '每个身份记住的特征数（正面、背面、侧面等视角）；满时最旧的移出。默认 16',
+      '每個身分記住的特徵數（正面、背面、側面等視角）；滿時最舊的移出。預設 16'],
+  'cfg.person-reid.forget_after': ['',
+      '身份连续这么多帧未出现即被遗忘。0（默认）：从不',
+      '身分連續這麼多幀未出現即被遺忘。0（預設）：從不'],
+  'cfg.person-reid.max_identities': ['',
+      '最多保留的身份数；超出时最久未见的移出。默认 1024',
+      '最多保留的身分數；超出時最久未見的移出。預設 1024'],
+  'cfg.person-reid.track_memory': ['',
+      '轨迹最后一次出现后，其身份再保留这么多帧。默认 300',
+      '軌跡最後一次出現後，其身分再保留這麼多幀。預設 300'],
+  'cfg.person-reid.min_box_height': ['',
+      '高度不足此像素数的框会被匹配，但从不被记住（新身份、特征库条目）：裁剪太小，无法描述任何人。默认 64',
+      '高度不足此像素數的框會被匹配，但從不被記住（新身分、特徵庫條目）：裁切太小，無法描述任何人。預設 64'],
+  'cfg.person-reid.update_min_score': ['',
+      '检测分数达到此值的框才会被记住。默认 0.5',
+      '偵測分數達到此值的框才會被記住。預設 0.5'],
+  'cfg.person-reid.max_overlap': ['',
+      '被另一人的框覆盖超过此比例的框会被匹配但不被记住（其裁剪含两个人）。默认 0.5',
+      '被另一人的框覆蓋超過此比例的框會被匹配但不被記住（其裁切含兩個人）。預設 0.5'],
+  'cfg.person-reid.require_torso': ['',
+      'boxes 端口接姿态记录时：双肩和双髋的分数都达到 min_keypoint_score 才会被记住。默认 true',
+      'boxes 埠接姿態記錄時：雙肩和雙髖的分數都達到 min_keypoint_score 才會被記住。預設 true'],
+  'cfg.person-reid.min_keypoint_score': ['',
+      '关键点分数达到此值视为可见（配合 require_torso）。默认 0.3',
+      '關鍵點分數達到此值視為可見（配合 require_torso）。預設 0.3'],
+  'cfg.person-reid.min_box_score': ['',
+      '分数达到此值的人物框才会被读取。默认 0.3',
+      '分數達到此值的人物框才會被讀取。預設 0.3'],
+  'cfg.person-reid.person_class': ['',
+      '检测不带 class_name 时人物的 class_id（否则为 "person"）。默认 0（COCO）',
+      '偵測不帶 class_name 時人物的 class_id（否則為 "person"）。預設 0（COCO）'],
+  'cfg.person-reid.max_persons': ['',
+      '每张图片最多这么多人，分数最高的框优先。0（默认）：全部',
+      '每張影像最多這麼多人，分數最高的框優先。0（預設）：全部'],
+  'cfg.person-reid.flip_test': ['',
+      '每个裁剪和它的镜像，两个特征取平均（工作量加倍；非原版评测）。默认 false',
+      '每個裁切和它的鏡像，兩個特徵取平均（工作量加倍；非原版評測）。預設 false'],
+  'cfg.person-reid.batch': ['',
+      '每次前向的裁剪数，1 .. 64。默认 16',
+      '每次前向的裁切數，1 .. 64。預設 16'],
+  'cfg.person-reid.emit_embeddings': ['',
+      '记录中的每个人带上其特征（embedding，D 个数）。默认 true',
+      '記錄中的每個人帶上其特徵（embedding，D 個數）。預設 true'],
+  'cfg.person-reid.gallery_path': ['',
+      '身份的 JSON 文件（vpipe.reid-gallery/1）：存在时在第一张图片时读取，流结束时写入——身份因而从一次运行（或一台摄像机）延续到下一次。在文件中为身份填写的 name 会作为 person_name 随其框输出',
+      '身分的 JSON 檔案（vpipe.reid-gallery/1）：存在時在第一張影像時讀取，串流結束時寫入——身分因而從一次執行（或一台攝影機）延續到下一次。在檔案中為身分填寫的 name 會作為 person_name 隨其框輸出'],
+  'cfg.person-reid.thickness': ['',
+      '叠加图中框的线宽（像素）。0（默认）：按图片大小',
+      '疊加圖中框的線寬（像素）。0（預設）：按影像大小'],
+  'cfg.person-reid.i8_gemm': ['',
+      '加速模式（有损）：骨干网络各块的投影用 int8 GEMM。仅限矩阵核心（M5 及以后），其他机器上无作用。环境变量 VPIPE_I8_GEMM 可覆盖',
+      '加速模式（有損）：骨幹網路各塊的投影用 int8 GEMM。僅限矩陣核心（M5 及以後），其他機器上無作用。環境變數 VPIPE_I8_GEMM 可覆蓋'],
+  'cfg.person-reid.i8_gemm_tier': ['',
+      'i8_gemm 用哪种 int8："accurate"（默认；每次前向 8 个裁剪起才用 int8）、"fast"、"token" 或 "token_plain"（旋转的几档足以满足 BNNeck 特征；plain 偏差大 2-3 倍）',
+      'i8_gemm 用哪種 int8："accurate"（預設；每次前向 8 個裁切起才用 int8）、"fast"、"token" 或 "token_plain"（旋轉的幾檔足以滿足 BNNeck 特徵；plain 偏差大 2-3 倍）'],
+  'cfg.person-reid.autotune': ['',
+      'int8 accurate 档的 split-K 调优器是否实测。默认 true',
+      'int8 accurate 檔的 split-K 調優器是否實測。預設 true'],
+  'port.person-reid.in.image': ['',
+      '每个节拍一张图片或视频帧：平面 RGB [3, H, W]（RGBA [4, H, W]：取颜色平面），u8，或 [0, 1] 的 f16 / f32',
+      '每個節拍一張影像或影片幀：平面 RGB [3, H, W]（RGBA [4, H, W]：取顏色平面），u8，或 [0, 1] 的 f16 / f32'],
+  'port.person-reid.in.boxes': ['',
+      '可选：yolo-detection 或 byte-track 的记录，或 pose-estimate 的记录（vpipe.pose/1），每张图片一条：其中的人物即为要重识别的框。未接时，整张图片视为一个人',
+      '可選：yolo-detection 或 byte-track 的記錄，或 pose-estimate 的記錄（vpipe.pose/1），每張影像一條：其中的人物即為要重識別的框。未接時，整張影像視為一個人'],
+  'port.person-reid.out.persons': ['',
+      '框的记录原样传下（未接时为整张图片的检测记录），每个人加上 person_id、reid_similarity、new_person、track_switch（其轨迹原属他人）、person_name（已命名的身份）和 embedding',
+      '框的記錄原樣傳下（未接時為整張影像的偵測記錄），每個人加上 person_id、reid_similarity、new_person、track_switch（其軌跡原屬他人）、person_name（已命名的身分）和 embedding'],
+  'port.person-reid.out.embeddings': ['',
+      'f32 [N, D]：按记录顺序的人物特征，sideband 带 person_ids 和 track_ids',
+      'f32 [N, D]：按記錄順序的人物特徵，sideband 帶 person_ids 和 track_ids'],
+  'port.person-reid.out.overlay': ['',
+      'u8 [3, H, W]：图片上每个人的框以其身份的颜色画出并标注 id',
+      'u8 [3, H, W]：影像上每個人的框以其身分的顏色畫出並標註 id'],
+
   // ---- Sapiens Pose Model Config ----
   'stage.sapiens-pose-model-config.name': ['', 'Sapiens 姿态模型配置', 'Sapiens 姿態模型設定'],
   'stage.sapiens-pose-model-config.doc': ['',
@@ -11315,6 +11796,199 @@ const STRINGS = {
       'Sapiens pose 參數，作為一個 FlexData 物件 {model_family: sapiens-pos'
       + 'e, +keypoints，+flip_test，+batch，+box_padding}，供 pose-estimate 的'
       + ' model_config 輸入埠使用'],
+
+  // ---- Generate Gaussians / Save Gaussians / TripoSplat ----
+  'stage.generate-gaussians.name': ['',
+      '生成高斯',
+      '生成高斯'],
+  'stage.generate-gaussians.doc': ['',
+      '由图片生成 3D 高斯：从一张抠好的图片（TripoSplat）、一个场景的多个视角（可附相机；Depth Anything 3 的 Giant：每个像素一个高斯）或未标定相机拍摄的运动场景的各帧（NoPo4D：4D 高斯，各带时间与运动）得到一团 3D 高斯溅射（save-gaussians 写成 PLY / .splat）。模型由 hf_dir 选择，并由其模型族在 model_config 输入端口上的模型配置源配置。',
+      '由圖片生成 3D 高斯：從一張去背的圖片（TripoSplat）、一個場景的多個視角（可附相機；Depth Anything 3 的 Giant：每個像素一個高斯）或未標定相機拍攝的運動場景的各幀（NoPo4D：4D 高斯，各帶時間與運動）得到一團 3D 高斯潑濺（save-gaussians 寫成 PLY / .splat）。模型由 hf_dir 選擇，並由其模型族在 model_config 輸入埠上的模型設定源設定。'],
+  'cfg.generate-gaussians.hf_dir': ['',
+      '模型：模型库键或其文件夹路径：TripoSplat（VAST-AI/TripoSplat）、Depth Anything 3 的 Giant（depth-anything/DA3-GIANT-1.1）或 NoPo4D（bralani01/nopo4d：由未标定相机的视频生成运动的 4D 高斯）。它自己的参数来自其模型族在 model_config 输入端口上的模型配置源（triposplat-model-config、depth-anything-3-model-config、nopo4d-model-config）',
+      '模型：模型庫鍵或其資料夾路徑：TripoSplat（VAST-AI/TripoSplat）、Depth Anything 3 的 Giant（depth-anything/DA3-GIANT-1.1）或 NoPo4D（bralani01/nopo4d：由未標定相機的影片生成運動的 4D 高斯）。它自己的參數來自其模型族在 model_config 輸入埠上的模型設定源（triposplat-model-config、depth-anything-3-model-config、nopo4d-model-config）'],
+  'cfg.generate-gaussians.seed': ['',
+      '噪声的种子（TripoSplat：按参考实现的方式从 torch 的 CPU 生成器抽取）：同一张图片与种子得到同一团高斯',
+      '雜訊的種子（TripoSplat：按參考實作的方式從 torch 的 CPU 產生器抽取）：同一張圖片與種子得到同一團高斯'],
+  'cfg.generate-gaussians.seed_sequence': ['',
+      '一次运行生成多团时（每个节拍一张图片）各自的种子："increment"（默认）`seed`、`seed`+1、……；"keep" 每次都用 `seed`；"randomize" 每次取时钟，并记录在日志中',
+      '一次執行生成多團時（每個節拍一張圖片）各自的種子："increment"（預設）`seed`、`seed`+1、……；"keep" 每次都用 `seed`；"randomize" 每次取時鐘，並記錄在日誌中'],
+  'cfg.generate-gaussians.i8_gemm': ['',
+      '加速模式（有损）：流模型与解码器各块的投影走 int8 GEMM 档位。仅限矩阵核心（M5 及以后）：其他 GPU 上不起作用。环境变量 VPIPE_I8_GEMM 优先',
+      '加速模式（有損）：流模型與解碼器各區塊的投影走 int8 GEMM 檔位。僅限矩陣核心（M5 及以後）：其他 GPU 上不起作用。環境變數 VPIPE_I8_GEMM 優先'],
+  'cfg.generate-gaussians.i8_gemm_tier': ['',
+      'i8_gemm 使用哪种 int8："accurate"（默认）每次调用按 64 一组量化 f16 权重；"fast" 与 "token" 以旋转分组或逐通道把投影保持为 int8；"token_plain" 同样但不旋转',
+      'i8_gemm 使用哪種 int8："accurate"（預設）每次呼叫按 64 一組量化 f16 權重；"fast" 與 "token" 以旋轉分組或逐通道把投影保持為 int8；"token_plain" 同樣但不旋轉'],
+  'cfg.generate-gaussians.sage_attn': ['',
+      '加速模式（有损）：在支持的模型族上使用 SageAttention 的 int8 QK。仅限矩阵核心',
+      '加速模式（有損）：在支援的模型族上使用 SageAttention 的 int8 QK。僅限矩陣核心'],
+  'cfg.generate-gaussians.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8',
+      '配合 sage_attn：P*V 也用 int8'],
+  'cfg.generate-gaussians.autotune': ['',
+      'int8 accurate 档位的 split-K 调优器是否实测：false 时直接采用认为最快的选择，不计时，使运行逐位可复现。默认 true',
+      'int8 accurate 檔位的 split-K 調校器是否實測：false 時直接採用認為最快的選擇，不計時，使執行逐位元可重現。預設 true'],
+  'port.generate-gaussians.in.image': ['',
+      '每个节拍一张图片，平面 [C, H, W]（C 为 3 或 4：RGBA 的透明度把物体抠出），或多个视角 [V, C, H, W]；u8，或 [0, 1] 的 f16 / f32',
+      '每個節拍一張圖片，平面 [C, H, W]（C 為 3 或 4：RGBA 的透明度把物體去背），或多個視角 [V, C, H, W]；u8，或 [0, 1] 的 f16 / f32'],
+  'port.generate-gaussians.in.mask': ['',
+      '可选：图片旁的物体遮罩，[1, H, W] 或 [H, W]（每个视角一张：[V, 1, H, W]），u8 或 [0, 1] 的 f16 / f32；它成为图片的透明度',
+      '可選：圖片旁的物體遮罩，[1, H, W] 或 [H, W]（每個視角一張：[V, 1, H, W]），u8 或 [0, 1] 的 f16 / f32；它成為圖片的透明度'],
+  'port.generate-gaussians.in.cameras': ['',
+      '可选：每个视角的相机，vpipe.cameras/1 {views: [{width, height, intrinsics [9], extrinsics [16]}]}（OpenCV 约定），供会读取相机的模型族使用',
+      '可選：每個視角的相機，vpipe.cameras/1 {views: [{width, height, intrinsics [9], extrinsics [16]}]}（OpenCV 慣例），供會讀取相機的模型族使用'],
+  'port.generate-gaussians.in.model_config': ['',
+      '可选：模型自己的参数，来自其模型族的模型配置源（triposplat-model-config、depth-anything-3-model-config、nopo4d-model-config）。加载时生效：第一个节拍配置模型；之后不同的节拍会被报告但不应用。未接时使用发布版默认值',
+      '可選：模型自己的參數，來自其模型族的模型設定源（triposplat-model-config、depth-anything-3-model-config、nopo4d-model-config）。載入時生效：第一個節拍設定模型；之後不同的節拍會被回報但不套用。未接時使用發佈版預設值'],
+  'port.generate-gaussians.out.gaussians': ['',
+      '一团 3D 高斯，vpipe.gaussians/1（张量列表：positions、scales、rotations、opacities、sh；glTF 坐标系），供 save-gaussians 使用',
+      '一團 3D 高斯，vpipe.gaussians/1（張量清單：positions、scales、rotations、opacities、sh；glTF 座標系），供 save-gaussians 使用'],
+  'port.generate-gaussians.out.cameras': ['',
+      'vpipe.cameras/1：模型使用或估计的相机',
+      'vpipe.cameras/1：模型使用或估計的相機'],
+  'port.generate-gaussians.out.prepared': ['',
+      'u8 [3, h, w]（多个视角：[V, 3, h, w]）：模型看到的图像（TripoSplat：物体在黑底上的裁剪；Depth Anything 3：按 process_res 缩放后的各视角）',
+      'u8 [3, h, w]（多個視角：[V, 3, h, w]）：模型看到的影像（TripoSplat：物體在黑底上的裁切；Depth Anything 3：按 process_res 縮放後的各視角）'],
+  'stage.save-gaussians.name': ['',
+      '保存高斯',
+      '儲存高斯'],
+  'stage.save-gaussians.doc': ['',
+      '终点：把 3D 高斯（vpipe.gaussians/1）写成 3DGS PLY 或 .splat 文件。generate-gaussians 图的终点。',
+      '終點：把 3D 高斯（vpipe.gaussians/1）寫成 3DGS PLY 或 .splat 檔案。generate-gaussians 圖的終點。'],
+  'cfg.save-gaussians.path': ['',
+      '要写的文件（.ply 或 .splat）。开启 `numbered` 时它是模板：节拍的序号插在扩展名前',
+      '要寫的檔案（.ply 或 .splat）。開啟 `numbered` 時它是範本：節拍的序號插在副檔名前'],
+  'cfg.save-gaussians.format': ['',
+      '"ply"（3DGS PLY：任意阶 SH、对数尺度、logit 不透明度）、"splat"（antimatter15 网页查看器每个高斯 32 字节，只有 DC 颜色）或 "auto"（默认：按路径扩展名）',
+      '"ply"（3DGS PLY：任意階 SH、對數尺度、logit 不透明度）、"splat"（antimatter15 網頁檢視器每個高斯 32 位元組，只有 DC 顏色）或 "auto"（預設：按路徑副檔名）'],
+  'cfg.save-gaussians.frame': ['',
+      '文件的坐标轴："opencv"（默认；+Y 向下，+Z 背离观察者——3DGS 查看器与训练器采用的）或 "gltf"（+Y 向上，+Z 朝向观察者，记录本身的）',
+      '檔案的座標軸："opencv"（預設；+Y 向下，+Z 背離觀察者——3DGS 檢視器與訓練器採用的）或 "gltf"（+Y 向上，+Z 朝向觀察者，記錄本身的）'],
+  'cfg.save-gaussians.numbered': ['',
+      '每团一个文件，从 1 编号——`x.ply` 变为 `x-000001.ply`。关闭（默认）时每团都写到 `path`，最后一个留下',
+      '每團一個檔案，從 1 編號——`x.ply` 變為 `x-000001.ply`。關閉（預設）時每團都寫到 `path`，最後一個留下'],
+  'port.save-gaussians.in.gaussians': ['',
+      '一团 3D 高斯（vpipe.gaussians/1：张量列表——positions、scales、rotations、opacities、sh），由 generate-gaussians 发出',
+      '一團 3D 高斯（vpipe.gaussians/1：張量清單——positions、scales、rotations、opacities、sh），由 generate-gaussians 發出'],
+  'cfg.save-gaussians.time': ['',
+      '运动的高斯（4D 高斯，NoPo4D 的）按此时刻（0 .. 1）写出：每个中心移动、每个旋转转动、每个不透明度衰减；两种文件格式都存不下运动。未设 = 0，第一帧。静止的高斯忽略它',
+      '運動的高斯（4D 高斯，NoPo4D 的）按此時刻（0 .. 1）寫出：每個中心移動、每個旋轉轉動、每個不透明度衰減；兩種檔案格式都存不下運動。未設 = 0，第一幀。靜止的高斯忽略它'],
+  'cfg.save-gaussians.frames': ['',
+      '运动的高斯按 0 .. 1 间均匀的这么多个时刻写出（1 .. 1000），每个一个文件——`x.ply` 变为 `x-t000.ply`、`x-t001.ply`……；此时不用 `time`。未设 = 1',
+      '運動的高斯按 0 .. 1 間均勻的這麼多個時刻寫出（1 .. 1000），每個一個檔案——`x.ply` 變為 `x-t000.ply`、`x-t001.ply`……；此時不用 `time`。未設 = 1'],
+  'cfg.save-gaussians.min_opacity': ['',
+      '运动的高斯在写出时刻比这更淡的被丢弃（渲染器会跳过低于一个 8 位色阶的）。0 .. 1；未设 = 0.004（1/255）',
+      '運動的高斯在寫出時刻比這更淡的被丟棄（算繪器會跳過低於一個 8 位元色階的）。0 .. 1；未設 = 0.004（1/255）'],
+  'stage.nopo4d-model-config.name': ['',
+      'NoPo4D 模型配置',
+      'NoPo4D 模型設定'],
+  'stage.nopo4d-model-config.doc': ['',
+      '源：NoPo4D 自己的参数——视角来自几台相机及其时刻、视角的缩放、体素融合与保留的 SH。发出一个节拍后结束；接了 trigger 输入端口时，每个输入节拍发出一个。',
+      '源：NoPo4D 自己的參數——視角來自幾台相機及其時刻、視角的縮放、體素融合與保留的 SH。發出一個節拍後結束；接了 trigger 輸入埠時，每個輸入節拍發出一個。'],
+  'cfg.nopo4d-model-config.cameras': ['',
+      '视角来自几台相机，1 .. 64：视角按相机为主序排列，每台相机的各帧依次（cam0_t0、cam0_t1、……、cam1_t0、……），每台帧数相同。未设 = 1（一台相机的视频）',
+      '視角來自幾台相機，1 .. 64：視角按相機為主序排列，每台相機的各幀依序（cam0_t0、cam0_t1、……、cam1_t0、……），每台幀數相同。未設 = 1（一台相機的影片）'],
+  'cfg.nopo4d-model-config.timestamps': ['',
+      '每个视角的时刻，0 .. 1，按视角顺序的列表。未设 = 每台相机的各帧在 0 .. 1 间均匀分布（发布版的推理方式）',
+      '每個視角的時刻，0 .. 1，按視角順序的清單。未設 = 每台相機的各幀在 0 .. 1 間均勻分佈（發佈版的推論方式）'],
+  'cfg.nopo4d-model-config.still': ['',
+      '静止场景：没有时刻，没有运动（视角只是视点）。未设 = false',
+      '靜止場景：沒有時刻，沒有運動（視角只是視點）。未設 = false'],
+  'cfg.nopo4d-model-config.process_res': ['',
+      '模型看到的视角尺寸：最长边（upper_bound）或最短边（lower_bound），140 .. 2016，之后每边取 14 的倍数。未设 = 448，发布版自己的',
+      '模型看到的視角尺寸：最長邊（upper_bound）或最短邊（lower_bound），140 .. 2016，之後每邊取 14 的倍數。未設 = 448，發佈版自己的'],
+  'cfg.nopo4d-model-config.process_res_method': ['',
+      'upper_bound_resize | upper_bound_crop | lower_bound_resize | lower_bound_crop，同 Depth Anything 3。未设 = upper_bound_resize',
+      'upper_bound_resize | upper_bound_crop | lower_bound_resize | lower_bound_crop，同 Depth Anything 3。未設 = upper_bound_resize'],
+  'cfg.nopo4d-model-config.voxel_size': ['',
+      '以此尺寸（相机单位）的体素（并按帧）融合高斯，每个体素为其像素的置信度加权和（0：每像素一个高斯）。未设 = 发布版的 0.002',
+      '以此尺寸（相機單位）的體素（並按幀）融合高斯，每個體素為其像素的信賴度加權和（0：每像素一個高斯）。未設 = 發佈版的 0.002'],
+  'cfg.nopo4d-model-config.sh_degree': ['',
+      '保留的颜色球谐阶数，0 或 1（模型的）。未设 = 1',
+      '保留的顏色球諧階數，0 或 1（模型的）。未設 = 1'],
+  'port.nopo4d-model-config.in.trigger': ['',
+      '可选：触发重新发出配置的节拍。任意负载——收到即为信号。未接时，本阶段在整个运行中只发出一次',
+      '可選：觸發重新發出設定的節拍。任意負載——收到即為訊號。未接時，本階段在整個執行中只發出一次'],
+  'port.nopo4d-model-config.out.model_config': ['',
+      'NoPo4D 的参数，一个 FlexData 对象 {model_family: nopo4d, +cameras, +timestamps, +still, +process_res, +process_res_method, +voxel_size, +sh_degree}，供 generate-gaussians 的 model_config 输入端口使用',
+      'NoPo4D 的參數，一個 FlexData 物件 {model_family: nopo4d, +cameras, +timestamps, +still, +process_res, +process_res_method, +voxel_size, +sh_degree}，供 generate-gaussians 的 model_config 輸入埠使用'],
+  'stage.triposplat-model-config.name': ['',
+      'TripoSplat 模型配置',
+      'TripoSplat 模型設定'],
+  'stage.triposplat-model-config.doc': ['',
+      '源：TripoSplat 自己的参数，供 generate-gaussians 使用——步数、引导、偏移、高斯数量、透明度的腐蚀、放在别处的图像编码器或 VAE。按发布版运行时都不需要。发出一个节拍后结束；接了 trigger 输入端口时，每收到一个节拍发出一个。',
+      '源：TripoSplat 自己的參數，供 generate-gaussians 使用——步數、引導、偏移、高斯數量、透明度的侵蝕、放在別處的影像編碼器或 VAE。按發佈版執行時都不需要。發出一個節拍後結束；接了 trigger 輸入埠時，每收到一個節拍發出一個。'],
+  'cfg.triposplat-model-config.steps': ['',
+      '流采样器的步数，1 .. 200（有引导时每步两次前向）。未设置为 20，发布版的',
+      '流取樣器的步數，1 .. 200（有引導時每步兩次前向）。未設定為 20，發佈版的'],
+  'cfg.triposplat-model-config.guidance_scale': ['',
+      '针对空条件的无分类器引导，1 .. 20（1：不引导，每步一次前向）。未设置为 3',
+      '針對空條件的無分類器引導，1 .. 20（1：不引導，每步一次前向）。未設定為 3'],
+  'cfg.triposplat-model-config.shift': ['',
+      '调度的偏移，t′ = s t / (1 + (s - 1) t)，0.1 .. 20。未设置为 3',
+      '排程的偏移，t′ = s t / (1 + (s - 1) t)，0.1 .. 20。未設定為 3'],
+  'cfg.triposplat-model-config.gaussians': ['',
+      '高斯的数量，32768 .. 262144，取整到 32 的倍数（每个放置点 32 个）。未设置为 262144',
+      '高斯的數量，32768 .. 262144，取整到 32 的倍數（每個放置點 32 個）。未設定為 262144'],
+  'cfg.triposplat-model-config.erode_radius': ['',
+      '取物体的框之前把透明度腐蚀这么多像素（修掉蒙版的软边），0 .. 8。未设置为 1',
+      '取物體的框之前把透明度侵蝕這麼多像素（修掉遮罩的軟邊），0 .. 8。未設定為 1'],
+  'cfg.triposplat-model-config.image_encoder': ['',
+      '放在别处的 DINOv3 ViT-H/16+（一个文件，或含 dino_v3_vit_h.safetensors 的文件夹）。未设置时用仓库的 clip_vision/',
+      '放在別處的 DINOv3 ViT-H/16+（一個檔案，或含 dino_v3_vit_h.safetensors 的資料夾）。未設定時用倉庫的 clip_vision/'],
+  'cfg.triposplat-model-config.vae': ['',
+      '放在别处的 FLUX.2 VAE（一个文件，或含 flux2-vae.safetensors 的文件夹）。未设置时用仓库的 vae/',
+      '放在別處的 FLUX.2 VAE（一個檔案，或含 flux2-vae.safetensors 的資料夾）。未設定時用倉庫的 vae/'],
+  'port.triposplat-model-config.trigger': ['',
+      '可选的节拍，用于控制何时重新发出配置。负载内容不限——收到本身就是信号。未接时，本阶段每次运行只发一次',
+      '可選的節拍，用於控制何時重新發出設定。負載內容不限——收到本身就是訊號。未接時，本階段每次執行只發一次'],
+  'port.triposplat-model-config.model_config': ['',
+      'TripoSplat 参数，作为一个 FlexData 对象 {model_family: triposplat, +steps, +guidance_scale, +shift, +gaussians, +erode_radius, +image_encoder, +vae}，供 generate-gaussians 的 model_config 输入端口使用',
+      'TripoSplat 參數，作為一個 FlexData 物件 {model_family: triposplat, +steps, +guidance_scale, +shift, +gaussians, +erode_radius, +image_encoder, +vae}，供 generate-gaussians 的 model_config 輸入埠使用'],
+
+  // ---- Depth Anything 3 Model Config ----
+  'stage.depth-anything-3-model-config.name': ['',
+      'Depth Anything 3 模型配置',
+      'Depth Anything 3 模型設定'],
+  'stage.depth-anything-3-model-config.doc': ['',
+      '源：Depth Anything 3 自己的参数——各视角的缩放、参考视角的规则、是否使用给定的相机、高斯点云的导出（球谐阶数、边缘裁剪、深度分位数、每隔 N 个视角；generate-gaussians）与视频的片段（window、overlap；depth-estimate）。按参考实现运行时都不需要。发出一个节拍后结束；接了 trigger 输入端口时，每收到一个节拍发出一个。',
+      '源：Depth Anything 3 自己的參數——各視角的縮放、參考視角的規則、是否使用給定的相機、高斯點雲的匯出（球諧階數、邊緣裁切、深度分位數、每隔 N 個視角；generate-gaussians）與影片的片段（window、overlap；depth-estimate）。按參考實作執行時都不需要。發出一個節拍後結束；接了 trigger 輸入埠時，每收到一個節拍發出一個。'],
+  'cfg.depth-anything-3-model-config.process_res': ['',
+      '模型看到的视角尺寸：最长边（upper_bound）或最短边（lower_bound），140 .. 2016，然后每边取 14 的倍数。未设置为 504，参考实现的',
+      '模型看到的視角尺寸：最長邊（upper_bound）或最短邊（lower_bound），140 .. 2016，然後每邊取 14 的倍數。未設定為 504，參考實作的'],
+  'cfg.depth-anything-3-model-config.process_res_method': ['',
+      'upper_bound_resize | upper_bound_crop | lower_bound_resize | lower_bound_crop：限定哪一边，以及各边以小幅缩放还是居中裁剪达到 14 的倍数。未设置为 upper_bound_resize',
+      'upper_bound_resize | upper_bound_crop | lower_bound_resize | lower_bound_crop：限定哪一邊，以及各邊以小幅縮放還是置中裁切達到 14 的倍數。未設定為 upper_bound_resize'],
+  'cfg.depth-anything-3-model-config.ref_view_strategy': ['',
+      '三个及以上视角且无相机时，场景以哪个视角的坐标系表述：saddle_balanced（最能代表整组的视角）、saddle_sim_range、first、middle。未设置为 saddle_balanced',
+      '三個及以上視角且無相機時，場景以哪個視角的座標系表述：saddle_balanced（最能代表整組的視角）、saddle_sim_range、first、middle。未設定為 saddle_balanced'],
+  'cfg.depth-anything-3-model-config.use_cameras': ['',
+      '本阶段 cameras 端口上的相机（每个视角的内参与外参）为主干提供条件，高斯按其单位缩放。未设置为 true',
+      '本階段 cameras 埠上的相機（每個視角的內參與外參）為主幹提供條件，高斯按其單位縮放。未設定為 true'],
+  'cfg.depth-anything-3-model-config.sh_degree': ['',
+      '点云保留的球谐阶数，0 .. 模型的（Giant 为 2）。未设置为 0，只保留 DC 项，与参考实现的导出相同',
+      '點雲保留的球諧階數，0 .. 模型的（Giant 為 2）。未設定為 0，只保留 DC 項，與參考實作的匯出相同'],
+  'cfg.depth-anything-3-model-config.prune_border': ['',
+      '丢弃每个视角边缘（每边的 8 / 256）的高斯，它们最不可靠。未设置为 true',
+      '丟棄每個視角邊緣（每邊的 8 / 256）的高斯，它們最不可靠。未設定為 true'],
+  'cfg.depth-anything-3-model-config.depth_percentile': ['',
+      '每个视角保留深度不超过其该分位数的高斯（最远的丢弃），0.01 .. 1（1 全部保留）。未设置为 0.9',
+      '每個視角保留深度不超過其該分位數的高斯（最遠的丟棄），0.01 .. 1（1 全部保留）。未設定為 0.9'],
+  'cfg.depth-anything-3-model-config.views_interval': ['',
+      '只取每隔 N 个视角的高斯组成点云（密集输入），1 .. 1024。未设置为 1',
+      '只取每隔 N 個視角的高斯組成點雲（密集輸入），1 .. 1024。未設定為 1'],
+  'cfg.depth-anything-3-model-config.window': ['',
+      'depth-estimate 的视频：一个片段含几个视角（彼此相互注意），1 .. 256。未设置为 8',
+      'depth-estimate 的影片：一個片段含幾個視角（彼此相互注意），1 .. 256。未設定為 8'],
+  'cfg.depth-anything-3-model-config.overlap': ['',
+      'depth-estimate 的视频：两个片段共有的帧数，小于 window 的一半；每个片段的深度在这些帧上缩放到前一个片段，并在其上交叉淡化。未设置为 2',
+      'depth-estimate 的影片：兩個片段共有的格數，小於 window 的一半；每個片段的深度在這些格上縮放到前一個片段，並在其上交叉淡化。未設定為 2'],
+  'port.depth-anything-3-model-config.trigger': ['',
+      '可选的节拍，用于控制何时重新发出配置。负载内容不限——收到本身就是信号。未接时，本阶段每次运行只发一次',
+      '可選的節拍，用於控制何時重新發出設定。負載內容不限——收到本身就是訊號。未接時，本階段每次執行只發一次'],
+  'port.depth-anything-3-model-config.model_config': ['',
+      'Depth Anything 3 参数，作为一个 FlexData 对象 {model_family: depth-anything-3, +process_res, +process_res_method, +ref_view_strategy, +use_cameras, +sh_degree, +prune_border, +depth_percentile, +views_interval, +window, +overlap}，供 generate-gaussians 或 depth-estimate 的 model_config 输入端口使用',
+      'Depth Anything 3 參數，作為一個 FlexData 物件 {model_family: depth-anything-3, +process_res, +process_res_method, +ref_view_strategy, +use_cameras, +sh_degree, +prune_border, +depth_percentile, +views_interval, +window, +overlap}，供 generate-gaussians 或 depth-estimate 的 model_config 輸入埠使用'],
 
   // ---- RTMW Pose Model Config ----
   'stage.rtmw-pose-model-config.name': ['', 'RTMW 姿态模型配置', 'RTMW 姿態模型設定'],

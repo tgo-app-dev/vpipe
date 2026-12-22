@@ -652,6 +652,144 @@ TEST(minimax_h3_sampler, a_named_step_or_grid_replaces_a_contract)
   EXPECT_TRUE(giv.rep.video_sigmas.size() == kComfySigmas.size() &&
               giv.rep.video_sigmas[6] == (float)kComfySigmas[6]);
 
+  // A SECOND PASS under it: the last steps of its grid, re-noised as it
+  // says; sigmas given in its place, Euler; neither said, refused.
+  {
+    using RefineContract = DenoiseRequest::RefineContract;
+    auto second = [&](RefineContract rc, const std::vector<double>& s,
+                      DenoiseReport* rep, std::string* err) {
+      std::vector<float> v(nv, 0.1f), a(na, 0.1f);
+      DenoiseRequest q;
+      q.dit = m.get();
+      q.layout = &br.L;
+      q.text = &br.tb;
+      q.video = v.data();
+      q.audio = a.data();
+      q.video_grid_h = 12 / c.patch_h;
+      q.video_grid_w = 20 / c.patch_w;
+      q.num_steps = (int)s.size() - 1;
+      q.refine_sigmas = s;
+      q.refine_audio = true;
+      q.refine_contract = rc;
+      q.report = rep;
+      return denoise(q, err);
+    };
+    const auto* sc = m->sampling_contract();
+    const auto tail = MiniMaxH3Scheduler::contract_tail(
+        sc->sigmas, sc->shift_f32, 12.0, 3);
+    DenoiseReport grid, own;
+    std::string err;
+    // (The default: a refine that says nothing.)
+    EXPECT_FALSE(second(DenoiseRequest{}.refine_contract, tail, &grid,
+                        &err));
+    EXPECT_TRUE(err.find(sc->release) != std::string::npos);
+    ASSERT_TRUE(second(RefineContract::kGrid, tail, &grid, &err));
+    ASSERT_TRUE(second(RefineContract::kReplaced, {0.6, 0.3, 0.0}, &own,
+                       &err));
+    std::printf("  second pass: its grid %d steps renoise %d, given %d "
+                "steps renoise %d\n", grid.steps, grid.renoise, own.steps,
+                own.renoise);
+    EXPECT_TRUE(grid.steps == 3 && grid.renoise);
+    EXPECT_TRUE(own.steps == 2 && !own.renoise);
+  }
+
+  // ...and it IS the rest of the clip: stopped at step k and refined over
+  // the grid's last 6 - k, the clip never stopped. The last step re-noises
+  // nothing, so as the release steps it; three of them by Euler (each
+  // denoise() draws its fresh noise from its own stream's start).
+  for (const int k : {5, 3}) {
+    if (k == 3) { ::setenv("VPIPE_H3_RENOISE", "0", 1); }
+    const auto* sc = m->sampling_contract();
+    std::vector<float> v0(nv), a0(na);
+    std::mt19937_64 g(5);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& x : v0) { x = nd(g); }
+    for (float& x : a0) { x = nd(g); }
+    auto go = [&](std::vector<float>* v, std::vector<float>* a, int stop,
+                  const std::vector<double>& tail, std::string* err) {
+      DenoiseRequest q;
+      q.dit = m.get();
+      q.layout = &br.L;
+      q.text = &br.tb;
+      q.video = v->data();
+      q.audio = a->data();
+      q.video_grid_h = 12 / c.patch_h;
+      q.video_grid_w = 20 / c.patch_w;
+      q.num_steps = tail.empty() ? 6 : (int)tail.size() - 1;
+      q.seed = 7;
+      if (!tail.empty()) {
+        q.refine_sigmas = tail;
+        q.refine_audio = true;
+        q.refine_contract = DenoiseRequest::RefineContract::kGrid;
+      }
+      if (stop > 0) {
+        q.progress = [stop](int s, int) { return s < stop; };
+      }
+      return denoise(q, err);
+    };
+    std::string err;
+    auto wv = v0, wa = a0, sv = v0, sa = a0;
+    const bool whole = go(&wv, &wa, 0, {}, &err);
+    go(&sv, &sa, k, {}, &err);
+    const auto half = sv;
+    const bool rest = go(&sv, &sa, 0, MiniMaxH3Scheduler::contract_tail(
+        sc->sigmas, sc->shift_f32, 12.0, 6 - k), &err);
+    ::unsetenv("VPIPE_H3_RENOISE");
+    ASSERT_TRUE(whole && rest);
+    auto off = [](const std::vector<float>& x, const std::vector<float>& y) {
+      double d = 0, n = 0;
+      for (std::size_t i = 0; i < x.size(); ++i) {
+        d += std::pow((double)x[i] - y[i], 2);
+        n += std::pow((double)y[i], 2);
+      }
+      return std::sqrt(d / n);
+    };
+    std::printf("  stopped at %d, the grid's last %d: picture %.2e, sound "
+                "%.2e off the whole (the stop itself %.2e)\n", k, 6 - k,
+                off(sv, wv), off(sa, wa), off(half, wv));
+    EXPECT_TRUE(off(sv, wv) < 1e-4 && off(sa, wa) < 1e-4);
+    EXPECT_TRUE(off(half, wv) > 1e-2);
+  }
+
+  // Several of its steps RE-NOISE, by the seed: the same one the same
+  // clip, another another, neither the Euler one; and not from the
+  // draft's own stream, which the same steps as a whole denoise draw.
+  {
+    const auto* sc = m->sampling_contract();
+    const auto tail = MiniMaxH3Scheduler::contract_tail(
+        sc->sigmas, sc->shift_f32, 12.0, 3);
+    auto second = [&](std::uint64_t seed, bool grid, StepUpdate u) {
+      std::vector<float> v(nv), a(na);
+      std::mt19937_64 g(5);
+      std::normal_distribution<float> nd(0.0f, 1.0f);
+      for (float& x : v) { x = nd(g); }
+      for (float& x : a) { x = nd(g); }
+      DenoiseRequest q;
+      q.dit = m.get();
+      q.layout = &br.L;
+      q.text = &br.tb;
+      q.video = v.data();
+      q.audio = a.data();
+      q.video_grid_h = 12 / c.patch_h;
+      q.video_grid_w = 20 / c.patch_w;
+      q.num_steps = 3;
+      q.seed = seed;
+      q.update = u;
+      q.refine_sigmas = tail;
+      q.refine_audio = true;
+      q.refine_contract = grid ? DenoiseRequest::RefineContract::kGrid
+                               : DenoiseRequest::RefineContract::kReplaced;
+      std::string err;
+      EXPECT_TRUE(denoise(q, &err));
+      return v;
+    };
+    const auto s7 = second(7, true, StepUpdate::kAuto);
+    EXPECT_TRUE(s7 == second(7, true, StepUpdate::kAuto));
+    EXPECT_FALSE(s7 == second(8, true, StepUpdate::kAuto));
+    EXPECT_FALSE(s7 == second(7, true, StepUpdate::kEuler));
+    EXPECT_FALSE(s7 == second(7, false, StepUpdate::kRenoise));
+  }
+
   // The audio's sigmas at another count beside the contract: refused,
   // naming the contract that fixed the video's grid.
   {

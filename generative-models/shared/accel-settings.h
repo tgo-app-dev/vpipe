@@ -176,7 +176,7 @@ tiers_on(const FlexData* bag)
 {
   std::vector<std::string_view> out;
   for (std::string_view k :
-       {kI8Gemm, kSageAttn, kSolAttn, kAneFfn, kMotionCache}) {
+       {kI8Gemm, kSageAttn, kSolAttn, kSparkAttn, kAneFfn, kMotionCache}) {
     if (flag(bag, k)) { out.push_back(k); }
   }
   return out;

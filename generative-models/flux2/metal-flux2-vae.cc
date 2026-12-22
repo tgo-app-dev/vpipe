@@ -3234,7 +3234,8 @@ MetalFlux2Vae::decode(const SharedBuffer& z, int h16, int w16, std::string* err)
 }
 
 SharedBuffer
-MetalFlux2Vae::encode(const SharedBuffer& img, int H0, int W0)
+MetalFlux2Vae::encode(const SharedBuffer& img, int H0, int W0,
+                      const float* noise)
 {
   if (!_has_encoder) { return {}; }
   const int L = _cfg.latent_channels;
@@ -3547,7 +3548,14 @@ MetalFlux2Vae::encode(const SharedBuffer& img, int H0, int W0)
           for (int i = 0; i < h16; ++i) {
             for (int j = 0; j < w16; ++j) {
               const int si = i * P + ph, sj = j * P + pw;
-              const float m = (float)s[((std::size_t)si * W + sj) * twoL + c];
+              const std::size_t px = (std::size_t)si * W + sj;
+              float m = (float)s[px * twoL + c];
+              if (noise != nullptr) {
+                // The posterior sampled: mean + exp(logvar / 2) noise.
+                const float lv = (float)s[px * twoL + L + c];
+                m += std::exp(0.5f * lv) *
+                     noise[(std::size_t)c * H * W + px];
+              }
               d[((std::size_t)cc * h16 + i) * w16 + j] = (_Float16)(a * m + b);
             }
           }

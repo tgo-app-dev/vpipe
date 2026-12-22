@@ -2,6 +2,7 @@
 #define VPIPE_STAGES_MINIMAX_H3_MODEL_CONFIG_STAGE_H
 
 #include "generative-models/minimax-h3/minimax-h3-dials.h"
+#include "generative-models/minimax-h3/minimax-h3-video-attention.h"
 #include "stages/latent-preview.h"
 #include "stages/lora-slots.h"
 #include "stages/model-config-source.h"
@@ -98,6 +99,8 @@ private:
   double _schedule_shift = 0.0;
   // The video's sigmas as run (`sigmas`); empty for the model's own grid.
   std::vector<double> _sigmas;
+  // The video token attention map (`video_attention_*`); inactive: off.
+  genai::minimax_h3::VideoAttention _video_attention;
   // The audio's sigmas as run (`audio_sigmas`); empty: the video's mapped.
   std::vector<double> _audio_sigmas;
   // The VDN-H3 release root, or empty for the stock attention.

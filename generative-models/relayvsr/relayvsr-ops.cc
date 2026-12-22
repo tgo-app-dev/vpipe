@@ -920,6 +920,7 @@ Ops::load(MetalCompute* mc, bool bf16, std::string* err)
       {&_fn_gemm_bn64, &_lib_gemm, "dense_gemm_t_bm64bn64_f16"},
       {&_fn_conv_s2_silu, &_lib_gemm, "conv3x3_gemm_s2p1_bn64_silu_f16"},
       {&_fn_conv_s1_silu, &_lib_gemm, "conv3x3_gemm_s1_bn64_silu_f16"},
+      {&_fn_conv_s1, &_lib_gemm, "conv3x3_gemm_s1_bn64_f16"},
       {&_fn_conv_s2, &_lib_gemm, "conv3x3_gemm_s2p1_bn128_f16"},
       {&_fn_lwa64, &_lib_lwa,
        bf16 ? "local_window_attn_bd64_bf16" : "local_window_attn_bd64_f16"},
@@ -1080,7 +1081,7 @@ Ops::conv3x3(ComputeEncoder& enc, const SharedBuffer& in,
   const int OW = stride == 2 ? (W + 1) / 2 : W;
   const ComputeFunction& fn =
       stride == 2 ? (silu ? _fn_conv_s2_silu : _fn_conv_s2)
-                  : _fn_conv_s1_silu;
+                  : (silu ? _fn_conv_s1_silu : _fn_conv_s1);
   const int BN = (stride == 2 && !silu) ? 128 : 64;
   count_gemm_((long long)OH * OW, Cout, 9LL * Cin);
   enc.set_function(fn);

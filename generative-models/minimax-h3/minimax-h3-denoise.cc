@@ -415,7 +415,9 @@ denoise(const DenoiseRequest& req, std::string* err)
   // by Euler, for the A/B the release says is not equivalent.
   const MetalMiniMaxH3Transformer::SamplingContract* sc =
       grid == nullptr && !given ? req.dit->sampling_contract() : nullptr;
-  bool renoise = sc != nullptr && sc->renoise;
+  bool renoise = sc != nullptr && sc->renoise &&
+                 !(refine && req.refine_contract ==
+                                 DenoiseRequest::RefineContract::kReplaced);
   if (const char* e = std::getenv("VPIPE_H3_RENOISE")) {
     renoise = renoise && std::atoi(e) != 0;
   }
@@ -483,8 +485,10 @@ denoise(const DenoiseRequest& req, std::string* err)
     // (1 - sigma_i, 1 - sigma_i+1) -- set_sigmas_as_run's timesteps and
     // endpoints -- and the rows a refine holds, r = t.
     // A TWO-STAGE contract's second stage is a refine of its own draft:
-    // allowed, its sigmas the caller's (the contract's tail).
-    if (sc != nullptr && sc->split <= 0) {
+    // allowed, its sigmas the caller's (the contract's tail). So is a
+    // second pass under a one-stage one, where the caller says so.
+    if (sc != nullptr && sc->split <= 0 &&
+        req.refine_contract == DenoiseRequest::RefineContract::kRefused) {
       return fail("denoise: a refine names its own sigmas and cannot run "
                   "an adapter's sampling contract (" + sc->release + ")");
     }
@@ -579,6 +583,29 @@ denoise(const DenoiseRequest& req, std::string* err)
                                : std::min(sv.num_inference_steps(),
                                           sa.num_inference_steps());
   if (steps <= 0) { return fail("denoise: empty schedule"); }
+  // The video token attention map, at this clip's latent frames.
+  std::vector<std::uint8_t> video_map;
+  if (req.video_attention.active()) {
+    const int tpf = req.video_grid_h * req.video_grid_w;
+    if (tpf <= 0 || nvid % tpf != 0) {
+      return fail("denoise: a video attention map needs the generated "
+                  "video's latent grid");
+    }
+    std::string why;
+    if (!req.video_attention.expand(nvid / tpf, &video_map, &why)) {
+      return fail("denoise: " + why);
+    }
+  }
+  // ...and where its pins follow their chunk, rebuilt per layout (a pin
+  // let go leaves it) in the step loop below.
+  const bool vm_pin_follow = !video_map.empty() &&
+                             req.video_attention.pins_follow &&
+                             !req.pins.empty();
+  const int vm_tpf = req.video_grid_h * req.video_grid_w;
+  const int vm_frames = vm_tpf > 0 ? nvid / vm_tpf : 0;
+  std::vector<std::uint8_t> vm_pinned;
+  int vm_pins = 0, vm_pin_row = 0;
+  const minimax_h3::PackedLayout* vm_pin_layout = nullptr;
 
   metal_compute::MetalCompute* mc = req.dit->metal_compute();
   if (mc == nullptr) { return fail("denoise: no metal-compute"); }
@@ -858,11 +885,17 @@ denoise(const DenoiseRequest& req, std::string* err)
   // The re-noising sampler's FRESH NOISE: a stream of its own off the
   // request's seed (the initial noise a caller drew from the same seed
   // is not repeated), drawn each step but the last -- the video's
-  // generated rows, then the audio's, as the reference draws them.
+  // generated rows, then the audio's, as the reference draws them. A
+  // SECOND PASS on the contract's grid has another stream: handed its
+  // draft's seed it would lay the draft's noise over the larger frame
+  // again, row for row from the top.
   std::mt19937_64 rn_rng;
   {
+    const bool second = refine && req.refine_contract ==
+                                      DenoiseRequest::RefineContract::kGrid;
     std::seed_seq ss{(std::uint32_t)req.seed,
-                     (std::uint32_t)(req.seed >> 32), 0x72656e6fu};
+                     (std::uint32_t)(req.seed >> 32),
+                     second ? 0x72656e32u : 0x72656e6fu};
     rn_rng.seed(ss);
   }
   std::normal_distribution<float> rn_nd(0.0f, 1.0f);
@@ -905,6 +938,45 @@ denoise(const DenoiseRequest& req, std::string* err)
     if (sess != nullptr) {
       sess->info(fmt("h3-denoise: Sol probe -- every step dense, then {} "
                      "routed arm(s) on the same input", sol_probe.size()));
+    }
+  }
+  // ...and Spark-Attn's: VPIPE_H3_SPARK_PROBE="none:0.05,0.1;qk:0.1;
+  // pv8:0.1" runs every step DENSE WITHOUT SAGE, then each arm (Sage off,
+  // its int8 QK, or QK + P*V; at that top-k share) on the same input.
+  // The DiT has to have been loaded with spark_attn on, and with
+  // sage_attn (+ sage_pv8) for the Sage arms.
+  struct SparkArm { int sage; float topk; };
+  std::vector<SparkArm> spark_probe;
+  int spark_probe_steps = -1;
+  if (const char* e = std::getenv("VPIPE_H3_SPARK_PROBE_STEPS")) {
+    spark_probe_steps = std::atoi(e);
+  }
+  if (const char* e = std::getenv("VPIPE_H3_SPARK_PROBE")) {
+    const std::string spec(e);
+    std::size_t p0 = 0;
+    while (p0 < spec.size()) {
+      std::size_t p1 = spec.find(';', p0);
+      if (p1 == std::string::npos) { p1 = spec.size(); }
+      const std::string part = spec.substr(p0, p1 - p0);
+      const std::size_t colon = part.find(':');
+      if (colon != std::string::npos) {
+        const std::string kind = part.substr(0, colon);
+        const int sg = kind == "pv8" ? 2 : kind == "qk" ? 1 : 0;
+        std::size_t q0 = colon + 1;
+        while (q0 < part.size()) {
+          std::size_t q1 = part.find(',', q0);
+          if (q1 == std::string::npos) { q1 = part.size(); }
+          spark_probe.push_back(
+              {sg, std::strtof(part.substr(q0, q1 - q0).c_str(), nullptr)});
+          q0 = q1 + 1;
+        }
+      }
+      p0 = p1 + 1;
+    }
+    if (sess != nullptr) {
+      sess->info(fmt("h3-denoise: Spark probe -- every step dense without "
+                     "Sage, then {} arm(s) on the same input",
+                     spark_probe.size()));
     }
   }
   if (!req.sol_tau_steps.empty() && sess != nullptr &&
@@ -972,7 +1044,9 @@ denoise(const DenoiseRequest& req, std::string* err)
                 "mapped through shifts {:.4g}/{:.4g} [{}]",
                 list(sv.sigmas()), req.video_shift, req.audio_shift,
                 list(sa.sigmas()))();
-    } else if (sc != nullptr) {
+    } else if (sc != nullptr &&
+               !(refine && req.refine_contract ==
+                               DenoiseRequest::RefineContract::kReplaced)) {
       on = fmt(", on {}'s grid", sc->release)();
     }
     if (audio_given && !given) {
@@ -1009,6 +1083,38 @@ denoise(const DenoiseRequest& req, std::string* err)
     }
     const int cvrows = (int)row_src.size();
     const int ccond  = cur->num_condition_video_rows;
+    // PINS FOLLOWING THEIR CHUNK: the map with a copy of each held pin's
+    // frame, its rows the last of this layout's conditioning video rows.
+    if (vm_pin_follow && vm_pin_layout != cur) {
+      vm_pin_layout = cur;
+      std::vector<int> held;
+      for (const PinHold& p : req.pins) {
+        if (p.steps == 0 || p.steps > i) {
+          held.push_back(minimax_h3::pin_latent_frame(p.frame, vm_frames));
+        }
+      }
+      vm_pins = (int)held.size();
+      vm_pin_row = 0;
+      if (vm_pins > 0) {
+        const int first = ccond - vm_pins * vm_tpf;
+        if (first < 0 ||
+            (std::size_t)ccond > cur->video_indices.size()) {
+          return fail(fmt("denoise: the {} pinned pictures' rows ({} a "
+                          "frame) are not in the layout's {} conditioning "
+                          "video rows", vm_pins, vm_tpf, ccond)());
+        }
+        vm_pin_row = cur->video_indices[(std::size_t)first];
+        for (int k = first; k < ccond; ++k) {
+          if (cur->video_indices[(std::size_t)k] !=
+              vm_pin_row + (k - first)) {
+            return fail("denoise: the pinned pictures' rows are not one "
+                        "run of the sequence; a video attention map cannot "
+                        "follow them");
+          }
+        }
+        vm_pinned = minimax_h3::with_pins(video_map, vm_frames, held);
+      }
+    }
     // Every row's timestep, this step. The conditioning rows keep their
     // own value while the generated video and audio rows walk their two
     // schedules -- that is what one forward over rows at DIFFERENT noise
@@ -1122,7 +1228,14 @@ denoise(const DenoiseRequest& req, std::string* err)
       st.basis_step = basis ? i : -1;
       // The step's index in the schedule (schedule_step0).
       const int g = step0 + i;
-      st.dense_attention    = g < req.sol_dense_steps || !sol_probe.empty();
+      // VPIPE_H3_SPARK_PROBE_STEPS=<n>: probe the first n steps only; the
+      // rest run as configured.
+      const bool spark_probing =
+          !spark_probe.empty() && (spark_probe_steps < 0 ||
+                                   i < spark_probe_steps);
+      st.dense_attention    = g < req.sol_dense_steps || !sol_probe.empty() ||
+                              spark_probing;
+      if (spark_probing) { st.sage_off = true; }
       if (!req.sol_tau_steps.empty()) {
         st.sol_routing = true;
         st.sol_tau = req.sol_tau_steps[std::min<std::size_t>(
@@ -1138,6 +1251,11 @@ denoise(const DenoiseRequest& req, std::string* err)
       st.sage_pv8_off       = g < pv8_from;
       st.video_grid_h       = req.video_grid_h;
       st.video_grid_w       = req.video_grid_w;
+      st.video_map = video_map.empty()
+                         ? nullptr
+                         : (vm_pins > 0 ? &vm_pinned : &video_map);
+      st.video_map_pins = vm_pins;
+      st.video_map_pin_row = vm_pin_row;
       // One dial branch alone at M 1 everywhere is its own forward, in
       // place of the undialled one (lerp's other end, exactly).
       st.text_shift = alone ? req.dial_branches[live[0]].shift : nullptr;
@@ -1214,6 +1332,51 @@ denoise(const DenoiseRequest& req, std::string* err)
                          (double)arm.tau,
                          nn > 0.0 ? std::sqrt(dd / nn) : 0.0,
                          100.0 * req.dit->sol_kept_fraction(), ms));
+        }
+      }
+      if (spark_probing && sess != nullptr) {
+        sess->info(fmt("[spark-probe] step {} sigma {:.4f} dense: {:.0f} ms",
+                       i, (double)sigma_v,
+                       std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t_fwd0)
+                           .count()));
+      }
+      for (const SparkArm& arm : spark_probe) {
+        if (!spark_probing) { break; }
+        MetalMiniMaxH3Transformer::Step sp = st;
+        sp.dense_attention = false;
+        sp.sage_off = arm.sage == 0;
+        sp.sage_pv8_off = arm.sage < 2;
+        sp.spark_routing = true;
+        sp.spark_topk = arm.topk;
+        const auto t0 = std::chrono::steady_clock::now();
+        MetalMiniMaxH3Transformer::Velocity pv = req.dit->forward(sp, &ferr);
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        if (pv.empty()) {
+          return fail("denoise: Spark probe at step " + std::to_string(i) +
+                      ": " + ferr);
+        }
+        const auto* g = static_cast<const std::uint16_t*>(
+                            pv.video.contents()) +
+                        (std::size_t)ccond * PE;
+        double dd = 0.0, nn = 0.0;
+        for (std::size_t k = 0; k < vel_v.size(); ++k) {
+          const double a = (double)bf16_to_f32_(g[k]) - (double)vel_v[k];
+          dd += a * a;
+          nn += (double)vel_v[k] * (double)vel_v[k];
+        }
+        if (sess != nullptr) {
+          sess->info(fmt("[spark-probe] step {} sigma {:.4f} {} top-k "
+                         "{:.3f}: video velocity {:.4f} from dense, kept "
+                         "{:.1f}% of key blocks, {:.0f} ms",
+                         i, (double)sigma_v,
+                         arm.sage == 2 ? "sage qk+pv8"
+                                       : arm.sage == 1 ? "sage qk" : "f16",
+                         (double)arm.topk,
+                         nn > 0.0 ? std::sqrt(dd / nn) : 0.0,
+                         100.0 * req.dit->spark_kept_fraction(), ms));
         }
       }
       // The dial branches: the same input with each branch's shift on the

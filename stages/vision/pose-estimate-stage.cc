@@ -43,7 +43,8 @@ constexpr ConfigKey kAttrs[] = {
   {.key = "hf_dir", .type = ConfigType::String, .required = true,
    .doc = "the pose model: a models-DB key or the path of its folder or "
           "checkpoint: Sapiens pose (facebook/sapiens-pose-0.3b, -0.6b, "
-          "-1b, and the 2B) or RTMW (akore/rtmw-m-256x192, -l-, -x-, "
+          "-1b, and the 2B; Sapiens 2: facebook/sapiens2-pose-0.4b, -0.8b, "
+          "-1b, -5b) or RTMW (akore/rtmw-m-256x192, -l-, -x-, "
           "-x-384x288, ...); its own parameters come from its family's "
           "model-config source (sapiens-pose-model-config, "
           "rtmw-pose-model-config) on the model_config iport",
@@ -119,9 +120,10 @@ const PortSpec kIports[] = {
    .type = &typeid(TensorBeatPayload), .tags = "rgb-frames",
    .clock_group = 0},
   {.name = "boxes",
-   .doc = "OPTIONAL: yolo-detection's (or byte-track's) record, one a "
-          "picture: its persons are the boxes posed. Unwired: the whole "
-          "picture is one person",
+   .doc = "OPTIONAL: yolo-detection's (or byte-track's, or "
+          "person-reid's) record, one a picture: its persons are the "
+          "boxes posed, each box's other keys (person_id, ...) carried "
+          "onto its person. Unwired: the whole picture is one person",
    .type = &typeid(FlexDataPayload), .tags = "detections",
    .clock_group = 0},
   {.name = "model_config",
@@ -616,6 +618,17 @@ PoseEstimateStage::persons_(const FlexData& rec, int w, int h) const
     if (!(p.box.x2 > p.box.x1) || !(p.box.y2 > p.box.y1)) { continue; }
     p.box_score = (float)score;
     p.track_id = d.contains("track_id") ? d.at("track_id").as_int(-1) : -1;
+    // Every other key of the box rides on to the person: an upstream
+    // stage's (person-reid's person_id, reid_similarity, embedding, ...).
+    for (const auto& [key, v] : d) {
+      if (key == "x1" || key == "y1" || key == "x2" || key == "y2" ||
+          key == "score" || key == "class_id" || key == "class_name" ||
+          key == "track_id") {
+        continue;
+      }
+      if (!p.extra.is_object()) { p.extra = FlexData::make_object(); }
+      p.extra.as_object().insert_or_assign(key, v);
+    }
     out.push_back(std::move(p));
   }
   std::stable_sort(out.begin(), out.end(),

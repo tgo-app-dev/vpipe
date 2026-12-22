@@ -264,6 +264,17 @@
 // application that keeps the parts apart names them only where this is
 // listed.
 #define VPIPE_FEATURE_MINIMAX_H3_PARTS "minimax-h3-parts/1"
+// Depth Anything 3's single-picture models in depth-estimate: DA3MONO and
+// DA3METRIC (the DPT head; oport 5 `sky`, their sky set to far, no
+// confidence), and a GIVEN focal length (`f_px`, or EXIF) as a picture's
+// camera on every DA3 model -- K = [f, 0, W/2; 0, f, H/2] at the identity
+// on the cameras port, an any-view model with a camera encoder conditioned
+// on it, DA3METRIC's depth in metres. An older libvpipe refuses the mono /
+// metric checkpoints at load and ignores f_px on Depth Anything 3 (its
+// cameras the model's estimate), so an application relies on either only
+// where this is listed.
+#define VPIPE_FEATURE_DEPTH_ANYTHING3_PICTURE \
+  "depth-anything3-picture/1"
 // MiniMax-H3's keyframes and guide beside references: generate-video's
 // `keyframes_with_references` packs its first / last keyframe anchors and
 // its guide after the reference blocks of a request with references. An
@@ -322,6 +333,49 @@
 // refine holds a silence, drops the keyframes and writes no soundtrack,
 // so an application lays such a second pass only where this is listed.
 #define VPIPE_FEATURE_MINIMAX_H3_SECOND_PASS "minimax-h3-second-pass/1"
+// ...under an adapter or a DiT whose step grid is its own: Pika H3 Flex
+// and AnyFlow 2.0 (a one-stage sampling contract), HyperFlow H3 Flash at
+// any step count. The second pass runs the LAST `steps` of that grid, as
+// the grid is stepped, or the `sigmas` given in its place. An older
+// libvpipe fails such a clip after its draft (Pika, AnyFlow) or as it
+// loads (Flash, `steps` not 4, 6 or 8).
+#define VPIPE_FEATURE_MINIMAX_H3_SECOND_PASS_GRID \
+  "minimax-h3-second-pass-grid/1"
+// MiniMax-H3's model config takes a VIDEO TOKEN ATTENTION MAP
+// (`video_attention_chunks` + `video_attention_guide`, or
+// `video_attention_map` + `video_attention_chunk_frames`): which
+// generated latent frames attend which, the prompt, soundtrack and every
+// conditioning row dense. An older libvpipe ignores the keys and attends
+// densely, so an application asks for a map only where this is listed --
+// on a split clip only where every peer lists it: a rank without it runs
+// its heads dense beside one running them masked, with no error.
+#define VPIPE_FEATURE_MINIMAX_H3_VIDEO_ATTENTION \
+  "minimax-h3-video-attention/1"
+// MiniMax-H3's generate-video takes Spark-Attn (`spark_attn`, `spark_topk`,
+// `spark_dense_layers`, `spark_dense_steps`, `spark_min_tokens`,
+// `spark_mode`), Sol-Attn's alternative. An older libvpipe ignores the
+// keys and runs dense, so an application asks for Spark only where this is
+// listed -- on a split clip only where every peer lists it: a rank without
+// it runs its heads dense beside a rank running them sparse, with no
+// error.
+#define VPIPE_FEATURE_MINIMAX_H3_SPARK_ATTN "minimax-h3-spark-attn/1"
+// A MiniMax H3 rank (generate-video's `tensor_parallel`) runs Spark-Attn on
+// its share's heads, whole and banded, Sage on its exact half: each head
+// reblocks and routes as the unsplit model's same head does. A host asks
+// every peer for it before a split clip with `spark_attn`.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_SPARK_ATTN \
+  "tensor-parallel-spark-attn/1"
+// A MiniMax H3 rank runs the video token attention map on its share's
+// heads -- alone, with Sol or Spark composed, Sage beside, pins following
+// their chunk -- whole and banded. A host asks every peer for it before a
+// split clip with a map.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_VIDEO_ATTENTION \
+  "tensor-parallel-video-attention/1"
+// The host carries meshes: TensorBeat's DType::U32 (5) and vpipe.mesh/1
+// beats (a TensorListPayload; stages/mesh/mesh-format.h) through
+// generate-mesh, save-mesh and load-mesh. An older host refuses a U32
+// tensor, so a plugin emits one only where this is listed.
+#define VPIPE_FEATURE_MESH "mesh/1"
 
 #ifdef __cplusplus
 namespace vpipe { class VpipePluginContext; }

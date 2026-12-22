@@ -1,0 +1,32 @@
+{
+  "id": "prepare-depth-anything-3",
+  "stages": [
+    {
+      "id": "fetch-da3-giant",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "depth-anything/DA3-GIANT-1.1",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-da3-large",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "depth-anything/DA3-LARGE-1.1",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

@@ -1,0 +1,97 @@
+{
+  "id": "depth-anything-3-video-to-gaussians",
+  "stages": [
+    {
+      "id": "load-video",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "walk-around.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "video-to-rgb",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "two-a-second",
+      "type": "temporal-resample",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_fps": 2.0
+      }
+    },
+    {
+      "id": "stack-views",
+      "type": "temporal-stack",
+      "iports": [
+        {
+          "src": "two-a-second",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "mode": "video",
+        "group_size": 12
+      }
+    },
+    {
+      "id": "depth-anything-3-model-config",
+      "type": "depth-anything-3-model-config",
+      "iports": [],
+      "config": {
+        "process_res": 504
+      }
+    },
+    {
+      "id": "generate-gaussians",
+      "type": "generate-gaussians",
+      "iports": [
+        {
+          "src": "stack-views",
+          "oport": 0
+        },
+        null,
+        null,
+        {
+          "src": "depth-anything-3-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "depth-anything/DA3-GIANT-1.1"
+      }
+    },
+    {
+      "id": "save-ply",
+      "type": "save-gaussians",
+      "iports": [
+        {
+          "src": "generate-gaussians",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "depth-anything-3.ply",
+        "numbered": true
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

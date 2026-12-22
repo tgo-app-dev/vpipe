@@ -1,0 +1,86 @@
+{
+  "id": "nopo4d-videos-to-4d-gaussians",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "cam0_t0.png",
+          "cam0_t1.png",
+          "cam0_t2.png",
+          "cam0_t3.png",
+          "cam1_t0.png",
+          "cam1_t1.png",
+          "cam1_t2.png",
+          "cam1_t3.png",
+          "cam2_t0.png",
+          "cam2_t1.png",
+          "cam2_t2.png",
+          "cam2_t3.png",
+          "cam3_t0.png",
+          "cam3_t1.png",
+          "cam3_t2.png",
+          "cam3_t3.png"
+        ]
+      }
+    },
+    {
+      "id": "stack-views",
+      "type": "temporal-stack",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "mode": "video"
+      }
+    },
+    {
+      "id": "nopo4d-model-config",
+      "type": "nopo4d-model-config",
+      "iports": [],
+      "config": {
+        "cameras": 4
+      }
+    },
+    {
+      "id": "generate-gaussians",
+      "type": "generate-gaussians",
+      "iports": [
+        {
+          "src": "stack-views",
+          "oport": 0
+        },
+        null,
+        null,
+        {
+          "src": "nopo4d-model-config",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "bralani01/nopo4d"
+      }
+    },
+    {
+      "id": "save-ply",
+      "type": "save-gaussians",
+      "iports": [
+        {
+          "src": "generate-gaussians",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "nopo4d.ply",
+        "frames": 10
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

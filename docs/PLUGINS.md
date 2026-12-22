@@ -2306,7 +2306,47 @@ any MiniMax-H3 refine, which is then a second pass of the clip: its
 soundtrack denoised again and written, its keyframes, pins and references
 kept. An older libvpipe reads it under a two-stage adapter alone and
 writes no soundtrack; docs/MINIMAX-H3.md "Two passes on the model's own
-DiT").
+DiT") and
+`"minimax-h3-second-pass-grid/1"` (that second pass under an adapter or a
+DiT with a grid of its own -- Pika H3 Flex, AnyFlow 2.0, HyperFlow H3 Flash
+-- the last `steps` of its grid. An older libvpipe refuses them there) and
+`"minimax-h3-spark-attn/1"` (generate-video's Spark-Attn keys, `spark_attn`
+and the rest, Sol-Attn's alternative. An older libvpipe ignores the keys
+and runs dense, so an application asks for Spark only where this is listed
+-- on a split clip only where every peer lists it: a rank without it runs
+its heads dense beside one running them sparse, with no error;
+docs/MINIMAX-H3.md "Faster attention — Spark-Attn, Sol's alternative") and
+`"tensor-parallel-spark-attn/1"` (a MiniMax H3 rank runs Spark-Attn on its
+share's heads, whole and banded, Sage on its exact half -- each head
+reblocked and routed as the unsplit model's same head is. A host asks every
+peer for it before a split clip with `spark_attn`) and
+`"minimax-h3-video-attention/1"` (minimax-h3-model-config's video token
+attention map -- `video_attention_chunks` + `video_attention_guide`, or
+`video_attention_map` + `video_attention_chunk_frames`, and
+`video_attention_pins` -- which generated latent frames attend which,
+composed with Sol, Spark and Sage. An older libvpipe ignores the keys and
+attends densely, so an application asks for a map only where this is
+listed -- on a split clip only where every peer lists it;
+docs/MINIMAX-H3.md "Chunks in one pass") and
+`"tensor-parallel-video-attention/1"` (a MiniMax H3 rank runs the video
+token attention map on its share's heads -- alone, with Sol or Spark
+composed, Sage beside, pins following their chunk -- whole and banded. A
+host asks every peer for it before a split clip with a map: a peer without
+it runs its heads dense, in step with its partner and with no error) and
+`"mesh/1"` (the host carries meshes: TensorBeat's `DType::U32` and
+vpipe.mesh/1 beats -- one `TensorListPayload` a mesh, positions F32 [V, 3]
+and indices U32 [F, 3] with optional normals, uv, colours and textures --
+through generate-mesh, save-mesh and load-mesh. An older host refuses a U32
+tensor, so a plugin emits a mesh only where this is listed;
+docs/GENERATE-MESH.md) and `"depth-anything3-picture/1"` (depth-estimate
+runs Depth Anything 3's single-picture models, DA3MONO-LARGE and
+DA3METRIC-LARGE, with their sky score on oport 5 `sky`; and on every Depth
+Anything 3 model a given focal length -- `f_px`, or the picture's EXIF --
+is the picture's camera: K = [f, 0, W/2; 0, f, H/2] at the identity on the
+cameras port, an any-view model with a camera encoder conditioned on it,
+DA3METRIC's depth in metres. An older libvpipe refuses the mono / metric
+checkpoints and ignores `f_px` on Depth Anything 3, so an application
+relies on either only where this is listed; docs/DEPTH-PRO2.md).
 
 ## Where your stages show up
 

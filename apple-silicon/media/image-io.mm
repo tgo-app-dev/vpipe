@@ -233,6 +233,12 @@ uti_for(std::string_view format)
   return nullptr;
 }
 
+// Decode image 0 of `src` (consumed); defined below.
+std::unique_ptr<TensorBeatPayload>
+decode_source(CGImageSourceRef src, const std::string& what,
+              TensorBeat::DType dtype, bool keep_alpha, ColorTags* tags,
+              std::string* err);
+
 }  // namespace
 
 bool
@@ -290,6 +296,41 @@ read_still(const std::string& path, TensorBeat::DType dtype, bool keep_alpha,
       return develop_raw(path, dtype, keep_alpha, raw,
                          depth > 0 ? depth : 16, tags, err);
     }
+    return decode_source(src, "'" + path + "'", dtype, keep_alpha, tags,
+                         err);
+  }
+}
+
+std::unique_ptr<TensorBeatPayload>
+decode_still_bytes(const std::uint8_t* bytes, std::size_t n,
+                   TensorBeat::DType dtype, bool keep_alpha,
+                   ColorTags* tags, std::string* err)
+{
+  @autoreleasepool {
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, (CFIndex)n);
+    CGImageSourceRef src =
+        data ? CGImageSourceCreateWithData(data, nullptr) : nullptr;
+    if (data) { CFRelease(data); }
+    if (!src || CGImageSourceGetCount(src) == 0) {
+      if (src) { CFRelease(src); }
+      if (err) { *err = "ImageIO does not recognise the image bytes"; }
+      return nullptr;
+    }
+    return decode_source(src, "the image bytes", dtype, keep_alpha, tags,
+                         err);
+  }
+}
+
+namespace {
+
+// Decode image 0 of `src` (consumed) into a planar picture; `what`
+// names it in an error.
+std::unique_ptr<TensorBeatPayload>
+decode_source(CGImageSourceRef src, const std::string& what,
+              TensorBeat::DType dtype, bool keep_alpha, ColorTags* tags,
+              std::string* err)
+{
+  {
     // Float stays float (EXR, an HDR still), instead of ImageIO's
     // default of tone-mapping it into 8 or 16 bits.
     NSDictionary* opts = @{(id)kCGImageSourceShouldAllowFloat : @YES};
@@ -297,7 +338,7 @@ read_still(const std::string& path, TensorBeat::DType dtype, bool keep_alpha,
         src, 0, (__bridge CFDictionaryRef)opts);
     CFRelease(src);
     if (!img) {
-      if (err) { *err = "ImageIO cannot decode '" + path + "'"; }
+      if (err) { *err = "ImageIO cannot decode " + what; }
       return nullptr;
     }
     const int W = (int)CGImageGetWidth(img);
@@ -339,7 +380,7 @@ read_still(const std::string& path, TensorBeat::DType dtype, bool keep_alpha,
     CGColorSpaceRelease(draw);
     if (!ctx) {
       CGImageRelease(img);
-      if (err) { *err = "cannot make a bitmap for '" + path + "'"; }
+      if (err) { *err = "cannot make a bitmap for " + what; }
       return nullptr;
     }
     CGContextSetBlendMode(ctx, kCGBlendModeCopy);
@@ -358,6 +399,8 @@ read_still(const std::string& path, TensorBeat::DType dtype, bool keep_alpha,
     return out;
   }
 }
+
+}  // namespace
 
 bool
 still_format_known(std::string_view format)

@@ -73,6 +73,13 @@ read_still(const std::string& path, TensorBeat::DType dtype,
            bool keep_alpha, ColorTags* tags, std::string* err,
            const RawOptions& raw = {});
 
+// Decode an image held in memory (a PNG, JPEG, WebP, ... file's bytes,
+// such as a glTF texture), as read_still does a file. No RAW developing.
+std::unique_ptr<TensorBeatPayload>
+decode_still_bytes(const std::uint8_t* bytes, std::size_t n,
+                   TensorBeat::DType dtype, bool keep_alpha,
+                   ColorTags* tags, std::string* err);
+
 // Formats encode_still writes, and their ImageIO types.
 //   png, tiff  8 or 16 bits per component
 //   exr        half float, scene-linear: a picture in another transfer

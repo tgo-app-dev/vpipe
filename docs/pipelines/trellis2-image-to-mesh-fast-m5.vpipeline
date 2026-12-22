@@ -1,0 +1,53 @@
+{
+  "id": "trellis2-image-to-mesh-fast-m5",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "object-cut-out.png"
+        ],
+        "alpha": "keep"
+      }
+    },
+    {
+      "id": "generate-mesh",
+      "type": "generate-mesh",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "microsoft/TRELLIS.2-4B",
+        "pipeline": "1024_cascade",
+        "texture": "uv",
+        "faces": 1000000,
+        "texture_size": 2048,
+        "seed": 42,
+        "i8_gemm": true,
+        "i8_gemm_tier": "token",
+        "sage_attn": true,
+        "sage_pv8": true
+      }
+    },
+    {
+      "id": "save-mesh",
+      "type": "save-mesh",
+      "iports": [
+        {
+          "src": "generate-mesh",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "trellis2-mesh.glb"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

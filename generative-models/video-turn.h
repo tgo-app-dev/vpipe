@@ -60,9 +60,30 @@ public:
   VideoTurn(const VideoTurn&)            = delete;
   VideoTurn& operator=(const VideoTurn&) = delete;
 
-  // One frame -- planar 8-bit RGB [3, h, w], `seconds` into the clip --
-  // encoded now. Frames are added in time order. False (and logged) when
-  // the tower refused it; the turn holds what it had.
+  // One frame -- planar 8-bit RGB [3, h, w], `seconds` into the clip.
+  // Frames are added in time order. False (and logged) when the tower
+  // refused it; the turn holds what it had -- less, with a Qwen3-VL
+  // tower, the frame held for this one's pair (encoded with it, lost
+  // with it).
+  //
+  // FRAME PAIRS. A Qwen3-VL tower (Qwen3.5, Qwen3.8, Qwen4) merges two
+  // consecutive frames into one block -- its temporal patch, as its
+  // processor reads a video -- so each frame is HELD until the next of
+  // its size comes, the two encoded together (one block, half the tokens
+  // of two stills), marked at their middle; a frame left alone when the
+  // size changes or the reply comes is encoded on its own (repeated, as
+  // the processor pads an odd count). A frame held is counted by
+  // frames(), and by tokens() as the block it will be (paired or alone,
+  // its canvas and tokens are the same below video_max_pixels / 2 a
+  // frame -- every camera and video size in practice).
+  //
+  // A pair is sized as a TWO-FRAME VIDEO (encode_video, n = 2): the
+  // video rule's budget never scales it down. The reference processor
+  // sizes a whole clip at once -- past ~40 frames of 864 x 480 under the
+  // Qwen3-VL repos' video_max_pixels it scales every frame down (127
+  // frames: about 270 x 480, a third of the tokens). Streamed, the count
+  // is not known ahead: a turn keeps each pair's detail, and its caller
+  // bounds a scene by frames() / tokens().
   bool add_frame(const std::uint8_t* rgb, int h, int w, double seconds);
 
   // The frames added since the last reply, and their vision tokens: what
@@ -87,7 +108,10 @@ public:
   void clear();
 
   // The last reply in numbers: {"prompt_tokens", "tokens", "frames",
-  // "prefill_s", "decode_s"}; an empty object before the first.
+  // "blocks", "prefill_s", "decode_s"} -- "frames" the frames added,
+  // "blocks" the vision blocks they made (a Qwen3-VL tower's pairs; the
+  // same as "frames" for every other tower); an empty object before the
+  // first.
   FlexData last_stats() const;
 
 private:

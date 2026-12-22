@@ -79,7 +79,8 @@ dtype_bytes_(TensorBeat::DType d)
   case TensorBeat::DType::I8:   return 1;
   case TensorBeat::DType::Bf16:
   case TensorBeat::DType::F16:  return 2;
-  case TensorBeat::DType::F32:  return 4;
+  case TensorBeat::DType::F32:
+  case TensorBeat::DType::U32:  return 4;
   }
   return 0;
 }
@@ -181,7 +182,7 @@ LoadTensorStage::process(RuntimeContext& ctx)
     bail(fmt("rank {} is outside 1..{}", rank, kMaxRank)());
     co_return;
   }
-  if (dt > (std::uint32_t)TensorBeat::DType::F16) {
+  if (dt > (std::uint32_t)TensorBeat::DType::U32) {
     bail(fmt("dtype {} is not one this build knows", dt)());
     co_return;
   }

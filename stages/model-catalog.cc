@@ -2800,6 +2800,178 @@ builtin_catalog_()
      .inputs = {"image"}, .outputs = {"image"},
      .files = {"4x-UltraSharp.safetensors"},
      .needs_tokenizer_json = false},
+    // ---- TRELLIS.2 (image -> textured mesh) ----------------------------
+    // microsoft/TRELLIS.2-4B (MIT): a sparse structure, then shape and
+    // texture latents on it (flow DiTs over voxels), decoded by sparse
+    // UNets to a flexible dual grid and its mesh. generate-mesh runs it,
+    // with two companions catalogued below: TRELLIS-image-large's
+    // sparse-structure decoder (one file of that repo) and the DINOv3
+    // encoder (gated: accept its license on Hugging Face first).
+    {.family = "TRELLIS", .version = "2", .param_class = "4B",
+     .variant = "image to 3D, PBR",
+     .hf_path = "microsoft/TRELLIS.2-4B",
+     .model_type = "trellis2",
+     .inputs = {"image"}, .outputs = {"mesh"},
+     .files = {"pipeline.json", "README.md",
+               "ckpts/ss_flow_img_dit_1_3B_64_bf16.json",
+               "ckpts/ss_flow_img_dit_1_3B_64_bf16.safetensors",
+               "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.json",
+               "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16.safetensors",
+               "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.json",
+               "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16.safetensors",
+               "ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.json",
+               "ckpts/slat_flow_imgshape2tex_dit_1_3B_512_bf16.safetensors",
+               "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.json",
+               "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors",
+               "ckpts/shape_dec_next_dc_f16c32_fp16.json",
+               "ckpts/shape_dec_next_dc_f16c32_fp16.safetensors",
+               "ckpts/tex_dec_next_dc_f16c32_fp16.json",
+               "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"},
+     .needs_tokenizer_json = false},
+    // ---- TripoSplat (image -> 3D Gaussians) ----------------------------
+    // VAST-AI/TripoSplat (MIT): a cut-out picture to a cloud of 32,768 ..
+    // 262,144 3-D Gaussians -- DINOv3 ViT-H+ and FLUX.2's VAE condition a
+    // flow model over an 8192-token latent, which an octree decoder turns
+    // into Gaussians. generate-gaussians runs it. The repo's BiRefNet
+    // (background removal) and its unused VAE encoder are not fetched:
+    // hand the stage an RGBA picture, or a mask.
+    {.family = "TripoSplat", .version = "1", .param_class = "1.6B",
+     .variant = "image to 3D Gaussians",
+     .hf_path = "VAST-AI/TripoSplat",
+     .model_type = "triposplat",
+     .inputs = {"image"}, .outputs = {"gaussians"},
+     .files = {"README.md",
+               "diffusion_models/triposplat_fp16.safetensors",
+               "vae/triposplat_vae_decoder_fp16.safetensors",
+               "vae/flux2-vae.safetensors",
+               "clip_vision/dino_v3_vit_h.safetensors"},
+     .needs_tokenizer_json = false},
+    // ---- NoPo4D (unposed multi-view video -> 4-D Gaussians) -------------
+    // bralani01/nopo4d (MIT): Depth Anything 3 Large fine-tuned with a
+    // time token, a motion encoder and velocity / Gaussian heads; C
+    // cameras x F frames in (camera-major), one moving Gaussian a pixel
+    // out, fused by voxel. generate-gaussians runs it
+    // (`nopo4d-model-config`).
+    {.family = "NoPo4D", .version = "1", .param_class = "0.68B",
+     .variant = "unposed multi-view video to 4-D Gaussians (MIT)",
+     .hf_path = "bralani01/nopo4d",
+     .model_type = "nopo4d",
+     .inputs = {"image"}, .outputs = {"gaussians"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    // ---- Depth Anything 3 (views -> depth, cameras, 3D Gaussians) ------
+    // depth-anything/DA3-* (ByteDance Seed): one DINOv2 ViT over any
+    // number of views, its blocks alternating within a view and across
+    // all, a dual DPT head (depth + confidence), a camera head (each
+    // view's pose and field of view) and, on the Giants, a Gaussian head
+    // (one 3-D Gaussian a pixel). Given cameras condition it. The Giants
+    // are CC BY-NC 4.0, Base and Small Apache-2.0. generate-gaussians runs
+    // the Giants (`depth-anything-3-model-config`). The -1.1 checkpoints
+    // are the release's retrained ones (prefer them). The mono and
+    // metric models (Apache-2.0) are one picture's depth through a plain
+    // DPT head with a sky branch, no cameras: depth-estimate runs them
+    // (metric: metres from a given focal length). Not fetched: the nested
+    // model (any-view + metric in one file).
+    {.family = "Depth Anything", .version = "3", .param_class = "1.15B",
+     .variant = "Giant 1.1: depth, cameras, 3D Gaussians (CC BY-NC)",
+     .hf_path = "depth-anything/DA3-GIANT-1.1",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image", "gaussians"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Anything", .version = "3", .param_class = "1.15B",
+     .variant = "Giant (first release): depth, cameras, 3D Gaussians "
+                "(CC BY-NC)",
+     .hf_path = "depth-anything/DA3-GIANT",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image", "gaussians"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Anything", .version = "3", .param_class = "0.35B",
+     .variant = "Large 1.1: depth, cameras (CC BY-NC)",
+     .hf_path = "depth-anything/DA3-LARGE-1.1",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Anything", .version = "3", .param_class = "0.12B",
+     .variant = "Base: depth, cameras (Apache-2.0)",
+     .hf_path = "depth-anything/DA3-BASE",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Anything", .version = "3", .param_class = "0.08B",
+     .variant = "Small: depth, cameras (Apache-2.0)",
+     .hf_path = "depth-anything/DA3-SMALL",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Anything", .version = "3", .param_class = "0.35B",
+     .variant = "Mono Large: one picture's relative depth, sky "
+                "(Apache-2.0)",
+     .hf_path = "depth-anything/DA3MONO-LARGE",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    {.family = "Depth Anything", .version = "3", .param_class = "0.35B",
+     .variant = "Metric Large: one picture's depth in metres from its "
+                "focal length, sky (Apache-2.0)",
+     .hf_path = "depth-anything/DA3METRIC-LARGE",
+     .model_type = "depth-anything-3",
+     .inputs = {"image"}, .outputs = {"image"},
+     .files = {"config.json", "model.safetensors", "README.md"},
+     .needs_tokenizer_json = false},
+    // TencentARC/Pixal3D (MIT, SIGGRAPH 2026): TRELLIS.2's cascade on
+    // POSED VIEWS -- each voxel conditioned on its own feature lifted out
+    // of the pictures (DINOv3's patch map and NAF's upsampling of it at
+    // the voxel's projection). Its multi-view checkpoints (*_mv), its own
+    // sparse-structure decoder and TRELLIS.2's shape / texture decoders
+    // (the same files); generate-mesh reads the views from a
+    // transforms.json (`views`). NAF's weights (valeoai/NAF, Apache-2.0)
+    // are a GitHub release, not on Hugging Face: fetch naf_release.pth
+    // into <models>/valeoai/NAF by hand. The single-view checkpoints in
+    // the repo are not run.
+    {.family = "Pixal3D", .version = "MV", .param_class = "4B",
+     .variant = "posed views to 3D, PBR",
+     .hf_path = "TencentARC/Pixal3D",
+     .model_type = "pixal3d",
+     .inputs = {"image"}, .outputs = {"mesh"},
+     .files = {"pipeline_mv.json", "README.md", "LICENSE", "NOTICE",
+               "ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.json",
+               "ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.safetensors",
+               "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16_mv.json",
+               "ckpts/slat_flow_img2shape_dit_1_3B_512_bf16_mv.safetensors",
+               "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.json",
+               "ckpts/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.safetensors",
+               "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv.json",
+               "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv"
+               ".safetensors",
+               "ckpts/ss_dec_conv3d_16l8_fp16.json",
+               "ckpts/ss_dec_conv3d_16l8_fp16.safetensors",
+               "ckpts/shape_dec_next_dc_f16c32_fp16.json",
+               "ckpts/shape_dec_next_dc_f16c32_fp16.safetensors",
+               "ckpts/tex_dec_next_dc_f16c32_fp16.json",
+               "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"},
+     .needs_tokenizer_json = false},
+    {.family = "TRELLIS", .version = "image-large", .param_class = "",
+     .variant = "sparse-structure decoder (for TRELLIS.2)",
+     .hf_path = "microsoft/TRELLIS-image-large",
+     .model_type = "trellis2-ss-decoder",
+     .inputs = {"latent"}, .outputs = {"mesh"},
+     .files = {"ckpts/ss_dec_conv3d_16l8_fp16.json",
+               "ckpts/ss_dec_conv3d_16l8_fp16.safetensors"},
+     .needs_tokenizer_json = false},
+    {.family = "DINOv3", .version = "ViT-L/16", .param_class = "0.3B",
+     .variant = "LVD-1689M (gated)",
+     .hf_path = "facebook/dinov3-vitl16-pretrain-lvd1689m",
+     .model_type = "dinov3",
+     .inputs = {"image"}, .outputs = {"embedding"},
+     .files = {"config.json", "preprocessor_config.json", "LICENSE.md",
+               "README.md", "model.safetensors"},
+     .needs_tokenizer_json = false},
     // ---- Depth Pro 2 (image / video -> metric depth) -------------------
     // Apple's Depth Pro 2 (apple-amlr: research use only, not
     // commercial): metric depth of a picture or a video at its own size --
@@ -2902,6 +3074,40 @@ builtin_catalog_()
                          "coco_wholebody_AP_727.pth",
                          "1b-coco-wholebody"),
 #undef VPIPE_SAPIENS_GATED_
+    // ---- Sapiens 2 (image -> keypoints / surface normals) --------------
+    // Meta's Sapiens 2 (the Sapiens2 License: research and commercial use
+    // with restrictions -- no surveillance, biometric identification or
+    // re-identification; read it before use): a ViT on human pictures
+    // (cls + storage tokens, a 2-D RoPE, grouped-query attention), each
+    // checkpoint one head. The pose heads (308 Goliath keypoints) run in
+    // pose-estimate as the Sapiens pose family; the normal heads in
+    // normal-estimate. Each repo carries the checkpoint twice (its own
+    // name and HF's model.safetensors, the same bytes): one is fetched.
+#define VPIPE_SAPIENS2_(task, size, sz, type, out, what)                     \
+  {.family = "Sapiens", .version = "2 " task, .param_class = size,          \
+   .variant = what,                                                         \
+   .hf_path = "facebook/sapiens2-" task "-" sz, .model_type = type,         \
+   .inputs = {"image", "video"}, .outputs = {out},                          \
+   .files = {"README.md", "config.json",                                    \
+             "sapiens2_" sz "_" task ".safetensors"},                       \
+   .needs_tokenizer_json = false}
+    VPIPE_SAPIENS2_("pose", "0.4B", "0.4b", "sapiens-pose", "pose",
+                    "Goliath, 308 keypoints"),
+    VPIPE_SAPIENS2_("pose", "0.8B", "0.8b", "sapiens-pose", "pose",
+                    "Goliath, 308 keypoints"),
+    VPIPE_SAPIENS2_("pose", "1B", "1b", "sapiens-pose", "pose",
+                    "Goliath, 308 keypoints"),
+    VPIPE_SAPIENS2_("pose", "5B", "5b", "sapiens-pose", "pose",
+                    "Goliath, 308 keypoints"),
+    VPIPE_SAPIENS2_("normal", "0.4B", "0.4b", "sapiens2-normal",
+                    "normals", "surface normals"),
+    VPIPE_SAPIENS2_("normal", "0.8B", "0.8b", "sapiens2-normal",
+                    "normals", "surface normals"),
+    VPIPE_SAPIENS2_("normal", "1B", "1b", "sapiens2-normal",
+                    "normals", "surface normals"),
+    VPIPE_SAPIENS2_("normal", "5B", "5b", "sapiens2-normal",
+                    "normals", "surface normals"),
+#undef VPIPE_SAPIENS2_
     // ---- RTMW (image -> keypoints) -------------------------------------
     // OpenMMLab's RTMW (mmpose, Apache-2.0): whole-body RTMPose -- each
     // person's crop through a CSPNeXt backbone, a PAFPN neck and a
@@ -2923,6 +3129,45 @@ builtin_catalog_()
     VPIPE_RTMW_("l", "384x288", "57M"),
     VPIPE_RTMW_("x", "384x288", "92M"),
 #undef VPIPE_RTMW_
+    // ---- PersonViT (image -> person identities) -----------------------
+    // hustvl/personvit (Apache-2.0): a ViT self-supervised on LUPerson's
+    // millions of person crops, fine-tuned for re-identification on one
+    // dataset each (TransReID's recipe) -- a person's 256 x 128 crop to
+    // one appearance feature. The person-reid stage runs them and keeps a
+    // gallery of identities. lakeAGI's repository holds every dataset and
+    // size as a folder (one .pth beside its training log): a record a
+    // folder. MSMT17 is the largest and most varied (4101 people, 15
+    // cameras, indoor and outdoor); Market-1501 / DukeMTMC are single
+    // campuses, Occluded-Duke trained for people half hidden.
+#define VPIPE_PERSONVIT_(data, title, arch, cls, epoch, alias)            \
+  {.family = "PersonViT", .version = "ReID", .param_class = cls,           \
+   .variant = title ", " arch,                                             \
+   .hf_path = "lakeAGI/PersonViTReID", .model_type = "person-reid",        \
+   .inputs = {"image", "video"}, .outputs = {"identity"},                  \
+   .files = {data "." alias ".lup.256x128.wopt.csk.4-8.ar.375.n8." epoch   \
+             "/transformer_120.pth",                                       \
+             data "." alias ".lup.256x128.wopt.csk.4-8.ar.375.n8." epoch   \
+             "/train_log.txt"},                                            \
+   .needs_tokenizer_json = false,                                          \
+   .extra = local_subdir_aliases_extra_(                                   \
+       data "." alias ".lup.256x128.wopt.csk.4-8.ar.375.n8." epoch,        \
+       {data "-" alias}),                                                  \
+   .name = "lakeAGI/PersonViTReID-" data "-" alias}
+    VPIPE_PERSONVIT_("msmt", "MSMT17", "ViT-B/16", "86M", "e0260", "vitb"),
+    VPIPE_PERSONVIT_("msmt", "MSMT17", "ViT-S/16", "22M", "e0220", "vits"),
+    VPIPE_PERSONVIT_("market", "Market-1501", "ViT-B/16", "86M", "e0260",
+                     "vitb"),
+    VPIPE_PERSONVIT_("market", "Market-1501", "ViT-S/16", "22M", "e0220",
+                     "vits"),
+    VPIPE_PERSONVIT_("duke", "DukeMTMC-reID", "ViT-B/16", "86M", "e0260",
+                     "vitb"),
+    VPIPE_PERSONVIT_("duke", "DukeMTMC-reID", "ViT-S/16", "22M", "e0220",
+                     "vits"),
+    VPIPE_PERSONVIT_("occ_duke", "Occluded-Duke", "ViT-B/16", "86M",
+                     "e0260", "vitb"),
+    VPIPE_PERSONVIT_("occ_duke", "Occluded-Duke", "ViT-S/16", "22M",
+                     "e0220", "vits"),
+#undef VPIPE_PERSONVIT_
     // ---- FlashVSR (video -> video, streaming RESTORATION) -------------
     // FlashVSR-v1.1 (OpenImagingLab, arXiv 2510.12747): one-step streaming
     // 4x video super-resolution. Like VOSR it conditions on no text -- its
@@ -5035,6 +5280,14 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     // Sapiens pose, RTMW: a picture or a video's frames in, each
     // person's keypoints out (pose-estimate).
     set({"image", "video"}, {"pose"});
+  } else if (mt == "sapiens2-normal") {
+    // Sapiens 2 normal: a picture or a video's frames in, each pixel's
+    // surface normal out (normal-estimate).
+    set({"image", "video"}, {"normals"});
+  } else if (mt == "person-reid") {
+    // PersonViT: a picture or a video's frames (and its persons' boxes)
+    // in, each person's identity out (person-reid).
+    set({"image", "video"}, {"identity"});
   } else if (mt == "depth-pro2") {
     // Depth Pro 2: a picture or a video in, its depth out
     // (depth-estimate).

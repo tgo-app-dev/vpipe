@@ -288,6 +288,12 @@ MetalSageAttention::set_arena(const SharedBuffer& a, const SharedBuffer& b)
   };
   _arena_a = hold(a);
   _arena_b = hold(b);
+  release_scratch();
+}
+
+void
+MetalSageAttention::release_scratch()
+{
   // BEFORE the windows go, because removing needs the handles, and what
   // the set is holding is the OLD arena.
   drop_residency_();

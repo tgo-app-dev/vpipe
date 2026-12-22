@@ -9,6 +9,7 @@
 #include "generative-models/minimax-h3/minimax-h3-diffusers-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-stream-kv.h"
+#include "generative-models/minimax-h3/minimax-h3-video-attention.h"
 #include "generative-models/shared/fp8-expand.h"
 #include "generative-models/shared/block-residency.h"
 #include "generative-models/shared/wired-pool.h"
@@ -29,6 +30,7 @@
 #include <vector>
 #include "generative-models/shared/metal-sage-attention.h"
 #include "generative-models/shared/metal-sol-attention.h"
+#include "generative-models/shared/metal-spark-attention.h"
 #include "generative-models/shared/runtime-lora.h"
 #include "generative-models/shared/sage-attention.h"
 #include "generative-models/shared/sol-attention.h"
@@ -243,6 +245,11 @@ class MetalMiniMaxH3Transformer {
     // on different halves of a block: i8_gemm on the GEMMs, this on the
     // attention between them. Neither reads the other's state.
     sol::Config sol;
+    // Spark-Attn (shared/spark-attention.h): Sol's alternative, the same
+    // video-over-everything segment made sparse by reblocking + top-k +
+    // an anchor-reweighted tail. EXCLUSIVE with `sol` (load refuses both)
+    // and, as Sol, with VDN's linear branch.
+    spark::Config spark;
     // SageAttention. Independent of `sol` beside it and of `i8_gemm`:
     // Sol decides which key blocks are attended, Sage how the ones that
     // are get computed, and i8_gemm how the GEMMs around them do. None
@@ -424,6 +431,10 @@ class MetalMiniMaxH3Transformer {
     // MiniMax-H3-Image only: the smallest area a picture is GENERATED
     // at (`min_generation_area`), 0 the model's own (minimax-h3-image.h).
     std::int64_t min_generation_area = 0;
+    // The VIDEO TOKEN ATTENTION MAP (`video_attention`): which generated
+    // frames attend which (minimax-h3-video-attention.h). Inactive: the
+    // model's dense attention.
+    minimax_h3::VideoAttention video_attention;
 
     // Parse the `minimax-h3-model-config` beat. Absent keys keep the
     // defaults above; `err` collects what was ignored, and is not fatal.
@@ -1123,6 +1134,23 @@ class MetalMiniMaxH3Transformer {
     // what every non-VDN caller wants and gets by saying nothing.
     int video_grid_h = 0;
     int video_grid_w = 0;
+    // The VIDEO TOKEN ATTENTION MAP (minimax_h3::VideoAttention, expanded):
+    // a [frames x frames] byte table over the generated video's latent
+    // frames, nonzero where a query frame attends a key frame; every row
+    // and key that is not generated video stays dense. Needs the grid
+    // above (frames = num_video_rows / (grid_h x grid_w)). Null: dense.
+    // Refused beside VDN's window and streaming attention (each replaces
+    // the same attention); Sol-Attn and Spark-Attn compose with it.
+    //
+    // PINS THAT FOLLOW THEIR CHUNK (VideoAttention::pins kChunk): the
+    // table is then [(frames + pins) x (frames + pins)], frames + p the
+    // pinned picture p, whose `tokens_per_frame` rows run from
+    // `video_map_pin_row` on (pins in order, contiguous, outside the
+    // generated video) -- read by the map, not dense both ways as every
+    // other conditioning row is. 0 pins: the table is frames x frames.
+    const std::vector<std::uint8_t>* video_map = nullptr;
+    int video_map_pins = 0;
+    int video_map_pin_row = 0;
     // Run this forward's attention DENSE even when Sol-Attn is on. The
     // routing is per forward and so is this: a sampler that wants its
     // early, structure-deciding steps exact (HyperFlow's published Sol
@@ -1147,6 +1175,12 @@ class MetalMiniMaxH3Transformer {
     // Sage's int8 P*V (sage::Config::pv8) off for this forward -- the
     // int8 QK alone -- as the loop's sage_pv8_from_step says.
     bool sage_pv8_off = false;
+    // Sage off altogether for this forward (a probe's dense reference).
+    bool sage_off = false;
+    // This forward's Spark-Attn share in place of the config's, where
+    // `spark_routing` is set (a probe's arms).
+    bool  spark_routing = false;
+    float spark_topk    = 0.1f;
     // Which per-step output head projects the video rows (set_step_heads:
     // MiniMax-H3-Image's step i runs head i), or -1 for the checkpoint's
     // own `final_layer.video_out`.
@@ -2021,20 +2055,69 @@ class MetalMiniMaxH3Transformer {
   // real carve and not a subtraction; see
   // MetalSolAttention::private_bytes.
   std::size_t sol_scratch_bytes(int seq, int n_text) const;
+  // Spark-Attn's (its own, lent nothing, banded or whole) at a forward of
+  // `seq` rows whose video segment -- the rows Spark regroups -- is
+  // `video_rows` (the layout's num_video_rows). 0 where the forward would
+  // stay dense. The layout matters: the rows outside the segment run dense
+  // in a scratch of their own, so the figure is not monotone in it.
+  std::size_t spark_scratch_bytes(int seq, int video_rows) const;
+  // What a VIDEO TOKEN ATTENTION MAP holds at one geometry: its block
+  // list (at the steel kernel's tiles -- 64 x 32 on matrix cores, else
+  // 32 x 16) and its frame table, page-rounded. `map` is the expanded
+  // [frames x frames] table (Step::video_map); 0 for an empty one.
+  // `pins` pictures following their chunk widen the table the kernels
+  // read by as many rows and columns (Step::video_map_pins).
+  static std::size_t video_map_bytes(int seq, int video_start, int tpf,
+                                     const std::vector<std::uint8_t>& map,
+                                     bool matrix_cores, int pins = 0);
+  // ...and what SOL-ATTN or SPARK-ATTN UNDER THE MAP hold beside it: one
+  // rectangular call a run of frames (minimax_h3::map_runs), its queries
+  // and output gathered into [H, rows, D] scratches, its keys and values
+  // -- the rows outside the video, then the frames the run may attend --
+  // into two more; at the longest run and the widest key set. Under Sol,
+  // an object a run, all lent `qkv_lend` bytes (the dead projection) and
+  // one shared arena for the rest; under Spark, its scratch at the
+  // largest of every run's terms (MetalSparkAttention::rect_scratch_max).
+  // 0 for an empty map.
+  static std::size_t video_map_sparse_bytes(
+      const Config& c, int seq, int video_start, int tpf,
+      const std::vector<std::uint8_t>& map, bool spark, bool matrix_cores,
+      std::size_t qkv_lend);
+  // ...as THIS model would run it: Sol or Spark on, its routed layers
+  // reached, the lend its forward makes (the projection's buffer, whole or
+  // a band's). 0 where the map runs alone.
+  std::size_t video_map_sparse_scratch_bytes(
+      int seq, int n_text, int video_start, int tpf,
+      const std::vector<std::uint8_t>& map) const;
   // The share of key blocks Sol-Attn's routing kept exact over the LAST
   // forward's routed layers: valid once forward() has returned, until
   // the next one starts (which reports and resets it). -1 where nothing
   // was routed.
   double sol_kept_fraction() const;
+  // Spark's kept share of key blocks over the forward so far (exact /
+  // all video pairs), -1 with none routed.
+  double spark_kept_fraction() const {
+    return _spark_total > 0 ? (double)_spark_exact / (double)_spark_total
+                            : -1.0;
+  }
   // What the Sol objects hold of their own -- pinned, unlent scratch and
   // the prepared keys -- which is what sol_scratch_bytes() books.
   std::size_t sol_held_bytes() const;
+  // The video token attention map's block list, frame table and span
+  // slot as held -- what video_map_bytes() books -- and Sage's own
+  // scratch (sage_scratch_bytes()). Both 0 after release_forward_scratch.
+  std::size_t video_map_held_bytes() const;
+  std::size_t sage_held_bytes() const;
 
   // ...and SageAttention's, which a preflight needs for the same reason
   // and did not have: its int8 twins of q and k are H * seq * head_dim
   // BYTES each, which at video geometry is a gigabyte and a half that
   // nothing sizing the box had heard of.
-  std::size_t sage_scratch_bytes(int seq, int n_text) const;
+  // `video_map`: a video attention map composed with Sol (its per-run
+  // calls quantize a run's queries, which can pass a band): booked at the
+  // whole sequence's queries, as under Spark.
+  std::size_t sage_scratch_bytes(int seq, int n_text,
+                                 bool video_map = false) const;
 
   // ...and the INT8 CONTEXT's, the same shape of question again: the
   // activation codes and scales of the widest GEMM at this sequence, the
@@ -2659,6 +2742,42 @@ class MetalMiniMaxH3Transformer {
   metal_compute::SharedBuffer _vdn_sp_params, _vdn_sp_bounds;
   int _vdn_bspan_seq = -1, _vdn_bspan_bq = 0, _vdn_bspan_bk = 0;
   std::size_t _vdn_kb_sparse = 0, _vdn_kb_dense = 0;
+  // THE VIDEO TOKEN ATTENTION MAP (Step::video_map): the block list the
+  // steel kernels' has_spans walks, for the whole sequence's query
+  // blocks at one tiling, and the frame table their has_frame_map (312)
+  // tests -- built per map and geometry, kept across forwards. `_vm_off`
+  // is the list's offsets on the host too (a band's share of the visited
+  // blocks, for the FLOP count). `_vm_sp_bounds` is never read under a
+  // frame map; has_spans binds the slot.
+  metal_compute::SharedBuffer _vm_qb_off, _vm_qb_blocks, _vm_table;
+  metal_compute::SharedBuffer _vm_sp_bounds;
+  // `_vm_map` as the kernels read it (pins included), `_vm_video` its
+  // generated frames' [frames x frames] part (the block list and the
+  // runs are its: a pin's column copies its frame's).
+  std::vector<std::uint8_t> _vm_map, _vm_video;
+  int _vm_frames = 0, _vm_pins = 0, _vm_pin_row = 0;
+  std::vector<int> _vm_off;
+  int _vm_seq = -1, _vm_bq = 0, _vm_bk = 0, _vm_vstart = -1, _vm_tpf = 0;
+  std::size_t _vm_kb_sparse = 0, _vm_kb_dense = 0;
+  // The whole-sequence block's masked attention (has_spans +
+  // has_frame_map), tagged by the tiling it was built for.
+  metal_compute::ComputeFunction _fn_attn_vm;
+  int _attn_vm_nax = -1;
+  // The whole sequence's int8 pipelines (_fn_attn_main_i8 / _i8_qk)
+  // were built masked (has_spans + has_frame_map): Sage under the map
+  // on an unbanded forward.
+  int _attn_vm_i8_built = -1;
+  // SOL OR SPARK UNDER THE MAP (video_map_sparse_bytes): the runs, the
+  // gathered queries / output / keys / values, the global rows' masked
+  // pipeline and its parameters (their own query extent), and Sol's
+  // object a run with the arena they share.
+  std::vector<minimax_h3::MapRun> _vm_runs;
+  metal_compute::SharedBuffer _vm_qr, _vm_or, _vm_kr, _vm_vr;
+  metal_compute::SharedBuffer _vm_sol_arena, _vm_p_glob;
+  metal_compute::ComputeFunction _fn_attn_vm_glob;
+  long long _attn_vm_glob_tag = -1;
+  std::vector<std::unique_ptr<MetalSolAttention>> _vm_sols;
+  long long _vm_sparse_tag = -1;
   // Held because sdpa_spans_f16 is resolved out of it LATER, when a
   // branch is attached, and a ComputeFunction does not keep its library
   // alive.
@@ -2713,6 +2832,9 @@ class MetalMiniMaxH3Transformer {
   // one is a different window under the other.
   bool ensure_vdn_(const Step& in, const minimax_h3::PackedLayout& L,
                    int bq, int bk, std::string* err);
+  bool ensure_video_map_(const minimax_h3::PackedLayout& L, int tpf,
+                         const std::vector<std::uint8_t>& map, int pins,
+                         int pin_row, int bq, int bk, std::string* err);
 
   // Every buffer of the scratch, so the wired pool can take them all
   // without a second list that drifts from the struct above.
@@ -3460,6 +3582,34 @@ class MetalMiniMaxH3Transformer {
   // Sol-Attn's kernels and scratch. Null unless Config::sol.enabled and
   // the kernels validated; see the attention dispatch.
   std::unique_ptr<MetalSolAttention> _sol;
+  // Spark-Attn's kernels and scratch; null unless Config::spark.enabled.
+  std::unique_ptr<MetalSparkAttention> _spark;
+  long long _spark_exact = 0, _spark_total = 0;
+  spark::Config _spark_fwd{};
+  void spark_count_(int heads, int tokens, int n, int hd);
+  // ...and a rectangular call's: `nq` queries, `kn` keys of which `nk`
+  // the sparse segment.
+  void spark_count_rect_(int heads, int nq, int kn, int nk, int hd);
+  // Sol's kept blocks over every object this forward routed through.
+  long long sol_kept_now_() const;
+  // The map's attention through Sol or Spark (one call a run) for one
+  // layer: q/k/v head-major [H, seq, D] in, `out` head-major [H, seq, D]
+  // (it may be `q` itself). The rows outside the video on the masked
+  // kernel. Encodes into `enc`; false with `err` set.
+  struct VmSparseArgs {
+    const metal_compute::SharedBuffer* q = nullptr;
+    const metal_compute::SharedBuffer* k = nullptr;
+    const metal_compute::SharedBuffer* v = nullptr;
+    metal_compute::SharedBuffer* out = nullptr;
+    int seq = 0, video_start = 0, tpf = 0, bq = 0, bk = 0;
+    float scale = 1.0f;
+    bool spark = false;
+    MetalSageAttention* sage = nullptr;   // on the exact half
+    sage::Config sage_cfg{};
+  };
+  bool encode_vm_sparse_(metal_compute::ComputeEncoder& enc,
+                         const VmSparseArgs& a, std::string* err);
+  bool ensure_vm_sparse_(const VmSparseArgs& a, int frames, std::string* err);
   // perf-flops: GEMMs and attention counted as encoded, credited at
   // retire; Sol's exact half at the keep ratio it realizes.
   GpuFlopsTally _flops;
@@ -3521,6 +3671,8 @@ class MetalMiniMaxH3Transformer {
   metal_compute::SharedBuffer _attn_p_bandq_rest;
   int _attn_bandq_seq = -1, _attn_bandq_rows = -1, _attn_bandq_nax = -1;
   int _attn_bandq_sage = -1, _attn_bandq_nb = 0;
+  // The band variants above built masked (the video attention map).
+  int _attn_bandq_vm = -1;
   int _last_band = 0;
   // Said once: a plain head LoRA added over a per-step output head.
   bool _head_lora_over_step_said = false;

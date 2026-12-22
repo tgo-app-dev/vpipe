@@ -3,8 +3,10 @@
 #include "generative-models/bs-roformer/bs-roformer-config.h"
 #include "generative-models/depth-pro-2/metal-depth-pro2.h"
 #include "generative-models/esrgan/metal-esrgan.h"
+#include "generative-models/personvit/metal-personvit.h"
 #include "generative-models/rtmw/metal-rtmw.h"
 #include "generative-models/sapiens/metal-sapiens-pose.h"
+#include "generative-models/sapiens2/metal-sapiens2.h"
 #include "generative-models/kandinsky-sr/kandinsky-sr.h"
 #include "generative-models/relayvsr/relayvsr-stream.h"
 #include "generative-models/rife/metal-rife.h"
@@ -27,6 +29,8 @@
 #include "generative-models/shared/comfy-checkpoint.h"
 #include "generative-models/shared/gguf-file.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
+#include "generative-models/triposplat/triposplat-pipeline.h"
+#include "generative-models/depth-anything-3/metal-depth-anything3.h"
 #include "stages/model-catalog.h"
 #include "stages/model-registry.h"
 
@@ -34,6 +38,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace vpipe {
 
@@ -259,10 +264,20 @@ family_version_(const std::string& mt, std::string& family,
       {"rife",                   "RIFE",        "Practical-RIFE 4"},
       {"relayvsr",               "RelayVSR",    "1.0"},
       {"kandinsky-image-sr",     "Kandinsky",   "ImageSR 2.0"},
+      {"trellis2",               "TRELLIS",     "2"},
+      {"pixal3d",                "Pixal3D",     "MV"},
+      {"triposplat",             "TripoSplat",  "1"},
+      {"depth-anything-3",       "Depth Anything", "3"},
+      {"nopo4d",                 "NoPo4D",      "1"},
+      {"naf",                    "NAF",         "release"},
+      {"trellis2-ss-decoder",    "TRELLIS",     "image-large"},
+      {"dinov3",                 "DINOv3",      "ViT"},
       {"esrgan",                 "ESRGAN",      "RRDB"},
       {"depth-pro2",             "Depth Pro",   "2"},
       {"sapiens-pose",           "Sapiens",     "pose"},
+      {"sapiens2-normal",        "Sapiens",     "2 normal"},
       {"rtmw",                   "RTMW",        "COCO-WholeBody"},
+      {"person-reid",            "PersonViT",   "ReID"},
       {"vidu-s3",                "Vidu",        "S3"},
       {"magi2",                  "MAGI-2",      "preview"},
       {"dflash",                 "DFlash",      "1"},
@@ -929,6 +944,55 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     d.detected_by = "kandinsky-image-sr-manifest";
     catalog_default_io(d.model_type, d.inputs, d.outputs);
   }
+  // TripoSplat, by its two files; TRELLIS.2, by its pipeline.json
+  // (Pixal3D by its pipeline_mv.json);
+  // its sparse-structure decoder's repo, by that checkpoint; NAF by its
+  // release file; a DINOv3 ViT, by its config.
+  if (d.is_dir && d.model_type.empty()) {
+    const fs::path pd(dir);
+    std::ifstream pj(pd / "pipeline.json");
+    std::stringstream ss;
+    ss << pj.rdbuf();
+    std::ifstream mj(pd / "pipeline_mv.json");
+    std::stringstream ms;
+    ms << mj.rdbuf();
+    if (genai::TripoSplat::recognizes(dir)) {
+      d.model_type  = "triposplat";   // its flow model and decoder files
+      d.detected_by = "triposplat-files";
+    } else if (genai::MetalDepthAnything3::recognizes_nopo4d(dir)) {
+      d.model_type  = "nopo4d";   // config.json's encoder_cfg
+      d.detected_by = "nopo4d-config";
+    } else if (genai::MetalDepthAnything3::recognizes(dir)) {
+      d.model_type  = "depth-anything-3";   // config.json's ViT
+      d.detected_by = "depth-anything-3-config";
+    } else if (mj && ms.str().find("Pixal3DMVImageTo3DPipeline") !=
+                         std::string::npos) {
+      d.model_type  = "pixal3d";
+      d.detected_by = "pixal3d-pipeline";
+    } else if (pj && ss.str().find("Trellis2ImageTo3DPipeline") !=
+                         std::string::npos) {
+      d.model_type  = "trellis2";
+      d.detected_by = "trellis2-pipeline";
+    } else if (fs::exists(pd / "ckpts" /
+                          "ss_dec_conv3d_16l8_fp16.safetensors")) {
+      d.model_type  = "trellis2-ss-decoder";
+      d.detected_by = "trellis2-ss-decoder-file";
+    } else if (fs::exists(pd / "naf_release.pth")) {
+      d.model_type  = "naf";   // valeoai/NAF: Pixal3D's upsampler
+      d.detected_by = "naf-release-file";
+    } else {
+      std::ifstream cj(pd / "config.json");
+      std::stringstream cs;
+      cs << cj.rdbuf();
+      if (cj && cs.str().find("\"dinov3_vit\"") != std::string::npos) {
+        d.model_type  = "dinov3";
+        d.detected_by = "dinov3-config";
+      }
+    }
+    if (!d.model_type.empty()) {
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+    }
+  }
   // An RRDB ESRGAN (4x-UltraSharp and the same nearest layout), by its
   // tensors: the file, or a folder holding one safetensors. A
   // pixel-shuffle upsampler fails read_arch and stays untagged.
@@ -976,6 +1040,25 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
       catalog_default_io(d.model_type, d.inputs, d.outputs);
     }
   }
+  // Sapiens 2, by its checkpoint's tensors (a backbone with storage
+  // tokens and a rope; the file, or a folder holding one): its pose head
+  // is the pose family's (sapiens-pose), its normal head normal-estimate's.
+  if (d.model_type.empty()) {
+    using genai::MetalSapiens2;
+    std::string e;
+    const bool pose =
+        !MetalSapiens2::checkpoint_file(dir, MetalSapiens2::Head::kPose, &e)
+             .empty();
+    const bool nrm = !pose && !MetalSapiens2::checkpoint_file(
+                                   dir, MetalSapiens2::Head::kNormal, &e)
+                                   .empty();
+    if (pose || nrm) {
+      d.model_type    = pose ? "sapiens-pose" : "sapiens2-normal";
+      d.detected_by   = "sapiens2-tensors";
+      d.weight_format = "safetensors";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+    }
+  }
   // Sapiens pose, by its checkpoint's tensors: a torch .pth (the file, or
   // a folder holding one) of the pose estimator's backbone and head.
   if (d.model_type.empty()) {
@@ -997,6 +1080,19 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
         d.weight_format = "pth";
         catalog_default_io(d.model_type, d.inputs, d.outputs);
       }
+    }
+  }
+  // PersonViT (TransReID's ViT) re-identification, by its checkpoint's
+  // tensors: a torch .pth (the file, or a folder holding exactly one).
+  if (d.model_type.empty()) {
+    std::string e;
+    const std::string f = genai::MetalPersonVit::checkpoint_file(dir, &e);
+    genai::MetalPersonVit::Config c;
+    if (!f.empty() && genai::MetalPersonVit::config_from_file(f, &c, &e)) {
+      d.model_type    = "person-reid";
+      d.detected_by   = "personvit-tensors";
+      d.weight_format = "pth";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
     }
   }
   // MiniMax-H3-Image, by its model_index.json: an audio-less H3 DiT whose

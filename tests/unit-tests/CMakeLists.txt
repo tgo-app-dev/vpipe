@@ -1,5 +1,6 @@
 set(LOCAL_TEST_SOURCES
   accel-settings.cc
+  camera-join.cc
   image-model-registry.cc
   image-references.cc
   video-generation-inputs.cc
@@ -148,6 +149,12 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         metal-compute-stream.cc
         tensor-parallel.cc
         metal-compute-tensor-beat-bridge.cc
+        mesh-io.cc
+        mesh-tools.cc
+        trellis2.cc
+        triposplat.cc
+        gaussians.cc
+        pixal3d.cc
         metal-compute-texture.cc
         audio-transcribe-stage.cc
         gemma4-unified-embedder.cc
@@ -196,6 +203,8 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         sol-attention.cc
         sol-attention-h3.cc
         sol-attention-mma.cc
+        spark-attention.cc
+        spark-attention-h3.cc
         motion-cache.cc
         flashvsr-lq-proj.cc
         flashvsr-dit-load.cc
@@ -231,6 +240,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         minimax-h3-train-split.cc
         minimax-h3-guide.cc
         minimax-h3-pins.cc
+        minimax-h3-video-attention.cc
         pika-h3-flex.cc
         pi-h3.cc
         dwd-ultraframe.cc
@@ -255,6 +265,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         audio-vae-encode.cc
         load-audio-stage.cc
         load-video-stage.cc
+        media-remux-stage.cc
         vae-decode-clip.cc
         runtime-lora.cc
         train-ops.cc
@@ -306,9 +317,13 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         esrgan.cc
         esrgan-stage.cc
         depth-pro2.cc
+        depth-anything3.cc
+        nopo4d.cc
         pose-record.cc
         sapiens-pose.cc
+        sapiens2.cc
         rtmw-pose.cc
+        person-reid.cc
         edge-detect.cc
         magi2.cc
         vidu-s3-kernels.cc

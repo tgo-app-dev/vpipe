@@ -208,6 +208,22 @@ TEST(pika_h3_flex, the_grid_is_the_release_s)
   EXPECT_TRUE(!s.set_sigmas_shifted({1.0, 0.5, 0.5, 0.0}));
   EXPECT_TRUE(!s.set_sigmas_shifted({1.0, 0.5, 0.1}));
   EXPECT_TRUE(!s.set_sigmas_shifted({1.5, 0.5, 0.0}));
+  // A second pass runs its last steps: those points, as shifted each way.
+  MiniMaxH3Scheduler d(12.0), f(12.0);
+  ASSERT_TRUE(d.set_sigmas_shifted(raw));
+  ASSERT_TRUE(f.set_sigmas(std::vector<float>(raw.begin(), raw.end())));
+  for (const bool f32 : {false, true}) {
+    const auto& whole = (f32 ? f : d).sigmas();
+    const auto tail = MiniMaxH3Scheduler::contract_tail(raw, f32, 12.0, 3);
+    ASSERT_TRUE(tail.size() == 4);
+    for (std::size_t i = 0; i < 4; ++i) {
+      EXPECT_TRUE(tail[i] == (double)whole[3 + i]);
+    }
+    EXPECT_TRUE(
+        MiniMaxH3Scheduler::contract_tail(raw, f32, 12.0, 9).size() == 7);
+    EXPECT_TRUE(
+        MiniMaxH3Scheduler::contract_tail(raw, f32, 12.0, 0).empty());
+  }
 }
 
 // One re-noising step against its restatement: x0 off the GRID sigma, then

@@ -27,7 +27,7 @@ bool tensor_dtype_of(ElementType t, TensorBeat::DType* out) noexcept;
 
 // The accepted-type list a BufferSpec names for "anything a TensorBeat
 // can carry".
-inline constexpr const char* kTensorElementTypes = "u8,i8,f16,bf16,f32";
+inline constexpr const char* kTensorElementTypes = "u8,i8,f16,bf16,f32,u32";
 
 // `tb` as a view named `name`, kept alive by `owner` (which must keep
 // `tb` itself alive). Mutable exactly when `writable`.

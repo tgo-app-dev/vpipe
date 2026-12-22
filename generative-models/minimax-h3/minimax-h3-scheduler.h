@@ -129,6 +129,12 @@ class MiniMaxH3Scheduler {
   static std::vector<double> grid_tail(const std::vector<float>& raw,
                                        double shift, int steps);
 
+  // The same of a SAMPLING CONTRACT's grid, shifted as its release does:
+  // in float32 (`f32`, set_sigmas) or in double (set_sigmas_shifted).
+  static std::vector<double> contract_tail(const std::vector<double>& raw,
+                                           bool f32, double shift,
+                                           int steps);
+
   // The plain Euler step a loop over Python-float sigmas takes:
   //
   //   x += float(sigma[i] - sigma[i+1]) * v

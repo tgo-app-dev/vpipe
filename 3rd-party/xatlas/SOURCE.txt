@@ -1,0 +1,6 @@
+https://github.com/jpcy/xatlas @ f700c77 (2022-07-26), source/xatlas/ and
+LICENSE. Modified by vpipe (marked "vpipe:" in xatlas.cpp):
+- pack::Atlas::addCharts runs its charts 256 to a task (a task a chart
+  spent ~2 s of scheduling on 125k charts);
+- EstimateTexelsPerUnit and ProbePackCharts (xatlas.h): candidate packs
+  run concurrently on private copies of the charts' texcoords.

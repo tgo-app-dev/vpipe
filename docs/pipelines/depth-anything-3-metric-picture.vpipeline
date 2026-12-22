@@ -1,0 +1,95 @@
+{
+  "id": "depth-anything-3-metric-picture",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "photo.jpg"
+        ]
+      }
+    },
+    {
+      "id": "image-resample",
+      "type": "image-resample",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "fit": "shrink_to_grid",
+        "grid": 2,
+        "max_pixels": 4194304,
+        "algorithm": "lanczos"
+      }
+    },
+    {
+      "id": "depth-estimate",
+      "type": "depth-estimate",
+      "iports": [
+        {
+          "src": "image-resample",
+          "oport": 0
+        },
+        {
+          "src": "load-image",
+          "oport": 1
+        }
+      ],
+      "config": {
+        "hf_dir": "depth-anything/DA3METRIC-LARGE",
+        "mode": "picture",
+        "use_exif": true
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "image-resample",
+          "oport": 0
+        },
+        {
+          "src": "depth-estimate",
+          "oport": 2
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-image",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "depth-estimate",
+          "oport": 2
+        }
+      ],
+      "config": {
+        "path": "da3-metric-color.png"
+      }
+    },
+    {
+      "id": "save-cameras",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "depth-estimate",
+          "oport": 4
+        }
+      ],
+      "config": {
+        "path": "da3-metric-camera.jsonl",
+        "format": "json",
+        "append": false
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

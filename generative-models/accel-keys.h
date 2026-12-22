@@ -91,6 +91,24 @@ inline constexpr std::string_view kSolThreshold = "sol_threshold";
 inline constexpr std::string_view kSolThreshDiag = "diag";
 inline constexpr std::string_view kSolThreshExact = "exact";
 
+// Spark-Attn (shared/spark-attention.h) -- Sol's alternative: rows
+// regrouped per head so a block holds similar keys, a fixed share of key
+// blocks exact, the rest one anchor-weighted term each. Bool; default
+// false. Exclusive with sol_attn.
+inline constexpr std::string_view kSparkAttn = "spark_attn";
+// Share of the sparse segment's key blocks each query block keeps
+// exactly. Real in (0, 1]; default 0.1.
+inline constexpr std::string_view kSparkTopk = "spark_topk";
+// Leading blocks left dense. Int; default 0.
+inline constexpr std::string_view kSparkDenseLayers = "spark_dense_layers";
+// Leading sampling STEPS left dense. Int; default the family's.
+inline constexpr std::string_view kSparkDenseSteps = "spark_dense_steps";
+// A forward of fewer rows than this stays dense. Int; default 8192.
+inline constexpr std::string_view kSparkMinTokens = "spark_min_tokens";
+// The components: "full" (default), "reblock_only", "reweight_only",
+// "topk_only".
+inline constexpr std::string_view kSparkMode = "spark_mode";
+
 // ---- MotionCache ----------------------------------------------------
 //
 // Step-level caching (shared/motion-cache.h): a denoiser forward whose

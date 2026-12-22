@@ -14,6 +14,7 @@ element_type_of(TensorBeat::DType d) noexcept
     case TensorBeat::DType::Bf16: return ElementType::BF16;
     case TensorBeat::DType::F16:  return ElementType::F16;
     case TensorBeat::DType::F32:  return ElementType::F32;
+    case TensorBeat::DType::U32:  return ElementType::U32;
   }
   return ElementType::U8;
 }
@@ -29,6 +30,7 @@ tensor_dtype_of(ElementType t, TensorBeat::DType* out) noexcept
     case ElementType::BF16:  d = TensorBeat::DType::Bf16; break;
     case ElementType::F16:   d = TensorBeat::DType::F16;  break;
     case ElementType::F32:   d = TensorBeat::DType::F32;  break;
+    case ElementType::U32:   d = TensorBeat::DType::U32;  break;
     default: return false;
   }
   if (out != nullptr) { *out = d; }

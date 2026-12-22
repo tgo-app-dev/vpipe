@@ -1,0 +1,34 @@
+{
+  "id": "pixal3d-views-to-mesh",
+  "stages": [
+    {
+      "id": "generate-mesh",
+      "type": "generate-mesh",
+      "iports": [],
+      "config": {
+        "hf_dir": "TencentARC/Pixal3D",
+        "views": "mv_images/example",
+        "pipeline": "auto",
+        "texture": "uv",
+        "faces": 1000000,
+        "texture_size": 2048,
+        "seed": 42
+      }
+    },
+    {
+      "id": "save-mesh",
+      "type": "save-mesh",
+      "iports": [
+        {
+          "src": "generate-mesh",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "pixal3d-mesh.glb"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

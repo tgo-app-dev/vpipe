@@ -322,6 +322,77 @@ Reproduced verbatim from `3rd-party/pocketfft.h`:
 
 ---
 
+## xatlas
+
+The `vpipe` shared library compiles xatlas (<https://github.com/jpcy/xatlas>,
+commit f700c77), vendored at `3rd-party/xatlas/` with the changes
+`3rd-party/xatlas/SOURCE.txt` lists (charts added in batches; candidate
+packs run concurrently), into a static
+library linked into `libvpipe` (symbols hidden). The generate-mesh stage
+uses it to unwrap meshes for texture baking.
+
+xatlas is distributed under the MIT License, reproduced verbatim below from
+`3rd-party/xatlas/LICENSE`.
+
+### License
+
+> MIT License
+>
+> Copyright (c) 2018-2020 Jonathan Young
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
+## meshoptimizer
+
+The `vpipe` shared library compiles meshoptimizer's simplifier
+(<https://github.com/zeux/meshoptimizer>, v0.24: `simplifier.cpp`,
+`indexgenerator.cpp`, `allocator.cpp` and `meshoptimizer.h`), vendored
+unmodified at `3rd-party/meshoptimizer/`, into the same static library. The
+generate-mesh stage uses it to simplify meshes.
+
+meshoptimizer is distributed under the MIT License, reproduced verbatim
+below from `3rd-party/meshoptimizer/LICENSE.md`.
+
+### License
+
+> MIT License
+>
+> Copyright (c) 2016-2025 Arseny Kapoulkine
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 ## nanobind
 
 The Python extension module `_vpipe` (built under `python/`) statically

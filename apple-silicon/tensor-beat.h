@@ -51,6 +51,8 @@ struct TensorBeat {
     F32  = 3,
     F16  = 4,   // IEEE half. Appended (ordinal 4) so the ordinals stay
                 // locked to metal_compute::DType (tensor-beat-bridge.cc).
+    U32  = 5,   // Unsigned 32-bit integer: mesh indices, voxel
+                // coordinates. Appended (ordinal 5), mirrored there too.
   };
 
   DType                  dtype = DType::F32;
@@ -200,6 +202,7 @@ struct TensorBeat {
       case DType::Bf16: return 2;
       case DType::F16:  return 2;
       case DType::F32:  return 4;
+      case DType::U32:  return 4;
     }
     return 0;
   }
@@ -213,6 +216,7 @@ struct TensorBeat {
       case DType::Bf16: return "bf16";
       case DType::F16:  return "f16";
       case DType::F32:  return "f32";
+      case DType::U32:  return "u32";
     }
     return "?";
   }

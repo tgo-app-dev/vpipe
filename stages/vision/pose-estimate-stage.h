@@ -40,9 +40,10 @@ namespace vpipe {
 //                     a picture, {frame_width, frame_height, detections:
 //                     [{class_id, class_name, score, x1, y1, x2, y2,
 //                     track_id?}]}: its PERSONS (class_name "person", else
-//                     class_id `person_class`) of score >= min_box_score.
-//                     Unwired: the whole picture is one person (mmpose's
-//                     rule without a detector)
+//                     class_id `person_class`) of score >= min_box_score;
+//                     a box's other keys (person-reid's person_id, ...)
+//                     ride on to its person. Unwired: the whole picture is
+//                     one person (mmpose's rule without a detector)
 //   iport2  model_config  OPTIONAL, the family's model-config source.
 //                     Load-time, as depth-estimate's
 //   oport0  poses     FlexData {frame_width, frame_height, skeleton,

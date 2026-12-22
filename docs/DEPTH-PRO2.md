@@ -238,3 +238,135 @@ distance from fp32 (inverse depth, picture):
 | `token` + `sage_attn` + `sage_pv8` | 2.88 | 3.02 |
 
 S's clip and stream read 0.3–2.4× the bar on every setting.
+
+## Depth Anything 3 on the same stage
+
+`depth-estimate` is the task's stage, not Depth Pro 2's: `hf_dir` picks
+the model, and the checkpoint decides the family. Depth Anything 3
+(ByteDance Seed; `depth-anything/DA3-SMALL`, `-BASE`, `-LARGE-1.1`,
+`-GIANT-1.1`, fetched by `prepare-depth-anything-3`) runs there too, with
+its own parameters from a `depth-anything-3-model-config` source on the
+`model_config` port.
+
+```
+load-video -> video-to-rgb -> depth-estimate (mode video) -> rgb-to-video -> save-video
+           depth-anything-3-model-config ---^
+```
+
+Graph: `depth-anything-3-video-depth` (DA3-LARGE-1.1, clips of 8 frames).
+
+What differs from Depth Pro 2:
+
+- **Relative depth.** DA3's any-view depth is in its own scale, so
+  `depth` comes out with `depth_units: "relative"` whatever the focal
+  length. The sideband carries the camera (`intrinsics`, row-major 3x3 in
+  the picture's pixels) and its focal length (`focal_length_px`).
+- **A given focal length.** `f_px`, or the picture's EXIF
+  (FocalLengthIn35mmFilm on the `metadata` port), is a PICTURE's camera:
+  K = [f, 0, W/2; 0, f, H/2; 0, 0, 1] at the identity world-to-camera,
+  reported on `cameras` and the sideband in place of the model's estimate.
+  A model with a camera encoder (Small .. Giant) is conditioned on it, as
+  generate-gaussians conditions it on given cameras. A video is not
+  conditioned (a focal length is not a pose): its frames carry the given
+  intrinsics alone, no camera beat. Feature `depth-anything3-picture/1`.
+- **Confidence.** oport 3, `confidence`, gives each pixel's confidence
+  (higher is surer). Depth Pro 2 leaves it empty.
+- **Cameras.** oport 4, `cameras`, gives each frame's camera as a
+  `vpipe.cameras/1` beat of one view (the record generate-gaussians takes
+  and gives, `stages/camera-record.h`): `intrinsics` (3x3, the picture's
+  pixels) and `extrinsics` (4x4 world-to-camera, row-major, OpenCV's
+  axes: x right, y down, z forward). A picture's camera is the identity.
+  A video's world is its FIRST frame's camera: each clip is carried onto
+  the clip before through the last shared frame that has a camera, its
+  translations scaled by the clip's depth scale, so the cameras and
+  `depth` stay in one unit (`stages/vision/camera-join.h`). A shared
+  frame's camera is cross-faded as its depth is (rotation slerped,
+  centre lerped). With `overlap` 0, or after a clip that came back
+  without cameras, a clip starts again at its first frame. The anchor is
+  one frame, so its pose noise carries into the clips after it: drift
+  over a long video. Each joined clip's frames carry `camera_join` on
+  the sideband: `clip_scale` (its depth's scale against the clip
+  before) and, with two shared frames, `baseline_ratio` (the distance
+  between them here over the clip before's; about 1 when the cameras are
+  in the depth's units). Depth Pro 2 leaves the port empty. `save-text`
+  with `format: json`, `key: views` and `append: true` writes the beats
+  out, a line a frame.
+- **The model's size.** Each frame is resized to `process_res` (default
+  504 on the longest side, each side then a multiple of 14), predicted,
+  and the depth resized back to the picture bilinearly. The `*_crop`
+  methods are refused here, because the depth must cover the whole
+  picture.
+- **Video.** Frames go in as clips of `window` views (default 8) that
+  attend each other. Consecutive clips share `overlap` frames (default 2,
+  fewer than half the window: refused otherwise).
+  Each clip is scaled to the one before by the median depth ratio on the
+  shared frames, then cross-faded across them, so the video keeps one
+  scale.
+
+### One picture: DA3MONO-LARGE and DA3METRIC-LARGE
+
+The release's single-picture models (Apache-2.0; fetched by
+`prepare-depth-anything-3-mono`; graph `depth-anything-3-metric-picture`)
+run on the same stage: a plain DINOv2-L with a DPT head of one
+channel and a sky branch, no camera head and no confidence.
+
+- **Depth.** DA3MONO's is relative ("a dedicated model for relative
+  monocular depth", predicting depth, not disparity). DA3METRIC's is in
+  metres where the focal length is given (`f_px` or EXIF): f * depth /
+  300, f in the processed picture's pixels (the release's README), so
+  `depth_units: "m"`; relative otherwise. Neither predicts a camera: with
+  no focal length the `cameras` port is empty; with one it carries the
+  given camera, as above.
+- **Sky.** oport 5, `sky`, gives each pixel's sky score (ReLU'd; sky at
+  0.3 or more). As the reference does after its head, the sky's depth is
+  set to the 0.99 quantile of the rest (all of them; the reference draws
+  100,000 at random past that many). `confidence` stays empty.
+- **Several pictures** in a video's clip are independent (the backbone
+  has no cross-view blocks); clips are joined by their median depth ratio
+  as the any-view models' are, except DA3METRIC with a focal length,
+  whose frames are each in metres.
+
+Checked against the reference (`depth_anything3.matches_reference`,
+goldens by `tools/dump_depth_anything3_golden.py`, cases `one` and
+`unposed`, M4 Pro): every tap 0.10-0.28x the reference's bf16 distance
+from fp32, depth 0.14-0.46x, the sky 0.44-0.55x on a picture with sky
+(the reference's own Sydney Opera House example; the mask flips 6 of
+100,000 pixels, its bf16 5), the sky step on the reference's planes
+exactly its. Through the stage (`depth_estimate_takes_a_given_camera`):
+the library's planes bit for bit, the given K on the cameras port, metric
+depth f / 300 times the library's. Bookings: device growth 137-332 MB
+under 137-332 booked (`a_run_holds_what_it_books`), whole runs within
+weights + booking.
+
+The any-view models with one picture and a given camera (`posed1`, Small
+and Giant): taps 0.13-0.18x, depth 0.07-0.23x the reference's bf16
+distance; through the stage the library's conditioned run bit for bit, its
+depth 1.5% from the unposed run's. (The reference's Gaussians of one posed
+view are NaN -- Umeyama on one camera has no scale -- and ours too; not
+held.)
+
+Checked against the library (`tests/unit-tests/depth-anything3.cc`,
+`depth_anything3.depth_estimate_runs_the_library`, Small and Giant on the
+M4 Pro): a picture, and a video of one clip, come out BIT-IDENTICAL to the
+model's own prediction, in order. Two clips of 3 sharing a frame land
+1.4–3.1% from the one-clip depth, up to a scale. The booking covers the
+device's growth (Small 55 MB of 75 booked, Giant 147 of 295).
+
+The cameras (`depth_anything3.depth_estimate_writes_the_cameras`, Giant
+on an M5 Max, 8 frames at 504 x 280 of three generated shots): a picture
+the identity with the library's K exactly; a video of one clip the
+library's cameras relative to its first frame to 6e-8; clips of 3 sharing
+a frame within 0.18–1.34 degrees of the one clip's rotations, and where
+the camera moves its path 2.3–2.6% from the one clip's up to a scale.
+Clips of 5 sharing 2 on the two moving shots: baseline ratios 1.15 and
+0.89 with the depth scale (1.22 and 1.06 without it: within the 25% the
+clips disagree by, so this check does not catch a missing scale; clips of
+4 sharing 2, before the overlap was held under half the window, did); the
+shared frame before the anchor the two clips' cameras cross-faded to 3e-8.
+The joining itself is tested with known worlds and scales
+(`camera_join.*`, no model): exact to 1e-9, a missing scale or a restart
+that ignores an unposed clip caught.
+
+On the reference's example video (175 frames, 1024x576, the M4 Pro), the
+graph with DA3-LARGE-1.1 took 30.5 s whole, peaking at 1.0 GB. Frame to
+frame, the colour map steps no more across the clip joins than elsewhere.
