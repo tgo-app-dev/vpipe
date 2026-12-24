@@ -10346,8 +10346,21 @@ const STRINGS = {
       '关键帧间隔（帧数）。越小则跳转与恢复越快，代价是体积变大',
       '關鍵影格間隔（影格數）。越小則跳轉與復原越快，代價是體積變大'],
   'cfg.save-video.video_options': ['',
-      '传给视频编码器的额外 av_dict 选项，用于上面各项没有涵盖的设置',
-      '傳給視訊編碼器的額外 av_dict 選項，用於上面各項沒有涵蓋的設定'],
+      '传给视频编码器的额外选项，用于上面各项没有涵盖的设置：即 FFmpeg 命令行'
+      + '里破折号后的写法，去掉破折号——例如 {"x265-params": "keyint=60"} 对应 '
+      + '-x265-params keyint=60，{"tune": "grain"}。值可以是字符串、数字或布尔值',
+      '傳給視訊編碼器的額外選項，用於上面各項沒有涵蓋的設定：即 FFmpeg 命令列'
+      + '裡破折號後的寫法，去掉破折號——例如 {"x265-params": "keyint=60"} 對應 '
+      + '-x265-params keyint=60，{"tune": "grain"}。值可以是字串、數字或布林值'],
+  'cfg.save-video.video_tag': ['',
+      '视频流的编码标签（FFmpeg 的 -tag:v）：四个字符，例如 hvc1 或 avc1；留空'
+      + '则用封装器自己的。"auto"（默认）在 MP4 / MOV 中为 HEVC 写 hvc1——'
+      + 'QuickTime 打开文件需要这个标签（封装器默认的 hev1 只能在其他播放器中播放）'
+      + '——其余情况用封装器自己的',
+      '視訊串流的編碼標籤（FFmpeg 的 -tag:v）：四個字元，例如 hvc1 或 avc1；留空'
+      + '則用封裝器自己的。"auto"（預設）在 MP4 / MOV 中為 HEVC 寫 hvc1——'
+      + 'QuickTime 開啟檔案需要這個標籤（封裝器預設的 hev1 只能在其他播放器中播放）'
+      + '——其餘情況用封裝器自己的'],
   'cfg.save-video.audio_codec': ['', '音频编码器', '音訊編碼器'],
   'cfg.save-video.audio_bitrate': ['',
       '目标音频码率，单位比特/秒',
@@ -10356,10 +10369,14 @@ const STRINGS = {
       '传给音频编码器的额外 av_dict 选项',
       '傳給音訊編碼器的額外 av_dict 選項'],
   'cfg.save-video.muxer_options': ['',
-      '传给封装器的字符串选项 av_dict。没有展平成独立键：与上面的编码器设置'
-      + '不同，这些选项没有固定的名字集合——取决于所选的容器',
-      '傳給封裝器的字串選項 av_dict。沒有攤平成獨立鍵：與上面的編碼器設定不'
-      + '同，這些選項沒有固定的名稱集合——取決於所選的容器'],
+      '传给封装器（容器）的选项，写法同 FFmpeg 命令行去掉破折号——例如 '
+      + '{"movflags": "+faststart"} 对应 -movflags faststart（moov 放在文件'
+      + '开头，播放器无需等下载完即可开始）。没有展平成独立键：与上面的编码器'
+      + '设置不同，这些选项没有固定的名字集合——取决于所选的容器',
+      '傳給封裝器（容器）的選項，寫法同 FFmpeg 命令列去掉破折號——例如 '
+      + '{"movflags": "+faststart"} 對應 -movflags faststart（moov 放在檔案'
+      + '開頭，播放器無需等下載完即可開始）。沒有攤平成獨立鍵：與上面的編碼器'
+      + '設定不同，這些選項沒有固定的名稱集合——取決於所選的容器'],
   'cfg.save-video.video': ['',
       '已被 video_codec / video_bitrate / video_preset / video_crf / '
       + 'video_gop_size / video_options 取代。仍会读取，但会给出警告；同时'
@@ -10714,6 +10731,141 @@ const STRINGS = {
       '同樣的影格按模型的倍數（4 倍或 2 倍）放大，平面 [3, sH, sW]，每進一'
       + '格出一格且順序不變，各自帶著輸入的邊帶。自成一個時脈域：一格要等它所在的視窗完整後才離'
       + '開，所以輸出的節拍成批地落在輸入之後'],
+
+  // ---- SeedVR2 Upscale (visual) ----
+  'stage.seedvr2-upscale.name': ['',
+      'SeedVR2 超分',
+      'SeedVR2 超解析'],
+  'stage.seedvr2-upscale.doc': ['',
+      '用 SeedVR2（3B 或 7B，单步）修复并放大图像和视频：每一帧先按 `scale` 缩放，再经由它的因果视频 V'
+      + 'AE 一段一段地修复。',
+      '用 SeedVR2（3B 或 7B，單步）修復並放大影像和影片：每一格先按 `scale` 縮放，再經由它的因果影片 V'
+      + 'AE 一段一段地修復。'],
+  'cfg.seedvr2-upscale.hf_dir': ['',
+      'SeedVR2 模型：模型库中的键（Comfy-Org/SeedVR2-3B、-3B-int8、-7B、-7B-int8'
+      + '、-7B-sharp、-7B-sharp-int8）、ComfyUI 的仓库根目录（diffusion_models/ '
+      + '与 vae/ 并列；由 `variant` 和 `dit_format` 选文件），或一个 DiT 文件（VAE 在同级'
+      + '的 vae/ 中）',
+      'SeedVR2 模型：模型庫中的鍵（Comfy-Org/SeedVR2-3B、-3B-int8、-7B、-7B-int8'
+      + '、-7B-sharp、-7B-sharp-int8）、ComfyUI 的倉庫根目錄（diffusion_models/ '
+      + '與 vae/ 並列；由 `variant` 和 `dit_format` 選檔），或一個 DiT 檔（VAE 在同層的 '
+      + 'vae/ 中）'],
+  'cfg.seedvr2-upscale.variant': ['',
+      '`hf_dir` 为仓库根目录时：\'3b\'（默认）、\'7b\' 或 \'7b_sharp\'（细节更锐利的 7B）',
+      '`hf_dir` 為倉庫根目錄時：\'3b\'（預設）、\'7b\' 或 \'7b_sharp\'（細節更銳利的 7B）'],
+  'cfg.seedvr2-upscale.dit_format': ['',
+      '`hf_dir` 为仓库根目录时：\'fp16\'、\'int8_convrot\'（ComfyUI 的 int8 重新打包：字'
+      + '节减半），或 \'auto\'（默认：有 fp16 用 fp16，否则 int8）。仓库中的 fp8、MXFP8、NVFP4'
+      + ' 文件不读取',
+      '`hf_dir` 為倉庫根目錄時：\'fp16\'、\'int8_convrot\'（ComfyUI 的 int8 重新打包：位'
+      + '元組減半），或 \'auto\'（預設：有 fp16 用 fp16，否則 int8）。倉庫中的 fp8、MXFP8、NVFP'
+      + '4 檔不讀取'],
+  'cfg.seedvr2-upscale.scale': ['',
+      '修复前的缩放（Pillow 的 Lanczos，即 ComfyUI 的“按倍数缩放”）：2（默认，视频模板的值），图像模'
+      + '板为 4。SeedVR2 修复缩放后的帧，本身不放大。0.25 .. 8',
+      '修復前的縮放（Pillow 的 Lanczos，即 ComfyUI 的「按倍數縮放」）：2（預設，影片範本的值），影像範'
+      + '本為 4。SeedVR2 修復縮放後的影格，本身不放大。0.25 .. 8'],
+  'cfg.seedvr2-upscale.output_width': ['',
+      '可选，与 output_height 一起：把每一帧缩放到这个确切尺寸而不按 `scale`（资源计划也按它预订）。0（'
+      + '默认）：按倍数',
+      '可選，與 output_height 一起：把每一格縮放到這個確切尺寸而不按 `scale`（資源計畫也按它預訂）。0（'
+      + '預設）：按倍數'],
+  'cfg.seedvr2-upscale.output_height': ['',
+      '可选：见 output_width',
+      '可選：見 output_width'],
+  'cfg.seedvr2-upscale.mode': ['',
+      '\'video\'（默认）：每个节拍是同一段视频的一帧，按段一起修复。\'pictures\'：每个节拍是一张独立的图（尺寸可不'
+      + '同），单独修复',
+      '\'video\'（預設）：每個節拍是同一段影片的一格，按段一起修復。\'pictures\'：每個節拍是一張獨立的圖（尺寸可不'
+      + '同），單獨修復'],
+  'cfg.seedvr2-upscale.chunk_frames': ['',
+      '视频：一起修复的帧数（1 + 4n：1、5、9、13……），即 ComfyUI SeedVR2TemporalChunk'
+      + ' 的 \'manual\'。0（默认）\'auto\'：在本机 GPU 工作集里、权重之外放得下的最大段（由设备、模型和帧尺寸决'
+      + '定，每次运行相同）',
+      '影片：一起修復的影格數（1 + 4n：1、5、9、13……），即 ComfyUI SeedVR2TemporalChun'
+      + 'k 的 \'manual\'。0（預設）\'auto\'：在本機 GPU 工作集裡、權重之外放得下的最大段（由裝置、模型和影格尺'
+      + '寸決定，每次執行相同）'],
+  'cfg.seedvr2-upscale.temporal_overlap': ['',
+      '视频：相邻段共享并交叉淡化的潜在帧数（每个 4 帧；在中间三分之一上做 Hann 淡化），即 SeedVR2Tempor'
+      + 'alChunk 的；0（默认）首尾相接',
+      '影片：相鄰段共享並交叉淡化的潛在影格數（每個 4 格；在中間三分之一上做 Hann 淡化），即 SeedVR2Tempo'
+      + 'ralChunk 的；0（預設）首尾相接'],
+  'cfg.seedvr2-upscale.vae_tile': ['',
+      'VAE 的空间分块，即 ComfyUI 的分块 VAE（这么多像素的块，重叠 64，以余弦斜坡混合；16 的倍数，128 '
+      + '.. 4096）：整帧放不下时的退路。0（默认）\'auto\'：放得下就整帧（参考实现的结果），否则 512 像素的块。-'
+      + '1：总是整帧。VAE 每像素整帧约 12 KB',
+      'VAE 的空間分塊，即 ComfyUI 的分塊 VAE（這麼多像素的塊，重疊 64，以餘弦斜坡混合；16 的倍數，128 '
+      + '.. 4096）：整格放不下時的退路。0（預設）\'auto\'：放得下就整格（參考實作的結果），否則 512 像素的塊。-'
+      + '1：總是整格。VAE 每像素整格約 12 KB'],
+  'cfg.seedvr2-upscale.seed': ['',
+      '单步的噪声：在此种子下 torch CPU 的正态抽样，像 ComfyUI 的 KSampler 一样按每段的形状抽取。'
+      + '959948902156062（默认）为模板的值',
+      '單步的雜訊：在此種子下 torch CPU 的常態抽樣，像 ComfyUI 的 KSampler 一樣按每段的形狀抽取。'
+      + '959948902156062（預設）為範本的值'],
+  'cfg.seedvr2-upscale.color_correction': ['',
+      'SeedVR2PostProcessing 的：\'none\'（默认，模板的）、\'wavelet\'（修复后的细节配上输入的'
+      + '低频）或 \'adain\'（每个通道的均值和离散度移到输入的）',
+      'SeedVR2PostProcessing 的：\'none\'（預設，範本的）、\'wavelet\'（修復後的細節配上輸入的'
+      + '低頻）或 \'adain\'（每個通道的平均值和離散度移到輸入的）'],
+  'cfg.seedvr2-upscale.output_dtype': ['',
+      '\'auto\'（默认）：u8 进则 u8 出，f32 / f16 进则 f32 出。\'u8\'：像 ComfyUI 保存时那'
+      + '样，255 倍后截断。\'f32\'：平面 0..1',
+      '\'auto\'（預設）：u8 進則 u8 出，f32 / f16 進則 f32 出。\'u8\'：像 ComfyUI 保存時那'
+      + '樣，255 倍後截斷。\'f32\'：平面 0..1'],
+  'cfg.seedvr2-upscale.i8_gemm': ['',
+      '加速模式（有损）：DiT 块中的投影走 int8 GEMM 档。仅限矩阵核心（M5 及以后）',
+      '加速模式（有損）：DiT 區塊中的投影走 int8 GEMM 檔。僅限矩陣核心（M5 及以後）'],
+  'cfg.seedvr2-upscale.i8_gemm_tier': ['',
+      '哪种 int8：\'accurate\'（默认；逐次调用，64 一组）、\'fast\' / \'token\'（以 int8 持有'
+      + '，旋转）、\'token_plain\'。int8 ConvRot 文件在 \'token\' 和 \'token_plain\' '
+      + '上按存储原样运行',
+      '哪種 int8：\'accurate\'（預設；逐次呼叫，64 一組）、\'fast\' / \'token\'（以 int8 持有'
+      + '，旋轉）、\'token_plain\'。int8 ConvRot 檔在 \'token\' 和 \'token_plain\' 上'
+      + '按儲存原樣執行'],
+  'cfg.seedvr2-upscale.sage_attn': ['',
+      '加速模式（有损）：DiT 窗口注意力中 SageAttention 的 int8 QK。仅限矩阵核心',
+      '加速模式（有損）：DiT 視窗注意力中 SageAttention 的 int8 QK。僅限矩陣核心'],
+  'cfg.seedvr2-upscale.sage_pv8': ['',
+      '与 sage_attn 一起：P*V 也用 int8',
+      '與 sage_attn 一起：P*V 也用 int8'],
+  'cfg.seedvr2-upscale.autotune': ['',
+      'int8 accurate 档的 split-K 调优器是否实测；false 时一次运行可以原样重现（accel-key'
+      + 's.h kAutotune）。默认 true',
+      'int8 accurate 檔的 split-K 調校器是否實測；false 時一次執行可以原樣重現（accel-key'
+      + 's.h kAutotune）。預設 true'],
+  'cfg.seedvr2-upscale.ane_ffn': ['',
+      '把每个块的视频前馈按行在 GPU 与 Apple 神经网络引擎（ANE）之间同时拆分（ANE 上为 fp16：'
+      + '3B 的 SwiGLU、7B 带偏置的 GELU）：一个模块，从资源计划申领，每块的权重在注意力期间暂存。'
+      + '该档实测两种引擎，GPU 单独更快时只用 GPU。面向 M4 一类的 Mac；int8 档（fast 及以上）'
+      + '持有前馈的块留在 GPU',
+      '把每個區塊的影片前饋按列在 GPU 與 Apple 神經網路引擎（ANE）之間同時拆分（ANE 上為 fp16：'
+      + '3B 的 SwiGLU、7B 帶偏置的 GELU）：一個模組，從資源計畫申領，每區塊的權重在注意力期間暫存。'
+      + '該檔實測兩種引擎，GPU 單獨更快時只用 GPU。針對 M4 一類的 Mac；int8 檔（fast 及以上）'
+      + '持有前饋的區塊留在 GPU'],
+  'cfg.seedvr2-upscale.ane_qkv': ['',
+      '配合 ane_ffn：每个块视频的 q|k|v 也作为第二个模块（一次矩阵乘），以同样方式拆分，'
+      + '与前馈一起作为一项申领',
+      '配合 ane_ffn：每個區塊影片的 q|k|v 也作為第二個模組（一次矩陣乘），以同樣方式拆分，'
+      + '與前饋一起作為一項申領'],
+  'cfg.seedvr2-upscale.ane_rows': ['',
+      'ANE 在每次拆分中所占的行比例，向下取整到完整的 2048 行块；0（默认）按两种引擎的实测时间平衡',
+      'ANE 在每次拆分中所佔的列比例，向下取整到完整的 2048 列區塊；0（預設）依兩種引擎的實測時間平衡'],
+  'cfg.seedvr2-upscale.ane_int8': ['',
+      '配合 ane_ffn 与 ane_qkv：q|k|v 模块用 INT8（有损，W8A8），按 ane_int8_tier 选择旋转'
+      + '（token，默认）或不旋转（token_plain）。前馈保持 fp16。需要 macOS 26',
+      '配合 ane_ffn 與 ane_qkv：q|k|v 模組用 INT8（有損，W8A8），依 ane_int8_tier 選擇旋轉'
+      + '（token，預設）或不旋轉（token_plain）。前饋保持 fp16。需要 macOS 26'],
+  'cfg.seedvr2-upscale.ane_int8_tier': ['',
+      'ane_int8 用哪种 int8：token（默认；每 256 做 Walsh-Hadamard 旋转）或 token_plain（不旋转）',
+      'ane_int8 用哪種 int8：token（預設；每 256 做 Walsh-Hadamard 旋轉）或 token_plain（不旋轉）'],
+  'port.seedvr2-upscale.in.frames': ['',
+      '每个节拍一帧平面 RGB TensorBeat [3, H, W]：u8，或 0..1 的 f32 / f16',
+      '每個節拍一格平面 RGB TensorBeat [3, H, W]：u8，或 0..1 的 f32 / f16'],
+  'port.seedvr2-upscale.out.frames': ['',
+      '修复后的帧，平面 [3, H\', W\']（缩放后的尺寸，边长为偶数），每进一帧出一帧且顺序不变，各自带着输入的边带。视频'
+      + '落后一段输出',
+      '修復後的影格，平面 [3, H\', W\']（縮放後的尺寸，邊長為偶數），每進一格出一格且順序不變，各自帶著輸入的邊帶。影'
+      + '片落後一段輸出'],
 
   // ---- Kandinsky ImageSR (visual) ----
   'stage.kandinsky-image-sr.name': ['', 'Kandinsky 图像超分',
@@ -11415,6 +11567,152 @@ const STRINGS = {
   'port.normal-estimate.out.color': ['',
       'u8 [3, H, W]：法线画成图片，(n + 1) / 2 * 255——x 为红、y 为绿、z 为蓝',
       'u8 [3, H, W]：法線畫成影像，(n + 1) / 2 * 255——x 為紅、y 為綠、z 為藍'],
+  'stage.segment.name': ['', '分割', '分割'],
+  'stage.segment.doc': ['',
+      '分割：图片中各对象的遮罩，每个对象一个平面，与图片同尺寸——并给出遮罩的并集、'
+      + '前景与抠图。模型由 hf_dir 选定（Sapiens 2 matting：图中的人作为一张软 alpha '
+      + '遮罩；SAM 3：`prompt` 所指的每一个实例）。',
+      '分割：影像中各物件的遮罩，每個物件一個平面，與影像同尺寸——並給出遮罩的聯集、'
+      + '前景與去背圖。模型由 hf_dir 選定（Sapiens 2 matting：影像中的人作為一張軟 '
+      + 'alpha 遮罩；SAM 3：`prompt` 所指的每一個實例）。'],
+  'cfg.segment.hf_dir': ['',
+      '分割模型：模型库中的键，或其目录或检查点的路径：Sapiens 2 matting'
+      + '（facebook/sapiens2-matting-1b）或 SAM 3（facebook/sam3：`prompt` '
+      + '的每一个实例）',
+      '分割模型：模型庫中的鍵，或其目錄或檢查點的路徑：Sapiens 2 matting'
+      + '（facebook/sapiens2-matting-1b）或 SAM 3（facebook/sam3：`prompt` '
+      + '的每一個實例）'],
+  'cfg.segment.prompt': ['',
+      '用于有提示的模型（SAM 3）：要找什么，一个简短的名词短语（\'child\'、'
+      + '\'red car\'、\'yellow school bus\'）；它的每一个实例都是一张遮罩。'
+      + '节拍 sideband 中的 `prompt` 对该图片取代它。Sapiens 2 matting 不读取',
+      '用於有提示的模型（SAM 3）：要找什麼，一個簡短的名詞短語（\'child\'、'
+      + '\'red car\'、\'yellow school bus\'）；它的每一個實例都是一張遮罩。'
+      + '節拍 sideband 中的 `prompt` 對該影像取代它。Sapiens 2 matting 不讀取'],
+  'cfg.segment.boxes': ['',
+      '用于 SAM 3：图片像素中的示例框，[[x1, y1, x2, y2], ...]——第五个元素 0 '
+      + '表示负例（“不是这个”），1（默认）为正例——或对象 {x1, y1, x2, y2, '
+      + 'positive}；找出所有与正例相似的实例。与 `prompt` 同用则两者兼顾；单独使用'
+      + '则用发布版的默认文本。节拍 sideband 中的 `boxes` 对该图片取代它们',
+      '用於 SAM 3：影像像素中的示例框，[[x1, y1, x2, y2], ...]——第五個元素 0 '
+      + '表示負例（「不是這個」），1（預設）為正例——或物件 {x1, y1, x2, y2, '
+      + 'positive}；找出所有與正例相似的實例。與 `prompt` 同用則兩者兼顧；單獨使用'
+      + '則用發布版的預設文字。節拍 sideband 中的 `boxes` 對該影像取代它們'],
+  'cfg.segment.points': ['',
+      '用于 SAM 3 的跟踪器：以图片像素中的点指定一个对象，[[x, y], ...]——第三个'
+      + '元素 0 表示该点“不是这个”，1（默认）“是这个”——或对象 {x, y, positive}。'
+      + '等同于 `objects` [{id: 1, points: ...}]',
+      '用於 SAM 3 的追蹤器：以影像像素中的點指定一個物件，[[x, y], ...]——第三個'
+      + '元素 0 表示該點「不是這個」，1（預設）「是這個」——或物件 {x, y, positive}。'
+      + '等同於 `objects` [{id: 1, points: ...}]'],
+  'cfg.segment.objects': ['',
+      '用于 SAM 3 的跟踪器：要分割的对象，[{id, points, box}, ...]——`points` '
+      + '同 `points`，`box` 为图片像素中的 [x1, y1, x2, y2]，两者至少其一；`id` '
+      + '由你编号（默认为条目的序号，从 1 起）。每个对象一张遮罩，按首次提示的顺序，'
+      + '各标为 \'object <id>\'。节拍 sideband 中的 `objects`（或 `points`）在该图片'
+      + '上提示：在视频中，新的 id 从该处开始一个对象，已知的 id 则被重新提示',
+      '用於 SAM 3 的追蹤器：要分割的物件，[{id, points, box}, ...]——`points` '
+      + '同 `points`，`box` 為影像像素中的 [x1, y1, x2, y2]，兩者至少其一；`id` '
+      + '由你編號（預設為條目的序號，從 1 起）。每個物件一張遮罩，按首次提示的順序，'
+      + '各標為 \'object <id>\'。節拍 sideband 中的 `objects`（或 `points`）在該影像'
+      + '上提示：在影片中，新的 id 從該處開始一個物件，已知的 id 則被重新提示'],
+  'cfg.segment.track': ['',
+      '如何分割对象：\'video\'（图片是同一段视频的帧：配置中的对象在第一帧上提示，'
+      + '每个对象从被提示处起被跟踪，其记忆保留到流结束；没有对象时按 `prompt` '
+      + '跟踪视频——任何一帧上找到的它所指的每个实例都成为一个对象，各有编号，'
+      + '按发现顺序从 0 起，至多 max_instances 个）、\'pictures\'（每张图片'
+      + '各自处理，所有对象都在其上提示）、\'off\'（不用跟踪器：由 `prompt` / '
+      + '`boxes` 找实例）或 \'auto\'（默认：设置了 `points` / `objects` 时为 '
+      + '\'video\'，否则为 \'off\'）。会在 SAM 3 检测器旁加载其跟踪器',
+      '如何分割物件：\'video\'（影像是同一段影片的影格：設定中的物件在第一格上提示，'
+      + '每個物件從被提示處起被追蹤，其記憶保留到串流結束；沒有物件時按 `prompt` '
+      + '追蹤影片——任何一格上找到的它所指的每個實例都成為一個物件，各有編號，'
+      + '按發現順序從 0 起，至多 max_instances 個）、\'pictures\'（每張影像'
+      + '各自處理，所有物件都在其上提示）、\'off\'（不用追蹤器：由 `prompt` / '
+      + '`boxes` 找實例）或 \'auto\'（預設：設定了 `points` / `objects` 時為 '
+      + '\'video\'，否則為 \'off\'）。會在 SAM 3 偵測器旁載入其追蹤器'],
+  'cfg.segment.score_threshold': ['',
+      '用于有提示的模型：实例的分数（与提示的匹配度乘以提示在图中出现的概率）'
+      + '高于此值才保留。默认 0.3，与发布版相同',
+      '用於有提示的模型：實例的分數（與提示的匹配度乘以提示在影像中出現的機率）'
+      + '高於此值才保留。預設 0.3，與發布版相同'],
+  'cfg.segment.max_instances': ['',
+      '用于有提示的模型：每张图片至多这么多个实例，按分数取最好的（1-200；'
+      + '规划按此数预留遮罩）。默认 16',
+      '用於有提示的模型：每張影像至多這麼多個實例，按分數取最好的（1-200；'
+      + '規劃按此數預留遮罩）。預設 16'],
+  'cfg.segment.output': ['',
+      '遮罩的形式：\'probability\'（[0, 1] 内的 f32）、\'binary\'（u8 0 / 255，'
+      + '在 mask_threshold 处切分）或 \'auto\'（默认：抠图模型为 probability——'
+      + 'alpha 遮罩保留柔和边缘——其他为 binary）',
+      '遮罩的形式：\'probability\'（[0, 1] 內的 f32）、\'binary\'（u8 0 / 255，'
+      + '在 mask_threshold 處切分）或 \'auto\'（預設：去背模型為 probability——'
+      + 'alpha 遮罩保留柔和邊緣——其他為 binary）'],
+  'cfg.segment.mask_threshold': ['',
+      '二值遮罩的切分点（高于它的像素在内），也是测量每个对象外框的阈值。默认 0.5',
+      '二值遮罩的切分點（高於它的像素在內），也是量測每個物件外框的閾值。預設 0.5'],
+  'cfg.segment.color_dtype': ['',
+      '前景与 rgba 图片：\'u8\'（默认）或 [0, 1] 内的 \'f32\'',
+      '前景與 rgba 影像：\'u8\'（預設）或 [0, 1] 內的 \'f32\''],
+  'cfg.segment.i8_gemm': ['',
+      '加速模式（有损）：主干各块的投影走 int8 GEMM 档位。仅限矩阵核心（M5 及以后）：'
+      + '其他设备上不起作用。环境变量 VPIPE_I8_GEMM 优先',
+      '加速模式（有損）：主幹各區塊的投影走 int8 GEMM 檔位。僅限矩陣核心（M5 及以後）：'
+      + '其他裝置上不起作用。環境變數 VPIPE_I8_GEMM 優先'],
+  'cfg.segment.i8_gemm_tier': ['',
+      'i8_gemm 运行哪一档 int8：\'accurate\'（默认）每次调用按 64 一组量化 f16 '
+      + '权重；\'fast\' 与 \'token\' 把投影以 int8 保存，分别按旋转分组或按通道；'
+      + '\'token_plain\' 同上但不旋转',
+      'i8_gemm 執行哪一檔 int8：\'accurate\'（預設）每次呼叫按 64 一組量化 f16 '
+      + '權重；\'fast\' 與 \'token\' 把投影以 int8 保存，分別按旋轉分組或按通道；'
+      + '\'token_plain\' 同上但不旋轉'],
+  'cfg.segment.sage_attn': ['',
+      '加速模式（有损）：主干的注意力在矩阵核心上用 SageAttention 的 int8 QK。'
+      + '仅限矩阵核心（M5 及以后）：其他设备上不起作用',
+      '加速模式（有損）：主幹的注意力在矩陣核心上用 SageAttention 的 int8 QK。'
+      + '僅限矩陣核心（M5 及以後）：其他裝置上不起作用'],
+  'cfg.segment.sage_pv8': ['',
+      '配合 sage_attn：P*V 也用 int8',
+      '配合 sage_attn：P*V 也用 int8'],
+  'cfg.segment.autotune': ['',
+      'int8 accurate 档的 split-K 调优器是否实测：false 时取认为最快的选择、'
+      + '不计时，使运行逐位可重复。默认 true',
+      'int8 accurate 檔的 split-K 調校器是否實測：false 時取認為最快的選擇、'
+      + '不計時，使執行逐位元可重複。預設 true'],
+  'port.segment.in.image': ['',
+      '每个节拍一张图片或视频帧：平面 RGB TensorBeat [3, H, W]（RGBA [4, H, W]：'
+      + '取其颜色平面），u8，或 [0, 1] 内的 f16 / f32',
+      '每個節拍一張影像或影片格：平面 RGB TensorBeat [3, H, W]（RGBA [4, H, W]：'
+      + '取其顏色平面），u8，或 [0, 1] 內的 f16 / f32'],
+  'port.segment.out.masks': ['',
+      '[N, H, W]，每个找到的对象一个平面：[0, 1] 内的 f32 或 u8 0 / 255'
+      + '（`output`）；N 可以为 0。sideband `segments`：每个对象的标签、分数与外框',
+      '[N, H, W]，每個找到的物件一個平面：[0, 1] 內的 f32 或 u8 0 / 255'
+      + '（`output`）；N 可以為 0。sideband `segments`：每個物件的標籤、分數與外框'],
+  'port.segment.out.mask': ['',
+      '[1, H, W]：各遮罩的并集（每个像素取最大），与 `masks` 同类型——即 '
+      + 'create-mask 的惯例',
+      '[1, H, W]：各遮罩的聯集（每個像素取最大），與 `masks` 同類型——即 '
+      + 'create-mask 的慣例'],
+  'port.segment.out.foreground': ['',
+      '[3, H, W]：对象的颜色乘以并集（预乘；抠图模型给出它自己的前景颜色），u8 或 '
+      + 'f32（`color_dtype`）',
+      '[3, H, W]：物件的顏色乘以聯集（預乘；去背模型給出它自己的前景顏色），u8 或 '
+      + 'f32（`color_dtype`）'],
+  'port.segment.out.rgba': ['',
+      '[4, H, W]：直通（未预乘）颜色加上并集作为 alpha——即抠图'
+      + '（sideband alpha_mode \'straight\'），u8 或 f32',
+      '[4, H, W]：直通（未預乘）顏色加上聯集作為 alpha——即去背圖'
+      + '（sideband alpha_mode \'straight\'），u8 或 f32'],
+  'port.segment.out.segments': ['',
+      'FlexData {format \'vpipe.segments/1\'、frame_width、frame_height、family、'
+      + 'soft、segments: [{index、label、score、x1、y1、x2、y2、area}]、sideband}：'
+      + '每个找到的对象及其在图片像素中的外框（x2 / y2 为最后一个之后），area 为高于'
+      + ' mask_threshold 的像素数',
+      'FlexData {format \'vpipe.segments/1\'、frame_width、frame_height、family、'
+      + 'soft、segments: [{index、label、score、x1、y1、x2、y2、area}]、sideband}：'
+      + '每個找到的物件及其在影像像素中的外框（x2 / y2 為最後一個之後），area 為高於'
+      + ' mask_threshold 的像素數'],
   'stage.pose-estimate.name': ['', '姿态估计', '姿態估計'],
   'stage.pose-estimate.doc': ['',
       '人体姿态：图片中每个人的关键点，人物来自检测器的框（或整张图片）。模型由'

@@ -1,0 +1,72 @@
+{
+  "id": "sapiens2-matting-picture",
+  "stages": [
+    {
+      "id": "load-image",
+      "type": "load-image",
+      "iports": [],
+      "config": {
+        "url": [
+          "photo.jpg"
+        ]
+      }
+    },
+    {
+      "id": "segment",
+      "type": "segment",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "facebook/sapiens2-matting-1b"
+      }
+    },
+    {
+      "id": "compare-image",
+      "type": "compare-image",
+      "iports": [
+        {
+          "src": "load-image",
+          "oport": 0
+        },
+        {
+          "src": "segment",
+          "oport": 3
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-cutout",
+      "type": "save-image",
+      "iports": [
+        {
+          "src": "segment",
+          "oport": 3
+        }
+      ],
+      "config": {
+        "path": "sapiens2-cutout.png"
+      }
+    },
+    {
+      "id": "save-segments",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "segment",
+          "oport": 4
+        }
+      ],
+      "config": {
+        "path": "sapiens2-segments.json",
+        "format": "json"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

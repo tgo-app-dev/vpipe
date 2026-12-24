@@ -254,6 +254,9 @@ gguf_to_model_config(const GgufFile& g, ModelConfig* out)
   if (arch && *arch == "inkling2_loop") {
     return gguf_to_inkling2_config(g, out);
   }
+  if (arch && *arch == "muse-glimmer") {
+    return gguf_to_muse_glimmer_config(g, out);
+  }
   if (arch && *arch == "dflash" && gguf_is_dflash_drafter(g)) {
     // a DFlash 2 drafter, read through a WeightSet (gguf-dflash.h)
     return gguf_to_dflash_config(g, out);
@@ -270,7 +273,7 @@ gguf_to_model_config(const GgufFile& g, ModelConfig* out)
     if (vp && *vp == "inkling2v") {
       return gguf_to_inkling2_vision_config(g, out);
     }
-    return false;
+    return gguf_to_muse_glimmer_vision_config(g, out);
   }
   if (!arch || (*arch != "gemma4" && *arch != "gemma4_unified")) {
     return false;

@@ -923,6 +923,17 @@ public:
   // text content token alone); else the reasoning block's state, which
   // also closes it at its message's end where the family has one.
   string          step(string& pending, bool* thinking, int32_t id) const;
+  // The same where a family's messages carry text HEADERS (Muse Glimmer:
+  // <|start|>assistant to=self<|message|>{reasoning}<|eom|><|start|>
+  // assistant to=user<|message|>{answer}<|eot|>): a header's text is
+  // swallowed, and at its <|message|> the recipient opens the reasoning
+  // block ("self") or closes it (anything else). `in_header` / `header`
+  // the stream's header state.
+  string          step_headed(string& pending, bool* thinking,
+                              bool* in_header, string* header,
+                              int32_t id) const;
+  // The family's messages carry text headers (step_headed applies).
+  bool            headed() const noexcept { return _hdr_msg >= 0; }
   int32_t         special_token_id(string_view name) const;
 
   int32_t     vocab_size() const noexcept { return _vocab_size; }
@@ -1027,6 +1038,28 @@ private:
   // go from its reasoning straight to a tool call's message, with no
   // text message (whose content token is _think_close_id) between.
   int32_t                                                   _think_end_message_id = -1;
+  // Muse Glimmer's message tokens (headed()); -1 elsewhere.
+  int32_t _hdr_start = -1, _hdr_msg = -1, _hdr_eom = -1, _hdr_eot = -1;
+  // a header's recipient into the reasoning block's markers
+  void header_marker_(string_view header, bool* thinking,
+                      string* pending) const
+  {
+    const size_t at = header.find("to=");
+    string_view r = at == string_view::npos ? string_view()
+                                            : header.substr(at + 3);
+    while (!r.empty() && (r.front() == ' ' || r.front() == '\n')) {
+      r.remove_prefix(1);
+    }
+    const size_t sp = r.find_first_of(" \n\t");
+    if (sp != string_view::npos) { r = r.substr(0, sp); }
+    if (r == "self") {
+      if (!*thinking) { pending->append(media_line::kThinkStart); }
+      *thinking = true;
+    } else if (*thinking) {
+      pending->append(media_line::kThinkEnd);
+      *thinking = false;
+    }
+  }
 
   void detect_thinking_markers_();
   // Specials a decode writes nothing for (Inkling 2's message markers).
@@ -1580,8 +1613,10 @@ Tokenizer::Impl::load_gguf(const GgufFile& g,
     // whole-chunk BPE rather than a mismatched scanner. Without this the
     // byte-level encode would BPE the whole turn as one chunk (wrong splits).
     const std::string pre = g.get_string("tokenizer.ggml.pre").value_or("");
-    if (pre == "inkling2" || pre == "gpt-4o") {
-      // GPT-4o's o200k split (Inkling 2's GGUFs name it "inkling2")
+    if (pre == "inkling2" || pre == "gpt-4o" || pre == "llama4") {
+      // GPT-4o's o200k split (Inkling 2's GGUFs name it "inkling2"; Muse
+      // Glimmer's name it that or "llama4", whose regex llama.cpp's
+      // llama-vocab gives as the same)
       _use_tekken_pre = true;
       _o200k_pre = true;
     } else if (pre == "deepseek-v3" || pre == "joyai-llm") {
@@ -1674,6 +1709,16 @@ Tokenizer::Impl::detect_thinking_markers_()
   };
   _think_open_id  = sp("<think>");
   _think_close_id = sp("</think>");
+  if (_think_open_id < 0 && _think_close_id < 0 && sp("<|start|>") >= 0 &&
+      sp("<|message|>") >= 0 && sp("<|eom|>") >= 0 && sp("<|eot|>") >= 0 &&
+      sp("<|channel|>") < 0) {
+    // Muse Glimmer: messages with text headers (step_headed).
+    _hdr_start = sp("<|start|>");
+    _hdr_msg = sp("<|message|>");
+    _hdr_eom = sp("<|eom|>");
+    _hdr_eot = sp("<|eot|>");
+    return;
+  }
   if (_think_open_id < 0 && _think_close_id < 0 &&
       sp("<|content_thinking|>") >= 0 && sp("<|message_model|>") >= 0) {
     // Inkling 2: a turn is messages, each a role token then a content
@@ -2022,6 +2067,23 @@ Tokenizer::Impl::decode(span<const int32_t> ids) const
   string out;
   string byte_buf;  // accumulated byte-level chars across regular ids
   bool thinking = false;
+  if (headed()) {
+    // A span that opens mid-header (a generation: its prompt ended with
+    // `<|start|>assistant`) has a <|message|> before any <|start|>.
+    bool in_header = false;
+    for (int32_t id : ids) {
+      if (id == _hdr_start) { break; }
+      if (id == _hdr_msg) {
+        in_header = true;
+        break;
+      }
+    }
+    string pending, header;
+    for (int32_t id : ids) {
+      out += step_headed(pending, &thinking, &in_header, &header, id);
+    }
+    return out + pending;
+  }
   for (int32_t id : ids) {
     auto sit = _special_by_id.find(id);
     if (sit != _special_by_id.end()) {
@@ -2071,6 +2133,42 @@ Tokenizer::Impl::step(string& pending, bool* thinking, int32_t id) const
     if (it != _inv_vocab.end()) {
       pending.append(_metaspace ? metaspace_decode_(it->second)
                                    : byte_level_to_bytes_(it->second));
+    }
+  }
+  size_t n = utf8_longest_valid_prefix_(pending);
+  string out(pending, 0, n);
+  pending.erase(0, n);
+  return out;
+}
+
+string
+Tokenizer::Impl::step_headed(string& pending, bool* thinking,
+                             bool* in_header, string* header,
+                             int32_t id) const
+{
+  if (!headed()) { return step(pending, thinking, id); }
+  auto sit = _special_by_id.find(id);
+  if (sit != _special_by_id.end()) {
+    if (id == _hdr_start) {
+      *in_header = true;
+      header->clear();
+    } else if (id == _hdr_msg) {
+      if (*in_header) { header_marker_(*header, thinking, &pending); }
+      *in_header = false;
+      header->clear();
+    } else if (id != _hdr_eom && id != _hdr_eot && !*in_header) {
+      pending.append(sit->second);
+    }
+  } else {
+    auto it = _inv_vocab.find(id);
+    if (it != _inv_vocab.end()) {
+      string bytes = _metaspace ? metaspace_decode_(it->second)
+                                : byte_level_to_bytes_(it->second);
+      if (*in_header) {
+        header->append(bytes);
+      } else {
+        pending.append(bytes);
+      }
     }
   }
   size_t n = utf8_longest_valid_prefix_(pending);
@@ -2200,14 +2298,19 @@ struct ReasoningStreamAccess {
   static string
   step(const Tokenizer& tok, ReasoningStream& rs, int32_t id)
   {
-    return tok._impl->step(rs.sd.pending, &rs.in_thinking, id);
+    return tok._impl->step_headed(rs.sd.pending, &rs.in_thinking,
+                                  &rs.in_header, &rs.header, id);
   }
+  static bool headed(const Tokenizer& tok) { return tok._impl->headed(); }
 };
 
 ReasoningStream
 make_reasoning_stream(const Tokenizer& tok)
 {
-  return {tok.make_stream_decoder(), false};
+  ReasoningStream rs{tok.make_stream_decoder(), false};
+  // a generation opens mid-header (its prompt ended with the role)
+  rs.in_header = ReasoningStreamAccess::headed(tok);
+  return rs;
 }
 
 string

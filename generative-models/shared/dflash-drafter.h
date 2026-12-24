@@ -161,6 +161,10 @@ public:
 
   // Bytes the drafter holds: weights + the context caches.
   std::size_t resident_bytes() const noexcept;
+  // The FLOPs encoded since the last call (the drafter's GEMMs, its
+  // attention at the pairs it reads, the target's head over the drafts),
+  // for the caller to hang on the command buffer it commits.
+  std::uint64_t take_flops() noexcept;
 
   // Forget every cached context position.
   void reset();

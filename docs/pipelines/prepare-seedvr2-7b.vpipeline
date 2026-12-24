@@ -1,0 +1,19 @@
+{
+  "id": "prepare-seedvr2-7b",
+  "stages": [
+    {
+      "id": "fetch-seedvr2-7b",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Comfy-Org/SeedVR2-7B",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

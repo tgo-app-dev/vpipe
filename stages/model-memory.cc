@@ -17,6 +17,8 @@
 #include "generative-models/deepseek-v41/metal-deepseek-v41-vision.h"
 #include "generative-models/inkling2/metal-inkling2-model.h"
 #include "generative-models/inkling2/metal-inkling2-vision.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-vision.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/shared/gguf-convert.h"
@@ -124,6 +126,24 @@ gguf_served_bytes_(const std::string& path)
   std::size_t served = 0;
   for (const std::string& nm : w->tensor_names()) {
     if (const auto* ti = w->info(nm)) { served += (std::size_t)ti->nbytes; }
+  }
+  // A drafter's GGUF (DFlash, DSpark) has no tower: the projector beside
+  // it -- or one folder up, where a dflash/ folder keeps it -- is the
+  // model's, counted in the model's claim.
+  if (const auto g = genai::GgufFile::open(genai::find_gguf_in_dir(path))) {
+    const auto a = g->get_string("general.architecture");
+    if (a && (*a == "dflash" || *a == "dspark")) { return served; }
+    // Muse Glimmer holds its Q4_K projections repacked (q4u), and its
+    // tower as MetalMuseGlimmerVisionEncoder holds it (3.5 MB past the
+    // mmproj's served bytes)
+    if (a && *a == "muse-glimmer") {
+      const std::string mm =
+          genai::MetalMuseGlimmerVisionEncoder::find_mmproj(path);
+      return genai::MetalMuseGlimmerModel::held_bytes(*g) +
+             (mm.empty() ? 0
+                         : genai::MetalMuseGlimmerVisionEncoder::weight_bytes(
+                               mm));
+    }
   }
   return served + genai::mmproj_served_bytes(path);
 }
@@ -1103,6 +1123,43 @@ lm_claims(const SessionContextIntf* session, const std::string& dir,
       const std::string dsp = genai::MetalInkling2Model::find_dspark(gguf);
       if (!dsp.empty()) {
         for (auto& c : weight_claims({dsp})) { out.push_back(std::move(c)); }
+      }
+    }
+    return out;
+  }
+  // Muse Glimmer: the tower of the mmproj beside its GGUF -- its weights in
+  // the model's claim (gguf_served_bytes_ counts an mmproj beside a GGUF),
+  // its encode at the largest picture or a frame's budget -- and, decoding
+  // with it, the DFlash 2 drafter beside it (its weights; its window-sized
+  // caches are small).
+  if (mcfg->architecture == "MuseGlimmerForConditionalGeneration") {
+    const std::string gguf = genai::find_gguf_in_dir(dir);
+    const std::string mmp =
+        genai::MetalMuseGlimmerVisionEncoder::find_mmproj(gguf);
+    if (!mmp.empty() && picture_pixels >= 0) {
+      genai::MetalMuseGlimmerVisionEncoder::Config vc;
+      auto g = genai::GgufFile::open(mmp);
+      if (g && genai::MetalMuseGlimmerVisionEncoder::Config::from_gguf(
+                   *g, &vc, nullptr)) {
+        const std::int64_t cell = (std::int64_t)vc.cell() * vc.cell();
+        const std::int64_t tokens = picture_tokens > 0
+            ? (std::int64_t)picture_tokens
+            : (picture_pixels > 0 ? std::max<std::int64_t>(
+                                        1, picture_pixels / cell)
+                                  : 0);
+        const std::size_t b =
+            genai::MetalMuseGlimmerVisionEncoder::encode_scratch_bytes(
+                vc, tokens);
+        for (auto& c : scratch_claims("vision:" + label, b, {})) {
+          out.push_back(std::move(c));
+        }
+      }
+    }
+    if (draft_head) {
+      const std::string dfl = genai::MetalMuseGlimmerModel::find_drafter(
+          genai::find_gguf_in_dir(dir));
+      if (!dfl.empty()) {
+        for (auto& c : weight_claims({dfl})) { out.push_back(std::move(c)); }
       }
     }
     return out;

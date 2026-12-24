@@ -6,6 +6,7 @@
 // VPIPE_SAPIENS2_GOLDEN names a dir of cases (or a case itself), each
 // holding meta.json ("kind": "pose" | "normal", "ckpt") and .npy arrays.
 
+#include "heap-peak.h"
 #include "minitest.h"
 #include "pose-stage-harness.h"
 
@@ -32,6 +33,8 @@
 #include "stages/vision/pose-family.h"
 #include "stages/vision/pose-topdown.h"
 #include "stages/vision/sapiens-pose-model-config-stage.h"
+#include "stages/vision/segment-family.h"
+#include "stages/vision/segment-stage.h"
 
 #include <algorithm>
 #include <atomic>
@@ -425,6 +428,111 @@ TEST(sapiens2, the_normal_network_matches_reference)
   }
 }
 
+// MATTING (facebook/sapiens2-matting-1b): the picture stretched to
+// 1024 x 768 as the release's MattingResize does it (cv2: area averaging,
+// INTER_AREA on the bilinear path, or INTER_LINEAR, by the picture's
+// size -- one golden case of each, "matte-canvas" those with no network
+// golden), the network from the reference's own canvas held to its bf16
+// bar, and the four planes at the picture's size.
+TEST(sapiens2, the_matting_network_matches_reference)
+{
+  auto cs = cases_("matte");
+  const auto canv = cases_("matte-canvas");
+  if (cs.empty() && canv.empty()) {
+    std::printf("[sapiens2] SKIP: VPIPE_SAPIENS2_GOLDEN has no matte "
+                "case\n");
+    return;
+  }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  ASSERT_TRUE(mc != nullptr);
+  if (mc == nullptr) { return; }
+  std::unique_ptr<MetalSapiens2> m;
+  std::string err;
+  for (const auto& dir : cs) {
+    const FlexData meta = read_json_(dir / "meta.json");
+    const std::string file = checkpoint_(meta);
+    if (file.empty() || !fs::exists(file)) { continue; }
+    MetalSapiens2::Config cfg;
+    const bool cok = config_(file, meta, &cfg, &err);
+    if (!cok) { std::printf("[sapiens2] %s\n", err.c_str()); }
+    ASSERT_TRUE(cok);
+    if (!cok) { continue; }
+    EXPECT_TRUE(cfg.head == MetalSapiens2::Head::kMatte);
+    m = MetalSapiens2::load(genai::WeightSet::open(file, nullptr), mc, cfg,
+                            &err);
+    if (!m) { std::printf("[sapiens2] load: %s\n", err.c_str()); }
+    ASSERT_TRUE(m != nullptr);
+    if (!m) { continue; }
+    Npy pic, canvas;
+    ASSERT_TRUE(read_npy_(dir / "picture.npy", &pic));
+    ASSERT_TRUE(read_npy_(dir / "canvas.npy", &canvas));
+    const int h = pic.shape[1], w = pic.shape[2];
+    // The network alone, from the reference's canvas.
+    MetalSapiens2::Probe pc;
+    const bool ok = m->probe(canvas.raw.data(), 0, 0, 0, &pc, &err, true);
+    if (!ok) { std::printf("[sapiens2] %s\n", err.c_str()); }
+    ASSERT_TRUE(ok);
+    if (!ok) { continue; }
+    EXPECT_TRUE(check_(dir, "layer0", pc.layer0, 1.25));
+    EXPECT_TRUE(check_(dir, "backbone", pc.backbone, 1.25));
+    EXPECT_TRUE(check_(dir, "matte", pc.head, 1.25));
+    // From the picture: our stretch, then the planes at its size.
+    std::vector<float> fin((std::size_t)4 * h * w);
+    const bool mok = m->matte(pic.raw.data(), w, h, (std::size_t)w,
+                              fin.data(), &err);
+    if (!mok) { std::printf("[sapiens2] %s\n", err.c_str()); }
+    ASSERT_TRUE(mok);
+    if (mok) {
+      Npy f32;
+      if (read_npy_(dir / "final.npy", &f32)) {
+        std::printf("[sapiens2] matte at the picture's size: %.5f from "
+                    "fp32\n", rel_l2_(fin.data(), f32));
+      }
+      EXPECT_TRUE(check_(dir, "final", fin, 2.0));
+      bool in = true;
+      for (float v : fin) { in = in && v >= 0.0f && v <= 1.0f; }
+      EXPECT_TRUE(in);
+    }
+    std::printf("[sapiens2] held %.1f MB, %.1f GFLOP, matrix cores %d, "
+                "hw convs %ld, gather %ld\n", m->held_bytes() / 1048576.0,
+                m->flops_counted() / 1e9, (int)m->uses_matrix_cores(),
+                m->hw_convs(), m->gather_convs());
+  }
+  // The stretch against cv2's, every case.
+  if (!m) { return; }
+  std::vector<fs::path> all = cs;
+  all.insert(all.end(), canv.begin(), canv.end());
+  for (const auto& dir : all) {
+    Npy pic, canvas;
+    if (!read_npy_(dir / "picture.npy", &pic) ||
+        !read_npy_(dir / "canvas.npy", &canvas)) {
+      continue;
+    }
+    const int h = pic.shape[1], w = pic.shape[2];
+    bool area = false, al = false;
+    MetalSapiens2::matte_resize_mode(h, w, &area, &al);
+    MetalSapiens2::Probe pr;
+    const bool ok = m->probe(pic.raw.data(), w, h, (std::size_t)w, &pr,
+                             &err);
+    ASSERT_TRUE(ok);
+    if (!ok) { continue; }
+    std::size_t diff = 0, big = 0;
+    int worst = 0;
+    for (std::size_t i = 0; i < canvas.n; ++i) {
+      const int d = std::abs((int)pr.canvas[i] - (int)canvas.raw[i]);
+      if (d > 0) { ++diff; }
+      if (d > 1) { ++big; }
+      worst = std::max(worst, d);
+    }
+    std::printf("[sapiens2] stretch %dx%d (%s): %zu of %zu bytes differ, "
+                "%zu by more than a level, worst %d\n", w, h,
+                area ? "area" : al ? "area on the bilinear path" : "linear",
+                diff, canvas.n, big, worst);
+    EXPECT_TRUE(worst <= 1);
+  }
+}
+
 // MEMORY: a load holds what weight_bytes() books off the checkpoint's
 // header, and a forward's device growth stays within scratch_bytes() --
 // pose with one person and a batch of two, normal at two picture sizes.
@@ -433,7 +541,7 @@ TEST(sapiens2, a_run_holds_what_it_books)
   Session sess;
   MetalCompute* mc = sess.metal_compute();
   if (mc == nullptr) { return; }
-  for (const char* kind : {"pose", "normal"}) {
+  for (const char* kind : {"pose", "normal", "matte"}) {
     const auto cs = cases_(kind);
     if (cs.empty()) { continue; }
     const std::string file = checkpoint_(read_json_(cs[0] / "meta.json"));
@@ -455,6 +563,10 @@ TEST(sapiens2, a_run_holds_what_it_books)
         std::vector<float> hm;
         std::vector<const std::uint8_t*> in((std::size_t)n, img.data());
         return m.heatmaps(in, &hm, &err);
+      }
+      if (cfg.head == MetalSapiens2::Head::kMatte) {
+        std::vector<float> out((std::size_t)4 * h * w);
+        return m.matte(img.data(), w, h, (std::size_t)w, out.data(), &err);
       }
       std::vector<float> out((std::size_t)3 * h * w);
       return m.normals(img.data(), w, h, (std::size_t)w, out.data(),
@@ -666,6 +778,331 @@ TEST(sapiens2, the_normal_stage_runs_as_the_library)
   }
 }
 
+namespace {
+
+// Every beat a segment oport hands on: a tensor's bytes, shape and
+// sideband, or a record.
+class SegSink : public TypedStage<SegSink> {
+public:
+  static constexpr const char* kTypeName = "ut-segment-sink";
+  using TypedStage::TypedStage;
+  std::vector<std::vector<std::uint8_t>> data;
+  std::vector<std::vector<std::int64_t>> shapes;
+  std::vector<int> dtypes;
+  std::vector<FlexData> sidebands;
+  std::vector<FlexData> records;
+  std::size_t booked = 0;
+  bool keep = true;
+  int seen = 0;
+
+  Job
+  process(RuntimeContext& ctx) override
+  {
+    auto in = co_await ctx.read(0);
+    if (!in) { ctx.signal_done(); co_return; }
+    ++seen;
+    if (!keep) {
+      // Counted only: what the stage holds, not the sink.
+    } else if (const auto* tb =
+                   dynamic_cast<const TensorBeatPayload*>(in.get())) {
+      shapes.emplace_back(tb->shape.begin(), tb->shape.end());
+      data.emplace_back(tb->as_u8(), tb->as_u8() + tb->byte_size());
+      dtypes.push_back((int)tb->dtype);
+      sidebands.push_back(tb->sideband);
+    } else if (const auto* fp =
+                   dynamic_cast<const FlexDataPayload*>(in.get())) {
+      records.push_back(fp->data);
+    }
+    if (auto* mgr = session()->services()->generative_model_manager()) {
+      booked = mgr->declared_scratch("segment:seg");
+    }
+  }
+
+  const StageSpec&
+  spec() const noexcept override
+  {
+    static const PortSpec ip[] = {{.name = "in", .doc = "", .type = nullptr}};
+    static const StageSpec s = {.type_name = kTypeName, .doc = "",
+                                .display_name = "", .iports = ip};
+    return s;
+  }
+};
+
+std::uint8_t
+seg_byte_(float v)
+{
+  return (std::uint8_t)std::lrintf(std::min(std::max(v, 0.0f), 1.0f) *
+                                    255.0f);
+}
+
+}  // namespace
+
+// THE SEGMENT STAGE over Sapiens 2 matting: the picture through a
+// pipeline, each of its five outputs what the family's runner gives, BIT
+// FOR BIT -- masks and mask the alpha (f32, `output` auto keeps a matte
+// soft; u8 0 / 255 under `binary`), the foreground the runner's
+// premultiplied colour, rgba its straight colour and the alpha, the
+// record one "person" with the alpha's box and area -- with rows
+// contiguous and padded; the arena booked at the picture's size while it
+// runs and nothing after, one load.
+TEST(sapiens2, the_segment_stage_runs_the_matte)
+{
+  const auto cs = cases_("matte");
+  if (cs.empty()) { return; }
+  const std::string file = checkpoint_(read_json_(cs[0] / "meta.json"));
+  if (file.empty() || !fs::exists(file)) { return; }
+  Npy pic;
+  ASSERT_TRUE(read_npy_(cs[0] / "picture.npy", &pic));
+  const int h = pic.shape[1], w = pic.shape[2];
+  const std::size_t hw = (std::size_t)h * w;
+  EXPECT_TRUE(segment::family_for(file) ==
+              &segment::sapiens2_matting_family());
+  EXPECT_TRUE(segment::family_for(fs::path(file).parent_path().string()) ==
+              &segment::sapiens2_matting_family());
+  segment::Result want;
+  {
+    Session ls;
+    std::string err;
+    auto r = segment::sapiens2_matting_family().load(&ls, file,
+                                                     segment::Accel{}, &err);
+    ASSERT_TRUE(r != nullptr);
+    if (!r) { return; }
+    ASSERT_TRUE(r->segment(pic.raw.data(), w, h, (std::size_t)w,
+                           segment::Query{}, &want, &err));
+    std::printf("[sapiens2] %s\n", r->describe().c_str());
+  }
+  ASSERT_TRUE(want.masks == 1 && want.foreground && want.soft);
+  const float* alpha = want.mask(0, hw);
+  // What each output should be.
+  std::vector<float> fg(want.planes.begin(), want.planes.begin() + 3 * hw);
+  std::vector<std::uint8_t> fg8(3 * hw), rgba8(4 * hw), bin(hw);
+  std::uint64_t area = 0;
+  for (std::size_t k = 0; k < hw; ++k) {
+    const float a = alpha[k];
+    for (int c = 0; c < 3; ++c) {
+      const float f = fg[(std::size_t)c * hw + k];
+      fg8[(std::size_t)c * hw + k] = seg_byte_(f);
+      rgba8[(std::size_t)c * hw + k] =
+          seg_byte_(a > 1.0f / 1024.0f ? std::min(f / a, 1.0f) : 0.0f);
+    }
+    rgba8[3 * hw + k] = seg_byte_(a);
+    bin[k] = a > 0.5f ? 255 : 0;
+    area += a > 0.5f;
+  }
+  for (int arm = 0; arm < 3; ++arm) {
+    // 0: contiguous, 1: rows padded, 2: binary.
+    Session sess;
+    auto* mgr = sess.services()->generative_model_manager();
+    auto pl = std::make_unique<Pipeline>("p", &sess);
+    auto src_u = std::make_unique<PoseSource>(&sess, "src",
+                                              std::vector<InEdge>{},
+                                              FlexData::make_object());
+    src_u->px = pic.raw;
+    src_u->h = h;
+    src_u->w = w;
+    src_u->beats = 2;
+    src_u->row_pitch = arm == 1 ? (w + 64) & ~63 : 0;
+    src_u->allocate_oports(2);
+    auto* src = pl->insert_stage(std::move(src_u));
+    auto* st = static_cast<SegmentStage*>(pl->insert_stage(
+        std::make_unique<SegmentStage>(
+            &sess, "seg", std::vector<InEdge>{{src, 0}},
+            cfg_({{"hf_dir", FlexData::make_string(file)},
+                  {"output", FlexData::make_string(arm == 2 ? "binary"
+                                                            : "auto")}}))));
+    SegSink* sinks[5];
+    for (unsigned o = 0; o < 5; ++o) {
+      sinks[o] = static_cast<SegSink*>(pl->insert_stage(
+          std::make_unique<SegSink>(&sess, fmt("sink{}", o)(),
+                                    std::vector<InEdge>{{st, o}},
+                                    FlexData::make_object())));
+    }
+    bool ok = false;
+    {
+      PipelineRuntime rt(pl.get(), &sess);
+      ok = rt.launch();
+      if (ok) {
+        rt.wait_idle();
+        rt.stop();
+      }
+    }
+    ASSERT_TRUE(ok);
+    const bool binary = arm == 2;
+    auto same = [](const std::vector<std::uint8_t>& d, const void* p,
+                   std::size_t n) {
+      return d.size() == n && std::memcmp(d.data(), p, n) == 0;
+    };
+    std::size_t off = 0;
+    for (unsigned o = 0; o < 2; ++o) {
+      for (std::size_t k = 0; k < sinks[o]->data.size(); ++k) {
+        const auto& d = sinks[o]->data[k];
+        const auto& s = sinks[o]->shapes[k];
+        const bool shaped = s.size() == 3 && s[0] == 1 && s[1] == h &&
+                            s[2] == w;
+        const bool eq = binary ? same(d, bin.data(), hw)
+                               : same(d, alpha, hw * 4);
+        if (!shaped || !eq) {
+          std::printf("[sapiens2]   oport %u beat %zu differs\n", o, k);
+        }
+        off += !shaped || !eq;
+      }
+    }
+    for (std::size_t k = 0; k < sinks[2]->data.size(); ++k) {
+      off += !same(sinks[2]->data[k], fg8.data(), fg8.size());
+    }
+    for (std::size_t k = 0; k < sinks[3]->data.size(); ++k) {
+      std::vector<std::uint8_t> want_rgba = rgba8;
+      if (binary) {
+        // The union is the cut mask: the cut-out's alpha with it.
+        for (std::size_t i = 0; i < hw; ++i) {
+          want_rgba[3 * hw + i] = bin[i];
+        }
+      }
+      off += !same(sinks[3]->data[k], want_rgba.data(), want_rgba.size());
+      off += bag::text(sinks[3]->sidebands[k], "alpha_mode", "") !=
+             "straight";
+    }
+    std::size_t rec_off = 0;
+    for (const FlexData& rec : sinks[4]->records) {
+      const auto o = rec.as_object();
+      const FlexData segs = o.at("segments");
+      bool good = bag::text(rec, "format", "") == "vpipe.segments/1" &&
+                  bag::integer(rec, "frame_width", 0) == w &&
+                  bag::integer(rec, "frame_height", 0) == h &&
+                  bag::text(rec, "family", "") == "sapiens2-matting" &&
+                  segs.is_array() && segs.as_array().size() == 1;
+      if (good) {
+        const FlexData s0 = segs.as_array().at(0);
+        const segment::Segment& ws = want.segments[0];
+        good = bag::text(s0, "label", "") == "person" &&
+               bag::integer(s0, "x1", -1) == ws.x1 &&
+               bag::integer(s0, "y2", -1) == ws.y2 &&
+               bag::integer(s0, "area", -1) == (std::int64_t)area &&
+               bag::integer(o.at("sideband"), "tag", -1) >= 100;
+      }
+      rec_off += !good;
+    }
+    const std::uint64_t run = st->run_bytes(h, w);
+    const std::size_t after = mgr->declared_scratch("segment:seg");
+    std::printf("[sapiens2] segment stage (%s): %zu %zu %zu %zu %zu beats, "
+                "%zu off the runner, %zu records off; arena %.2f MB (the "
+                "picture's %.2f), %.2f after; loads %d\n",
+                arm == 0 ? "contiguous" : arm == 1 ? "rows padded" : "binary",
+                sinks[0]->data.size(), sinks[1]->data.size(),
+                sinks[2]->data.size(), sinks[3]->data.size(),
+                sinks[4]->records.size(), off, rec_off,
+                sinks[0]->booked / 1048576.0, run / 1048576.0,
+                after / 1048576.0, st->loads());
+    for (unsigned o = 0; o < 4; ++o) {
+      EXPECT_TRUE(sinks[o]->data.size() == 2);
+    }
+    EXPECT_TRUE(sinks[4]->records.size() == 2);
+    EXPECT_TRUE(off == 0 && rec_off == 0);
+    EXPECT_TRUE(sinks[0]->booked == run && run > 0);
+    EXPECT_TRUE(after == 0 && st->loads() == 1);
+  }
+}
+
+// WHAT THE SEGMENT STAGE HOLDS against what it books, over a whole launch
+// (the load, two pictures, the release): the device's growth within the
+// weights' holding plus the family's arena (its scratch and a load's
+// transient), and the heap's -- past a launch with no picture, which
+// measures the session, the runtime and the load -- within the stage's
+// own terms (the byte copy, the union, the runner's planes, a beat of
+// each output) plus the source's beats; f32 and u8 masks, u8 and f32
+// colour.
+TEST(sapiens2, the_segment_stage_holds_what_it_books)
+{
+  const auto cs = cases_("matte");
+  if (cs.empty()) { return; }
+  const std::string file = checkpoint_(read_json_(cs[0] / "meta.json"));
+  if (file.empty() || !fs::exists(file)) { return; }
+  Npy pic;
+  ASSERT_TRUE(read_npy_(cs[0] / "picture.npy", &pic));
+  const int h = pic.shape[1], w = pic.shape[2];
+  const std::uint64_t hw = (std::uint64_t)h * w;
+  segment::Plan plan;
+  std::string perr;
+  ASSERT_TRUE(segment::sapiens2_matting_family().plan(
+      file, segment::Accel{}, segment::Query{}, &plan, &perr));
+  std::uint64_t held = 0;
+  for (const auto& [f, b] : plan.weights) { held += b; }
+  for (int arm = 0; arm < 3; ++arm) {
+    // 0: auto (f32 masks), u8 colour; 1: binary; 2: f32 colour.
+    Session sess;
+    auto* mc = sess.services()->metal_compute();
+    auto pl = std::make_unique<Pipeline>("p", &sess);
+    auto src_u = std::make_unique<PoseSource>(&sess, "src",
+                                              std::vector<InEdge>{},
+                                              FlexData::make_object());
+    src_u->px = pic.raw;
+    src_u->h = h;
+    src_u->w = w;
+    src_u->allocate_oports(2);
+    auto* src = pl->insert_stage(std::move(src_u));
+    auto* st = static_cast<SegmentStage*>(pl->insert_stage(
+        std::make_unique<SegmentStage>(
+            &sess, "seg", std::vector<InEdge>{{src, 0}},
+            cfg_({{"hf_dir", FlexData::make_string(file)},
+                  {"output",
+                   FlexData::make_string(arm == 1 ? "binary" : "auto")},
+                  {"color_dtype",
+                   FlexData::make_string(arm == 2 ? "f32" : "u8")}}))));
+    SegSink* sinks[5];
+    for (unsigned o = 0; o < 5; ++o) {
+      sinks[o] = static_cast<SegSink*>(pl->insert_stage(
+          std::make_unique<SegSink>(&sess, fmt("sink{}", o)(),
+                                    std::vector<InEdge>{{st, o}},
+                                    FlexData::make_object())));
+      sinks[o]->keep = false;
+    }
+    // A launch with no picture first: what the session, the runtime and
+    // the load leave on the heap, which the stage's arena does not book.
+    auto* srcp = static_cast<PoseSource*>(src);
+    auto launch = [&](int beats, std::size_t* heap) {
+      srcp->beats = beats;
+      bool ok = false;
+      *heap = test::heap_peak_growth([&] {
+        PipelineRuntime rt(pl.get(), &sess);
+        ok = rt.launch();
+        if (ok) {
+          rt.wait_idle();
+          rt.stop();
+        }
+      });
+      return ok;
+    };
+    std::size_t idle = 0, heap = 0;
+    ASSERT_TRUE(launch(0, &idle));
+    const int beats = 2;
+    bool ok = false;
+    const std::size_t dev = device_peak_of_(mc, [&] {
+      test::CachedBlockDrain drain({hw * 16u, hw * 4u, hw * 3u, hw});
+      ok = launch(beats, &heap);
+    });
+    ASSERT_TRUE(ok);
+    heap = heap > idle ? heap - idle : 0;
+    const std::uint64_t run = st->run_bytes(h, w);
+    const std::uint64_t dev_booked =
+        held + plan.run_bytes(h, w) - hw * 4u * sizeof(float);
+    const std::uint64_t host_booked = run - dev_booked + held;
+    const std::uint64_t source = (std::uint64_t)beats * 3u * hw;
+    std::printf("[sapiens2] segment holds (%s): device %.2f MB of %.2f "
+                "booked; heap %.2f MB of %.2f booked (+ %.2f the source's "
+                "beats); %d %d %d %d %d beats\n",
+                arm == 0 ? "auto" : arm == 1 ? "binary" : "f32 colour",
+                dev / 1048576.0, dev_booked / 1048576.0, heap / 1048576.0,
+                host_booked / 1048576.0, source / 1048576.0, sinks[0]->seen,
+                sinks[1]->seen, sinks[2]->seen, sinks[3]->seen,
+                sinks[4]->seen);
+    for (unsigned o = 0; o < 5; ++o) {
+      EXPECT_TRUE(sinks[o]->seen == beats);
+    }
+    EXPECT_TRUE(dev <= dev_booked);
+    EXPECT_TRUE(heap <= host_booked + source);
+  }
+}
+
 // THE POSE STAGE over a Sapiens 2 checkpoint: pose-estimate (the Sapiens
 // pose family) runs it as the family's runner does, bit for bit.
 TEST(sapiens2, the_pose_stage_runs_sapiens2)
@@ -779,7 +1216,7 @@ TEST(sapiens2, the_accelerated_tiers_hold_their_bars)
     {"token+sage+pv8", 2, true, true, 6.0},
   };
   const char* only = env_("VPIPE_SAPIENS2_ACCEL_ARMS");
-  for (const char* kind : {"pose", "normal"}) {
+  for (const char* kind : {"pose", "normal", "matte"}) {
     const auto cs = cases_(kind);
     if (cs.empty()) { continue; }
     const fs::path dir = cs[0];
@@ -789,7 +1226,8 @@ TEST(sapiens2, the_accelerated_tiers_hold_their_bars)
     const bool pose = std::string(kind) == "pose";
     Npy in, f32, b16;
     ASSERT_TRUE(read_npy_(dir / (pose ? "crop.npy" : "canvas.npy"), &in));
-    const char* ref = pose ? "heat_flip" : "normal";
+    const bool matte = std::string(kind) == "matte";
+    const char* ref = pose ? "heat_flip" : matte ? "matte" : "normal";
     ASSERT_TRUE(read_npy_(dir / (std::string(ref) + ".npy"), &f32) &&
                 read_npy_(dir / (std::string(ref) + "_bf16.npy"), &b16));
     const double bar = rel_l2_(b16, f32);
@@ -812,6 +1250,12 @@ TEST(sapiens2, the_accelerated_tiers_hold_their_bars)
       auto run = [&](MetalSapiens2& m) {
         out.clear();
         if (pose) { return m.heatmaps({in.raw.data()}, &out, &err); }
+        if (matte) {
+          // The canvas is 768 x 1024: the stretch and the resize back are
+          // the identity, so this is the network's output.
+          out.resize((std::size_t)4 * 1024 * 768);
+          return m.matte(in.raw.data(), 768, 1024, 768, out.data(), &err);
+        }
         out.resize((std::size_t)3 * 1024 * 768);
         return m.normals(in.raw.data(), 768, 1024, 768, out.data(), nullptr,
                          &err);

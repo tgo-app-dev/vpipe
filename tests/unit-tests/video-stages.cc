@@ -1241,3 +1241,123 @@ TEST(video_stages, generated_audio_only_records_the_model) {
   EXPECT_TRUE(sw.find(" with local/Some-Audio-Model") != string::npos);
   remove(out_path.c_str());
 }
+
+// FFmpeg's command line, as save-video's keys: -x265-params / -tune in
+// video_options (numbers unquoted too), -movflags faststart in
+// muxer_options, -tag:v in video_tag. HEVC in MP4 gets hvc1 by default
+// -- the muxer's own hev1 is a file QuickTime will not open -- and an
+// empty video_tag leaves the muxer's choice.
+namespace {
+
+struct Hevc {
+  uint32_t tag = 0;
+  bool moov_first = false;
+};
+
+Hevc
+hevc_file_(Session& sess, const string& path)
+{
+  Hevc r;
+  const FFmpegLibraries& libs = *sess.services()->ffmpeg_libraries();
+  AVFormatContext* ic = nullptr;
+  if (libs.avformat().api.open_input(&ic, path.c_str(), nullptr,
+                                     nullptr) == 0) {
+    for (unsigned i = 0; i < ic->nb_streams; ++i) {
+      const AVCodecParameters* cp = ic->streams[i]->codecpar;
+      if (cp->codec_type == AVMEDIA_TYPE_VIDEO) { r.tag = cp->codec_tag; }
+    }
+    libs.avformat().api.close_input(&ic);
+  }
+  // The top-level boxes in order: moov ahead of mdat is faststart.
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f != nullptr) {
+    unsigned char h[8];
+    while (fread(h, 1, 8, f) == 8) {
+      const uint32_t size = ((uint32_t)h[0] << 24) | ((uint32_t)h[1] << 16) |
+                            ((uint32_t)h[2] << 8) | h[3];
+      const string type((const char*)h + 4, 4);
+      if (type == "moov") { r.moov_first = true; break; }
+      if (type == "mdat" || size < 8) { break; }
+      fseek(f, (long)size - 8, SEEK_CUR);
+    }
+    fclose(f);
+  }
+  return r;
+}
+
+}  // namespace
+
+TEST(video_stages, ffmpeg_arguments_reach_the_encoder_and_the_muxer) {
+  Session sess;
+  CerrSilencer hush;
+  const FFmpegLibraries& libs = *sess.services()->ffmpeg_libraries();
+  struct Case {
+    const char* codec;
+    const char* cfg;      // the stage's keys past output_url
+    uint32_t tag;
+    bool faststart;
+  };
+  const uint32_t hvc1 = MKTAG('h', 'v', 'c', '1');
+  const uint32_t hev1 = MKTAG('h', 'e', 'v', '1');
+  const Case cases[] = {
+    {"libx265",
+     R"({"video_options": {"x265-params": "keyint=60", "crf": 30},
+         "muxer_options": {"movflags": "+faststart"},
+         "video_tag": "hvc1"})", hvc1, true},
+    {"libx265", R"({})", hvc1, false},           // auto
+    {"libx265", R"({"video_tag": ""})", hev1, false},
+    {"hevc_videotoolbox", R"({})", hvc1, false},
+  };
+  int ran = 0;
+  for (const Case& c : cases) {
+    if (libs.avcodec().api.find_encoder_by_name(c.codec) == nullptr) {
+      printf("[video_stages] %s not in this FFmpeg: skipped\n", c.codec);
+      continue;
+    }
+    const string out_path = tmp_path_("enc-args", ".mp4");
+    remove(out_path.c_str());
+    auto pl = make_unique<Pipeline>("p", &sess);
+    auto src_u = make_unique<SynthVideoSource>(
+      &sess, "src", vector<InEdge>{}, FlexData::make_object());
+    src_u->target_frames = 6;
+    src_u->width = 64;
+    src_u->height = 48;
+    src_u->allocate_oports(1);
+    auto* src = static_cast<SynthVideoSource*>(
+      pl->insert_stage(std::move(src_u)));
+    FlexData cfg = FlexData::from_json(c.cfg);
+    auto o = cfg.as_object();
+    o.insert("output_url", FlexData::make_string(out_path));
+    o.insert("enable_audio", FlexData::make_bool(false));
+    o.insert("video_codec", FlexData::make_string(c.codec));
+    pl->insert_stage(make_unique<SaveVideoStage>(
+      &sess, "enc", vector<InEdge>{{src, 0}}, std::move(cfg)));
+    PipelineRuntime rt(pl.get(), &sess);
+    EXPECT_TRUE(rt.launch());
+    rt.wait_idle();
+    rt.stop();
+    ASSERT_TRUE(file_size_or_zero_(out_path) > 0);
+    const Hevc h = hevc_file_(sess, out_path);
+    printf("[video_stages] %s %s: tag %.4s, moov first %d\n", c.codec,
+           c.cfg, (const char*)&h.tag, h.moov_first);
+    EXPECT_TRUE(h.tag == c.tag);
+    EXPECT_TRUE(h.moov_first == c.faststart);
+    remove(out_path.c_str());
+    ++ran;
+  }
+  EXPECT_TRUE(ran > 0);
+}
+
+TEST(video_stages, a_video_tag_not_four_characters_is_refused) {
+  Session sess;
+  CerrSilencer hush;
+  auto src = make_unique<SynthVideoSource>(
+    &sess, "src", vector<InEdge>{}, FlexData::make_object());
+  src->allocate_oports(1);
+  FlexData cfg = FlexData::from_json(
+    R"({"output_url": "/tmp/x.mp4", "enable_audio": false,
+        "video_tag": "hvc"})");
+  SaveVideoStage enc(&sess, "enc", vector<InEdge>{{src.get(), 0}},
+                     std::move(cfg));
+  EXPECT_TRUE(!enc.config_error().empty());
+}

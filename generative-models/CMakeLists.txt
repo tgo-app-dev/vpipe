@@ -172,6 +172,13 @@ set(LOCAL_SOURCES
   pose/pose-skeleton.cc
   sapiens/metal-sapiens-pose.cc
   sapiens2/metal-sapiens2.cc
+  sam3/metal-sam3.cc
+  sam3/metal-sam3-tracker.cc
+  sam3/sam3-tokenizer.cc
+  seedvr2/metal-seedvr2-dit.cc
+  seedvr2/metal-seedvr2-vae.cc
+  seedvr2/seedvr2-stream.cc
+  seedvr2/seedvr2-windows.cc
   rtmw/metal-rtmw.cc
   personvit/metal-personvit.cc
   vidu-s3/metal-vidu-s3-backbone.cc
@@ -209,6 +216,9 @@ set(LOCAL_SOURCES
   inkling2/metal-inkling2-dspark.cc
   inkling2/metal-inkling2-model-exec.cc
   inkling2/metal-inkling2-vision.cc
+  muse-glimmer/metal-muse-glimmer-model.cc
+  muse-glimmer/metal-muse-glimmer-model-exec.cc
+  muse-glimmer/metal-muse-glimmer-vision.cc
   drama3/metal-drama3-model.cc
   drama3/metal-fish-codec.cc
   flux2/metal-flux2-transformer.cc
@@ -338,6 +348,12 @@ set(LOCAL_HEADERS
   pose/pose-skeleton.h
   sapiens/metal-sapiens-pose.h
   sapiens2/metal-sapiens2.h
+  sam3/metal-sam3.h
+  sam3/sam3-tokenizer.h
+  seedvr2/metal-seedvr2-dit.h
+  seedvr2/metal-seedvr2-vae.h
+  seedvr2/seedvr2-stream.h
+  seedvr2/seedvr2-windows.h
   rtmw/metal-rtmw.h
   personvit/metal-personvit.h
   vidu-s3/metal-vidu-s3-backbone.h
@@ -376,6 +392,9 @@ set(LOCAL_HEADERS
   inkling2/metal-inkling2-model-exec.h
   inkling2/metal-inkling2-vision.h
   inkling2/inkling2-types.h
+  muse-glimmer/metal-muse-glimmer-model.h
+  muse-glimmer/metal-muse-glimmer-model-exec.h
+  muse-glimmer/metal-muse-glimmer-vision.h
   lm-vision-tower.h
   drama3/metal-drama3-model.h
   drama3/metal-fish-codec.h

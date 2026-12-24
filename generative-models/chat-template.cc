@@ -3347,6 +3347,638 @@ inkling2_effort_text_(double v)
   return v == 0.0 ? std::string("0") : py_float_repr_(v);
 }
 
+// Muse Glimmer 1.5 (Meta Superintelligence Labs): its chat_template.jinja
+// restated. Every conversation opens with BOS and ONE system message --
+// the identity, the knowledge cutoff, today's date, the caller's
+// instructions, the tools, "Reasoning strength: N." (low 8, medium 32,
+// high 256, xhigh 512; xhigh the template's default) and the recipients
+// list -- rendered by whichever system seam the stage calls first
+// (render_reasoning_system_turn, render_tools_system_turn,
+// render_system_message); a user turn never adds BOS. Messages are
+// `<|start|>{role}<|message|>{text}<|eot|>`; the model answers after
+// `<|start|>assistant` with ` to=self<|message|>{reasoning}<|eom|>`
+// then `<|start|>assistant to=user<|message|>{answer}<|eot|>` (the
+// tokenizer's headed decode maps the recipients to the thinking
+// markers). Pictures: <|image_start|> <|patch|> x n <|image_end|>. Text
+// the caller supplies is escaped as the template escapes it.
+class MuseGlimmerChatTemplate final : public ChatTemplate {
+public:
+  MuseGlimmerChatTemplate(const Tokenizer& tok,
+                          std::optional<bool> thinking_off,
+                          std::string_view effort)
+    : _tok(tok)
+    , _bos(sp_(tok, "<|begin_of_text|>"))
+    , _eos(sp_(tok, "<|end_of_text|>"))
+    , _start(sp_(tok, "<|start|>"))
+    , _msg(sp_(tok, "<|message|>"))
+    , _eom(sp_(tok, "<|eom|>"))
+    , _eot(sp_(tok, "<|eot|>"))
+    , _img0(sp_(tok, "<|image_start|>"))
+    , _img1(sp_(tok, "<|image_end|>"))
+    , _pad(sp_(tok, "<|patch|>"))
+  {
+    // the template has no "off": thinking off is its least ("low")
+    const std::string k(trim_sv_(effort));
+    if (thinking_off.value_or(false)) {
+      _effort = "low";
+    } else if (k == "low" || k == "medium" || k == "high" || k == "xhigh") {
+      _effort = k;
+    } else if (k == "minimal" || k == "none") {
+      _effort = "low";
+    } else if (k == "max") {
+      _effort = "xhigh";
+    } else {
+      _effort = "xhigh";
+    }
+    _strength = _effort == "low" ? 8 : _effort == "medium" ? 32
+              : _effort == "high" ? 256 : 512;
+  }
+
+  std::string_view family_name() const override { return "muse-glimmer"; }
+
+  void render_user_turn(std::string_view content, bool is_first_turn,
+                        std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;   // BOS rides the system message
+    open_(_user, dst);
+    append_text_(_tok, esc_(content), dst);
+    push_sp_(_eot, dst);
+    gen_(dst);
+  }
+
+  std::int32_t image_pad_token_id() const noexcept override { return _pad; }
+
+  void render_user_turn_vlm(std::string_view content,
+                            std::span<const int> counts, bool is_first_turn,
+                            std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    open_(_user, dst);
+    for (int n : counts) { image_(n, dst); }
+    append_text_(_tok, esc_(content), dst);
+    push_sp_(_eot, dst);
+    gen_(dst);
+  }
+
+  bool render_user_turn_media(std::span<const MediaChunk> chunks,
+                              bool is_first_turn,
+                              std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    for (const MediaChunk& c : chunks) {
+      if (c.kind == MediaChunk::Kind::Audio ||
+          (c.kind == MediaChunk::Kind::Image &&
+           (_pad < 0 || c.n_tokens <= 0))) {
+        return false;
+      }
+    }
+    open_(_user, dst);
+    for (const MediaChunk& c : chunks) {
+      if (c.kind == MediaChunk::Kind::Text) {
+        if (!c.text.empty()) { append_text_(_tok, esc_(c.text), dst); }
+      } else {
+        image_(c.n_tokens, dst);
+      }
+    }
+    push_sp_(_eot, dst);
+    gen_(dst);
+    return true;
+  }
+
+  bool render_vlm_prefix(std::span<const int> counts, bool is_first_turn,
+                         std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    if (_pad < 0) { return false; }
+    open_(_user, dst);
+    for (int n : counts) { image_(n, dst); }
+    return true;
+  }
+  bool render_vlm_completion(std::string_view content,
+                             std::vector<std::int32_t>* dst) const override
+  {
+    append_text_(_tok, esc_(content), dst);
+    push_sp_(_eot, dst);
+    gen_(dst);
+    return true;
+  }
+  bool render_video_prefix(std::span<const float> ts,
+                           std::span<const int> counts, bool is_first_turn,
+                           std::vector<std::int32_t>* dst) const override
+  {
+    (void)ts;   // a frame is a picture of its own
+    return render_vlm_prefix(counts, is_first_turn, dst);
+  }
+
+  bool render_reasoning_system_turn(
+      std::vector<std::int32_t>* dst) const override
+  {
+    system_({}, {}, dst);
+    return true;
+  }
+  std::string_view reasoning_effort() const noexcept override
+  {
+    return _effort;
+  }
+
+  bool supports_tools() const noexcept override { return true; }
+
+  bool render_tools_system_turn(std::string_view tools_json,
+                                bool is_first_turn,
+                                std::vector<std::int32_t>* dst)
+      const override
+  {
+    (void)is_first_turn;
+    return system_({}, tools_json, dst);
+  }
+
+  bool render_system_message(std::string_view text,
+                             std::string_view tools_json,
+                             bool is_first_turn,
+                             std::vector<std::int32_t>* dst) const override
+  {
+    (void)is_first_turn;
+    return system_(text, tools_json, dst);
+  }
+
+  bool render_message(std::string_view role, std::string_view content,
+                      bool is_first_turn,
+                      std::vector<std::int32_t>* dst) const override
+  {
+    if (role == "system") {
+      return render_system_message(content, {}, is_first_turn, dst);
+    }
+    if (role == "user") {
+      open_(_user, dst);
+      append_text_(_tok, esc_(content), dst);
+      push_sp_(_eot, dst);
+      return true;
+    }
+    if (role == "tool") {
+      const std::string r(content);
+      tool_results_({}, std::span<const std::string>(&r, 1), dst);
+      return true;
+    }
+    if (role == "assistant") {
+      return render_assistant_message(content, {}, false, false, dst);
+    }
+    return false;
+  }
+
+  // An earlier turn as the stage decoded it: its reasoning between the
+  // thinking markers, then the answer and any calls.
+  bool render_assistant_message(std::string_view content,
+                                std::string_view tools_json,
+                                bool after_last_user, bool is_first_turn,
+                                std::vector<std::int32_t>* dst)
+      const override
+  {
+    (void)tools_json;
+    (void)after_last_user;
+    (void)is_first_turn;
+    std::string_view reasoning, answer = content;
+    if (answer.starts_with(media_line::kThinkStart)) {
+      answer.remove_prefix(media_line::kThinkStart.size());
+    }
+    const std::size_t e = answer.find(media_line::kThinkEnd);
+    if (e != std::string_view::npos) {
+      reasoning = answer.substr(0, e);
+      answer = answer.substr(e + media_line::kThinkEnd.size());
+    }
+    const auto calls = parse_calls_(std::string(answer));
+    std::string_view text = answer;
+    if (const std::size_t c = answer.find(kCallOpen);
+        c != std::string_view::npos) {
+      text = trim_sv_(answer.substr(0, c));
+    }
+    if (!reasoning.empty()) {
+      header_("self", dst);
+      append_text_(_tok, esc_(reasoning), dst);
+      push_sp_(_eom, dst);
+    }
+    if (!calls.empty()) {
+      if (!text.empty()) {
+        header_("commentary", dst);
+        append_text_(_tok, std::string(text), dst);
+        push_sp_(_eom, dst);
+      }
+      for (std::size_t i = 0; i < calls.size(); ++i) {
+        header_(esc_header_(calls[i].name), dst);
+        append_text_(_tok, call_text_(calls[i]), dst);
+        push_sp_(i + 1 == calls.size() ? _eot : _eom, dst);
+      }
+      return true;
+    }
+    if (!text.empty() || reasoning.empty()) {
+      header_("user", dst);
+      append_text_(_tok, std::string(text), dst);
+      push_sp_(_eot, dst);
+    }
+    return true;
+  }
+
+  bool render_tool_results_turn(std::span<const std::string> names,
+                                std::span<const std::string> results,
+                                std::vector<std::int32_t>* dst)
+      const override
+  {
+    if (results.empty()) { return false; }
+    tool_results_(names, results, dst);
+    gen_(dst);
+    return true;
+  }
+  bool render_tool_results_message(std::span<const std::string> results,
+                                   std::vector<std::int32_t>* dst)
+      const override
+  {
+    if (results.empty()) { return false; }
+    tool_results_({}, results, dst);
+    return true;
+  }
+
+  std::vector<vpipe::McpToolCall>
+  parse_tool_calls(const std::string& assistant_text,
+                   std::string_view tools_json = {}) const override
+  {
+    (void)tools_json;
+    return parse_calls_(assistant_text);
+  }
+  std::string_view tool_call_open_marker() const noexcept override
+  {
+    return kCallOpen;
+  }
+  std::string_view tool_call_close_marker() const noexcept override
+  {
+    return "</atem:function_calls>";
+  }
+
+  bool render_generation_prompt(
+      std::vector<std::int32_t>* dst) const override
+  {
+    gen_(dst);
+    return true;
+  }
+
+  std::int32_t assistant_close_token_id() const override { return _eot; }
+  bool is_stop_token(std::int32_t id) const override
+  {
+    return id == _eot || id == _eos;
+  }
+  std::string sanitize_output(std::string text) const override
+  {
+    const auto p = text.find(media_line::kThinkEnd);
+    if (p != std::string::npos) {
+      text.erase(0, p + media_line::kThinkEnd.size());
+    }
+    const auto q = text.find(media_line::kThinkStart);
+    if (q != std::string::npos) { text.erase(q); }
+    return text;
+  }
+
+private:
+  static constexpr std::string_view kCallOpen = "<atem:function_calls>";
+  static constexpr std::string_view kUserRole = "user";
+  std::string_view _user = kUserRole;
+
+  // The template's esc(): "<|" broken, as are the bare media tags.
+  static std::string esc_(std::string_view v)
+  {
+    std::string o;
+    o.reserve(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      if (v.compare(i, 2, "<|") == 0) {
+        o += "< |";
+        ++i;
+      } else if (v.compare(i, 7, "<image>") == 0) {
+        o += "< image>";
+        i += 6;
+      } else if (v.compare(i, 7, "<video>") == 0) {
+        o += "< video>";
+        i += 6;
+      } else {
+        o += v[i];
+      }
+    }
+    return o;
+  }
+  static std::string esc_header_(std::string_view v)
+  {
+    std::string o = esc_(v);
+    for (char& c : o) {
+      if (c == '\r' || c == '\n') { c = ' '; }
+    }
+    return o;
+  }
+  static std::string esc_attr_(std::string_view v)
+  {
+    std::string o;
+    for (char c : esc_header_(v)) {
+      switch (c) {
+        case '&': o += "&amp;"; break;
+        case '"': o += "&quot;"; break;
+        case '\'': o += "&#39;"; break;
+        case '<': o += "&lt;"; break;
+        case '>': o += "&gt;"; break;
+        default: o += c;
+      }
+    }
+    return o;
+  }
+
+  void open_(std::string_view role, std::vector<std::int32_t>* dst) const
+  {
+    push_sp_(_start, dst);
+    append_text_(_tok, role, dst);
+    push_sp_(_msg, dst);
+  }
+  void header_(std::string_view recipient,
+               std::vector<std::int32_t>* dst) const
+  {
+    push_sp_(_start, dst);
+    append_text_(_tok, "assistant to=" + std::string(recipient), dst);
+    push_sp_(_msg, dst);
+  }
+  void gen_(std::vector<std::int32_t>* dst) const
+  {
+    push_sp_(_start, dst);
+    append_text_(_tok, "assistant", dst);
+  }
+  void image_(int n, std::vector<std::int32_t>* dst) const
+  {
+    push_sp_(_img0, dst);
+    if (n > 0 && _pad >= 0) { dst->insert(dst->end(), (std::size_t)n, _pad); }
+    push_sp_(_img1, dst);
+  }
+
+  // One function line of the tool definitions, as the template prints
+  // a function tool (not deferred).
+  static std::string fn_line_(const FlexData& fn)
+  {
+    auto o = fn.as_object();
+    std::string name = o.contains("name")
+        ? std::string(o.at("name").as_string("")) : std::string();
+    std::string desc = o.contains("description")
+        ? std::string(o.at("description").as_string("")) : std::string();
+    std::string p;
+    const FlexData params = o.contains("parameters") ? o.at("parameters")
+                                                    : FlexData();
+    if (!params.is_object() || params.as_object().size() == 0) {
+      p = "{\"type\": \"object\", \"properties\": {}, "
+          "\"additionalProperties\": false}";
+    } else {
+      hf_tojson_(params, &p);
+      if (!params.as_object().contains("additionalProperties") &&
+          !p.empty() && p.back() == '}') {
+        p.pop_back();
+        p += ", \"additionalProperties\": false}";
+      }
+    }
+    std::string nj, dj;
+    hf_tojson_(FlexData::make_string(name), &nj);
+    hf_tojson_(FlexData::make_string(desc), &dj);
+    return "\n{\"name\": " + esc_(nj) + ", \"description\": " + esc_(dj) +
+           ", \"parameters\": " + esc_(p) + "}";
+  }
+
+  // The tools part of the system message (render_tool_defs, function
+  // tools only); false on a line that is not a tool.
+  static bool tool_defs_(std::string_view tools_json, std::string* out,
+                         std::string* first_name)
+  {
+    std::string fns;
+    std::size_t pos = 0;
+    bool any = false;
+    while (pos < tools_json.size()) {
+      const std::size_t nl = tools_json.find('\n', pos);
+      const std::string_view line = tools_json.substr(
+          pos, nl == std::string_view::npos ? std::string_view::npos
+                                            : nl - pos);
+      pos = nl == std::string_view::npos ? tools_json.size() : nl + 1;
+      if (trim_sv_(line).empty()) { continue; }
+      FlexData t;
+      try {
+        t = FlexData::from_json(line);
+      } catch (const std::exception&) {
+        return false;
+      }
+      if (!t.is_object()) { return false; }
+      FlexData fn = t.as_object().contains("function")
+                        ? t.as_object().at("function") : t;
+      if (!fn.is_object()) { return false; }
+      if (!any && fn.as_object().contains("name")) {
+        *first_name = std::string(fn.as_object().at("name").as_string(""));
+      }
+      any = true;
+      fns += fn_line_(fn);
+    }
+    if (!any) { return false; }
+    *out =
+        "In this environment you have access to a set of tools you can use "
+        "to answer the user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" "
+        "block like the following:\n"
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE"
+        "</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while "
+        "lists and objects should use JSON format. Note that spaces for "
+        "string values are not stripped. The output is not expected to be "
+        "valid XML and is parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n"
+        "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n"
+        "// Function schemas" + fns + "\n\n"
+        "Here are examples of how to call functions in the tool set. To "
+        "make parallel tool calls, emit each call as its own message (one "
+        "tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function "
+        "directly as `example_function_name_1` rather than "
+        "`example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1."
+        "example_function_name_1\">\n<atem:parameter name=\"example_"
+        "parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2."
+        "example_function_name_2\">\n<atem:parameter name=\"example_"
+        "parameter_2\">This is the value for the second parameter\nthat "
+        "can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter "
+        "name=\"example_parameter_3\">value_3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke "
+        "multiple tools in parallel, emit them across separate messages in "
+        "the same assistant turn, one per message.";
+    return true;
+  }
+
+  // BOS and the system message.
+  bool system_(std::string_view instructions, std::string_view tools_json,
+               std::vector<std::int32_t>* dst) const
+  {
+    std::vector<std::string> parts = {
+        "You are an open source large language model trained by Meta "
+        "Superintelligence Labs",
+        "Knowledge cutoff: 2026-02-28."};
+    {
+      const std::time_t now = std::time(nullptr);
+      std::tm tm{};
+      localtime_r(&now, &tm);
+      char d[32];
+      std::strftime(d, sizeof d, "%Y-%m-%d", &tm);
+      parts.push_back(std::string("Current date: ") + d + ".");
+    }
+    std::string ins = esc_(instructions);
+    for (const auto& [a, b] :
+         {std::pair<const char*, const char*>{"Reasoning effort",
+                                              "Reasoning strength"},
+          {"Reasoning Effort", "Reasoning Strength"},
+          {"reasoning effort", "reasoning strength"},
+          {"REASONING EFFORT", "REASONING STRENGTH"}}) {
+      for (std::size_t at = ins.find(a); at != std::string::npos;
+           at = ins.find(a, at + std::strlen(b))) {
+        ins.replace(at, std::strlen(a), b);
+      }
+    }
+    if (!ins.empty()) { parts.push_back(ins); }
+    std::string first;
+    if (!trim_sv_(tools_json).empty()) {
+      std::string defs;
+      if (!tool_defs_(tools_json, &defs, &first)) { return false; }
+      parts.push_back(defs);
+    }
+    std::string low = ins;
+    for (char& c : low) { c = (char)std::tolower((unsigned char)c); }
+    if (low.find("reasoning strength:") == std::string::npos) {
+      parts.push_back("Reasoning strength: " + std::to_string(_strength) +
+                      ".");
+    }
+    std::string rec =
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the "
+        "assistant will continue working, including messages sent to the "
+        "user before or between tool calls.\n";
+    std::string list = "\"self\", \"commentary\"";
+    if (!first.empty()) {
+      rec += "- \"tool\" or \"[tool name]\": the name of the tool to "
+             "call.\n";
+      list += ", \"[func_name] (e.g., " + esc_header_(first) + ")\"";
+    }
+    rec += "- \"user\": messages that end the assistant turn, such as a "
+           "completed response or clarification question that waits for "
+           "the user's reply; do not use for pre-tool updates or partial "
+           "responses.\n\n# Valid recipients: " + list + ", \"user\".";
+    parts.push_back(rec);
+    std::string body;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) { body += "\n\n"; }
+      body += parts[i];
+    }
+    push_sp_(_bos, dst);
+    open_("system", dst);
+    append_text_(_tok, body, dst);
+    push_sp_(_eot, dst);
+    return true;
+  }
+
+  void tool_results_(std::span<const std::string> names,
+                     std::span<const std::string> results,
+                     std::vector<std::int32_t>* dst) const
+  {
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      const std::string name = i < names.size() ? names[i] : "tool";
+      push_sp_(_start, dst);
+      append_text_(_tok, "tool " + esc_header_(name), dst);
+      push_sp_(_msg, dst);
+      append_text_(_tok, "<tool_output name=\"" + esc_attr_(name) +
+                             "\">\n" + esc_(results[i]) +
+                             "\n</tool_output>", dst);
+      push_sp_(_eot, dst);
+    }
+  }
+
+  // <atem:function_calls> blocks: each invoke's name and parameters, a
+  // value read as JSON where it parses, else as the string it is.
+  static std::vector<vpipe::McpToolCall> parse_calls_(const std::string& t)
+  {
+    std::vector<vpipe::McpToolCall> out;
+    static constexpr std::string_view kInv = "<atem:invoke name=\"";
+    static constexpr std::string_view kPar = "<atem:parameter name=\"";
+    static constexpr std::string_view kParEnd = "</atem:parameter>";
+    std::size_t at = 0;
+    while ((at = t.find(kInv, at)) != std::string::npos) {
+      at += kInv.size();
+      const std::size_t q = t.find('"', at);
+      if (q == std::string::npos) { break; }
+      vpipe::McpToolCall c;
+      c.name = t.substr(at, q - at);
+      std::size_t end = t.find("</atem:invoke>", q);
+      if (end == std::string::npos) { end = t.size(); }
+      FlexData args = FlexData::make_object();
+      std::size_t p = q;
+      while ((p = t.find(kPar, p)) != std::string::npos && p < end) {
+        p += kPar.size();
+        const std::size_t pq = t.find('"', p);
+        if (pq == std::string::npos) { break; }
+        const std::string key = t.substr(p, pq - p);
+        const std::size_t v0 = t.find('>', pq);
+        if (v0 == std::string::npos) { break; }
+        std::size_t v1 = t.find(kParEnd, v0);
+        if (v1 == std::string::npos || v1 > end) { v1 = end; }
+        const std::string val = t.substr(v0 + 1, v1 - v0 - 1);
+        FlexData v;
+        try {
+          v = FlexData::from_json(val);
+        } catch (const std::exception&) {
+          v = FlexData::make_string(val);
+        }
+        args.as_object().insert(key, v);
+        p = v1;
+      }
+      c.arguments_json = args.to_json();
+      out.push_back(std::move(c));
+      at = end;
+    }
+    return out;
+  }
+
+  static std::string call_text_(const vpipe::McpToolCall& tc)
+  {
+    std::string s = "<atem:function_calls>\n<atem:invoke name=\"" +
+                    esc_attr_(tc.name) + "\">\n";
+    FlexData args;
+    try {
+      args = FlexData::from_json(tc.arguments_json.empty()
+                                     ? std::string("{}")
+                                     : tc.arguments_json);
+    } catch (const std::exception&) {
+      args = FlexData::make_object();
+    }
+    if (args.is_object()) {
+      for (const auto& [k, v] : args.as_object()) {
+        s += "<atem:parameter name=\"" + esc_attr_(std::string(k)) + "\">";
+        if (v.is_string()) {
+          s += esc_(v.as_string(""));
+        } else if (v.is_object() || v.is_array()) {
+          std::string j;
+          hf_tojson_(v, &j);
+          s += esc_(j);
+        } else {
+          s += v.to_json();
+        }
+        s += "</atem:parameter>\n";
+      }
+    }
+    return s + "</atem:invoke>\n</atem:function_calls>";
+  }
+
+  const Tokenizer& _tok;
+  std::int32_t _bos, _eos, _start, _msg, _eom, _eot, _img0, _img1, _pad;
+  std::string _effort;
+  int _strength = 512;
+};
+
 class Inkling2ChatTemplate final : public ChatTemplate {
 public:
   Inkling2ChatTemplate(const Tokenizer& tok, std::optional<bool> thinking_off,
@@ -4466,6 +5098,11 @@ make_chat_template(const std::string&    architecture,
     // Thinking on by default, as the checkpoint's template renders it.
     return std::make_unique<Lfm3ChatTemplate>(
         tokenizer, disable_thinking.value_or(false));
+  }
+  if (architecture == "MuseGlimmerForConditionalGeneration") {
+    // "xhigh" (its template's default) unless asked.
+    return std::make_unique<MuseGlimmerChatTemplate>(
+        tokenizer, disable_thinking, reasoning_effort);
   }
   if (architecture == "Inkling2LoopForConditionalGeneration") {
     // The effort the template defaults to (0.9) unless asked.

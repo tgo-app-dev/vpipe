@@ -35,6 +35,12 @@ bool gguf_to_inkling2_vision_config(const GgufFile& g, ModelConfig* out);
 // architecture Inkling2DSpark.
 bool gguf_to_inkling2_dspark_config(const GgufFile& g, ModelConfig* out);
 
+// Muse Glimmer 1.5 (llama.cpp arch `muse-glimmer`) and its vision mmproj
+// (clip, projector muse-glimmer-*): read through the same converter, every
+// tensor as stored (generative-models/muse-glimmer/).
+bool gguf_to_muse_glimmer_config(const GgufFile& g, ModelConfig* out);
+bool gguf_to_muse_glimmer_vision_config(const GgufFile& g, ModelConfig* out);
+
 class GgufInkling2Converter : public GgufConverterBase {
 public:
   explicit GgufInkling2Converter(const GgufFile* gguf);

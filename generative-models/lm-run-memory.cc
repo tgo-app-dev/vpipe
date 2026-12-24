@@ -10,6 +10,8 @@
 #include "generative-models/deepseek-v41/metal-deepseek-v41-model.h"
 #include "generative-models/gemma4/metal-gemma-model.h"
 #include "generative-models/inkling2/metal-inkling2-model.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
+#include "generative-models/shared/dflash-drafter.h"
 #include "generative-models/lfm3/metal-lfm3-model.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-file.h"
@@ -115,6 +117,9 @@ lm_family(const std::string& a)
   }
   if (a == "Inkling2LoopForConditionalGeneration") {
     return LmFamily::kInkling2;
+  }
+  if (a == "MuseGlimmerForConditionalGeneration") {
+    return LmFamily::kMuseGlimmer;
   }
   return LmFamily::kNone;
 }
@@ -230,6 +235,45 @@ lm_run_bytes(const SessionContextIntf* session, const std::string& dir,
       return MetalInkling2Model::run_bytes(c, kv, ctxs) +
              (shape.draft_head
                   ? MetalInkling2Model::dspark_run_bytes(c, kv, ctxs) : 0);
+    }
+    case LmFamily::kMuseGlimmer: {
+      // as LoadedLanguageModel loads it (MetalMuseGlimmerModelExec): `dir`
+      // the GGUF file or its folder
+      MetalMuseGlimmerModel::Config c;
+      auto g = GgufFile::open(find_gguf_in_dir(dir));
+      if (!g || !MetalMuseGlimmerModel::Config::from_gguf(*g, &c, nullptr)) {
+        return 0;
+      }
+      c.page_tokens = shape.page_tokens;
+      c.max_pages = (int)shape.max_pages;
+      // the int8 prefill as its context decides (VPIPE_I8_GEMM and
+      // VPIPE_I8_TIER win)
+      bool i8 = shape.i8_prefill;
+      if (const char* e = std::getenv("VPIPE_I8_GEMM")) {
+        i8 = std::atoi(e) != 0;
+      }
+      int tier = shape.i8_tier;
+      if (const char* e = std::getenv("VPIPE_I8_TIER")) {
+        const std::string t = e;
+        tier = t == "accurate" || t == "0" ? 0
+               : t == "fast" || t == "1"   ? 1
+               : t == "token" || t == "2"  ? 2
+                                           : tier;
+      }
+      // the drafter's taps (a forward's features of its tapped layers),
+      // where the model's own drafter will be attached
+      int taps = 0;
+      if (shape.draft_head) {
+        const std::string dp =
+            MetalMuseGlimmerModel::find_drafter(find_gguf_in_dir(dir));
+        if (auto dg = dp.empty() ? std::nullopt : GgufFile::open(dp)) {
+          if (const auto dc = DFlashConfig::from_gguf(*dg, nullptr)) {
+            taps = (int)dc->target_layer_ids.size();
+          }
+        }
+      }
+      return MetalMuseGlimmerModel::run_bytes(c, kv_bound_(shape, c.max_seq),
+                                              ctxs, i8 && cores, tier, taps);
     }
     case LmFamily::kNone:
       break;

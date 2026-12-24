@@ -302,14 +302,16 @@ class BlockSlots {
     if (_pf_index >= 0 && _pf_index != index) { join(); }
 
     int use = -1;
-    if (_pf_index == index && _pf_slot >= 0 && _pf_fut.valid()) {
+    if (_pf_index == index && _pf_slot >= 0 &&
+        (_pf_fut.valid() || _pf_landed)) {
       // This block's read was issued under the PREVIOUS block's GPU
       // work, so waiting costs only the part that did not fit under
-      // that window.
-      const bool ok = _pf_fut.get();
+      // that window. (landed() may already have waited for it.)
+      const bool ok = _pf_fut.valid() ? _pf_fut.get() : _pf_ok;
       use = _pf_slot;
-      _pf_index = -1;
-      _pf_slot  = -1;
+      _pf_index  = -1;
+      _pf_slot   = -1;
+      _pf_landed = false;
       if (!ok) { give_up_("prefetch of block " + std::to_string(index)); }
       else { ++_hit; }
     } else if (!_off) {
@@ -369,8 +371,52 @@ class BlockSlots {
   void join()
   {
     if (_pf_fut.valid()) { (void)_pf_fut.get(); }
-    _pf_index = -1;
-    _pf_slot  = -1;
+    _pf_index  = -1;
+    _pf_slot   = -1;
+    _pf_landed = false;
+  }
+
+  // THE BLOCK A READ AHEAD FILLED, before its turn: waits for the read of
+  // `index` prefetch() issued and returns the slot it landed in, or
+  // nullptr when no read of `index` is out or it failed. For work that
+  // wants the next block's weights while the current one still runs --
+  // staging them for another engine. The slot is the one acquire(index)
+  // hands out next, and nothing writes it before that block has run.
+  const Block* landed(int index)
+  {
+    if (_pf_index != index || _pf_slot < 0) { return nullptr; }
+    if (_pf_fut.valid()) {
+      _pf_ok = _pf_fut.get();
+      _pf_landed = true;
+    }
+    return _pf_landed && _pf_ok ? &_slot[(std::size_t)_pf_slot] : nullptr;
+  }
+
+  // TAKE THE BLOCK JUST RUN OUT OF ITS SLOT, into `spare`, the slot taking
+  // the spare's buffers: the slot is free for the next read at once while
+  // the caller keeps the block out of `spare` later -- a promotion done
+  // under the NEXT block's GPU work instead of between the two. `index`
+  // is the block just run; a spare with nothing in it, or laid out for
+  // another block (Ops::same_layout), is built from the slot first (an
+  // allocation, no copy: the slot is refilled whole before it is read).
+  // False -- and nothing moved -- when the block did not come from a slot
+  // (promote_into MOVES the fallback, which needs no deferring), when
+  // there is no pair (the one slot is refilled by the next acquire, which
+  // no read ahead overlaps anyway), or the spare could not be built.
+  bool swap_out_last(int index, Block& spare)
+  {
+    if (!_last_from_slot || !_ready || !_pair || _off) { return false; }
+    Block& s = _slot[(std::size_t)_cur];
+    if (_ops.empty(spare) ||
+        (_ops.same_layout && !_ops.same_layout(index, spare))) {
+      spare = Block{};
+      if (!_ops.clone(s, spare, /*copy=*/false)) {
+        spare = Block{};
+        return false;
+      }
+    }
+    std::swap(s, spare);
+    return true;
   }
 
   // Put the block just run into `dst`, ready to be kept resident.
@@ -569,6 +615,8 @@ class BlockSlots {
   int               _pf_index = -1;
   int               _pf_slot  = -1;
   std::future<bool> _pf_fut;
+  bool              _pf_landed = false;   // landed() waited for it
+  bool              _pf_ok = false;       // ...and how it went
   int               _hit = 0;
   int               _started = 0;
   std::atomic<int>  _relaid{0};   // written on the reader thread

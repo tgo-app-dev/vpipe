@@ -3786,7 +3786,7 @@ METAL_FUNC uint2 ks_unit(const device uint32_t* row, int unit) {
 // be y itself: each output is read and written by the one lane that sums
 // it) -- two dispatches fewer a layer in a verify.
 template <typename T, int M, int KP, bool SWIGLU = false, int BITS = 4,
-          bool ADD = false>
+          bool ADD = false, int GS = 64>
 METAL_FUNC void qmv_ksplit_impl(
     const device uint32_t* w,
     const device T* scales,
@@ -3801,7 +3801,6 @@ METAL_FUNC void qmv_ksplit_impl(
     const device T* r = nullptr) {
   // Every small loop is FULLY unrolled: an accumulator array indexed by
   // a live loop counter spills to the stack (measured ~10x slower).
-  constexpr int GS = 64;
   const int K_by_p = K / 8;          // units of 8 weights a row
   const int K_by_w = K * BITS / 32;  // 32-bit words a row
   const int K_by_gs = K / GS;
@@ -3936,6 +3935,32 @@ METAL_FUNC void qmv_ksplit_impl(
         w, scales, biases, x, y, in_vec_size, out_vec_size, m_total,         \
         partials, tid, simd_gid, simd_lid, r);                               \
   }
+// Group 32 at 4 bits (a llama.cpp Q4_K weight repacked losslessly, as
+// repack_q4k_to_affine_g32 writes it): the same loop, a unit's group
+// read per unit. Rows a tile M, K split KP.
+#define VPIPE_QMV_KSPLIT_G32(NAME, M, KP)                                    \
+  kernel void NAME(                                                          \
+      const device uint32_t* w      [[buffer(0)]],                           \
+      const device VPIPE_ELT* scales [[buffer(1)]],                          \
+      const device VPIPE_ELT* biases [[buffer(2)]],                          \
+      const device VPIPE_ELT* x      [[buffer(3)]],                          \
+      device VPIPE_ELT*       y      [[buffer(4)]],                          \
+      constant int& in_vec_size  [[buffer(5)]],                              \
+      constant int& out_vec_size [[buffer(6)]],                              \
+      constant int& m_total      [[buffer(7)]],                              \
+      uint3 tid [[threadgroup_position_in_grid]],                            \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
+      uint simd_lid [[thread_index_in_simdgroup]]) {                         \
+    threadgroup float partials[KP * 4 * M];                                  \
+    qmv_ksplit_impl<VPIPE_ELT, M, KP, false, 4, false, 32>(                  \
+        w, scales, biases, x, y, in_vec_size, out_vec_size, m_total,         \
+        partials, tid, simd_gid, simd_lid);                                  \
+  }
+VPIPE_QMV_KSPLIT_G32(affine_qmv_ks1_w4g32, 1, 2)
+VPIPE_QMV_KSPLIT_G32(affine_qmv_ks2_w4g32, 2, 2)
+VPIPE_QMV_KSPLIT_G32(affine_qmv_ks4_w4g32, 4, 2)
+VPIPE_QMV_KSPLIT_G32(affine_qmv_ks1k4_w4g32, 1, 4)
+VPIPE_QMV_KSPLIT_G32(affine_qmv_ks4k4_w4g32, 4, 4)
 VPIPE_QMV_KSPLIT_SWIGLU(affine_qmv_ks2_swiglu_w4g64, 2)
 VPIPE_QMV_KSPLIT_SWIGLU(affine_qmv_ks3_swiglu_w4g64, 3)
 VPIPE_QMV_KSPLIT_SWIGLU(affine_qmv_ks4_swiglu_w4g64, 4)

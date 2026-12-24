@@ -1,4 +1,5 @@
 #include "generative-models/shared/dflash-drafter.h"
+#include "generative-models/shared/dit-flops.h"
 
 #include "common/flex-data.h"
 #include "generative-models/llama3/metal-llama-weights.h"
@@ -533,6 +534,10 @@ struct MetalDFlashDrafter::Impl {
   // embedding scale, which acts on the drafter's own bf16 rows.
   ComputeFunction fn_h2b, fn_b2h, fn_copy_rows_h2b, fn_scale_d;
   bool target_bf16 = true;
+  // The FLOP meter's count of what was encoded since take_flops(), and
+  // the positions ingested [ing_lo, ing_hi) (the attention's keys).
+  std::uint64_t flops = 0;
+  long long ing_lo = -1, ing_hi = 0;
   // Affine GEMM tiers for the held width, and the dense pair.
   ComputeFunction fn_qmv, fn_qmv_b2, fn_qmv_b4, fn_qmv_b8, fn_qmm;
   ComputeFunction fn_dgemm, fn_dgemv;
@@ -542,6 +547,14 @@ struct MetalDFlashDrafter::Impl {
   // bandwidth on an M5 Ultra (10 of an 80 ms round, ~0.9 GB of weights).
   // VPIPE_DFLASH_KSPLIT=0 goes back to them.
   ComputeFunction fn_ks[9];
+  // a draft's rows on the M5's matrix units (qmv_nax_rows): [SK 1, 2, 4,
+  // 8][rows 1-8 / 9-16]
+  ComputeLibrary lib_nax;
+  ComputeFunction fn_nax[4][2];
+  bool nax_ok = false;
+  // ...and a dense weight's (qmv_nax_dense128_*)
+  ComputeFunction fn_nax_d[4][2];
+  bool nax_d_ok = false;
   bool ks_ok = false;
 
   // Scratch sized for Lmax block rows and kIngestChunk context rows.
@@ -583,8 +596,30 @@ MetalDFlashDrafter::Impl::gemm(ComputeEncoder& enc, const Lin& W,
 {
   const int N = rows < 0 ? W.N - row0 : rows;
   const int K = W.K;
+  // (mutable through a const member: the count is the encode's)
+  const_cast<Impl*>(this)->flops += 2ull * (std::uint64_t)M *
+                                    (std::uint64_t)N * (std::uint64_t)K;
   if (W.bits == 0) {
     const std::size_t woff = (std::size_t)row0 * K * esz;
+    // a few rows on the matrix units (see the affine branch below)
+    if (nax_d_ok && M >= 2 && M <= 16 && N % 16 == 0 && K % 128 == 0 &&
+        (std::size_t)N * (std::size_t)K < (std::size_t{1} << 31)) {
+      int sk = std::clamp(K / 512, 1, 8);
+      sk = std::clamp(std::min(sk, 4096 / ((N + 31) / 32)), 1, 8);
+      const int ki = sk >= 8 ? 3 : sk >= 4 ? 2 : sk >= 2 ? 1 : 0;
+      const unsigned tg = 32u << ki;
+      enc.set_function(fn_nax_d[ki][M > 8 ? 1 : 0]);
+      enc.set_buffer(0, W.w, woff);
+      enc.set_buffer(1, W.w, woff);
+      enc.set_buffer(2, W.w, woff);
+      enc.set_buffer(3, x, xoff);
+      enc.set_buffer(4, y, yoff);
+      enc.set_constant(5, K);
+      enc.set_constant(6, N);
+      enc.set_constant(7, M);
+      enc.dispatch({tg, (unsigned)((N + 31) / 32), 1}, {tg, 1, 1});
+      return;
+    }
     if (M == 1) {
       enc.set_function(fn_dgemv);
       enc.set_buffer(0, x, xoff);
@@ -623,6 +658,27 @@ MetalDFlashDrafter::Impl::gemm(ComputeEncoder& enc, const Lin& W,
   if (M == 1) {
     bind(fn_qmv);
     enc.dispatch({32, (unsigned)(N / 4), 1}, {32, 2, 1});
+    return;
+  }
+  // A few rows on the matrix units: flat in rows from 1 to 16, where the
+  // ALU GEMVs grow a row's FMAs and 9+ rows (a block of 8 drafts and its
+  // anchor) fell to the steel GEMM. A draft is a proposal (the verify
+  // decides), so its arithmetic may differ from the GEMVs'.
+  if (nax_ok && M <= 16 && N % 16 == 0 && K % 64 == 0 &&
+      (std::size_t)N * (std::size_t)K < (std::size_t{1} << 31)) {
+    const int sk = std::clamp(K / 512, 1, 8);
+    const int ki = sk >= 8 ? 3 : sk >= 4 ? 2 : sk >= 2 ? 1 : 0;
+    const unsigned tg = 32u << ki;
+    enc.set_function(fn_nax[ki][M > 8 ? 1 : 0]);
+    enc.set_buffer(0, W.w, woff);
+    enc.set_buffer(1, W.s, soff);
+    enc.set_buffer(2, W.b, soff);
+    enc.set_buffer(3, x, xoff);
+    enc.set_buffer(4, y, yoff);
+    enc.set_constant(5, K);
+    enc.set_constant(6, N);
+    enc.set_constant(7, M);
+    enc.dispatch({tg, (unsigned)((N + 31) / 32), 1}, {tg, 1, 1});
     return;
   }
   // Rows up to which the batched GEMV runs rather than the steel GEMM.
@@ -830,7 +886,34 @@ MetalDFlashDrafter::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
         e != nullptr && std::atoi(e) == 0) {
       m.ks_ok = false;
     }
+    // VPIPE_DFLASH_NAX=0: the ALU GEMVs / steel GEMM (the A/B)
+    const char* ne = std::getenv("VPIPE_DFLASH_NAX");
+    if (mc->supports_matrix_cores() && (ne == nullptr || std::atoi(ne) != 0)) {
+      m.lib_nax = mc->load_library("qmv_nax_rows" + sfx);
+      m.nax_ok = m.lib_nax.valid();
+      for (int k = 0; k < 4 && m.nax_ok; ++k) {
+        for (int r = 0; r < 2; ++r) {
+          m.fn_nax[k][r] = m.lib_nax.function(
+              "qmv_nax_" + g + "_s" + std::to_string(1 << k) +
+              (r != 0 ? "_r16" : ""));
+          m.nax_ok = m.nax_ok && m.fn_nax[k][r].valid();
+        }
+      }
+    }
   } else {
+    const char* ne = std::getenv("VPIPE_DFLASH_NAX");
+    if (mc->supports_matrix_cores() && (ne == nullptr || std::atoi(ne) != 0)) {
+      m.lib_nax = mc->load_library("qmv_nax_rows" + sfx);
+      m.nax_d_ok = m.lib_nax.valid();
+      for (int k = 0; k < 4 && m.nax_d_ok; ++k) {
+        for (int r = 0; r < 2; ++r) {
+          m.fn_nax_d[k][r] = m.lib_nax.function(
+              "qmv_nax_dense128_s" + std::to_string(1 << k) +
+              (r != 0 ? "_r16" : ""));
+          m.nax_d_ok = m.nax_d_ok && m.fn_nax_d[k][r].valid();
+        }
+      }
+    }
     m.lib_dense = mc->load_library("dense_gemm" + sfx);
     m.fn_dgemm = m.lib_dense.function("dense_gemm_t_f16");
     m.fn_dgemv = m.lib_dense.function("dense_gemv_t_f16");
@@ -1169,11 +1252,21 @@ MetalDFlashDrafter::resident_bytes() const noexcept
 void
 MetalDFlashDrafter::reset()
 {
+  _impl->ing_lo = -1;
+  _impl->ing_hi = 0;
   for (DLayer& ly : _impl->layers) {
     if (!ly.tags.empty()) {
       std::memset(ly.tags.contents(), 0xff, ly.tags.byte_size());
     }
   }
+}
+
+std::uint64_t
+MetalDFlashDrafter::take_flops() noexcept
+{
+  const std::uint64_t f = _impl->flops;
+  _impl->flops = 0;
+  return f;
 }
 
 void
@@ -1242,6 +1335,10 @@ MetalDFlashDrafter::encode_ingest(ComputeEncoder& enc,
   const int kvd = c.kvd(), qd = c.qd();
   const int nT = (int)c.target_layer_ids.size();
   const std::size_t es = m.esz;
+  if (rows > 0) {
+    if (m.ing_lo < 0 || pos0 < m.ing_lo) { m.ing_lo = pos0; }
+    m.ing_hi = std::max<long long>(m.ing_hi, (long long)pos0 + rows);
+  }
   for (int r = 0; r < rows; r += Impl::kIngestChunk) {
     const int mrows = std::min(Impl::kIngestChunk, rows - r);
     // Concatenate the tapped layers' rows: cat[:, j*H .. (j+1)*H).
@@ -1339,6 +1436,23 @@ MetalDFlashDrafter::encode_draft(ComputeEncoder& enc, DFlashTarget& target,
     m.qk_prep(enc, m.qkv, 0, ly.q_norm, L, Hq, D, eps, pos0, ldq);
     m.qk_prep(enc, m.qkv, (std::size_t)qd * es, ly.k_norm, L, Hkv, D, eps,
               pos0, ldq);
+    {
+      // the pairs the kernel reads: a row's ingested keys before the block
+      // (in the ring, inside the window) and the block's own
+      const int win = c.layer_window[(std::size_t)li];
+      const bool cz = c.layer_causal[(std::size_t)li];
+      long long pairs = 0;
+      for (int i = 0; i < L; ++i) {
+        const long long q = (long long)pos0 + i;
+        long long lo = std::max<long long>(std::max(m.ing_lo, 0LL),
+                                           (long long)pos0 - ly.cap);
+        if (win > 0) { lo = std::max(lo, q - win + 1); }
+        const long long hi = std::min<long long>(m.ing_hi, pos0);
+        pairs += (m.ing_lo >= 0 && hi > lo ? hi - lo : 0) +
+                 (cz ? i + 1 : L);
+      }
+      m.flops += attention_flops(Hq, pairs, D);
+    }
     const bool split = !m.attn_part.empty();
     enc.set_function(split ? m.fn_attn_part : m.fn_attn);
     enc.set_buffer(0, m.qkv, 0);
@@ -1427,6 +1541,7 @@ MetalDFlashDrafter::encode_draft(ComputeEncoder& enc, DFlashTarget& target,
   const int R = L - 1;
   const int V = c.vocab;
   const std::size_t row1 = (std::size_t)H * es;
+  m.flops += gemm_flops(R, V, H);   // the target's head over the drafts
   if (m.target_bf16) {
     target.encode_head(enc, m.hn, row1, m.logits, R);
   } else {

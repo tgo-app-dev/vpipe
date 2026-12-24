@@ -1,0 +1,18 @@
+{
+  "id": "prepare-muse-glimmer-uncensored-q4-k-m",
+  "stages": [
+    {
+      "id": "fetch",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+        "model_variant": "Q4_K_M",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

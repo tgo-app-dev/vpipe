@@ -170,6 +170,29 @@ inline constexpr ToolkitKernel kToolkitKernels[] = {
   {"dense_gemm_mma", "gemm_i8s_w4g64_sk"},
   {"dense_gemm_mma", "gemm_i8s_w8g64"},
   {"dense_gemm_mma", "gemm_i8s_w8g64_sk"},
+  // The DFlash drafter's few rows on the matrix units (shared/dflash-
+  // drafter.cc; its affine / dense weights). Optional: where one does not
+  // resolve the drafter keeps its GEMVs and steel GEMM.
+  {"qmv_nax_rows", "qmv_nax_w8g64_s1"}, {"qmv_nax_rows", "qmv_nax_w8g64_s2"},
+  {"qmv_nax_rows", "qmv_nax_w8g64_s4"}, {"qmv_nax_rows", "qmv_nax_w8g64_s8"},
+  {"qmv_nax_rows", "qmv_nax_w8g64_s1_r16"},
+  {"qmv_nax_rows", "qmv_nax_w8g64_s2_r16"},
+  {"qmv_nax_rows", "qmv_nax_w8g64_s4_r16"},
+  {"qmv_nax_rows", "qmv_nax_w8g64_s8_r16"},
+  {"qmv_nax_rows", "qmv_nax_w4g64_s1"}, {"qmv_nax_rows", "qmv_nax_w4g64_s2"},
+  {"qmv_nax_rows", "qmv_nax_w4g64_s4"}, {"qmv_nax_rows", "qmv_nax_w4g64_s8"},
+  {"qmv_nax_rows", "qmv_nax_w4g64_s1_r16"},
+  {"qmv_nax_rows", "qmv_nax_w4g64_s2_r16"},
+  {"qmv_nax_rows", "qmv_nax_w4g64_s4_r16"},
+  {"qmv_nax_rows", "qmv_nax_w4g64_s8_r16"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s1"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s2"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s4"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s8"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s1_r16"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s2_r16"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s4_r16"},
+  {"qmv_nax_rows", "qmv_nax_dense128_s8_r16"},
   // ...and the down projection's quantizer straight from a SwiGLU's
   // halves (gemm_signed_swiglu). Optional the same way.
   {"affine_dequant", "swiglu_quant_f16_i8s_row_g64"},

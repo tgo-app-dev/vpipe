@@ -1326,16 +1326,10 @@ ModelFetchStage::process(RuntimeContext& ctx)
     {
       LmdbDb  sdb(*env, kModelRegistryDb);
       LmdbTxn stxn(*env, LmdbTxn::Mode::ReadOnly);
-      for (const ModelCatalogEntry& sup : model_catalog()) {
-        if (sup.parent_model_type != entry->model_type) { continue; }
-        if (!sup.parent_param_class.empty()
-            && sup.parent_param_class != entry->param_class) {
-          continue;
-        }
-        const string skey = sup.name.empty() ? sup.hf_path : sup.name;
-        if (sdb.get(stxn, skey).has_value()) { continue; }
-        absent.push_back(skey);
-      }
+      absent = model_fetch_absent_companions(
+          *entry, local_dir, [&](const string& key) {
+            return sdb.get(stxn, key).has_value();
+          });
     }
     if (!absent.empty()) {
       s->warn(fmt(
@@ -1355,6 +1349,54 @@ ModelFetchStage::process(RuntimeContext& ctx)
   }
   ctx.signal_done();
   co_return;
+}
+
+std::vector<std::string>
+model_fetch_absent_companions(
+    const ModelCatalogEntry& entry, const std::filesystem::path& root,
+    const std::function<bool(const std::string&)>& registered)
+{
+  namespace fs = std::filesystem;
+  std::vector<const ModelCatalogEntry*> sups;
+  for (const ModelCatalogEntry& sup : model_catalog()) {
+    if (sup.parent_model_type != entry.model_type) { continue; }
+    if (!sup.parent_param_class.empty()
+        && sup.parent_param_class != entry.param_class) {
+      continue;
+    }
+    sups.push_back(&sup);
+  }
+  auto key_of = [](const ModelCatalogEntry& s) {
+    return s.name.empty() ? s.hf_path : s.name;
+  };
+  // Here: the fetched repo's own record, its files all in its folder.
+  auto here = [&](const ModelCatalogEntry& s) {
+    if (s.hf_path != entry.hf_path || s.files.empty()) { return false; }
+    std::error_code ec;
+    for (const std::string& f : s.files) {
+      if (!fs::is_regular_file(root / f, ec)) { return false; }
+    }
+    return true;
+  };
+  // A twin stands in only for one HERE: two records of one type and
+  // parent are alternatives only where they are one file in two repos (a
+  // drafter); registered, they may be different adapters (some 26 H3
+  // LoRAs share a type and parent), each still worth naming.
+  std::vector<const ModelCatalogEntry*> met;
+  for (const ModelCatalogEntry* s : sups) {
+    if (here(*s)) { met.push_back(s); }
+  }
+  std::vector<std::string> absent;
+  for (const ModelCatalogEntry* s : sups) {
+    if (registered && registered(key_of(*s))) { continue; }
+    const bool twin = std::any_of(met.begin(), met.end(), [&](auto* m) {
+      return m->model_type == s->model_type &&
+             m->parent_model_type == s->parent_model_type;
+    });
+    if (twin) { continue; }
+    absent.push_back(key_of(*s));
+  }
+  return absent;
 }
 
 VPIPE_REGISTER_STAGE(ModelFetchStage)

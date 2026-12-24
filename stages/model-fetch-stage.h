@@ -3,6 +3,11 @@
 
 #include "pipeline/typed-stage.h"
 
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
 namespace vpipe {
 
 // Interactive one-shot stage that obtains a model from HuggingFace or a
@@ -36,6 +41,21 @@ namespace vpipe {
 // a save-text report. All prompts route through the session UI delegate
 // (stdin by default, or the browser under the web-ui delegate); the
 // optional HuggingFace token prompt uses getpasswd so it is masked.
+struct ModelCatalogEntry;
+
+// The companion checkpoints a fetched model still lacks, by registry key:
+// every catalogue record whose parent is `entry`'s type (and param
+// class), unless it is registered (`registered(key)`) or SATISFIED HERE --
+// a record of the same repo whose pinned files are all under `root`, the
+// fetched repo's folder (a Muse Glimmer quant pins and fetches its
+// drafter, which text-chat finds beside it) -- or a record of the same
+// type and parent as one satisfied HERE (the other repo's twin of that
+// drafter; never by registration: records of one type and parent may be
+// different LoRAs). What model-fetch warns about.
+std::vector<std::string> model_fetch_absent_companions(
+    const ModelCatalogEntry& entry, const std::filesystem::path& root,
+    const std::function<bool(const std::string&)>& registered);
+
 class ModelFetchStage final : public TypedStage<ModelFetchStage>
 {
 public:

@@ -10,6 +10,7 @@
 #include "generative-models/lm-run-memory.h"
 #include "generative-models/loaded-language-model.h"
 #include "generative-models/model-loader.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/shared/stream-sizing.h"
@@ -63,7 +64,8 @@ env_(const char* k)
 // VPIPE_QWEN4_EXP_TEST_MODEL_PATH (hyper-connections; its pieces as wide
 // as the box allows, hc_piece_rows), VPIPE_QWEN4_TEST_MODEL_PATH (the
 // same in bf16 as published: dense projections, unquantized experts),
-// VPIPE_LFM3_TEST_MODEL_PATH (LFM3: conv state, 2048-row pieces).
+// VPIPE_LFM3_TEST_MODEL_PATH (LFM3: conv state, 2048-row pieces),
+// VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH (a GGUF file: 2048-row pieces).
 TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
 {
   const char* envs[] = {"VPIPE_QWEN35_TEST_MODEL_PATH",
@@ -72,7 +74,8 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
                         "VPIPE_GEMMA4_TEST_MODEL_PATH",
                         "VPIPE_QWEN4_EXP_TEST_MODEL_PATH",
                         "VPIPE_QWEN4_TEST_MODEL_PATH",
-                        "VPIPE_LFM3_TEST_MODEL_PATH"};
+                        "VPIPE_LFM3_TEST_MODEL_PATH",
+                        "VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH"};
   ::setenv("VPIPE_QWEN_GQA_AUTOTUNE", "0", 1);
   ::setenv("VPIPE_QWEN_PREFILL_AUTOTUNE", "0", 1);
   ::setenv("VPIPE_GEMMA_ATTN_AUTOTUNE", "0", 1);
@@ -90,6 +93,15 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
     spec.hf_dir = dir;
     spec.page_tokens = 512;
     spec.max_pages = 17;
+    // VPIPE_LM_RUN_DRAFT=1: Muse Glimmer with its own DFlash drafter
+    // attached (text-chat's mtp), booked with draft_head
+    const bool draft =
+        std::getenv("VPIPE_LM_RUN_DRAFT") != nullptr &&
+        std::string(e) == "VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH";
+    if (draft) {
+      bag::set_text(spec.extra, load_spec::kMtpDir,
+                    MetalMuseGlimmerModel::find_drafter(dir));
+    }
     auto lm = mgr->load(spec);
     ASSERT_TRUE(lm && lm->valid());
     if (!lm || !lm->valid()) { continue; }
@@ -97,6 +109,8 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
     shape.page_tokens = spec.page_tokens;
     shape.max_pages = spec.max_pages;
     shape.kv_tokens = (std::int64_t)spec.page_tokens * spec.max_pages;
+    shape.draft_head = draft;
+    if (draft) { ASSERT_TRUE(!lm->spec_drafter().empty()); }
     const std::size_t booked = lm_run_bytes(&sess, dir, shape);
     std::vector<std::int32_t> ids((std::size_t)kPrompt);
     for (int i = 0; i < kPrompt; ++i) {
@@ -120,6 +134,10 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
     done.store(true);
     sampler.join();
     ASSERT_TRUE(t >= 0);
+    if (std::getenv("VPIPE_LM_RUN_DEBUG") != nullptr) {
+      std::printf("[lm-run] kv %.1f MB, alloc0 %.1f MB\n",
+                  mgr->resident_kv_bytes() / 1048576.0, alloc0 / 1048576.0);
+    }
     const std::size_t top =
         std::max(peak.load(), mc->memory_budget().allocated);
     const std::size_t grew = top > alloc0 ? top - alloc0 : 0;

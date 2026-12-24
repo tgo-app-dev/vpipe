@@ -1,5 +1,8 @@
 #include "minitest.h"
 #include "stages/model-catalog.h"
+#include "stages/model-fetch-stage.h"
+
+#include <unistd.h>
 #include "stages/qwen-asr-tokenizer.h"
 #include "common/flex-data.h"
 
@@ -2172,4 +2175,92 @@ TEST(model_catalog, vidu_s3_tasks_register_their_folders)
   EXPECT_TRUE(wan != nullptr && has(wan, "Wan2.2_VAE.pth") == 1 &&
               has(wan, "diffusion_pytorch_model") == 0 &&
               has(wan, "models_t5") == 0);
+}
+
+// A FETCHED MODEL'S COMPANIONS, as model-fetch warns about them: a
+// companion record of the same repo whose files are all in the fetched
+// folder is no gap (a Muse Glimmer quant pins and fetches its DFlash 2
+// drafter), nor the other repo's twin of it; nothing fetched, both are.
+// A Qwen4 GGUF quant pins no drafter: its own is still listed.
+TEST(model_catalog, a_fetched_models_companions_already_here_are_no_gap)
+{
+  const auto find = [](const string& name) -> const ModelCatalogEntry* {
+    for (const ModelCatalogEntry& e : model_catalog()) {
+      if (e.name == name) { return &e; }
+    }
+    return nullptr;
+  };
+  const ModelCatalogEntry* muse =
+      find("unsloth/Muse-Glimmer-1.5-30B-GGUF-UD-Q4_K_XL");
+  const ModelCatalogEntry* unc =
+      find("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF-Q4_K_M");
+  const ModelCatalogEntry* qwen = find("unsloth/Qwen4-35B-A3B-GGUF-UD-Q4_K_M");
+  ASSERT_TRUE(muse && unc && qwen);
+  const string ud = "unsloth/Muse-Glimmer-1.5-30B-GGUF-DFlash2-Q8_0";
+  const string ad =
+      "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF-DFlash2-Q8_0";
+  auto has = [](const vector<string>& v, const string& k) {
+    return std::find(v.begin(), v.end(), k) != v.end();
+  };
+  const auto root = filesystem::temp_directory_path() /
+                    ("vpipe-companions-" + to_string(::getpid()));
+  filesystem::remove_all(root);
+  auto lay = [&](const ModelCatalogEntry& e) {
+    const auto dir = root / e.hf_path;
+    for (const string& f : e.files) {
+      filesystem::create_directories((dir / f).parent_path());
+      ofstream(dir / f) << "x";
+    }
+    return dir;
+  };
+  auto none = [](const string&) { return false; };
+  // Nothing there: both drafters listed.
+  auto a = model_fetch_absent_companions(*muse, root / muse->hf_path, none);
+  EXPECT_TRUE(has(a, ud) && has(a, ad));
+  // unsloth's quant fetched (its drafter in dflash/): neither listed.
+  a = model_fetch_absent_companions(*muse, lay(*muse), none);
+  std::printf("  unsloth's quant fetched: %zu listed\n", a.size());
+  EXPECT_TRUE(!has(a, ud) && !has(a, ad));
+  // AtomicChat's: neither either (its own in the repo's root).
+  a = model_fetch_absent_companions(*unc, lay(*unc), none);
+  EXPECT_TRUE(!has(a, ud) && !has(a, ad));
+  // Registered elsewhere counts as before -- for that record alone: its
+  // twin is still named (a twin stands in only for one here).
+  a = model_fetch_absent_companions(
+      *muse, root / "nowhere", [&](const string& k) { return k == ad; });
+  EXPECT_TRUE(has(a, ud) && !has(a, ad));
+  // An FL2VA with one H3 LoRA registered: every other LoRA still named
+  // (they are different adapters, not alternatives).
+  const ModelCatalogEntry* fl2va = nullptr;
+  vector<const ModelCatalogEntry*> loras;
+  for (const ModelCatalogEntry& e : model_catalog()) {
+    if (e.model_type == "minimax-h3-fl2va" && fl2va == nullptr) { fl2va = &e; }
+  }
+  ASSERT_TRUE(fl2va != nullptr);
+  for (const ModelCatalogEntry& e : model_catalog()) {
+    if (e.model_type == "minimax-h3-lora" &&
+        e.parent_model_type == "minimax-h3-fl2va" &&
+        (e.parent_param_class.empty() ||
+         e.parent_param_class == fl2va->param_class)) {
+      loras.push_back(&e);
+    }
+  }
+  ASSERT_TRUE(loras.size() >= 3);
+  auto key = [](const ModelCatalogEntry& e) {
+    return e.name.empty() ? e.hf_path : e.name;
+  };
+  const string one = key(*loras.front());
+  a = model_fetch_absent_companions(
+      *fl2va, root / "nowhere", [&](const string& k) { return k == one; });
+  size_t named = 0;
+  for (const auto* l : loras) { named += has(a, key(*l)) ? 1 : 0; }
+  std::printf("  FL2VA, one of %zu LoRAs registered: %zu others named\n",
+              loras.size(), named);
+  EXPECT_TRUE(!has(a, one) && named == loras.size() - 1);
+  // Qwen4's GGUF quant pins no drafter: its drafters still listed.
+  a = model_fetch_absent_companions(*qwen, lay(*qwen), none);
+  bool dflash = false;
+  for (const string& k : a) { dflash = dflash || k.find("DFlash") != string::npos; }
+  EXPECT_TRUE(dflash);
+  filesystem::remove_all(root);
 }

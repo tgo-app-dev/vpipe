@@ -27,6 +27,10 @@ namespace vpipe::genai {
 struct ReasoningStream {
   Tokenizer::StreamDecoder sd;
   bool in_thinking = false;   // a reasoning block is open
+  // A family whose messages carry text headers (Muse Glimmer): inside
+  // one, and its text so far.
+  bool in_header = false;
+  std::string header;
 };
 
 ReasoningStream make_reasoning_stream(const Tokenizer& tok);

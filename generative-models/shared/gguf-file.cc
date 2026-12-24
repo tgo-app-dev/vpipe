@@ -304,6 +304,10 @@ GgufFile::open_one_(const std::string& path)
     for (std::uint32_t d = 0; d < nd; ++d) {
       t.dims[d] = static_cast<std::int64_t>(r.u64());
     }
+    // Some writers (Muse Glimmer's DFlash drafter) pad every tensor to
+    // four dims with trailing 1s; ggml's own reader ignores them, and so
+    // does everything here that reads a rank.
+    while (t.dims.size() > 1 && t.dims.back() == 1) { t.dims.pop_back(); }
     t.type = r.u32();
     t.offset = r.u64();
     typ_off.emplace_back(t.type, t.offset);

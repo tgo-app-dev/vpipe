@@ -185,6 +185,7 @@ private:
   int         _video_crf{};
   int         _video_gop_size{};
   FlexData    _video_options;
+  std::string _video_tag = "auto";   // codec tag; see video_tag
   std::string _audio_codec;
   int64_t     _audio_bitrate{};
   FlexData    _audio_options;

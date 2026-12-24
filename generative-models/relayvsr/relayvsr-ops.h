@@ -239,6 +239,26 @@ class Ops {
   // The group a held layout takes at depth K on this load's tier (0: the
   // element-type weight).
   int held_gc(int K) const;
+  // THE LAYOUT load_proj (with `hold`) gives a [N, K] weight on this load,
+  // without loading it -- what a STREAMING model needs to build a slot the
+  // resident path's shape: `gc` the held group (0 none), `cr` ComfyUI's
+  // int8 run as the token layout as stored, `i8` the file's int8 kept
+  // (stored, or cr). Sets up the int8 widening where an int8 weight will
+  // need it; false where it cannot (the kernels missing).
+  struct Form {
+    int gc = 0;
+    bool cr = false;
+    bool i8 = false;
+    int rot = 0;
+  };
+  bool form(int K, const fp8::Weight* q, Form* out, std::string* err);
+  // THE HELD LAYOUT REBUILT IN PLACE from a projection's source -- the
+  // bf16 `w`, or ComfyUI's int8 `i8` / `i8s` (widened into `tmp`, >= N K
+  // bf16, first) -- into its `codes` / `scales` (gc != 0, not cr). Encoded
+  // into `enc`: what a streamed slot runs after each refill, the same
+  // arithmetic the load's derived entry ran. False where it cannot.
+  bool rebuild_held(metal_compute::ComputeEncoder& enc, const Proj& p,
+                    const metal_compute::SharedBuffer& tmp) const;
   // THE INT8 CONTEXT'S SCRATCH at a forward's largest shapes, made before
   // its first GEMM (I8GemmContext::reserve): the activation at m rows of
   // depth k_act, a per-call weight of [n_w, k_w] (0: none). Without it a

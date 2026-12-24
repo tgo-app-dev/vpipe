@@ -37,6 +37,9 @@ public:
   std::vector<std::uint8_t> px;
   int h = 0, w = 0, beats = 1, row_pitch = 0;
   FlexData boxes;
+  // Each beat's sideband `prompt` where set (beat i the i-th, the last
+  // after).
+  std::vector<std::string> prompts;
   int next = 0;
 
   void reset_run_state() override { next = 0; }
@@ -65,6 +68,12 @@ public:
     }
     FlexData sb = FlexData::make_object();
     bag::set_integer(sb, "tag", (std::int64_t)(100 + next));
+    if (!prompts.empty()) {
+      const std::string& pr =
+          prompts[std::min<std::size_t>((std::size_t)next,
+                                        prompts.size() - 1)];
+      if (!pr.empty()) { bag::set_text(sb, "prompt", pr); }
+    }
     b->sideband = std::move(sb);
     co_await ctx.write(0, std::move(b));
     if (ctx.has_consumers(1)) {

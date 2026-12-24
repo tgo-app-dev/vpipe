@@ -1,0 +1,19 @@
+{
+  "id": "prepare-sam3",
+  "stages": [
+    {
+      "id": "fetch-sam3",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "facebook/sam3",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

@@ -30,8 +30,10 @@ class WaveletColorFix {
   bool valid() const noexcept { return _fn.valid(); }
 
   // `x` planar [3, H, W] f32, corrected in place; `ref` the same shape.
+  // `max_dilation` > 0 caps the taps' spacing (SeedVR2's colour fix keeps
+  // it to min(H, W) / 8 on a small picture); 0 leaves it 2^level.
   bool apply(float* x, const float* ref, int H, int W, int levels,
-             std::string* err = nullptr);
+             std::string* err = nullptr, int max_dilation = 0);
 
  private:
   bool ensure_(int H, int W);

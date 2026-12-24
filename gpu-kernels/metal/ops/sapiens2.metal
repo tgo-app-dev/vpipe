@@ -351,6 +351,110 @@ kernel void s2_normal_resize(
   }
 }
 
+// ---- the matte ------------------------------------------------------------
+
+// The matting model's picture: planar u8 [3, h, w] (rows `row` bytes
+// apart) stretched to oh x ow through cv2.resize's separable taps (see
+// MetalSapiens2::matte_taps: area averaging or bilinear), each output
+// pixel the weighted sum over its rows' weighted sums -- cv2's order,
+// horizontal first -- rounded half to even onto a byte. The taps buffer
+// holds the x / y offsets ([ow + 1], [oh + 1]), indices and weights, at
+// the element offsets given.
+//   0:src 1:dst 2:taps 3:h 4:row 5:oh 6:ow 7:xo 8:yo 9:xi 10:yi 11:xw
+//   12:yw   grid (ow, oh, 3)
+kernel void s2_resize_taps(
+    const device uchar* src  [[buffer(0)]],
+    device uchar*       dst  [[buffer(1)]],
+    const device int*   taps [[buffer(2)]],
+    constant int&       h    [[buffer(3)]],
+    constant int&       row  [[buffer(4)]],
+    constant int&       oh   [[buffer(5)]],
+    constant int&       ow   [[buffer(6)]],
+    constant int&       xo   [[buffer(7)]],
+    constant int&       yo   [[buffer(8)]],
+    constant int&       xi   [[buffer(9)]],
+    constant int&       yi   [[buffer(10)]],
+    constant int&       xw   [[buffer(11)]],
+    constant int&       yw   [[buffer(12)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+  const int ox = (int)gid.x, oy = (int)gid.y, c = (int)gid.z;
+  if (ox >= ow || oy >= oh) { return; }
+  const device float* wt = (const device float*)taps;
+  const device uchar* p = src + (ulong)c * (ulong)h * (ulong)row;
+  const int x0 = taps[xo + ox], x1 = taps[xo + ox + 1];
+  const int y0 = taps[yo + oy], y1 = taps[yo + oy + 1];
+  float acc = 0.0f;
+  for (int j = y0; j < y1; ++j) {
+    const device uchar* r = p + (ulong)taps[yi + j] * (ulong)row;
+    float s = 0.0f;
+    for (int i = x0; i < x1; ++i) {
+      s += float(r[taps[xi + i]]) * wt[xw + i];
+    }
+    acc += s * wt[yw + j];
+  }
+  const ulong o = ((ulong)c * (ulong)oh + (ulong)oy) * (ulong)ow + (ulong)ox;
+  dst[o] = (uchar)clamp(rint(acc), 0.0f, 255.0f);
+}
+
+// The matting head's last 1x1 conv (`C` channels to 4, f32 weight [4, C]
+// and bias [4]) over a raster map [N, C], then a sigmoid: planar f32
+// [4, N] -- the colour premultiplied by alpha (R, G, B) and the alpha.
+//   0:x 1:w 2:b 3:out 4:N 5:C   grid (N)
+kernel void s2_matte_out(
+    const device elt*   x   [[buffer(0)]],
+    const device float* w   [[buffer(1)]],
+    const device float* b   [[buffer(2)]],
+    device float*       out [[buffer(3)]],
+    constant uint&      N   [[buffer(4)]],
+    constant int&       C   [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+  if (gid >= N) { return; }
+  const device elt* p = x + (ulong)gid * (ulong)C;
+  float v[4] = {b[0], b[1], b[2], b[3]};
+  for (int c = 0; c < C; ++c) {
+    const float u = float(p[c]);
+    for (int k = 0; k < 4; ++k) { v[k] += w[k * C + c] * u; }
+  }
+  for (int k = 0; k < 4; ++k) {
+    out[(ulong)k * (ulong)N + gid] = 1.0f / (1.0f + exp(-v[k]));
+  }
+}
+
+// The matte's four planes [4, ih, iw] resized to the picture's h x w as
+// torch's F.interpolate(bilinear, align_corners=False) does, then clipped
+// to [0, 1] (vis_matting.py): planar f32 [4, h, w].
+//   0:m 1:out 2:ih 3:iw 4:h 5:w   grid (w, h)
+kernel void s2_matte_resize(
+    const device float* m   [[buffer(0)]],
+    device float*       out [[buffer(1)]],
+    constant int&       ih  [[buffer(2)]],
+    constant int&       iw  [[buffer(3)]],
+    constant int&       h   [[buffer(4)]],
+    constant int&       w   [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  const int x = (int)gid.x, y = (int)gid.y;
+  if (x >= w || y >= h) { return; }
+  const float scy = (float)ih / (float)h, scx = (float)iw / (float)w;
+  const float fy = max(((float)y + 0.5f) * scy - 0.5f, 0.0f);
+  const float fx = max(((float)x + 0.5f) * scx - 0.5f, 0.0f);
+  const int y0 = min((int)fy, ih - 1), x0 = min((int)fx, iw - 1);
+  const int y1 = min(y0 + 1, ih - 1), x1 = min(x0 + 1, iw - 1);
+  const float ly = fy - (float)y0, lx = fx - (float)x0;
+  const ulong plane = (ulong)ih * (ulong)iw;
+  const ulong r0 = (ulong)y0 * (ulong)iw, r1 = (ulong)y1 * (ulong)iw;
+  const ulong op = (ulong)h * (ulong)w;
+  const ulong o = (ulong)y * (ulong)w + (ulong)x;
+  for (int c = 0; c < 4; ++c) {
+    const device float* p = m + (ulong)c * plane;
+    const float v = (1.0f - ly) * ((1.0f - lx) * p[r0 + x0] + lx * p[r0 + x1]) +
+                    ly * ((1.0f - lx) * p[r1 + x0] + lx * p[r1 + x1]);
+    out[(ulong)c * op + o] = clamp(v, 0.0f, 1.0f);
+  }
+}
+
 // ---- the hardware convolution's maps ------------------------------------
 
 // A PARITY map (a transposed conv's four output parities, or a conv's

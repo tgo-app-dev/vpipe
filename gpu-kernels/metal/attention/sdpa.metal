@@ -3219,8 +3219,9 @@ static inline void sdpa_gqa_kbl_impl(
   }
 }
 
-// Entry points: head_dim 256 (DK4=64, LD=8) and head_dim 128 (DK4=32, LD=4).
-#define VPIPE_SDPA_KBL(NAME, DK4V, LDV, DVV)                                   \
+// Entry points: head_dim 256 (DK4=64, LD=8) and head_dim 128 (DK4=32, LD=4);
+// MAXGV the most query heads a K/V head (the threadgroup's slices).
+#define VPIPE_SDPA_KBL_G(NAME, DK4V, LDV, DVV, MAXGV)                          \
 kernel void NAME(                                                             \
     const device VPIPE_ELT* q          [[buffer(0)]],                         \
     const device VPIPE_ELT* kpool      [[buffer(1)]],                         \
@@ -3241,14 +3242,19 @@ kernel void NAME(                                                             \
     uint  simd_gid  [[simdgroup_index_in_threadgroup]],                       \
     uint  lane      [[thread_index_in_simdgroup]])                            \
 {                                                                            \
-  threadgroup float sq_all[SDPA_GQA_MAXG * (DVV)];                            \
-  threadgroup float ss_all[SDPA_GQA_MAXG * 32];                               \
+  threadgroup float sq_all[(MAXGV) * (DVV)];                                  \
+  threadgroup float ss_all[(MAXGV) * 32];                                     \
   sdpa_gqa_kbl_impl<DK4V, LDV>(q, kpool, vpool, o_acc, m_out, l_out, scale,    \
       D, Hq, Hkv, q_offset, page_tokens, n_pages, page_table, split,          \
       sq_all, ss_all, tid, simd_gid, lane);                                   \
 }
+#define VPIPE_SDPA_KBL(NAME, DK4V, LDV, DVV)                                   \
+  VPIPE_SDPA_KBL_G(NAME, DK4V, LDV, DVV, SDPA_GQA_MAXG)
 VPIPE_SDPA_KBL(sdpa_paged_gqa_kbl_f16,    64, 8, 256)
 VPIPE_SDPA_KBL(sdpa_paged_gqa_kbl128_f16, 32, 4, 128)
+// ...and head_dim 128 at up to 16 query heads a K/V head (Muse Glimmer's
+// GQA 32 / 2); the 8-head entries keep their threadgroup memory
+VPIPE_SDPA_KBL_G(sdpa_paged_gqa_kbl128_g16_f16, 32, 4, 128, 16)
 
 // sdpa_paged_gqa_vec1_impl -- PAGED-KV port of MLX's sdpa_vector decode kernel.
 // ONE threadgroup per QUERY head: BN=32 simdgroups STRIPE the keys, BD=32 lanes

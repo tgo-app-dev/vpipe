@@ -171,6 +171,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         metal-lm/manager.cc
         metal-lm/lfm3.cc
         metal-lm/inkling2.cc
+        metal-lm/muse-glimmer.cc
         metal-lm/ministral3.cc
         metal-lm/moss.cc
         metal-lm/multimodal-vqa.cc
@@ -322,6 +323,8 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         pose-record.cc
         sapiens-pose.cc
         sapiens2.cc
+        sam3.cc
+        seedvr2.cc
         rtmw-pose.cc
         person-reid.cc
         edge-detect.cc

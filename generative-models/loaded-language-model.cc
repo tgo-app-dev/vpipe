@@ -13,6 +13,8 @@
 #include "generative-models/llama3/metal-llama-model-exec.h"
 #include "generative-models/inkling2/metal-inkling2-model-exec.h"
 #include "generative-models/inkling2/metal-inkling2-vision.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-model-exec.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-vision.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/lfm3/metal-lfm3-model-exec.h"
@@ -509,6 +511,9 @@ LoadedLanguageModel::LoadedLanguageModel(
     // Inkling 2 (Thinking Machines): a looped MoE read from its GGUF in
     // its own blocks (generative-models/inkling2/).
     const bool metal_inkling2 = family == LmFamily::kInkling2;
+    // Muse Glimmer 1.5: a dense decoder read from its GGUF in its own
+    // blocks (generative-models/muse-glimmer/).
+    const bool metal_muse = family == LmFamily::kMuseGlimmer;
     // DeepSeek-V4.1's tower where its checkpoint carries none (a GGUF's),
     // resolved once below: sized with the model, then loaded from it.
     std::string dsv41_vision_dir;
@@ -528,7 +533,7 @@ LoadedLanguageModel::LoadedLanguageModel(
     const bool use_metal = backend_wants_metal && mc_be != nullptr &&
         mc_be->valid() && !model_dir.empty() &&
         (metal_llama || metal_qwen || metal_gemma || metal_dsv41 ||
-         metal_lfm3 || metal_inkling2 || metal_plugin);
+         metal_lfm3 || metal_inkling2 || metal_muse || metal_plugin);
     if (use_metal) {
       // Bookkeeping-only ctx_mgr (the metal exec owns its own KV).
       ContextManager::Spec s;
@@ -565,6 +570,17 @@ LoadedLanguageModel::LoadedLanguageModel(
         }
         _impl->exec = make_unique<MetalInkling2ModelExec>(
             gguf, mc_be, page_tokens, max_pages, session, dsp);
+      } else if (metal_muse) {
+        // F16 into each GEMM, the residual f32. Its DFlash 2 drafter when
+        // an MTP drafter is named: the drafter's GGUF, or a folder holding
+        // one (the model's own: the drafter beside its file, else in its
+        // dflash/ folder). A `draft_model` attaches the same way, after.
+        _impl->metal_bf16 = false;
+        const std::string gguf = find_gguf_in_dir(model_dir);
+        const std::string dfl = mtp_dir.empty()
+            ? std::string() : MetalMuseGlimmerModel::find_drafter(mtp_dir);
+        _impl->exec = make_unique<MetalMuseGlimmerModelExec>(
+            gguf, mc_be, page_tokens, max_pages, session, dfl);
       } else if (metal_dsv41) {
         MetalDeepseekV41Model::Options o;
         o.use_bf16 = true;   // the release runs bf16; f16 overflows
@@ -928,6 +944,27 @@ LoadedLanguageModel::LoadedLanguageModel(
             phase_log("metal_inkling2_vision_encoder (load + bind)");
           } else if (session) {
             session->warn(fmt("LoadedLanguageModel: the Inkling 2 vision "
+                              "tower did not load ({}); image input is "
+                              "unavailable", verr));
+          }
+        }
+      }
+      // Muse Glimmer's tower from the mmproj beside its GGUF: one row an
+      // image placeholder, 1-D positions (the LM's).
+      if (metal_muse) {
+        const std::string mmp = MetalMuseGlimmerVisionEncoder::find_mmproj(
+            find_gguf_in_dir(model_dir));
+        if (!mmp.empty()) {
+          _impl->image_rope_1d = true;
+          std::string verr;
+          auto t = MetalMuseGlimmerVisionEncoder::load(
+              open_weight_set(mmp, session), mmp, mc_be, &verr);
+          if (t) {
+            t->set_session(session);
+            _impl->vision_tower = std::move(t);
+            phase_log("metal_muse_glimmer_vision_encoder (load + bind)");
+          } else if (session) {
+            session->warn(fmt("LoadedLanguageModel: the Muse Glimmer vision "
                               "tower did not load ({}); image input is "
                               "unavailable", verr));
           }

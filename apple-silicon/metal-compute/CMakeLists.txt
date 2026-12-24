@@ -156,6 +156,11 @@ add_vpipe_metal_kernel(lfm3 SRC ops/lfm3.metal)
 # gate, the short convs, attention with a relative bias table and sinks.
 add_vpipe_metal_kernel(inkling2 SRC ops/inkling2.metal
                        DEPENDS ops/ggml_native.h)
+# Muse Glimmer 1.5 (generative-models/muse-glimmer/): the few-row GEMV
+# over a GGUF's own blocks, the embedding, the sandwich norms, q / k / v
+# into heads with the interleaved RoPE, the attention gate.
+add_vpipe_metal_kernel(muse_glimmer SRC ops/muse_glimmer.metal
+                       DEPENDS ops/ggml_native.h)
 # RIFE's IFNet frame interpolation (temporal-resample `rife`): the frame
 # upload, the fused warp + resize + concat feeding each block, the
 # pixel-shuffled flow update and the final blend (generative-models/rife/).
@@ -216,6 +221,22 @@ add_vpipe_metal_kernel(sapiens SRC ops/sapiens.metal)
 # the per-head q / k norm with the bf16 rope, the LayerScale residual, the
 # SwiGLU, the normal head's picture in and normals out.
 add_vpipe_metal_kernel(sapiens2 SRC ops/sapiens2.metal)
+# SAM 3 (generative-models/sam3/): the ViT's patch rows and window-major
+# token stream, its axial rope, the LayerNorms, the neck's transposed-conv
+# scatter, the text embedding, the small attention (the decoder's box
+# bias), the decoder's box steps, the scoring, the pixel decoder's
+# GroupNorm and the masks out. f16 only.
+add_vpipe_metal_kernel(sam3 SRC ops/sam3.metal)
+# SeedVR2 (generative-models/seedvr2/): the DiT's patch rows, the RMSNorm
+# with its modulation, the gated residual, the window pack (q / k norm and
+# the rotary at window-local positions) and unpack, the head's unpatch.
+# bf16: the model runs bf16.
+add_vpipe_metal_kernel(seedvr2_bf16 SRC ops/seedvr2.metal
+                       DEFINES VPIPE_ELT=bfloat)
+# ...and its causal video VAE's small ops around Vidu's implicit-GEMM
+# convolution: the per-frame GroupNorm, the causal windows, the decoder's
+# shuffle, the mid attention's split, the frames in and out.
+add_vpipe_metal_kernel(seedvr2_vae SRC ops/seedvr2_vae.metal)
 # RTMW pose (generative-models/rtmw/): every step of a forward -- the
 # crop (cv2's bilinear, bit for bit: no fast math), the NHWC convolutions,
 # the CSP layers' attention, the head and the SimCC decode.

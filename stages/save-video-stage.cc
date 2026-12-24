@@ -32,13 +32,41 @@ fill_dict_from_options_(const FlexData& opts,
     return;
   }
   for (auto entry : opts.as_object()) {
-    if (!entry.second.is_string()) {
+    // A number or a bool is written as FFmpeg's command line would
+    // spell it ({"crf": 23} as "23"), so a JSON value need not be quoted.
+    const FlexData& v = entry.second;
+    string val;
+    if (v.is_string()) {
+      val = string(v.get_string());
+    } else if (v.is_bool()) {
+      val = v.as_bool(false) ? "1" : "0";
+    } else if (v.is_int()) {
+      val = to_string(v.as_int(0));
+    } else if (v.is_uint()) {
+      val = to_string(v.as_uint(0));
+    } else if (v.is_real()) {
+      val = fmt("{}", v.as_real(0.0))();
+    } else {
       continue;
     }
     string key(entry.first);
-    string val(entry.second.get_string());
     avu.api.dict_set(out, key.c_str(), val.c_str(), 0);
   }
+}
+
+// The video stream's codec tag (`video_tag`): empty for the muxer's own
+// choice, else four characters. "auto" is hvc1 for HEVC in the MP4 / MOV
+// family -- the muxer's default there is hev1, which QuickTime and every
+// Apple decoder refuse to open -- and the muxer's choice otherwise.
+uint32_t
+video_codec_tag_(const string& want, AVCodecID id, bool mov_family)
+{
+  if (want == "auto") {
+    return id == AV_CODEC_ID_HEVC && mov_family
+               ? MKTAG('h', 'v', 'c', '1') : 0;
+  }
+  if (want.size() != 4) { return 0; }
+  return MKTAG(want[0], want[1], want[2], want[3]);
 }
 
 // Where the provenance string lands. Reverse-DNS, which is how
@@ -186,6 +214,7 @@ SaveVideoStage::SaveVideoStage
     if (_video_has_crf) { _video_crf = static_cast<int>(v); }
   }
   if (written("video_options")) { _video_options = attr("video_options"); }
+  _video_tag = attr_str("video_tag");
   if (written("audio_codec"))   { _audio_codec   = attr_str("audio_codec"); }
   if (written("audio_bitrate")) { _audio_bitrate = attr_int("audio_bitrate"); }
   if (written("audio_options")) { _audio_options = attr("audio_options"); }
@@ -204,6 +233,12 @@ SaveVideoStage::SaveVideoStage
         "SaveVideoStage('{}'): config.output_url '{}': {}",
         this->id(), _output_url, bad));
     }
+  }
+  if (_video_tag != "auto" && !_video_tag.empty() &&
+      _video_tag.size() != 4) {
+    fail_config(fmt(
+      "SaveVideoStage('{}'): video_tag '{}' is not four characters "
+      "(e.g. hvc1), \"auto\" or empty", this->id(), _video_tag));
   }
   _seq.configure(_no_overwrite);
   if (!_enable_video && !_enable_audio) {
@@ -296,8 +331,19 @@ constexpr ConfigKey kAttrs[] = {
           "faster and costs size",
    .def_int = 60},
   {.key = "video_options", .type = ConfigType::Object,
-   .doc = "extra av_dict options passed to the video encoder, for "
-          "anything the keys above do not name"},
+   .doc = "extra options passed to the video encoder, for anything the "
+          "keys above do not name: what FFmpeg's command line gives after "
+          "a dash, without it -- e.g. {\"x265-params\": \"keyint=60\"} "
+          "for -x265-params keyint=60, {\"tune\": \"grain\"}. Values may "
+          "be strings, numbers or booleans"},
+  {.key = "video_tag", .type = ConfigType::String,
+   .doc = "the video stream's codec tag (FFmpeg's -tag:v): four "
+          "characters, e.g. hvc1 or avc1; empty leaves the muxer's own. "
+          "\"auto\" (the default) writes hvc1 for HEVC in MP4 / MOV -- "
+          "the tag QuickTime needs to open the file (the muxer's default, "
+          "hev1, plays only in other players) -- and the muxer's own "
+          "otherwise",
+   .def_str = "auto"},
   {.key = "audio_codec", .type = ConfigType::String,
    .doc = "audio encoder", .def_str = "aac"},
   {.key = "audio_bitrate", .type = ConfigType::Int,
@@ -305,9 +351,13 @@ constexpr ConfigKey kAttrs[] = {
   {.key = "audio_options", .type = ConfigType::Object,
    .doc = "extra av_dict options passed to the audio encoder"},
   {.key = "muxer_options", .type = ConfigType::Object,
-   .doc = "av_dict string opts for the muxer. NOT flattened: unlike the "
-          "encoder settings above these have no fixed set of names -- "
-          "they are whatever the chosen container takes"},
+   .doc = "options for the muxer (the container), as FFmpeg's command "
+          "line gives them without the dash -- e.g. {\"movflags\": "
+          "\"+faststart\"} for -movflags faststart (the moov box at the "
+          "front, so a player can start before the file has downloaded). "
+          "NOT flattened: unlike the encoder settings above these have no "
+          "fixed set of names -- they are whatever the chosen container "
+          "takes"},
 
   // The superseded nesting. Still READ, so a pipeline written against it
   // keeps working, and warned about so it does not keep working
@@ -606,6 +656,8 @@ SaveVideoStage::init_video_encoder_(const VideoStreamParams& p)
         "SaveVideoStage('{}'): parameters_from_context "
         "(video) failed: {}", this->id(), av_err_(rc)));
   }
+  _vstream->codecpar->codec_tag = video_codec_tag_(
+      _video_tag, _venc->codec_id, is_mov_family_(_ofctx->oformat));
   _vstream->time_base = _venc->time_base;
 }
 

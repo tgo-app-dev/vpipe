@@ -228,6 +228,8 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_HEADERS audio-video/temporal-resample-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/relayvsr-upscale-stage.cc)
   list(APPEND LOCAL_HEADERS audio-video/relayvsr-upscale-stage.h)
+  list(APPEND LOCAL_SOURCES audio-video/seedvr2-upscale-stage.cc)
+  list(APPEND LOCAL_HEADERS audio-video/seedvr2-upscale-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/vidu-s3-generate-stage.cc)
   list(APPEND LOCAL_HEADERS audio-video/vidu-s3-generate-stage.h)
   list(APPEND LOCAL_SOURCES kandinsky-image-sr-stage.cc)
@@ -290,6 +292,8 @@ if(VPIPE_BUILD_APPLE_SILICON)
                             vision/pose-family.cc
                             vision/normal-family.cc
                             vision/normal-estimate-stage.cc
+                            vision/segment-family.cc
+                            vision/segment-stage.cc
                             vision/pose-record.cc
                             vision/pose-render.cc
                             vision/pose-topdown.cc
@@ -311,6 +315,8 @@ if(VPIPE_BUILD_APPLE_SILICON)
                             vision/pose-family.h
                             vision/normal-family.h
                             vision/normal-estimate-stage.h
+                            vision/segment-family.h
+                            vision/segment-stage.h
                             vision/pose-record.h
                             vision/pose-render.h
                             vision/pose-topdown.h

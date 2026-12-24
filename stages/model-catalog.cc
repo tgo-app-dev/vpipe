@@ -474,6 +474,94 @@ builtin_catalog_()
      .needs_tokenizer_json = false,
      .extra = local_subdir_extra_("Inkling-2-Mini-UD-IQ4_XS.gguf"),
      .name = "unsloth/Inkling-2-Mini-GGUF-UD-IQ4_XS"},
+    // ---- Muse Glimmer 1.5 30B (Meta Superintelligence Labs, Apache-2.0) --
+    //
+    // A 52-layer dense decoder (hidden 6656; three sliding-window layers
+    // of 2048 to one global layer without RoPE; sandwich norms, a sigmoid
+    // gate on the attention output, a softcapped head) and a 50-layer ViT
+    // (windows of 32 x 32 patches, every fourth layer global; a token a 28
+    // x 28 cell) (generative-models/muse-glimmer/). llama.cpp's GGUFs, read
+    // in their own blocks; a variant is its file (`local_subdir`), fetched
+    // with the vision mmproj and the DFlash 2 drafter beside it (text-
+    // chat's `mtp`: speculative decode, the same tokens). AtomicChat's are
+    // an uncensored fine-tune of the same release (same tower, same
+    // drafter).
+    {.family = "Muse Glimmer", .version = "1.5", .param_class = "30B",
+     .variant = "GGUF UD-Q4_K_XL + mmproj + DFlash 2 (unsloth) (15.7 GB + 3.9 GB tower + 3.0 GB drafter)",
+     .hf_path = "unsloth/Muse-Glimmer-1.5-30B-GGUF", .model_type = "muse-glimmer",
+     .files = {"Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+               "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", {"ud-q4_k_xl"}),
+     .name = "unsloth/Muse-Glimmer-1.5-30B-GGUF-UD-Q4_K_XL"},
+    {.family = "Muse Glimmer", .version = "1.5", .param_class = "30B",
+     .variant = "GGUF UD-IQ4_XS + mmproj + DFlash 2 (unsloth) (15.7 GB + 3.9 GB tower + 3.0 GB drafter)",
+     .hf_path = "unsloth/Muse-Glimmer-1.5-30B-GGUF", .model_type = "muse-glimmer",
+     .files = {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+               "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"ud-iq4_xs"}),
+     .name = "unsloth/Muse-Glimmer-1.5-30B-GGUF-UD-IQ4_XS"},
+    {.family = "Muse Glimmer", .version = "1.5", .param_class = "30B",
+     .variant = "GGUF Q8_0 + mmproj + DFlash 2 (unsloth) (29.6 GB + 3.9 GB tower + 3.0 GB drafter)",
+     .hf_path = "unsloth/Muse-Glimmer-1.5-30B-GGUF", .model_type = "muse-glimmer",
+     .files = {"Muse-Glimmer-1.5-30B-Q8_0.gguf", "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+               "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("Muse-Glimmer-1.5-30B-Q8_0.gguf", {"q8_0"}),
+     .name = "unsloth/Muse-Glimmer-1.5-30B-GGUF-Q8_0"},
+    {.family = "Muse Glimmer", .version = "1.5", .param_class = "30B",
+     .variant = "GGUF Q4_K_M uncensored + mmproj + DFlash 2 (AtomicChat) (16.9 GB + 3.9 GB tower + 3.0 GB drafter)",
+     .hf_path = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", .model_type = "muse-glimmer",
+     .files = {"Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf", "mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf",
+               "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf", {"q4_k_m"}),
+     .name = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF-Q4_K_M"},
+    {.family = "Muse Glimmer", .version = "1.5", .param_class = "30B",
+     .variant = "GGUF IQ4_XS uncensored + mmproj + DFlash 2 (AtomicChat) (15.2 GB + 3.9 GB tower + 3.0 GB drafter)",
+     .hf_path = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", .model_type = "muse-glimmer",
+     .files = {"Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf", "mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf",
+               "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf", {"iq4_xs"}),
+     .name = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF-IQ4_XS"},
+    {.family = "Muse Glimmer", .version = "1.5", .param_class = "30B",
+     .variant = "GGUF Q8_0 uncensored + mmproj + DFlash 2 (AtomicChat) (29.6 GB + 3.9 GB tower + 3.0 GB drafter)",
+     .hf_path = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF", .model_type = "muse-glimmer",
+     .files = {"Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf", "mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf",
+               "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_("Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf", {"q8_0"}),
+     .name = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF-Q8_0"},
+    // Their DFlash 2 drafters alone (each also fetched with its model):
+    // unsloth's, the release's, and AtomicChat's for its fine-tune -- not
+    // the same file (another hash); either drafts for either model.
+    // A host's model_variant matched by SUBSTRING ("8_0", "Q8_0 +") may
+    // now hit a drafter beside the Q8_0 quant; the exact aliases ("q8_0",
+    // "dflash-q8_0") each name one record. model-fetch counts a quant's
+    // own drafter, fetched with it, as no missing companion.
+    {.family = "DFlash", .version = "2", .param_class = "30B",
+     .variant = "GGUF DFlash 2 drafter Q8_0 for Muse Glimmer 1.5 30B (2.96 GB, "
+                "unsloth)",
+     .hf_path = "unsloth/Muse-Glimmer-1.5-30B-GGUF", .model_type = "dflash2",
+     .parent_model_type = "muse-glimmer", .parent_param_class = "30B",
+     .files = {"dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", {"dflash-q8_0"}),
+     .name = "unsloth/Muse-Glimmer-1.5-30B-GGUF-DFlash2-Q8_0"},
+    {.family = "DFlash", .version = "2", .param_class = "30B",
+     .variant = "GGUF DFlash 2 drafter Q8_0 for Muse Glimmer 1.5 30B "
+                "Uncensored (2.96 GB, AtomicChat)",
+     .hf_path = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+     .model_type = "dflash2",
+     .parent_model_type = "muse-glimmer", .parent_param_class = "30B",
+     .files = {"dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_aliases_extra_(
+         "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", {"dflash-q8_0"}),
+     .name = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF-DFlash2-Q8_0"},
     // ---- LFM3-VL (Liquid AI, LFM Open License v1.0) ---------------------
     //
     // A 1.73B LFM3 language model -- 13 gated short convolutions, 5
@@ -3074,15 +3162,16 @@ builtin_catalog_()
                          "coco_wholebody_AP_727.pth",
                          "1b-coco-wholebody"),
 #undef VPIPE_SAPIENS_GATED_
-    // ---- Sapiens 2 (image -> keypoints / surface normals) --------------
+    // ---- Sapiens 2 (image -> keypoints / surface normals / matte) -------
     // Meta's Sapiens 2 (the Sapiens2 License: research and commercial use
     // with restrictions -- no surveillance, biometric identification or
     // re-identification; read it before use): a ViT on human pictures
     // (cls + storage tokens, a 2-D RoPE, grouped-query attention), each
     // checkpoint one head. The pose heads (308 Goliath keypoints) run in
     // pose-estimate as the Sapiens pose family; the normal heads in
-    // normal-estimate. Each repo carries the checkpoint twice (its own
-    // name and HF's model.safetensors, the same bytes): one is fetched.
+    // normal-estimate; the matting head (1B alone) in segment. Each repo
+    // carries the checkpoint twice (its own name and HF's
+    // model.safetensors, the same bytes): one is fetched.
 #define VPIPE_SAPIENS2_(task, size, sz, type, out, what)                     \
   {.family = "Sapiens", .version = "2 " task, .param_class = size,          \
    .variant = what,                                                         \
@@ -3107,7 +3196,25 @@ builtin_catalog_()
                     "normals", "surface normals"),
     VPIPE_SAPIENS2_("normal", "5B", "5b", "sapiens2-normal",
                     "normals", "surface normals"),
+    VPIPE_SAPIENS2_("matting", "1B", "1b", "sapiens2-matting", "mask",
+                    "human matting (alpha and foreground)"),
 #undef VPIPE_SAPIENS2_
+    // ---- SAM 3 (image + text -> masks) ----------------------------------
+    // Meta's Segment Anything 3 (the SAM License; GATED: accept its terms
+    // on the Hub first): promptable concept segmentation -- a picture and
+    // a short noun phrase, every instance of it as a mask, a box and a
+    // score. The segment stage runs the checkpoint's detector (a 32-layer
+    // ViT, CLIP's text tower, a DETR encoder / decoder and a mask
+    // decoder); the video tracker in the same file is not read.
+    {.family = "SAM", .version = "3", .param_class = "0.8B",
+     .variant = "detector: a text prompt's instances",
+     .hf_path = "facebook/sam3", .model_type = "sam3",
+     .inputs = {"image", "video"}, .outputs = {"mask"},
+     .files = {"README.md", "LICENSE", "config.json",
+               "processor_config.json", "tokenizer.json",
+               "tokenizer_config.json", "special_tokens_map.json",
+               "vocab.json", "merges.txt", "model.safetensors"},
+     .needs_tokenizer_json = false},
     // ---- RTMW (image -> keypoints) -------------------------------------
     // OpenMMLab's RTMW (mmpose, Apache-2.0): whole-body RTMPose -- each
     // person's crop through a CSPNeXt backbone, a PAFPN neck and a
@@ -3404,6 +3511,80 @@ builtin_catalog_()
      .extra = local_subdir_extra_(
          "diffusion_models/relayvsr_x4_int8_convrot.safetensors"),
      .name = "Comfy-Org/RelayVSR-x4"},
+    // ---- SeedVR2 (one-step image / video restoration) --------------------
+    // ComfyUI's repack of ByteDance-Seed's SeedVR2 (Comfy-Org/SeedVR2;
+    // Apache-2.0): the 3B and 7B DiTs (and the 7B "sharp" tuning), each in
+    // fp16 and ComfyUI's int8 ConvRot, beside the one causal video VAE.
+    // seedvr2-upscale resizes the frames and restores them in one step.
+    // Each record pins its DiT and the VAE and registers the DiT FILE; the
+    // stage finds the VAE in the sibling vae/. The repo's fp8, MXFP8 and
+    // NVFP4 files are not read, so not catalogued.
+    {.family = "SeedVR2", .version = "2", .param_class = "3B",
+     .variant = "3B, fp16",
+     .hf_path = "Comfy-Org/SeedVR2",
+     .model_type = "seedvr2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"diffusion_models/seedvr2_3b_fp16.safetensors",
+               "vae/seedvr2_ema_vae_fp16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/seedvr2_3b_fp16.safetensors"),
+     .name = "Comfy-Org/SeedVR2-3B"},
+    {.family = "SeedVR2", .version = "2", .param_class = "3B",
+     .variant = "3B, int8 ConvRot (ComfyUI repack)",
+     .hf_path = "Comfy-Org/SeedVR2",
+     .model_type = "seedvr2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"diffusion_models/seedvr2_3b_int8_convrot.safetensors",
+               "vae/seedvr2_ema_vae_fp16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/seedvr2_3b_int8_convrot.safetensors"),
+     .name = "Comfy-Org/SeedVR2-3B-int8"},
+    {.family = "SeedVR2", .version = "2", .param_class = "7B",
+     .variant = "7B, fp16",
+     .hf_path = "Comfy-Org/SeedVR2",
+     .model_type = "seedvr2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"diffusion_models/seedvr2_7b_fp16.safetensors",
+               "vae/seedvr2_ema_vae_fp16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/seedvr2_7b_fp16.safetensors"),
+     .name = "Comfy-Org/SeedVR2-7B"},
+    {.family = "SeedVR2", .version = "2", .param_class = "7B",
+     .variant = "7B, int8 ConvRot (ComfyUI repack)",
+     .hf_path = "Comfy-Org/SeedVR2",
+     .model_type = "seedvr2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"diffusion_models/seedvr2_7b_int8_convrot.safetensors",
+               "vae/seedvr2_ema_vae_fp16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
+     .name = "Comfy-Org/SeedVR2-7B-int8"},
+    {.family = "SeedVR2", .version = "2", .param_class = "7B",
+     .variant = "7B sharp, fp16",
+     .hf_path = "Comfy-Org/SeedVR2",
+     .model_type = "seedvr2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"diffusion_models/seedvr2_7b_sharp_fp16.safetensors",
+               "vae/seedvr2_ema_vae_fp16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/seedvr2_7b_sharp_fp16.safetensors"),
+     .name = "Comfy-Org/SeedVR2-7B-sharp"},
+    {.family = "SeedVR2", .version = "2", .param_class = "7B",
+     .variant = "7B sharp, int8 ConvRot (ComfyUI repack)",
+     .hf_path = "Comfy-Org/SeedVR2",
+     .model_type = "seedvr2",
+     .inputs = {"image", "video"}, .outputs = {"image", "video"},
+     .files = {"diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors",
+               "vae/seedvr2_ema_vae_fp16.safetensors"},
+     .needs_tokenizer_json = false,
+     .extra = local_subdir_extra_(
+         "diffusion_models/seedvr2_7b_sharp_int8_convrot.safetensors"),
+     .name = "Comfy-Org/SeedVR2-7B-sharp-int8"},
     // ---- Vidu S3 (picture + soundtrack -> talking clip; clip -> edit) --
     // GensPI/Vidu-S3 (Vidu S3 Model License: NOT licensed in the EU, the
     // UK, the US or South Korea; a monthly-revenue threshold for
@@ -5242,6 +5423,10 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     set({"text"}, {"text"});
   } else if (mt == "qwen3-asr") {
     set({"audio"}, {"text"});
+  } else if (mt == "muse-glimmer") {
+    // Muse Glimmer: text and images in (the mmproj's tower), text out;
+    // video as frames.
+    set({"text", "image", "video"}, {"text"});
   } else if (mt == "inkling2") {
     // Inkling 2: text and images in (the mmproj's tower), text out;
     // video as frames.
@@ -5284,6 +5469,14 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     // Sapiens 2 normal: a picture or a video's frames in, each pixel's
     // surface normal out (normal-estimate).
     set({"image", "video"}, {"normals"});
+  } else if (mt == "sam3") {
+    // SAM 3: a picture or a video's frames (and a prompt) in, each
+    // instance's mask out (segment).
+    set({"image", "video"}, {"mask"});
+  } else if (mt == "sapiens2-matting") {
+    // Sapiens 2 matting: a picture or a video's frames in, its people's
+    // alpha matte and foreground out (segment).
+    set({"image", "video"}, {"mask"});
   } else if (mt == "person-reid") {
     // PersonViT: a picture or a video's frames (and its persons' boxes)
     // in, each person's identity out (person-reid).
@@ -5345,6 +5538,10 @@ default_io_(const std::string& mt, std::vector<std::string>& in,
     // RelayVSR: frames in, the same frames at 4x (or 2x) out
     // (relayvsr-upscale).
     set({"video"}, {"video"});
+  } else if (mt == "seedvr2") {
+    // SeedVR2: pictures or a clip in, the same restored at the resize's
+    // size out (seedvr2-upscale).
+    set({"image", "video"}, {"image", "video"});
   } else if (mt == "vidu-s3") {
     // Vidu S3 Avatar: a picture, a soundtrack and a prompt in, a talking
     // clip and its soundtrack out (vidu-s3-generate); Editing's record

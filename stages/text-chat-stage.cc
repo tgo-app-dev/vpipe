@@ -28,6 +28,7 @@
 #include "generative-models/deepseek-v41/metal-deepseek-v41-model-exec.h"
 #include "generative-models/deepseek-v41/metal-deepseek-v41-vision.h"
 #include "generative-models/inkling2/metal-inkling2-model.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
 #include "generative-models/lfm3/metal-lfm3-vision.h"
 #include "generative-models/lm-vision-tower.h"
 #include "generative-models/shared/gguf-convert.h"
@@ -1064,6 +1065,13 @@ TextChatStage::own_draft_head_(const std::string& dir) const
   // Inkling 2's DSpark: a dspark-*.gguf beside the model's GGUF
   if (const std::string g = genai::find_gguf_in_dir(dir); !g.empty() &&
       !genai::MetalInkling2Model::find_dspark(g).empty()) {
+    return true;
+  }
+  // Muse Glimmer's DFlash 2 drafter: a dflash-*.gguf beside the model's
+  // GGUF or in the dflash/ folder there
+  if (genai::MetalMuseGlimmerModel::is_muse_gguf(dir) &&
+      !genai::MetalMuseGlimmerModel::find_drafter(
+          genai::find_gguf_in_dir(dir)).empty()) {
     return true;
   }
   genai::DeepseekV41Config dc;

@@ -6,9 +6,11 @@
 #include "generative-models/personvit/metal-personvit.h"
 #include "generative-models/rtmw/metal-rtmw.h"
 #include "generative-models/sapiens/metal-sapiens-pose.h"
+#include "generative-models/sam3/metal-sam3.h"
 #include "generative-models/sapiens2/metal-sapiens2.h"
 #include "generative-models/kandinsky-sr/kandinsky-sr.h"
 #include "generative-models/relayvsr/relayvsr-stream.h"
+#include "stages/audio-video/seedvr2-upscale-stage.h"
 #include "generative-models/rife/metal-rife.h"
 #include "generative-models/vidu-s3/vidu-s3-media.h"
 #include "generative-models/krea2/krea2-native-checkpoint.h"
@@ -213,6 +215,7 @@ family_version_(const std::string& mt, std::string& family,
       {"llama3",                 "Llama",       "3"},
       {"mistral3",               "Ministral",   "3"},
       {"inkling2",               "Inkling",     "2"},
+      {"muse-glimmer",           "Muse Glimmer", "1.5"},
       {"lfm3-vl",                "LFM",         "3-VL"},
       {"lfm3",                   "LFM",         "3"},
       {"krea2",                  "Krea",        "2"},
@@ -264,6 +267,7 @@ family_version_(const std::string& mt, std::string& family,
       {"rife",                   "RIFE",        "Practical-RIFE 4"},
       {"relayvsr",               "RelayVSR",    "1.0"},
       {"kandinsky-image-sr",     "Kandinsky",   "ImageSR 2.0"},
+      {"seedvr2",                "SeedVR2",     "2"},
       {"trellis2",               "TRELLIS",     "2"},
       {"pixal3d",                "Pixal3D",     "MV"},
       {"triposplat",             "TripoSplat",  "1"},
@@ -276,6 +280,8 @@ family_version_(const std::string& mt, std::string& family,
       {"depth-pro2",             "Depth Pro",   "2"},
       {"sapiens-pose",           "Sapiens",     "pose"},
       {"sapiens2-normal",        "Sapiens",     "2 normal"},
+      {"sapiens2-matting",       "Sapiens",     "2 matting"},
+      {"sam3",                   "SAM",         "3"},
       {"rtmw",                   "RTMW",        "COCO-WholeBody"},
       {"person-reid",            "PersonViT",   "ReID"},
       {"vidu-s3",                "Vidu",        "S3"},
@@ -1042,7 +1048,8 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
   }
   // Sapiens 2, by its checkpoint's tensors (a backbone with storage
   // tokens and a rope; the file, or a folder holding one): its pose head
-  // is the pose family's (sapiens-pose), its normal head normal-estimate's.
+  // is the pose family's (sapiens-pose), its normal head normal-estimate's,
+  // its matting head segment's.
   if (d.model_type.empty()) {
     using genai::MetalSapiens2;
     std::string e;
@@ -1052,9 +1059,26 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     const bool nrm = !pose && !MetalSapiens2::checkpoint_file(
                                    dir, MetalSapiens2::Head::kNormal, &e)
                                    .empty();
-    if (pose || nrm) {
-      d.model_type    = pose ? "sapiens-pose" : "sapiens2-normal";
+    const bool mat = !pose && !nrm &&
+                     !MetalSapiens2::checkpoint_file(
+                          dir, MetalSapiens2::Head::kMatte, &e)
+                          .empty();
+    if (pose || nrm || mat) {
+      d.model_type    = pose ? "sapiens-pose"
+                        : nrm ? "sapiens2-normal"
+                              : "sapiens2-matting";
       d.detected_by   = "sapiens2-tensors";
+      d.weight_format = "safetensors";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+    }
+  }
+  // SAM 3, by its checkpoint's tensors (the detector's ViT and presence
+  // token; the file, or a folder holding it beside tokenizer.json).
+  if (d.model_type.empty()) {
+    genai::MetalSam3::Config c;
+    if (genai::MetalSam3::resolve(dir, &c, nullptr)) {
+      d.model_type    = "sam3";
+      d.detected_by   = "sam3-tensors";
       d.weight_format = "safetensors";
       catalog_default_io(d.model_type, d.inputs, d.outputs);
     }
@@ -1350,6 +1374,36 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
     }
   }
 
+  // ---- 2g. SeedVR2 -------------------------------------------------------
+  // ComfyUI's repo root (diffusion_models/seedvr2_* beside vae/), or one of
+  // its DiT files (vid_in + positive_conditioning in the header) with the
+  // VAE beside it: what seedvr2-upscale runs.
+  if (d.model_type.empty()) {
+    std::error_code sec;
+    bool named = false;
+    if (fs::is_directory(root / "diffusion_models", sec)) {
+      for (const auto& e :
+           fs::directory_iterator(root / "diffusion_models", sec)) {
+        named = named ||
+                e.path().filename().string().rfind("seedvr2_", 0) == 0;
+      }
+    } else if (fs::is_regular_file(root, sec) &&
+               root.filename().string().rfind("seedvr2_", 0) == 0) {
+      named = true;
+    }
+    Seedvr2UpscaleStage::Files sf;
+    if (named &&
+        (Seedvr2UpscaleStage::resolve_files(dir, "3b", "auto", &sf,
+                                            nullptr) ||
+         Seedvr2UpscaleStage::resolve_files(dir, "7b", "auto", &sf,
+                                            nullptr))) {
+      d.model_type    = "seedvr2";
+      d.detected_by   = "seedvr2-files";
+      d.weight_format = "safetensors";
+      catalog_default_io(d.model_type, d.inputs, d.outputs);
+    }
+  }
+
   // ---- 3. a plain HF / MLX checkpoint (config.json at the root) -------
   // Also catches a bare DiT component: a diffusers config carries
   // `_class_name` where an HF one carries `model_type`.
@@ -1441,6 +1495,8 @@ detect_model_dir(const std::string& dir, const std::string& hf_path_hint)
         if (*a == "deepseek41") { d.model_type = "deepseek-v4.1"; }
         // Inkling 2 (Thinking Machines' looped MoE).
         if (*a == "inkling2_loop") { d.model_type = "inkling2"; }
+        // Muse Glimmer 1.5 (Meta Superintelligence Labs).
+        if (*a == "muse-glimmer") { d.model_type = "muse-glimmer"; }
         break;
       }
     }

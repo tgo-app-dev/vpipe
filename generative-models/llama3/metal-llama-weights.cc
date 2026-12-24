@@ -531,8 +531,9 @@ MetalLlamaWeights::open_model(const std::string& model_dir)
       backing->conv =
           std::make_unique<GgufDFlashConverter>(&*backing->gguf);
     } else if (arch && (*arch == "inkling2_loop" || *arch == "clip" ||
-                        *arch == "dflash")) {
-      // Inkling 2, its vision mmproj and its DSpark drafter
+                        *arch == "dflash" || *arch == "muse-glimmer")) {
+      // Inkling 2, its vision mmproj and its DSpark drafter, Muse Glimmer
+      // and its mmproj
       // (gguf_to_model_config admits only theirs): every tensor as stored,
       // under its GGUF name (the model reads ggml's blocks natively).
       backing->conv =

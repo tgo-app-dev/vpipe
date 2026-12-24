@@ -1730,6 +1730,35 @@ write_red_ppm_()
   return path.string();
 }
 
+// An 840 x 420 picture (2:1) on white: a red square top-left, a green
+// disc top-right, a blue square bottom-right (PPM).
+std::string
+write_layout_ppm_()
+{
+  const auto path = std::filesystem::temp_directory_path()
+      / "vpipe-ut-chat-layout.ppm";
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  constexpr int W = 840, H = 420;
+  f << "P6\n" << W << " " << H << "\n255\n";
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      unsigned char r = 255, g = 255, b = 255;
+      const int dx = x - 720, dy = y - 100;
+      if (x >= 40 && x < 200 && y >= 30 && y < 190) {
+        r = 230; g = 20; b = 20;
+      } else if (dx * dx + dy * dy < 75 * 75) {
+        r = 20; g = 180; b = 40;
+      } else if (x >= 640 && x < 800 && y >= 240 && y < 400) {
+        r = 20; g = 40; b = 230;
+      }
+      f.put((char)r);
+      f.put((char)g);
+      f.put((char)b);
+    }
+  }
+  return path.string();
+}
+
 // A 2048 x 1536 picture, left half red and right half blue (PPM).
 std::string
 write_big_ppm_()
@@ -1957,6 +1986,117 @@ TEST(text_chat_stage, metal_chat_inkling2_answers) {
   EXPECT_TRUE(plain == spec);
   EXPECT_TRUE(!spec.empty() &&
               lower_(spec[0]).find("jupiter") != std::string::npos);
+}
+
+// Muse Glimmer 1.5 (a GGUF; VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH the file): a
+// picture through the mmproj's tower beside it, and with `mtp` (on by
+// default) the DFlash 2 drafter beside it (or in its dflash/ folder)
+// decoding the same greedy reply as without it.
+TEST(text_chat_stage, metal_chat_muse_glimmer_answers) {
+  const char* path = std::getenv("VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH");
+  if (!path || !*path) {
+    return;
+  }
+  FlexData off = FlexData::make_object();
+  off.as_object().insert("reasoning_effort", FlexData::make_string("low"));
+  off.as_object().insert("max_new_tokens", FlexData::make_int(400));
+  const std::string img = write_red_ppm_();
+  auto texts = run_chat_turn_(
+      path, "Look at this image: " +
+                vpipe::media_line::make_fs_marker(
+                    vpipe::media_line::Modality::Image, img) +
+                " What is the dominant color of the image? Answer in one "
+                "word.", off);
+  bool has_red = false;
+  for (const auto& t : texts) {
+    std::printf("[text_chat_stage.muse] picture: '%s'\n", t.c_str());
+    has_red = has_red || lower_(t).find("red") != std::string::npos;
+  }
+  EXPECT_TRUE(has_red);
+  const std::string prompt =
+      "Name the planets of the solar system in order, one a line.";
+  FlexData plain_cfg = off;
+  plain_cfg.as_object().insert("mtp", FlexData::make_bool(false));
+  const auto plain = run_chat_turn_(path, prompt, plain_cfg);
+  FlexData spec_cfg = off;
+  spec_cfg.as_object().insert("mtp", FlexData::make_bool(true));
+  const auto spec = run_chat_turn_(path, prompt, spec_cfg);
+  ASSERT_TRUE(!plain.empty() && !spec.empty());
+  std::printf("[text_chat_stage.muse] dflash reply %s the plain one: "
+              "'%s'\n", plain == spec ? "is" : "DIFFERS from",
+              spec.empty() ? "" : spec[0].c_str());
+  EXPECT_TRUE(plain == spec);
+  EXPECT_TRUE(!spec.empty() &&
+              lower_(spec[0]).find("jupiter") != std::string::npos);
+}
+
+// Muse Glimmer reads WHERE things are in a picture that is not square
+// (2:1): which needs the tower's q / k RoPE in the GGUF's interleaved
+// rows (llama.cpp's converter permutes them) -- with transformers'
+// rotate-half pairs over those rows every real picture read as
+// "diagonal stripes", a uniform one fine. The position table's read
+// (1.5's (row, col), VPIPE_MUSE_VIS_SWAP_POS=1 the swapped 1.0 read)
+// does not change this answer: both read it right. Env
+// VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH (the file).
+TEST(text_chat_stage, metal_chat_muse_glimmer_reads_where_things_are) {
+  const char* path = std::getenv("VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH");
+  if (!path || !*path) {
+    return;
+  }
+  FlexData cfg = FlexData::make_object();
+  cfg.as_object().insert("reasoning_effort", FlexData::make_string("low"));
+  cfg.as_object().insert("max_new_tokens", FlexData::make_int(1500));
+  cfg.as_object().insert("mtp", FlexData::make_bool(false));
+  // a diagnostic: VPIPE_MUSE_GLIMMER_PICTURE (a file) and _QUESTION ask
+  // that instead, the reply printed
+  if (const char* pic = std::getenv("VPIPE_MUSE_GLIMMER_PICTURE")) {
+    const char* q = std::getenv("VPIPE_MUSE_GLIMMER_QUESTION");
+    auto t = run_chat_turn_(
+        path, "Look at this image: " +
+                  vpipe::media_line::make_fs_marker(
+                      vpipe::media_line::Modality::Image, pic) +
+                  " " + (q != nullptr ? q : "Describe it."), cfg);
+    std::string all;
+    for (const auto& x : t) { all += x; }
+    std::printf("[text_chat_stage.muse] reply: '%s'\n", all.c_str());
+    return;
+  }
+  const std::string img = write_layout_ppm_();
+  auto texts = run_chat_turn_(
+      path, "Look at this image: " +
+                vpipe::media_line::make_fs_marker(
+                    vpipe::media_line::Modality::Image, img) +
+                " There are three coloured shapes on a white background. "
+                "Name the colour of the shape in the top-left corner, the "
+                "one in the top-right corner and the one in the "
+                "bottom-right corner, exactly as: top-left: <colour>, "
+                "top-right: <colour>, bottom-right: <colour>", cfg);
+  ASSERT_TRUE(!texts.empty());
+  if (texts.empty()) { return; }
+  std::string all;
+  for (const auto& t : texts) { all += t; }
+  // the answer: after the reasoning block
+  const std::string end_mark = "think_end__|>";
+  const auto ee = all.rfind(end_mark);
+  const std::string ans =
+      ee == std::string::npos ? all : all.substr(ee + end_mark.size());
+  const std::string a = lower_(ans);
+  std::printf("[text_chat_stage.muse] layout: '%s'\n", ans.c_str());
+  // the last of each (the reply may restate the question first)
+  auto after = [&](const char* key) {
+    const auto at = a.rfind(key);
+    return at == std::string::npos ? std::string()
+                                   : a.substr(at, 30);
+  };
+  const bool swapped = std::getenv("VPIPE_MUSE_VIS_SWAP_POS") != nullptr &&
+                       std::atoi(std::getenv("VPIPE_MUSE_VIS_SWAP_POS"));
+  const bool right =
+      after("top-left").find("red") != std::string::npos &&
+      after("top-right").find("green") != std::string::npos &&
+      after("bottom-right").find("blue") != std::string::npos;
+  std::printf("[text_chat_stage.muse] layout read %s (positions %s)\n",
+              right ? "RIGHT" : "WRONG", swapped ? "swapped" : "(row, col)");
+  EXPECT_TRUE(right);
 }
 
 // DeepSeek-V4.1 with `mtp`: the stage loads the DSpark head (the model's

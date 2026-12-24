@@ -142,13 +142,13 @@ numel_(const TensorInfo& t)
 struct Plan {
   std::uint64_t src = 0, pic = 0, x = 0, n = 0, qkv = 0, y = 0, hid = 0,
                 g = 0, a = 0, b = 0, part = 0, stats = 0, heat = 0,
-                nrm = 0, nout = 0, color = 0, zb = 0;
+                nrm = 0, nout = 0, color = 0, zb = 0, taps = 0;
   static std::uint64_t pg(std::uint64_t v) { return v ? dev_bytes_(v) : 0; }
   std::uint64_t total() const
   {
     return pg(src) + pg(pic) + pg(x) + pg(n) + pg(qkv) + pg(y) + pg(hid) +
            pg(g) + pg(a) + pg(b) + pg(part) + pg(stats) + pg(heat) +
-           pg(nrm) + pg(nout) + pg(color) + pg(zb);
+           pg(nrm) + pg(nout) + pg(color) + pg(zb) + pg(taps);
   }
 };
 
@@ -228,13 +228,26 @@ plan_(const MetalSapiens2::Config& c, int crops, int h, int w)
     p.zb = 4u * (std::uint64_t)std::max(c.deconv[0], c.deconv[1]) * 2u;
     p.heat = (std::uint64_t)crops * (std::uint64_t)c.keypoints * 16u * kT *
              4u;
-  } else {
+  } else if (c.head == MetalSapiens2::Head::kNormal) {
     const std::uint64_t hw = (std::uint64_t)std::max(h, 1) *
                              (std::uint64_t)std::max(w, 1);
     p.pic = hw * 3u;
     p.nrm = 3u * MetalSapiens2::kInH * MetalSapiens2::kInW * 4u;
     p.nout = hw * 3u * 4u;
     p.color = hw * 3u;
+  } else {
+    // The matte: the picture, the four planes at 1024 x 768 and at the
+    // picture's size, and the stretch's taps (ints and floats, at most
+    // ceil(src / dst) + 2 a column or row).
+    const std::uint64_t hh = (std::uint64_t)std::max(h, 1);
+    const std::uint64_t ww = (std::uint64_t)std::max(w, 1);
+    p.pic = hh * ww * 3u;
+    p.nrm = 4u * MetalSapiens2::kInH * MetalSapiens2::kInW * 4u;
+    p.nout = hh * ww * 4u * 4u;
+    const std::uint64_t ow = MetalSapiens2::kInW, oh = MetalSapiens2::kInH;
+    const std::uint64_t nx = ow * ((ww + ow - 1) / ow + 2);
+    const std::uint64_t ny = oh * ((hh + oh - 1) / oh + 2);
+    p.taps = (ow + 1 + oh + 1) * 4u + (nx + ny) * 8u;
   }
   return p;
 }
@@ -311,8 +324,11 @@ MetalSapiens2::is_checkpoint(const std::string& file, Head* head)
   }
   const bool pose = find_(h, "decode_head.conv_pose.weight") != nullptr;
   const bool normal = find_(h, "decode_head.conv_normal.weight") != nullptr;
-  if (!pose && !normal) { return false; }
-  if (head != nullptr) { *head = pose ? Head::kPose : Head::kNormal; }
+  const bool matte = find_(h, "decode_head.conv_matting.weight") != nullptr;
+  if (!pose && !normal && !matte) { return false; }
+  if (head != nullptr) {
+    *head = pose ? Head::kPose : normal ? Head::kNormal : Head::kMatte;
+  }
   return true;
 }
 
@@ -322,7 +338,9 @@ MetalSapiens2::checkpoint_file(const std::string& path, Head want,
 {
   std::error_code ec;
   const fs::path p(path);
-  const char* what = want == Head::kPose ? "pose" : "normal";
+  const char* what = want == Head::kPose     ? "pose"
+                     : want == Head::kNormal ? "normal"
+                                             : "matting";
   auto fail = [&](const std::string& m) {
     if (err != nullptr) { *err = "sapiens2: " + m; }
     return std::string();
@@ -433,10 +451,13 @@ MetalSapiens2::config_from_file(const std::string& file, Config* out,
     if (c.deconv.size() != 2) {
       return fail("a pose head of other than two transposed convs");
     }
-  } else if (find_(h, "decode_head.conv_normal.weight") != nullptr) {
-    c.head = Head::kNormal;
+  } else if (find_(h, "decode_head.conv_normal.weight") != nullptr ||
+             find_(h, "decode_head.conv_matting.weight") != nullptr) {
+    const bool normal =
+        find_(h, "decode_head.conv_normal.weight") != nullptr;
+    c.head = normal ? Head::kNormal : Head::kMatte;
     if (find_(h, "decode_head.input_conv.0.weight") == nullptr) {
-      return fail("a normal head without its input conv");
+      return fail("a dense head without its input conv");
     }
     for (int i = 0;; ++i) {
       const auto* d =
@@ -451,18 +472,23 @@ MetalSapiens2::config_from_file(const std::string& file, Config* out,
       const auto* d = find_(h, fmt("decode_head.conv_layers.{}.weight", i)());
       if (d == nullptr) { break; }
       if (d->shape.size() != 4 || d->shape[2] != 3) {
-        return fail("a normal head conv not of kernel 3");
+        return fail("a dense head conv not of kernel 3");
       }
       c.nconv.push_back((int)d->shape[0]);
     }
     if (c.up.size() != 4) {
-      return fail("a normal head of other than four upsamplings (to "
+      return fail("a dense head of other than four upsamplings (to "
                   "1024 x 768)");
     }
-    const auto* fin = find_(h, "decode_head.conv_normal.weight");
-    if (fin->shape[0] != 3) { return fail("a normal head not of 3"); }
+    const auto* fin = find_(h, normal ? "decode_head.conv_normal.weight"
+                                      : "decode_head.conv_matting.weight");
+    if (fin->shape[0] != (normal ? 3 : 4)) {
+      return fail(normal ? "a normal head not of 3"
+                         : "a matting head not of 4 (colour and alpha)");
+    }
   } else {
-    return fail(fmt("'{}' has neither a pose nor a normal head", file)());
+    return fail(fmt("'{}' has neither a pose, a normal nor a matting head",
+                    file)());
   }
   for (const auto& t : h) {
     if (t.dtype != "F32" && t.dtype != "F16" && t.dtype != "BF16") {
@@ -524,7 +550,8 @@ MetalSapiens2::weight_bytes(const std::string& file, int i8_tier,
     const bool bias = k.size() > 5 && k.compare(k.size() - 5, 5, ".bias") == 0;
     if (k.find("deconv_layers.") != std::string::npos) {
       b += dev_bytes_((std::uint64_t)4 * t.shape[1] * 9 * t.shape[0] * 2u);
-    } else if (k.find("conv_normal.") != std::string::npos) {
+    } else if (k.find("conv_normal.") != std::string::npos ||
+               k.find("conv_matting.") != std::string::npos) {
       b += dev_bytes_(n * 4u);
     } else {
       b += dev_bytes_(n * 2u);
@@ -618,13 +645,17 @@ struct MetalSapiens2::Block {
 struct MetalSapiens2::Scratch {
   int crops = 0, h = 0, w = 0;
   SharedBuffer src, pic, x, n, qkv, y, hid, g, a, b, part, stats, heat, nrm,
-      nout, color, zb;
+      nout, color, zb, taps;
+  // The stretch's tables in `taps`: the x / y offsets, the indices', the
+  // weights' (elements of 4 bytes).
+  int tx_ofs = 0, ty_ofs = 0, tx_idx = 0, ty_idx = 0, tx_wt = 0, ty_wt = 0;
+  int taps_w = 0, taps_h = 0;   // the picture they were made for
   std::uint64_t bytes() const
   {
     std::uint64_t v = 0;
     for (const SharedBuffer* s : {&src, &pic, &x, &n, &qkv, &y, &hid, &g,
                                   &a, &b, &part, &stats, &heat, &nrm, &nout,
-                                  &color, &zb}) {
+                                  &color, &zb, &taps}) {
       v += s->byte_size();
     }
     return v;
@@ -740,6 +771,9 @@ MetalSapiens2::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
       {&m->_fn_resize, L, "s2_resize_pad"},
       {&m->_fn_nout, L, "s2_normal_out"},
       {&m->_fn_nresize, L, "s2_normal_resize"},
+      {&m->_fn_mout, L, "s2_matte_out"},
+      {&m->_fn_mresize, L, "s2_matte_resize"},
+      {&m->_fn_stretch, L, "s2_resize_taps"},
       {&m->_fn_in_part, S, "sp_in_partial"},
       {&m->_fn_in_reduce, S, "sp_in_reduce"},
       {&m->_fn_in_apply, S, "sp_in_apply"},
@@ -1182,8 +1216,11 @@ MetalSapiens2::load_weights_(std::string* err)
            _cfg.nconv[i]);
       c = _cfg.nconv[i];
     }
-    _fin_w = f("decode_head.conv_normal.weight");
-    _fin_b = f("decode_head.conv_normal.bias");
+    const char* fin = _cfg.head == Head::kNormal
+                          ? "decode_head.conv_normal."
+                          : "decode_head.conv_matting.";
+    _fin_w = f(std::string(fin) + "weight");
+    _fin_b = f(std::string(fin) + "bias");
   }
   return ok;
 }
@@ -1222,6 +1259,7 @@ MetalSapiens2::ensure_scratch_(int crops, int h, int w, std::string* err)
   mk(&s->nrm, p.nrm);
   mk(&s->nout, p.nout);
   mk(&s->color, p.color);
+  mk(&s->taps, p.taps);
   if (_hwconv) {
     mk(&s->zb, p.zb);
     if (ok && !s->zb.empty()) {
@@ -1658,7 +1696,7 @@ MetalSapiens2::pose_head_(ComputeEncoder& enc, int B)
 }
 
 void
-MetalSapiens2::normal_head_(ComputeEncoder& enc)
+MetalSapiens2::dense_head_(ComputeEncoder& enc)
 {
   // A picture: the input conv over the 64 x 48 patch tokens, then each
   // upsampling conv writing its PixelShuffle's map in the parity layout
@@ -1704,7 +1742,8 @@ MetalSapiens2::normal_head_(ComputeEncoder& enc)
     parity = false;
   }
   const unsigned N = (unsigned)(H * W);
-  enc.set_function(_fn_nout);
+  const bool matte = _cfg.head == Head::kMatte;
+  enc.set_function(matte ? _fn_mout : _fn_nout);
   enc.set_buffer(0, *cur, 0);
   enc.set_buffer(1, _fin_w, 0);
   enc.set_buffer(2, _fin_b, 0);
@@ -1712,7 +1751,7 @@ MetalSapiens2::normal_head_(ComputeEncoder& enc)
   enc.set_constant(4, N);
   enc.set_constant(5, c);
   enc.dispatch({N, 1, 1}, {256, 1, 1});
-  _flops.gemm((long long)N, 3, c);
+  _flops.gemm((long long)N, matte ? 4 : 3, c);
 }
 
 void
@@ -1735,6 +1774,101 @@ MetalSapiens2::canvas_(ComputeEncoder& enc, int w, int h, std::size_t row)
   enc.set_constant(10, kInW);
   enc.set_constant(11, sx);
   enc.set_constant(12, sy);
+  enc.dispatch({(unsigned)kInW, (unsigned)kInH, 3}, {32, 8, 1});
+}
+
+// ---- the matte's picture -------------------------------------------------
+
+void
+MetalSapiens2::matte_resize_mode(int h, int w, bool* area, bool* area_linear)
+{
+  // MattingResize: INTER_AREA where the width shrinks, else INTER_LINEAR;
+  // cv2 area-averages only where neither side grows (its scale >= 1 on
+  // both axes), and otherwise runs INTER_AREA on its bilinear path with
+  // INTER_AREA's own coefficients.
+  const bool inter_area = kInW < w;
+  *area = inter_area && h >= kInH;
+  *area_linear = inter_area && !*area;
+}
+
+void
+MetalSapiens2::matte_taps(int src, int dst, bool area, bool area_linear,
+                          Taps* out)
+{
+  out->ofs.assign((std::size_t)dst + 1, 0);
+  out->idx.clear();
+  out->wt.clear();
+  const double scale = (double)src / dst;
+  for (int d = 0; d < dst; ++d) {
+    out->ofs[(std::size_t)d] = (int)out->idx.size();
+    if (area) {
+      // cv2's computeResizeAreaTab (weights in double, stored float).
+      const double fs1 = d * scale, fs2 = fs1 + scale;
+      const double cell = std::min(scale, src - fs1);
+      int s1 = (int)std::ceil(fs1), s2 = (int)std::floor(fs2);
+      s2 = std::min(s2, src - 1);
+      s1 = std::min(s1, s2);
+      if (s1 - fs1 > 1e-3) {
+        out->idx.push_back(s1 - 1);
+        out->wt.push_back((float)((s1 - fs1) / cell));
+      }
+      for (int s = s1; s < s2; ++s) {
+        out->idx.push_back(s);
+        out->wt.push_back((float)(1.0 / cell));
+      }
+      if (fs2 - s2 > 1e-3) {
+        out->idx.push_back(s2);
+        out->wt.push_back(
+            (float)(std::min(std::min(fs2 - s2, 1.0), cell) / cell));
+      }
+      continue;
+    }
+    int s;
+    float f;
+    if (area_linear) {
+      s = (int)std::floor(d * scale);
+      f = (float)((d + 1) - (s + 1) * (1.0 / scale));
+      f = f <= 0 ? 0.0f : f - std::floor(f);
+    } else {
+      const float fx = (float)((d + 0.5) * scale - 0.5);
+      s = (int)std::floor(fx);
+      f = fx - (float)s;
+    }
+    if (s < 0) {
+      s = 0;
+      f = 0.0f;
+    }
+    if (s >= src - 1) {
+      s = src - 1;
+      f = 0.0f;
+    }
+    out->idx.push_back(s);
+    out->wt.push_back(1.0f - f);
+    out->idx.push_back(std::min(s + 1, src - 1));
+    out->wt.push_back(f);
+  }
+  out->ofs[(std::size_t)dst] = (int)out->idx.size();
+}
+
+void
+MetalSapiens2::stretch_(ComputeEncoder& enc, int w, int h, std::size_t row)
+{
+  Scratch& s = *_s;
+  enc.set_function(_fn_stretch);
+  enc.set_buffer(0, s.pic, 0);
+  enc.set_buffer(1, s.src, 0);
+  enc.set_buffer(2, s.taps, 0);
+  enc.set_constant(3, h);
+  enc.set_constant(4, (int)row);
+  enc.set_constant(5, kInH);
+  enc.set_constant(6, kInW);
+  enc.set_constant(7, s.tx_ofs);
+  enc.set_constant(8, s.ty_ofs);
+  enc.set_constant(9, s.tx_idx);
+  enc.set_constant(10, s.ty_idx);
+  enc.set_constant(11, s.tx_wt);
+  enc.set_constant(12, s.ty_wt);
+  (void)w;
   enc.dispatch({(unsigned)kInW, (unsigned)kInH, 3}, {32, 8, 1});
 }
 
@@ -1828,7 +1962,7 @@ MetalSapiens2::normals(const std::uint8_t* rgb, int w, int h,
     ComputeEncoder enc = _stream.begin_compute();
     canvas_(enc, w, h, row);
     encode_(enc, 1, 1, -1);
-    normal_head_(enc);
+    dense_head_(enc);
     enc.set_function(_fn_nresize);
     enc.set_buffer(0, _s->nrm, 0);
     enc.set_buffer(1, _s->nout, 0);
@@ -1852,23 +1986,113 @@ MetalSapiens2::normals(const std::uint8_t* rgb, int w, int h,
 }
 
 bool
+MetalSapiens2::matte(const std::uint8_t* rgb, int w, int h, std::size_t row,
+                     float* out, std::string* err)
+{
+  if (_cfg.head != Head::kMatte) {
+    if (err != nullptr) { *err = "sapiens2: not a matting model"; }
+    return false;
+  }
+  if (w <= 0 || h <= 0 || row < (std::size_t)w) {
+    if (err != nullptr) { *err = "sapiens2: an empty picture"; }
+    return false;
+  }
+  if (!ensure_scratch_(1, h, (int)row, err) || !reserve_accel_(1, err) ||
+      !matte_tables_(w, h, err)) {
+    return false;
+  }
+  std::memcpy(_s->pic.contents(), rgb, (std::size_t)3 * h * row);
+  _flops.begin();
+  {
+    ComputeEncoder enc = _stream.begin_compute();
+    stretch_(enc, w, h, row);
+    encode_(enc, 1, 1, -1);
+    dense_head_(enc);
+    enc.set_function(_fn_mresize);
+    enc.set_buffer(0, _s->nrm, 0);
+    enc.set_buffer(1, _s->nout, 0);
+    enc.set_constant(2, kInH);
+    enc.set_constant(3, kInW);
+    enc.set_constant(4, h);
+    enc.set_constant(5, w);
+    enc.dispatch({(unsigned)w, (unsigned)h, 1}, {32, 8, 1});
+  }
+  if (!commit_("a forward", err)) { return false; }
+  std::memcpy(out, _s->nout.contents(),
+              (std::size_t)h * w * 4u * sizeof(float));
+  return true;
+}
+
+bool
+MetalSapiens2::matte_tables_(int w, int h, std::string* err)
+{
+  Scratch& s = *_s;
+  if (s.taps_w == w && s.taps_h == h) { return true; }
+  bool area = false, al = false;
+  matte_resize_mode(h, w, &area, &al);
+  Taps tx, ty;
+  matte_taps(w, kInW, area, al, &tx);
+  matte_taps(h, kInH, area, al, &ty);
+  const std::size_t n = tx.ofs.size() + ty.ofs.size() + 2u * tx.idx.size() +
+                        2u * ty.idx.size();
+  if (n * 4u > s.taps.byte_size()) {
+    if (err != nullptr) { *err = "sapiens2: the stretch's taps overflow"; }
+    return false;
+  }
+  auto* p = static_cast<std::int32_t*>(s.taps.contents());
+  auto* f = static_cast<float*>(s.taps.contents());
+  std::size_t at = 0;
+  auto put_i = [&](const std::vector<int>& v) {
+    const int o = (int)at;
+    for (int x : v) { p[at++] = x; }
+    return o;
+  };
+  auto put_f = [&](const std::vector<float>& v) {
+    const int o = (int)at;
+    for (float x : v) { f[at++] = x; }
+    return o;
+  };
+  s.tx_ofs = put_i(tx.ofs);
+  s.ty_ofs = put_i(ty.ofs);
+  s.tx_idx = put_i(tx.idx);
+  s.ty_idx = put_i(ty.idx);
+  s.tx_wt = put_f(tx.wt);
+  s.ty_wt = put_f(ty.wt);
+  s.taps_w = w;
+  s.taps_h = h;
+  return true;
+}
+
+bool
 MetalSapiens2::probe(const std::uint8_t* img, int w, int h, std::size_t row,
-                     Probe* out, std::string* err)
+                     Probe* out, std::string* err, bool canvas)
 {
   const int D = _cfg.dim;
   const bool pose = _cfg.head == Head::kPose;
+  const bool matte = _cfg.head == Head::kMatte;
+  if (canvas) {
+    w = kInW;
+    h = kInH;
+    row = (std::size_t)kInW;
+  }
   if (!pose && (w <= 0 || h <= 0)) {
     if (err != nullptr) { *err = "sapiens2: an empty picture"; }
     return false;
   }
   if (!ensure_scratch_(1, pose ? 0 : h, pose ? 0 : (int)row, err) ||
-      !reserve_accel_(1, err)) {
+      !reserve_accel_(1, err) ||
+      (matte && !canvas && !matte_tables_(w, h, err))) {
     return false;
   }
   auto load_input = [&](ComputeEncoder& e) {
-    if (!pose) { canvas_(e, w, h, row); }
+    if (pose || canvas) { return; }
+    if (matte) {
+      stretch_(e, w, h, row);
+    } else {
+      canvas_(e, w, h, row);
+    }
   };
-  if (pose) {
+  if (pose || canvas) {
     std::memcpy(_s->src.contents(), img, (std::size_t)3 * kInH * kInW);
   } else {
     std::memcpy(_s->pic.contents(), img, (std::size_t)3 * h * row);
@@ -1912,7 +2136,7 @@ MetalSapiens2::probe(const std::uint8_t* img, int w, int h, std::size_t row,
                       (unsigned)_cfg.keypoints},
                      {32, 8, 1});
         } else {
-          normal_head_(e);
+          dense_head_(e);
         }
       })) {
     return false;
@@ -1934,7 +2158,8 @@ MetalSapiens2::probe(const std::uint8_t* img, int w, int h, std::size_t row,
     out->head.assign(hm, hm + (std::size_t)_cfg.keypoints * kHeatH * kHeatW);
   } else {
     const auto* nm = static_cast<const float*>(_s->nrm.contents());
-    out->head.assign(nm, nm + (std::size_t)3 * kInH * kInW);
+    out->head.assign(nm,
+                     nm + (std::size_t)(matte ? 4 : 3) * kInH * kInW);
   }
   return true;
 }

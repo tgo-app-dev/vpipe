@@ -21,7 +21,8 @@ namespace relayvsr {
 class Ops;
 }
 
-// SAPIENS 2 (facebook/sapiens2-{pose,normal}-{0.4b,0.8b,1b,5b}; Meta's
+// SAPIENS 2 (facebook/sapiens2-{pose,normal}-{0.4b,0.8b,1b,5b},
+// facebook/sapiens2-matting-1b; Meta's
 // Sapiens2 License -- see docs/POSE-ESTIMATE.md): a ViT pretrained on
 // human pictures, a picture of 1024 x 768 in, and one of two heads.
 //
@@ -55,6 +56,15 @@ class Ops;
 // keeping its aspect and padded (the release's NormalResizePadImage), the
 // normals cut back to it and resized to the picture.
 //
+// THE MATTING HEAD (dense/src/models/heads/matting_head.py): the normal
+// head's convs, a 1x1 conv to 4 and a sigmoid -- the person's colour
+// premultiplied by alpha (RGB) and the alpha matte. The picture is
+// STRETCHED to 1024 x 768 (the release's MattingResize, keep_ratio
+// False: cv2's INTER_AREA where the width shrinks, else INTER_LINEAR),
+// and the four planes resized back to the picture (F.interpolate
+// bilinear, align_corners False) and clipped to [0, 1], as vis_matting.py
+// does.
+//
 // Every weight held in f16 (the checkpoint is f32), the residual stream
 // f32, every other activation f16. A head dim the attention kernels do not
 // take (80, 76) is padded with zero lanes to 128 -- q|k|v's rows and the
@@ -76,7 +86,7 @@ class MetalSapiens2 {
   static constexpr int kPrefix = 9;                  // cls + 8 storage
   static constexpr int kHeatH = 256, kHeatW = 192;   // a heatmap
 
-  enum class Head { kPose, kNormal };
+  enum class Head { kPose, kNormal, kMatte };
 
   struct Config {
     Head head = Head::kPose;
@@ -91,8 +101,8 @@ class MetalSapiens2 {
     // keypoints.
     std::vector<int> deconv, conv;
     int keypoints = 0;
-    // The normal head: the upsampling convs' widths (each 4x before its
-    // shuffle) and the 3x3 convs'.
+    // The normal and matting heads: the upsampling convs' widths (each 4x
+    // before its shuffle) and the 3x3 convs'.
     std::vector<int> up, nconv;
     // The rope's periods (f32 as stored; rounded to bf16 at use).
     std::vector<float> periods;
@@ -169,6 +179,11 @@ class MetalSapiens2 {
   // [3, h, w] into `color` (null: none).
   bool normals(const std::uint8_t* rgb, int w, int h, std::size_t row,
                float* out, std::uint8_t* color, std::string* err);
+  // MATTE: a picture as above: planar f32 [4, h, w] into `out` -- the
+  // foreground's colour premultiplied by alpha (R, G, B) and the alpha,
+  // each in [0, 1].
+  bool matte(const std::uint8_t* rgb, int w, int h, std::size_t row,
+             float* out, std::string* err);
 
   // The canvas a picture of h x w is laid on (NormalResizePadImage):
   // resized to rw x rh at (left, top).
@@ -181,15 +196,34 @@ class MetalSapiens2 {
   // flip; or the normal model's padded picture), in the reference's
   // layouts: the stream after block 0 [P + T, D] f32, the backbone's
   // output [D, 64, 48], the head's output (pose: heatmaps [K, 256, 192];
-  // normal: the unit normals [3, 1024, 768] before the cut), and for
-  // normal the padded picture u8 [3, 1024, 768] it saw.
+  // normal: the unit normals [3, 1024, 768] before the cut; matte: the
+  // four planes [4, 1024, 768] after the sigmoid), and for normal and
+  // matte the picture u8 [3, 1024, 768] it saw.
   struct Probe {
     std::vector<float> layer0, backbone, head;
     std::vector<std::uint8_t> canvas;
   };
-  // Pose: `img` a crop [3, kInH, kInW]. Normal: a picture (w, h, row).
+  // Pose: `img` a crop [3, kInH, kInW]. Normal / matte: a picture (w, h,
+  // row) -- or, with `canvas` set, `img` IS the 1024 x 768 picture the
+  // network sees (a test feeding the reference's own resize).
   bool probe(const std::uint8_t* img, int w, int h, std::size_t row,
-             Probe* out, std::string* err);
+             Probe* out, std::string* err, bool canvas = false);
+
+  // The stretch MattingResize makes, as cv2.resize's taps: for each output
+  // column (row) the source columns (rows) and their weights. `area`:
+  // cv2's area averaging (INTER_AREA with neither side growing);
+  // `area_linear`: INTER_AREA's coefficients on cv2's bilinear path (one
+  // side growing); neither: INTER_LINEAR. Public for a test.
+  struct Taps {
+    std::vector<int> ofs;     // [dst + 1] into idx / wt
+    std::vector<int> idx;
+    std::vector<float> wt;
+  };
+  static void matte_taps(int src, int dst, bool area, bool area_linear,
+                         Taps* out);
+  // Which of those a picture of h x w takes.
+  static void matte_resize_mode(int h, int w, bool* area,
+                                bool* area_linear);
 
   // Whether the heads' 3x3 convs (and the pose head's transposed convs)
   // run on the hardware convolution: matrix cores, unless
@@ -243,9 +277,15 @@ class MetalSapiens2 {
   void encode_(metal_compute::ComputeEncoder& enc, int B, int flips,
                int stop_after);
   void pose_head_(metal_compute::ComputeEncoder& enc, int B);
-  void normal_head_(metal_compute::ComputeEncoder& enc);
+  // The normal and matting heads: their convs, then the last 1x1 conv
+  // (and the normals' unit length, or the matte's sigmoid) into s.nrm.
+  void dense_head_(metal_compute::ComputeEncoder& enc);
   void canvas_(metal_compute::ComputeEncoder& enc, int w, int h,
                std::size_t row);
+  void stretch_(metal_compute::ComputeEncoder& enc, int w, int h,
+                std::size_t row);
+  // The stretch's taps for a picture of h x w into the scratch.
+  bool matte_tables_(int w, int h, std::string* err);
   bool commit_(const char* what, std::string* err);
 
   Config _cfg;
@@ -258,7 +298,8 @@ class MetalSapiens2 {
 
   metal_compute::ComputeFunction _fn_patch, _fn_embed, _fn_rms, _fn_qk,
       _fn_add, _fn_swiglu, _fn_in_part, _fn_in_reduce, _fn_in_apply,
-      _fn_heat, _fn_resize, _fn_nout, _fn_nresize;
+      _fn_heat, _fn_resize, _fn_nout, _fn_nresize, _fn_mout, _fn_mresize,
+      _fn_stretch;
   // The gather conv: [shuf 0/1][bn 128 / 64 / 32].
   metal_compute::ComputeFunction _cv[2][3];
   metal_compute::ComputeFunction _fn_attn[12];
@@ -282,7 +323,7 @@ class MetalSapiens2 {
   std::vector<std::unique_ptr<Block>> _blocks;
   // Pose: the transposed convs' parity weights, the 1x1 convs and the
   // last; normal: the input conv, the upsampling convs (rows in parity
-  // order), the 3x3 convs and the last (f32 [3, C] + [3]).
+  // order), the 3x3 convs and the last (f32 [3, C] + [3]; matte [4, C]).
   std::vector<metal_compute::SharedBuffer> _hw, _hb;
   std::vector<char> _hio;   // _hw[i] is HWIO (the hardware convolution)
   metal_compute::SharedBuffer _fin_w, _fin_b, _flip;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 namespace vpipe::genai {
 
@@ -85,6 +86,63 @@ gguf_to_inkling2_dspark_config(const GgufFile& g, ModelConfig* out)
   out->vocab_size = 1;
   out->rms_eps = 1e-6f;
   return out->n_layers > 0 && out->hidden > 0;
+}
+
+bool
+gguf_to_muse_glimmer_config(const GgufFile& g, ModelConfig* out)
+{
+  const auto arch = g.get_string("general.architecture");
+  if (!arch || *arch != "muse-glimmer") { return false; }
+  const std::string a = "muse-glimmer.";
+  auto gi = [&](const std::string& k, std::int64_t d) {
+    const auto v = g.get_int(a + k);
+    return v ? *v : d;
+  };
+  *out = ModelConfig{};
+  out->architecture = "MuseGlimmerForConditionalGeneration";
+  out->n_layers = (int)gi("block_count", 0);
+  out->hidden = (int)gi("embedding_length", 0);
+  out->ffn_inner = (int)gi("feed_forward_length", 0);
+  out->n_heads = (int)gi("attention.head_count", 0);
+  out->n_kv_heads = (int)gi("attention.head_count_kv", 0);
+  out->head_dim = (int)gi("attention.key_length", 0);
+  if (const GgufFile::Tensor* t = g.tensor("token_embd.weight");
+      t != nullptr && t->dims.size() == 2) {
+    out->vocab_size = (int)t->dims[1];
+  }
+  out->max_position_embeddings = (int)gi("context_length", 0);
+  out->rms_eps = 1e-5f;
+  out->tie_word_embeddings = false;
+  return out->n_layers > 0 && out->hidden > 0 && out->vocab_size > 0;
+}
+
+bool
+gguf_to_muse_glimmer_vision_config(const GgufFile& g, ModelConfig* out)
+{
+  const auto arch = g.get_string("general.architecture");
+  const auto vp = g.get_string("clip.projector_type");
+  const auto vp2 = g.get_string("clip.vision.projector_type");
+  auto is_muse = [](const std::optional<std::string>& v) {
+    return v && v->rfind("muse-glimmer", 0) == 0;
+  };
+  if (!arch || *arch != "clip" || !(is_muse(vp) || is_muse(vp2))) {
+    return false;
+  }
+  auto gi = [&](const char* k) -> int {
+    const auto v = g.get_int(k);
+    return v ? (int)*v : 0;
+  };
+  *out = ModelConfig{};
+  out->architecture = "MuseGlimmerVisionModel";
+  out->n_layers = gi("clip.vision.block_count");
+  out->hidden = gi("clip.vision.embedding_length");
+  out->ffn_inner = gi("clip.vision.feed_forward_length");
+  out->n_heads = gi("clip.vision.attention.head_count");
+  out->n_kv_heads = out->n_heads;
+  out->head_dim = out->n_heads > 0 ? out->hidden / out->n_heads : 0;
+  out->vocab_size = 1;
+  out->rms_eps = 1e-5f;
+  return out->n_layers > 0 && out->hidden > 0 && out->n_heads > 0;
 }
 
 GgufInkling2Converter::GgufInkling2Converter(const GgufFile* gguf)

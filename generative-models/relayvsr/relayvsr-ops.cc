@@ -463,6 +463,73 @@ Ops::held_gc(int K) const
   return _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
 }
 
+bool
+Ops::form(int K, const fp8::Weight* q, Form* out, std::string* err)
+{
+  *out = Form{};
+  if (q == nullptr) {
+    out->gc = held_gc(K);
+    return true;
+  }
+  if (q->format != fp8::Format::kI8 || !_bf16 ||
+      (q->rot_group != 0 && K % q->rot_group != 0)) {
+    if (err != nullptr) {
+      *err = "relayvsr: an 8-bit weight this model does not run";
+    }
+    return false;
+  }
+  if (!_x8) {
+    auto x = std::make_unique<fp8::Expander>();
+    if (!x->load(_mc) || !x->int8_valid()) {
+      if (err != nullptr) {
+        *err = "relayvsr: the int8 widening kernels are missing";
+      }
+      return false;
+    }
+    _x8 = std::move(x);
+  }
+  out->rot = q->rot_group;
+  // load_int8_'s three routes, in its order.
+  if (_i8 && _i8->convrot_available() &&
+      convrot_native(K, _i8_tier, q->rot_group) &&
+      _i8->fast_group(K) == I8GemmContext::kTokenGroup) {
+    out->cr = true;
+    out->i8 = true;
+    out->gc = I8GemmContext::kTokenGroup;
+    return true;
+  }
+  out->gc = _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
+  out->i8 = true;   // stored, or the fast layout's source
+  return true;
+}
+
+bool
+Ops::rebuild_held(ComputeEncoder& enc, const Proj& p,
+                  const SharedBuffer& tmp) const
+{
+  if (!_i8 || p.gc == 0 || p.cr || p.codes.empty() || p.scales.empty()) {
+    return false;
+  }
+  const std::size_t nk = (std::size_t)p.n * (std::size_t)p.k;
+  const SharedBuffer* src = &p.w;
+  if (!p.i8.empty()) {
+    if (!_x8 || p.i8s.empty() || tmp.byte_size() < nk * 2) { return false; }
+    fp8::Codes c;
+    c.codes = &p.i8;
+    c.format = fp8::Format::kI8;
+    c.scale = &p.i8s;
+    c.per_row = true;
+    c.rot_group = p.rot;
+    if (!_x8->encode(enc, c, tmp, (std::size_t)p.n, (std::size_t)p.k)) {
+      return false;
+    }
+    src = &tmp;
+  }
+  if (src->byte_size() < nk * 2) { return false; }
+  return _i8->encode_quant_fast(enc, *src, p.codes, p.scales, p.gc, p.n,
+                                p.k);
+}
+
 Proj
 Ops::hold_(WeightSet& ws, const std::string& entry, Proj p, int gc,
            const std::function<SharedBuffer()>& elt)

@@ -22,7 +22,8 @@ namespace vpipe::genai {
 // list LoadedLanguageModel picks its exec by); kNone for any other -- a
 // plugin's arch, or one no exec takes.
 enum class LmFamily {
-  kNone, kQwen, kGemma, kLlama, kDeepseekV41, kLfm3, kInkling2
+  kNone, kQwen, kGemma, kLlama, kDeepseekV41, kLfm3, kInkling2,
+  kMuseGlimmer
 };
 LmFamily lm_family(const std::string& architecture);
 

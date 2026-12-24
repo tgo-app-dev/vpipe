@@ -80,13 +80,24 @@ lk_(int j, int c)
 
 // One tile of 32 outputs (nb ..) over K, rows 1..8 (R16 false) or 9..16:
 // B bits (4 / 8 affine at group G; 16 the dense elt weight).
-template <int B, int G, int SK, bool R16>
+// Q4U: the weight is Muse Glimmer's q4u (ops/muse_glimmer.metal: a row
+// record [codes K/2 | uchar2 (scale, min) a group of 32 | half2 (d,
+// dmin) a 256 | pad to 16 bytes]; the codes are w4g32's), the group's
+// scale d sc and bias -dmin m formed in f32 from the record; scales /
+// biases unread. OT the output type: elt, or float with y = scale * sum
+// tanh-capped at cap > 0 (a head's logits).
+template <int B, int G, int SK, bool R16, bool Q4U = false,
+          typename OT = elt>
 METAL_FUNC void
 rows_impl(const device uint* wq, const device elt* scales,
-          const device elt* biases, const device elt* x, device elt* y,
+          const device elt* biases, const device elt* x, device OT* y,
           const int K, const int N, const int rows, const uint tgn,
-          const uint sgid, const uint lane, threadgroup float* red)
+          const uint sgid, const uint lane, threadgroup float* red,
+          const float oscale = 1.0f, const float ocap = 0.0f)
 {
+  static_assert(!Q4U || (B == 4 && G == 32), "q4u is w4g32's codes");
+  // a q4u row record's words, and where its scales and d's start (bytes)
+  const uint rec = (uint)((K / 2 + K / 16 + K / 64 + 15) / 16 * 16);
   constexpr bool kDense = B == 16;
   using mt = typename metal::conditional<kDense, elt, half>::type;
   using fm8 = vec<mt, 8>;
@@ -112,6 +123,7 @@ rows_impl(const device uint* wq, const device elt* scales,
     for (int i = 0; i < 2; ++i) {
       const uint r = (uint)min(nb + 16 * h + fr + 8 * i, N - 1);
       woff[h][i] = kDense ? r * (uint)K + (uint)(KT * qd)
+                   : Q4U  ? r * (rec / 4) + (uint)(KT * qd * B / 32)
                           : r * (uint)(K * B / 32) + (uint)(KT * qd * B / 32);
     }
   }
@@ -120,11 +132,49 @@ rows_impl(const device uint* wq, const device elt* scales,
   uint eoff[2];
   STEEL_PRAGMA_UNROLL
   for (int h = 0; h < 2; ++h) {
-    eoff[h] = (uint)min(nb + 16 * h + fn, N - 4) * (uint)gpr;
+    eoff[h] = Q4U ? (uint)min(nb + 16 * h + fn, N - 4) * rec
+                  : (uint)min(nb + 16 * h + fn, N - 4) * (uint)gpr;
   }
+  const device uchar* wb = (const device uchar*)wq;
   ff acc[2] = {ff(0.0f), ff(0.0f)};
   const int nsteps = K / G;
-  for (int st = (int)sgid; st < nsteps; st += SK) {
+  // q4u: a simdgroup takes QSPB consecutive steps in turn (its rows'
+  // QSPB scales and mins one load a row, d / dmin one), else a step.
+  // MEASURED on an M5 Ultra (Muse Glimmer's decode step, 16 simdgroups):
+  // 1 step 27.8 ms, 2 25.9, 4 27.0, 8 35.2 (a super-block's 8 leave
+  // simdgroups idle: K 6656 is 26 of them)
+#ifndef QMV_NAX_QSPB
+#define QMV_NAX_QSPB 2
+#endif
+  constexpr int SPB = Q4U ? QMV_NAX_QSPB : 1;
+  uint smw[2][4][SPB > 1 ? SPB / 2 : 1];
+  half2 dds[2][4];
+  for (int st0 = (int)sgid * SPB; st0 < nsteps; st0 += SK * SPB) {
+  if constexpr (Q4U) {
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (int c = 0; c < 4; ++c) {
+        const device uchar* row = wb + eoff[h] + (uint)c * rec;
+        const device uchar* sp = row + K / 2 + st0 * 2;
+        if constexpr (SPB == 8) {
+          const uint4 q = *(const device uint4*)sp;
+          smw[h][c][0] = q.x; smw[h][c][1] = q.y;
+          smw[h][c][2] = q.z; smw[h][c][3] = q.w;
+        } else if constexpr (SPB == 4) {
+          const uint2 q = *(const device uint2*)sp;
+          smw[h][c][0] = q.x; smw[h][c][1] = q.y;
+        } else if constexpr (SPB == 2) {
+          smw[h][c][0] = *(const device uint*)sp;
+        }
+        dds[h][c] =
+            ((const device half2*)(row + K / 2 + K / 16))[st0 / 8];
+      }
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (int sj = 0; sj < SPB; ++sj) {
+    const int st = st0 + sj;
     const int kof = st * G;
     // x: this thread's KT values of its rows, as the matmul's type, and
     // (affine) their sum over the group: the four lanes of a row
@@ -245,8 +295,25 @@ rows_impl(const device uint* wq, const device elt* scales,
       for (int h = 0; h < 2; ++h) {
         STEEL_PRAGMA_UNROLL
         for (int c = 0; c < 4; ++c) {
-          const uint gi = eoff[h] + (uint)(c * gpr + st);
-          const float sv = (float)scales[gi], bv = (float)biases[gi];
+          float sv, bv;
+          if constexpr (Q4U) {
+            const half2 d = SPB > 1 ? dds[h][c]
+                : ((const device half2*)(wb + eoff[h] + (uint)c * rec +
+                                         K / 2 + K / 16))[st / 8];
+            uint g2;
+            if constexpr (SPB > 1) {
+              g2 = (smw[h][c][sj / 2] >> (16 * (sj & 1))) & 0xFFFFu;
+            } else {
+              g2 = ((const device ushort*)(wb + eoff[h] + (uint)c * rec +
+                                           K / 2))[st];
+            }
+            sv = float(d.x) * float(g2 & 0xFFu);
+            bv = -float(d.y) * float(g2 >> 8);
+          } else {
+            const uint gi = eoff[h] + (uint)(c * gpr + st);
+            sv = (float)scales[gi];
+            bv = (float)biases[gi];
+          }
           acc[h][c] = fma(sv, cg[h][c], fma(bv, xs0, acc[h][c]));
           if (R16) {
             acc[h][4 + c] =
@@ -255,6 +322,7 @@ rows_impl(const device uint* wq, const device elt* scales,
         }
       }
     }
+  }
   }
   // the simdgroups' partials, added in order
   if (SK > 1) {
@@ -289,10 +357,167 @@ rows_impl(const device uint* wq, const device elt* scales,
     for (int h = 0; h < 2; ++h) {
       const int n0 = nb + 16 * h + fn;
       if (n0 >= N) { continue; }
-      vec<elt, 4> o;
+      vec<OT, 4> o;
       STEEL_PRAGMA_UNROLL
-      for (int c = 0; c < 4; ++c) { o[c] = (elt)acc[h][4 * i + c]; }
-      *(device vec<elt, 4>*)(y + (long)m * N + n0) = o;
+      for (int c = 0; c < 4; ++c) {
+        float v = acc[h][4 * i + c];
+        if (!is_same<OT, elt>::value) {
+          v *= oscale;
+          if (ocap > 0.0f) { v = ocap * precise::tanh(v / ocap); }
+        }
+        o[c] = (OT)v;
+      }
+      *(device vec<OT, 4>*)(y + (long)m * N + n0) = o;
+    }
+  }
+}
+
+// q4u, a GROUP a thread (the "wide" form): a super-step is 128 of K, four
+// groups of 32; thread qd (of a fragment row's four) owns group 4 S + qd
+// whole -- one 16-byte load of its row's codes, its (scale, min), its
+// (d, dmin) -- and dequantizes it into the right operand (w = d sc q -
+// dmin m in f32, rounded once to half), so the matmul accumulates the
+// output straight: no per-group epilogue, no x sums. The per-group form
+// (rows_impl's Q4U path) loads 4 bytes a row a group a thread with the
+// scales apart. MEASURED on an M5 Ultra (Muse Glimmer's gate / down / q
+// at one row): per-group 780 / 780 / 540-620 GB/s, this 750-830 / 820 /
+// 700-720, the ALU tile 900 / 840 / 850; the decode step 24.6 -> 23.5 ms.
+// WHY IT STOPS SHORT OF THE ALU TILE: the fragment gives a simdgroup 32
+// weight rows, four threads a row, so it reads each row in 64-byte
+// pieces; with the codes tiled 32 rows x 128 of K contiguous the same
+// kernel ran 870-985 GB/s, the matmul replaced by a plain sum no faster
+// than with it (the matrix units are not the limit), and with N 4096 (q)
+// 128 tiles do not fill the GPU at all. Also measured and dropped: two
+// groups a thread (a full line a row: slower, registers), a register
+// double buffer of the next super-step (10-40% slower), a tree reduction
+// of the splits (a tie), the dequant in half (as fast; the logits 2x
+// further from the reference: the group's scale rounded before the fma).
+template <int SK, bool R16, typename OT = elt>
+METAL_FUNC void
+q4w_impl(const device uint* wq, const device elt* x, device OT* y,
+         const int K, const int N, const int rows, const uint tgn,
+         const uint sgid, const uint lane, threadgroup float* red,
+         const float oscale = 1.0f, const float ocap = 0.0f)
+{
+  using fm8 = vec<half, 8>;
+  const uint rec = (uint)((K / 2 + K / 16 + K / 64 + 15) / 16 * 16);
+  const short2 sc = Frag::get_coord();
+  const int fn = sc.x, fr = sc.y, qd = fn / 4;
+  const int nb = (int)tgn * 32;
+  const bool v0 = fr < rows, v1 = R16 && fr + 8 < rows;
+  const device elt* x0 = x + (uint)((v0 ? fr : 0) * K + 32 * qd);
+  const device elt* x1 = x + (uint)((v1 ? fr + 8 : 0) * K + 32 * qd);
+  const device uchar* wb = (const device uchar*)wq;
+  // this thread's weight rows' records (h, i -> nb + 16 h + fr + 8 i)
+  const device uchar* rw[2][2];
+  STEEL_PRAGMA_UNROLL
+  for (int h = 0; h < 2; ++h) {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 2; ++i) {
+      const uint r = (uint)min(nb + 16 * h + fr + 8 * i, N - 1);
+      rw[h][i] = wb + r * rec;
+    }
+  }
+  ff acc[2] = {ff(0.0f), ff(0.0f)};
+  const int nss = K / 128;
+  for (int ss = (int)sgid; ss < nss; ss += SK) {
+    const int g = 4 * ss + qd;              // this thread's group
+    vec<elt, 8> xa[4], xb[4];
+    STEEL_PRAGMA_UNROLL
+    for (int u = 0; u < 4; ++u) {
+      xa[u] = v0 ? *(const device vec<elt, 8>*)(x0 + 128 * ss + 8 * u)
+                 : vec<elt, 8>(0);
+      xb[u] = v1 ? *(const device vec<elt, 8>*)(x1 + 128 * ss + 8 * u)
+                 : vec<elt, 8>(0);
+    }
+    uint4 cw[2][2];
+    float2 sb[2][2];                        // (d sc, -dmin m)
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < 2; ++i) {
+        const device uchar* row = rw[h][i];
+        cw[h][i] = *(const device uint4*)(row + 16 * g);
+        const uchar2 m = ((const device uchar2*)(row + K / 2))[g];
+        const half2 d = ((const device half2*)(row + K / 2 + K / 16))[g / 8];
+        sb[h][i] = float2(float(d.x) * float(m.x), -float(d.y) * float(m.y));
+      }
+    }
+    // word u of the group: mma 2u takes nibbles {0, 4, 1, 5}, 2u + 1
+    // {2, 6, 3, 7} (the pair trick's order); x likewise
+    STEEL_PRAGMA_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const int u = j >> 1, o = (j & 1) * 2;
+      fm8 a;
+      a[0] = (half)xa[u][o + 0]; a[1] = (half)xa[u][o + 4];
+      a[2] = (half)xa[u][o + 1]; a[3] = (half)xa[u][o + 5];
+      a[4] = (half)xb[u][o + 0]; a[5] = (half)xb[u][o + 4];
+      a[6] = (half)xb[u][o + 1]; a[7] = (half)xb[u][o + 5];
+      fm8 bf[2];
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < 2; ++i) {
+          const uint w = cw[h][i][u];
+          const float2 s2 = float2(sb[h][i].x), b2 = float2(sb[h][i].y);
+          const float2 q0 = float2(pair_((w >> (4 * o)) & 0x000F000Fu));
+          const float2 q1 = float2(pair_((w >> (4 * o + 4)) & 0x000F000Fu));
+          const half2 e0 = half2(fma(q0, s2, b2));
+          const half2 e1 = half2(fma(q1, s2, b2));
+          bf[h][4 * i + 0] = e0.x;
+          bf[h][4 * i + 1] = e0.y;
+          bf[h][4 * i + 2] = e1.x;
+          bf[h][4 * i + 3] = e1.y;
+        }
+      }
+      Frag::template mma<float, half, half>(acc[0], acc[1], a,
+                                            metal::false_type{}, bf[0],
+                                            bf[1], metal::true_type{});
+    }
+  }
+  if (SK > 1) {
+    if (sgid > 0) {
+      threadgroup float* r = red + (sgid - 1) * (16 * 32);
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int e = 0; e < 8; ++e) {
+          r[(h * 8 + e) * 32 + lane] = acc[h][e];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid > 0) { return; }
+    for (int s = 1; s < SK; ++s) {
+      const threadgroup float* r = red + (s - 1) * (16 * 32);
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int e = 0; e < 8; ++e) {
+          acc[h][e] += r[(h * 8 + e) * 32 + lane];
+        }
+      }
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (int i = 0; i < 2; ++i) {
+    const int m = fr + 8 * i;
+    if (m >= rows) { continue; }
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      const int n0 = nb + 16 * h + fn;
+      if (n0 >= N) { continue; }
+      vec<OT, 4> o;
+      STEEL_PRAGMA_UNROLL
+      for (int c = 0; c < 4; ++c) {
+        float v = acc[h][4 * i + c];
+        if (!is_same<OT, elt>::value) {
+          v *= oscale;
+          if (ocap > 0.0f) { v = ocap * precise::tanh(v / ocap); }
+        }
+        o[c] = (OT)v;
+      }
+      *(device vec<OT, 4>*)(y + (long)m * N + n0) = o;
     }
   }
 }
@@ -328,9 +553,76 @@ rows_impl(const device uint* wq, const device elt* scales,
   QMV_NAX_ROWS(qmv_nax_##FMT##_s8_r16, B, G, 8, true)
 
 QMV_NAX_ROWS_SET(w4g64, 4, 64)
+QMV_NAX_ROWS_SET(w4g32, 4, 32)
 QMV_NAX_ROWS_SET(w8g64, 8, 64)
 QMV_NAX_ROWS_SET(w8g32, 8, 32)
 QMV_NAX_ROWS_SET(dense, 16, 64)
+
+// Muse Glimmer's q4u (row records; see rows_impl): elt out, and f32 out
+// with the head's scale and cap (buffers 8, 9).
+#define QMV_NAX_Q4U(NAME, SK, R16, OT)                                       \
+  kernel void NAME(const device uint* w [[buffer(0)]],                       \
+                   const device elt* scales [[buffer(1)]],                   \
+                   const device elt* biases [[buffer(2)]],                   \
+                   const device elt* x [[buffer(3)]],                        \
+                   device OT* y [[buffer(4)]],                               \
+                   constant int& K [[buffer(5)]],                            \
+                   constant int& N [[buffer(6)]],                            \
+                   constant int& rows [[buffer(7)]],                         \
+                   constant float& oscale [[buffer(8)]],                     \
+                   constant float& ocap [[buffer(9)]],                       \
+                   uint3 tgid [[threadgroup_position_in_grid]],              \
+                   uint sgid [[simdgroup_index_in_threadgroup]],             \
+                   uint lane [[thread_index_in_simdgroup]])                  \
+  {                                                                          \
+    threadgroup float red[SK > 1 ? (SK - 1) * 16 * 32 : 1];                  \
+    rows_impl<4, 32, SK, R16, true, OT>(w, scales, biases, x, y, K, N, rows, \
+                                        tgid.y, sgid, lane, red, oscale,     \
+                                        ocap);                               \
+  }
+#define QMV_NAX_Q4U_SET(SK)                                                  \
+  QMV_NAX_Q4U(qmv_nax_q4u_s##SK, SK, false, elt)                             \
+  QMV_NAX_Q4U(qmv_nax_q4u_s##SK##_r16, SK, true, elt)                        \
+  QMV_NAX_Q4U(qmv_nax_q4u_s##SK##_f32, SK, false, float)                     \
+  QMV_NAX_Q4U(qmv_nax_q4u_s##SK##_r16_f32, SK, true, float)
+QMV_NAX_Q4U_SET(1)
+QMV_NAX_Q4U_SET(2)
+QMV_NAX_Q4U_SET(4)
+QMV_NAX_Q4U_SET(8)
+QMV_NAX_Q4U_SET(16)
+
+// ...the wide form (q4w_impl): a group a thread, dequantized into the
+// operand; requires K % 128 == 0
+#define QMV_NAX_Q4W(NAME, SK, R16, OT)                                       \
+  kernel void NAME(const device uint* w [[buffer(0)]],                       \
+                   const device elt* scales [[buffer(1)]],                   \
+                   const device elt* biases [[buffer(2)]],                   \
+                   const device elt* x [[buffer(3)]],                        \
+                   device OT* y [[buffer(4)]],                               \
+                   constant int& K [[buffer(5)]],                            \
+                   constant int& N [[buffer(6)]],                            \
+                   constant int& rows [[buffer(7)]],                         \
+                   constant float& oscale [[buffer(8)]],                     \
+                   constant float& ocap [[buffer(9)]],                       \
+                   uint3 tgid [[threadgroup_position_in_grid]],              \
+                   uint sgid [[simdgroup_index_in_threadgroup]],             \
+                   uint lane [[thread_index_in_simdgroup]])                  \
+  {                                                                          \
+    (void)scales; (void)biases;                                              \
+    threadgroup float red[SK > 1 ? (SK - 1) * 16 * 32 : 1];                  \
+    q4w_impl<SK, R16, OT>(w, x, y, K, N, rows, tgid.y, sgid, lane, red,      \
+                              oscale, ocap);                                 \
+  }
+#define QMV_NAX_Q4W_SET(SK)                                                  \
+  QMV_NAX_Q4W(qmv_nax_q4w_s##SK, SK, false, elt)                             \
+  QMV_NAX_Q4W(qmv_nax_q4w_s##SK##_r16, SK, true, elt)                        \
+  QMV_NAX_Q4W(qmv_nax_q4w_s##SK##_f32, SK, false, float)                     \
+  QMV_NAX_Q4W(qmv_nax_q4w_s##SK##_r16_f32, SK, true, float)
+QMV_NAX_Q4W_SET(1)
+QMV_NAX_Q4W_SET(2)
+QMV_NAX_Q4W_SET(4)
+QMV_NAX_Q4W_SET(8)
+QMV_NAX_Q4W_SET(16)
 // ...a dense row 32 values a thread a step (128 of K): inside a decode's
 // long command buffers 16-byte loads ran 30% slower (the 8-wide GEMVs'
 // trap); profiled a section at a time the two are the same

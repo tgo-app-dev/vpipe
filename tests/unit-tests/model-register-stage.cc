@@ -923,6 +923,22 @@ TEST(model_register_stage, minimax_h3_comfy_repack_partitions)
   EXPECT_TRUE(detect_model_dir(both.string()).model_type.empty());
 }
 
+// Records no folder can tell apart: another record of the same repo
+// pinning the very same files (one file catalogued for two parents --
+// HyperFlow's for FL2VA and Ref2VA). Detection takes neither (an exact
+// tie names none: catalog_pick_present_), and must never take the OTHER.
+static bool
+has_twin_(const ModelCatalogEntry& e)
+{
+  for (const ModelCatalogEntry& o : model_catalog()) {
+    if (&o != &e && o.hf_path == e.hf_path && o.files == e.files &&
+        !e.files.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // EVERY catalogued MiniMax-H3 supplement, laid out as its own repo and
 // detected back.
 //
@@ -949,9 +965,12 @@ TEST(model_register_stage, minimax_h3_supplements_detect_as_themselves)
     filesystem::create_directories(dir, ec);
     for (const string& f : e.files) { write_file_(dir, f, "x"); }
     const DetectedModel d = detect_model_dir(dir.string(), e.hf_path);
-    const bool ok = d.model_type == e.model_type
-                    && d.parent_model_type == e.parent_model_type
-                    && d.variant == e.variant;
+    // A twin's tie: nothing detected, never the twin's parent.
+    const bool ok = has_twin_(e)
+                        ? d.model_type.empty() && d.parent_model_type.empty()
+                        : d.model_type == e.model_type
+                              && d.parent_model_type == e.parent_model_type
+                              && d.variant == e.variant;
     if (!ok) {
       std::printf("[h3_supp] %-46s -> type %-18s parent %-18s variant %s\n",
                   e.name.c_str(), d.model_type.c_str(),
@@ -1056,8 +1075,11 @@ TEST(model_register_stage, every_pinned_catalogue_entry_detects_as_itself)
     for (const string& f : e.files) { write_file_(dir, f, "x"); }
     const DetectedModel d = detect_model_dir(dir.string(), e.hf_path);
     ++checked;
-    if (d.model_type != e.model_type || d.variant != e.variant
-        || d.parent_model_type != e.parent_model_type) {
+    // A twin's tie: nothing detected, never the twin's parent.
+    const bool twin_ok = has_twin_(e) && d.model_type.empty() &&
+                         d.parent_model_type.empty();
+    if (!twin_ok && (d.model_type != e.model_type || d.variant != e.variant
+                     || d.parent_model_type != e.parent_model_type)) {
       ++wrong;
       std::printf("[catalog_detect] %-52s wanted %-22s got %-22s\n",
                   e.name.c_str(), e.model_type.c_str(), d.model_type.c_str());

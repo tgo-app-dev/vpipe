@@ -38,7 +38,7 @@ WaveletColorFix::ensure_(int H, int W)
 
 bool
 WaveletColorFix::apply(float* x, const float* ref, int H, int W, int levels,
-                       std::string* err)
+                       std::string* err, int max_dilation)
 {
   auto fail = [&](const char* m) {
     if (err != nullptr) { *err = m; }
@@ -68,7 +68,9 @@ WaveletColorFix::apply(float* x, const float* ref, int H, int W, int levels,
         enc.set_buffer(1, *to);
         enc.set_constant(2, H);
         enc.set_constant(3, W);
-        enc.set_constant(4, 1 << l);
+        enc.set_constant(4, max_dilation > 0
+                                ? std::min(1 << l, max_dilation)
+                                : 1 << l);
         enc.dispatch({(unsigned)W, (unsigned)H, 3u}, {32, 8, 1});
         std::swap(from, to);
       }
