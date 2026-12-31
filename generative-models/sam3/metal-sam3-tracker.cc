@@ -10,6 +10,7 @@
 #include "generative-models/weight-set.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -1418,6 +1419,15 @@ MetalSam3::track_frame_(Track& tr,
   // ---- phase A: features, memory, decoders ----
   std::vector<SharedBuffer> probe_pix((std::size_t)n);
   _vops->tune_pending();
+  relayvsr::Profile prof("a tracked frame", "VPIPE_SAM3_PROFILE", "SAM 3");
+  _prof = prof.on() ? &prof : nullptr;
+  struct ProfOff {
+    relayvsr::Profile** p;
+    ~ProfOff() { *p = nullptr; }
+  } prof_off{&_prof};
+  auto mark = [&](ComputeEncoder& enc, const char* c) {
+    if (_prof != nullptr) { _prof->mark(enc, c); }
+  };
   {
     ComputeEncoder enc = _stream.begin_compute();
     if (from_rgb_) {
@@ -1426,11 +1436,13 @@ MetalSam3::track_frame_(Track& tr,
       enc.set_buffer(1, s.pv, 0);
       enc.dispatch({3u * kIn * kIn, 1, 1}, {256, 1, 1});
     }
+    mark(enc, "pixels");
     vision_(enc, -1);
     const SharedBuffer* outs[3] = {&t.t0, &t.t1, &t.t2};
     neck_(enc, t.fpn, outs);
     proj(enc, t.t0, 0, t.conv_s0, t.f0, 0, kMPix);
     proj(enc, t.t1, 0, t.conv_s1, t.f1, 0, kS1 * kS1);
+    mark(enc, "neck");
     if (text != nullptr) {
       // The detector over the same ViT output: the prompt's instances.
       const SharedBuffer* douts[3] = {&s.fpn0, &s.fpn1, &s.fpn2};
@@ -1458,6 +1470,7 @@ MetalSam3::track_frame_(Track& tr,
       }
       decode(enc, i);
     }
+    mark(enc, "memory-attn+decode");
   }
   if (!commit_("a tracked frame", err)) { return false; }
 
@@ -1779,12 +1792,16 @@ MetalSam3::track_frame_(Track& tr,
     for (int i = 0; i < n; ++i) {
       const Pick& pk = picks[(std::size_t)i];
       TrackMemory& m = recs[(std::size_t)i];
-      if (pk.present) {
+      const bool remember = tr.remember || text != nullptr;
+      if (pk.present && remember) {
         head3(enc, t.mtok, ((std::size_t)i * 4 + pk.tok) * 512, t.ptr_w,
               t.ptr_b, 256, m.ptr, 0);
       }
       const std::size_t mo = (std::size_t)i * kMPix * 4 * 4;
-      if (text != nullptr && (!rerun || recond[(std::size_t)i] >= 0)) {
+      if (!remember) {
+        // No later frame reads it: no memory.
+      } else if (text != nullptr &&
+                 (!rerun || recond[(std::size_t)i] >= 0)) {
         // The step's own mask (filled, suppressed, reconditioned),
         // resized straight to 1152, sigmoid.
         enc.set_function(t.fn_mem288);
@@ -1865,6 +1882,7 @@ MetalSam3::track_frame_(Track& tr,
     }
   }
   if (!commit_("a tracked frame's memories", err)) { return false; }
+  prof.host("memories");
   if (text == nullptr && masks != nullptr && h > 0 && w > 0) {
     const std::size_t pl = (std::size_t)h * w;
     masks->assign(host(t.planes), host(t.planes) + (std::size_t)n * pl);
@@ -2048,6 +2066,8 @@ MetalSam3::track_frame_(Track& tr,
     tr.objects.push_back(std::move(ob));
   }
   ++tr.next;
+  prof.host("host-bookkeeping");
+  prof.report(_mc, fmt("{} object(s)", n)());
   return true;
 }
 
@@ -2094,7 +2114,14 @@ MetalSam3::track(Track& tr, const std::uint8_t* rgb, int w, int h,
     return false;
   }
   if (!ensure_scratch_(1, h, w, err)) { return false; }
+  const auto t0 = std::chrono::steady_clock::now();
   resize_1008(rgb, w, h, row, static_cast<std::uint8_t*>(_s->src.contents()));
+  if (std::getenv("VPIPE_SAM3_PROFILE") != nullptr) {
+    std::fprintf(stderr, "SAM 3 profile: resize_1008 %.1f ms (host)\n",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count());
+  }
   // The processor's coordinates: the picture's pixels scaled to 1008, a
   // box as two corners labelled 2 and 3 ahead of the points.
   const float sx = (float)kIn / (float)w, sy = (float)kIn / (float)h;

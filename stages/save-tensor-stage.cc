@@ -164,5 +164,6 @@ SaveTensorStage::process(RuntimeContext& ctx)
 }
 
 VPIPE_REGISTER_STAGE(SaveTensorStage)
+VPIPE_REGISTER_SPEC(SaveTensorStage, kSpec)
 
 }  // namespace vpipe

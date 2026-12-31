@@ -123,10 +123,9 @@ struct VideoGenRequest {
   // the clip, and from the encoder rows above, which are one family's
   // own packing.
   //
-  // Nothing fills it yet: generate-video has no port for it. It is here
-  // so the first family that wants references reads them through a field
-  // every plugin in the window already has, rather than one that moves
-  // this layout. Empty means none.
+  // generate-video fills it from its `references` port (a list beat), in
+  // list order, each item's sideband its `extra` -- what it was encoded
+  // from is `genai::reference::kKind` (gen-input.h). Empty means none.
   std::span<const NamedTensor> references;
 
   // ---- the family's own knobs (iport9), UNPARSED --------------------

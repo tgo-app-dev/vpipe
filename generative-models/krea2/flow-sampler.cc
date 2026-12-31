@@ -552,7 +552,7 @@ FlowSamplerSpec::canon_method(const std::string& m, bool* ok)
 {
   if (ok != nullptr) { *ok = true; }
   if (m == "euler" || m == "heun" || m == "dpmpp_2m" || m == "dpmpp_sde" ||
-      m == "dmd" || m == "unipc") {
+      m == "dmd" || m == "unipc" || m == "er_sde") {
     return m;
   }
   if (m == "unipc_multistep" || m == "uni_pc") { return "unipc"; }
@@ -657,6 +657,8 @@ FlowSampler::reset()
   _uni_last_sample.clear();
   _uni_have_last = false;
   _uni_order = 0;
+  _er.reset();
+  _er_sigmas.clear();
 }
 
 // One UniPC update, predictor or corrector -- they differ only in which
@@ -978,6 +980,32 @@ FlowSampler::step(int i, std::vector<float>& x, const DenoiseFn& denoise)
         x[k] += (float)(nz2[k] * _sampler.s_noise * su2);
       }
     }
+    return;
+  }
+
+  if (m == "er_sde" && _sigmas.size() >= 2 &&
+      _sigmas.front() > _sigmas.back()) {
+    // ComfyUI's er_sde (er-sde.h): the first sigma, if 1, offset to the
+    // schedule's 1e-4 point at its shift; the model is asked at it.
+    if (_er_sigmas.size() != _sigmas.size()) {
+      _er_sigmas = _sigmas;
+      if (_er_sigmas[0] >= 1.0) {
+        const double t = 1.0 - 1e-4, sh = _scheduler.shift;
+        _er_sigmas[0] = _scheduler.shift_type == "linear"
+            ? sh * t / (1.0 + (sh - 1.0) * t)
+            : std::exp(sh) / (std::exp(sh) + (1.0 / t - 1.0));
+      }
+    }
+    const double s0 = _er_sigmas[(std::size_t)i];
+    const std::vector<float> den = denoised_(x, s0, denoise);
+    if (den.size() != x.size()) { return; }
+    std::vector<float> nz;
+    if (_er_sigmas[(std::size_t)i + 1] > 0.0 && _sampler.s_noise > 0.0) {
+      nz.resize(x.size());
+      gaussian_(nz);
+    }
+    _er.step(i, _er_sigmas, x.data(), den.data(),
+             nz.empty() ? nullptr : nz.data(), x.size(), _sampler.s_noise);
     return;
   }
 

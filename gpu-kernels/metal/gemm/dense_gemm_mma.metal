@@ -551,7 +551,23 @@ DGVL(dense_gemm_mma_t_n128x256_acc_f16, 128, 256, 8, true)
 // to it element by element, so the output rounds ONCE, as steel's does.
 //   0:x[M,K] 1:W[N,K] 2:bias[N] 3:y[M,N] 4:K 5:N 6:M 7:has_bias (unread)
 //   dispatch as dense_gemm_mma_t_n128_f16.
-template <int BM, int BN, int SG>
+// GELU (exact) on the biased f32 destination, before the one rounding.
+inline float dgm_gelu_erf(float v)
+{
+  const float x = v * 0.70710678118654752f;
+  const float p = 0.3275911f;
+  const float a1 = 0.254829592f, a2 = -0.284496736f, a3 = 1.421413741f,
+              a4 = -1.453152027f, a5 = 1.061405429f;
+  const float sg = x < 0.0f ? -1.0f : 1.0f;
+  const float ax = metal::fabs(x);
+  const float t = 1.0f / (1.0f + p * ax);
+  const float e =
+      1.0f - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t *
+                 metal::exp(-ax * ax);
+  return 0.5f * v * (1.0f + sg * e);
+}
+
+template <int BM, int BN, int SG, bool GELU = false>
 static inline void dense_gemm_mma_bias_impl(
     const device VPIPE_ELT* x, const device VPIPE_ELT* W,
     const device VPIPE_ELT* bias, device VPIPE_ELT* y, int K, int N, int M,
@@ -579,8 +595,9 @@ static inline void dense_gemm_mma_bias_impl(
     const auto ids = cT.get_multidimensional_index(i);
     const int gn = n0 + (int)ids[0], gm = m0 + (int)ids[1];
     if (gm < M && gn < N) {
+      const float v = cT[i] + (float)bias[gn];
       y[(int64_t)gm * (int64_t)N + gn] =
-          static_cast<VPIPE_ELT>(cT[i] + (float)bias[gn]);
+          static_cast<VPIPE_ELT>(GELU ? dgm_gelu_erf(v) : v);
     }
   }
 }
@@ -601,6 +618,24 @@ static inline void dense_gemm_mma_bias_impl(
   }
 DGVB(dense_gemm_mma_t_n128_bias_f16,     128, 128, 8)
 DGVB(dense_gemm_mma_t_n128x256_bias_f16, 128, 256, 8)
+// ...and with the exact GELU after the bias: fc1 + nn.GELU() in one pass.
+#define DGVBG(NAME, BM, BN, SG)                                          \
+  kernel void NAME(                                                      \
+      const device VPIPE_ELT* x [[buffer(0)]],                           \
+      const device VPIPE_ELT* W [[buffer(1)]],                           \
+      const device VPIPE_ELT* bias [[buffer(2)]],                        \
+      device VPIPE_ELT* y [[buffer(3)]],                                 \
+      const constant int& K [[buffer(4)]],                              \
+      const constant int& N [[buffer(5)]],                              \
+      const constant int& M [[buffer(6)]],                              \
+      const constant int& has_bias [[buffer(7)]],                       \
+      uint3 tgid [[threadgroup_position_in_grid]]) {                     \
+    (void)has_bias;                                                      \
+    dense_gemm_mma_bias_impl<BM, BN, SG, true>(x, W, bias, y, K, N, M,   \
+                                               tgid);                    \
+  }
+DGVBG(dense_gemm_mma_t_n128_bias_gelu_f16,     128, 128, 8)
+DGVBG(dense_gemm_mma_t_n128x256_bias_gelu_f16, 128, 256, 8)
 
 // Split-K deep-reduction tile. A single-op full-K reduction underutilizes the
 // matrix units once K gets very deep (Krea2 ff-down, K=16384 runs ~0.7x the

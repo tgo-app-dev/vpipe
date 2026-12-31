@@ -42,9 +42,13 @@ class MetalViduS3Vae {
   // `enc`: Wan2.2_VAE.pth (only encoder.* and conv1.* are read); `dec`:
   // the LightVAE decoder.safetensors. Either may be null: a VAE that only
   // encodes or only decodes.
+  // `f32_stats`: whiten the encoder's latents with Wan2.2's statistics
+  // in f32 (MAGI-2's release runs vae2_2.py in float32) rather than
+  // Vidu-S3's bf16.
   static std::unique_ptr<MetalViduS3Vae> load(
       std::shared_ptr<WeightSet> enc, std::shared_ptr<WeightSet> dec,
-      metal_compute::MetalCompute* mc, std::string* err);
+      metal_compute::MetalCompute* mc, std::string* err,
+      bool f32_stats = false);
 
   static constexpr int kLatent = 48;
   static constexpr int kStride = 16;   // pixels a latent cell

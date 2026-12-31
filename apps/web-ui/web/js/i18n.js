@@ -1912,16 +1912,18 @@ const STRINGS = {
       + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
       + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
   'cfg.audio-vae-decode.audio_vae_dir': ['',
-      '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
+      'MiniMax-H3（以及 MAGI-2 的 base，见后）：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
       + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
       + '含 audio_vae/ 的根目录，或注册表键。配置和权重都取自那里。不设置'
       + '：照旧取模型根目录的。不含 H3 音频 VAE 的路径会按名称被拒绝。Min'
-      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项',
-      '僅 MiniMax-H3：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
+      + 'iMax-H3-Image 和 P-H3-Image（没有音频）忽略此项'
+      + '。MAGI-2 的 base：其 EAR 音频 VAE 不在检查点旁时的位置（ear_vae_44k.pyt，或 earlab/EAR_VAE）',
+      'MiniMax-H3（以及 MAGI-2 的 base，見後）：音訊 VAE 不在模型根目錄時它所在的位置——audio_vae/'
       + '、Comfy-Org 的檔案（vae/minimax_h3_audio_vae_*.safetensors）、包'
       + '含 audio_vae/ 的根目錄，或登錄檔鍵。設定和權重都取自那裡。不設定'
       + '：照舊取模型根目錄的。不含 H3 音訊 VAE 的路徑會按名稱被拒絕。Min'
-      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'],
+      + 'iMax-H3-Image 和 P-H3-Image（沒有音訊）忽略此項'
+      + '。MAGI-2 的 base：其 EAR 音訊 VAE 不在檢查點旁時的位置（ear_vae_44k.pyt，或 earlab/EAR_VAE）'],
   'cfg.audio-vae-decode.stream_pieces': ['',
       '生成器分段送出的音轨（ACE-Music 的窗口）默认每首歌送出一个 PCM 节拍'
       + '：每段到达即解码，整首歌在结束时一次交出。设为 true 则每段解码后就'
@@ -2134,22 +2136,24 @@ const STRINGS = {
       + '缺記憶體時才回收，否則無需重新載入即可重用），或 "keep"（釘住不放'
       + '）。舊寫法："always" = destroy，"never" = keep'],
   'cfg.diffusion-conditioner.text_encoder_dir': ['',
-      '仅 MiniMax-H3：文本编码器不在模型根目录时它所在的位置——它的目录'
+      'MiniMax-H3（以及 MAGI-2 的 base，见后）：文本编码器不在模型根目录时它所在的位置——它的目录'
       + '（config.json + 权重）、Comfy-Org 的单个文件（text_encoders/qwen'
       + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目录，或注册表键。'
       + '配置和权重都取自那里（同时设置 encoder_dir 时，它仍只指定权重）'
       + '；分词器先取模型根目录的 tokenizer/ 或 processor/（或其分区目录'
       + '中的），否则用编码器自带的。不设置：照旧取模型根目录的。不含文本'
       + '编码器的路径会按名称被拒绝。MiniMax-H3-Image：像 encoder_dir 一'
-      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项',
-      '僅 MiniMax-H3：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
+      + '样指定它的编码器。P-H3-Image（自带 Qwen3-VL-4B）忽略此项'
+      + '。MAGI-2 的 base：Qwen3.5-27B 不在检查点旁时的位置（其目录，含权重索引）',
+      'MiniMax-H3（以及 MAGI-2 的 base，見後）：文字編碼器不在模型根目錄時它所在的位置——它的目錄'
       + '（config.json + 權重）、Comfy-Org 的單個檔案（text_encoders/qwen'
       + '3vl_32b_minimax_h3_*.safetensors）、包含它的根目錄，或登錄檔鍵。'
       + '設定和權重都取自那裡（同時設定 encoder_dir 時，它仍只指定權重）'
       + '；分詞器先取模型根目錄的 tokenizer/ 或 processor/（或其分區目錄'
       + '中的），否則用編碼器自帶的。不設定：照舊取模型根目錄的。不含文字'
       + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
-      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
+      + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'
+      + '。MAGI-2 的 base：Qwen3.5-27B 不在檢查點旁時的位置（其目錄，含權重索引）'],
   'cfg.diffusion-conditioner.video_vae_dir': ['',
       '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
       + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
@@ -2817,12 +2821,12 @@ const STRINGS = {
   'stage.diffusion-sampler-select.name': ['', '扩散采样器', '擴散取樣器'],
   'stage.diffusion-sampler-select.doc': ['',
       '选择扩散采样器/积分器（euler | heun | dpmpp_2m | dpmpp_sde | dmd | '
-      + 'res_multistep），把它的配置作为 FlexData 节拍发出，供 '
+      + 'res_multistep | er_sde），把它的配置作为 FlexData 节拍发出，供 '
       + 'generate-image 或 generate-video 阶段锁存。与 scheduler-select 配套'
       + '。语言模型的 token 采样器请改用 sampler-select。0 入 / 1 出（只发'
       + '一次）。',
       '選擇擴散取樣器/積分器（euler | heun | dpmpp_2m | dpmpp_sde | dmd | '
-      + 'res_multistep），把它的組態作為 FlexData 節拍發出，供 '
+      + 'res_multistep | er_sde），把它的組態作為 FlexData 節拍發出，供 '
       + 'generate-image 或 generate-video 階段鎖存。與 scheduler-select 配套'
       + '。語言模型的 token 取樣器請改用 sampler-select。0 入 / 1 出（只發'
       + '一次）。'],
@@ -2831,23 +2835,27 @@ const STRINGS = {
       + 'Boogu-Image Turbo 的少步学生模型：先跳到 x0 再重新加噪；只对 DMD '
       + '蒸馏过的检查点有意义；ComfyUI 的 lcm 是同一步，`lcm` 即选它）'
       + '| res_multistep（ComfyUI 的：基于上一步的 x0 '
-      + '做二阶更新，每步一次前向）。heun 与 dpmpp_sde 每步要做两次前向。'
-      + 'minimax-h3 运行 euler、dmd（它的重新加噪步）和 res_multistep，其余'
+      + '做二阶更新，每步一次前向）| er_sde（ComfyUI 的 ER-SDE-Solver-3：基于'
+      + '前几步的 x0 做至多三阶更新，再加新噪声；每步一次前向；所有经由共用'
+      + '采样器的模型族及 minimax-h3 都支持）。heun 与 dpmpp_sde 每步要做两次前向。'
+      + 'minimax-h3 运行 euler、dmd（它的重新加噪步）、res_multistep 和 er_sde，其余'
       + '方法会发出警告并改用它的默认值；其他模型族的内置采样器不支持 '
       + 'res_multistep，会改用 euler',
       '取樣方法：euler（預設）| heun | dpmpp_2m | dpmpp_sde | dmd（'
       + 'Boogu-Image Turbo 的少步學生模型：先跳到 x0 再重新加噪；只對 DMD '
       + '蒸餾過的檢查點有意義；ComfyUI 的 lcm 是同一步，`lcm` 即選它）'
       + '| res_multistep（ComfyUI 的：以上一步的 x0 '
-      + '做二階更新，每步一次前向）。heun 與 dpmpp_sde 每步要做兩次前向。'
-      + 'minimax-h3 執行 euler、dmd（它的重新加噪步）和 res_multistep，其餘'
+      + '做二階更新，每步一次前向）| er_sde（ComfyUI 的 ER-SDE-Solver-3：以'
+      + '前幾步的 x0 做至多三階更新，再加新噪聲；每步一次前向；所有經由共用'
+      + '取樣器的模型族及 minimax-h3 都支援）。heun 與 dpmpp_sde 每步要做兩次前向。'
+      + 'minimax-h3 執行 euler、dmd（它的重新加噪步）、res_multistep 和 er_sde，其餘'
       + '方法會發出警告並改用它的預設值；其他模型族的內建取樣器不支援 '
       + 'res_multistep，會改用 euler'],
   'cfg.diffusion-sampler-select.eta': ['',
       'dpmpp_sde 的随机性强度，0 = 确定性（默认 1.0）',
       'dpmpp_sde 的隨機性強度，0 = 確定性（預設 1.0）'],
   'cfg.diffusion-sampler-select.s_noise': ['',
-      'dpmpp_sde 附加噪声的比例（默认 1.0）',
+      'dpmpp_sde / er_sde 附加噪声的比例（默认 1.0；er_sde 为 0 时是确定性的）',
       'dpmpp_sde 附加雜訊的比例（預設 1.0）'],
   'cfg.diffusion-sampler-select.seed': ['',
       'dpmpp_sde / dmd 重新加噪的随机种子（默认 0）。在 minimax-h3 上，0 表'
@@ -3683,13 +3691,13 @@ const STRINGS = {
       + '它能辨識的根目錄，因此這裡只要給出檢查點根目錄，由認領它的模型族決'
       + '定其餘細節。可選：model 輸入埠上的 model-select 來源會覆寫它'],
   'cfg.generate-video.dit_dir': ['',
-      '仅限 MiniMax-H3：用来替代 hf_dir 下那份 DiT 运行的检查点，hf_dir 的'
+      'MiniMax-H3，以及 MAGI-2 的 base（magi2-model-config 未填 dit_dir 时并入其模型配置：.safetensors 或分片文件夹，hf_dir 可为 MAGI-2 框架）。对 H3：用来替代 hf_dir 下那份 DiT 运行的检查点，hf_dir 的'
       + '文本编码器和 VAE 仍照常使用——可以是单个 .safetensors（Comfy-Org 重'
       + '打包，或 diffusers 命名，例如 lightx2v 的 FP8 turbo DiT，按原样读取，'
       + 'FP8 保持为 FP8），可以是 Draw Things 的 .ckpt（在 i8_gemm_tier '
       + 'token_plain 下按原样运行它的 i8x 编码），也可以是 transformer 目录。'
       + '留空：使用 hf_dir 自带的那份',
-      '僅限 MiniMax-H3：用來替代 hf_dir 下那份 DiT 執行的檢查點，hf_dir 的'
+      'MiniMax-H3，以及 MAGI-2 的 base（magi2-model-config 未填 dit_dir 時併入其模型設定：.safetensors 或分片資料夾，hf_dir 可為 MAGI-2 框架）。對 H3：用來替代 hf_dir 下那份 DiT 執行的檢查點，hf_dir 的'
       + '文字編碼器和 VAE 仍照常使用——可以是單個 .safetensors（Comfy-Org 重'
       + '新打包，或 diffusers 命名，例如 lightx2v 的 FP8 turbo DiT，按原樣讀'
       + '取，FP8 保持為 FP8），可以是 Draw Things 的 .ckpt（在 i8_gemm_tier '
@@ -3927,6 +3935,15 @@ const STRINGS = {
       'sage_pv8 開始生效的第一個取樣步；之前的步只用 sage_attn。-1——預設值'
       + '——由模型族決定：MiniMax-H3 前四分之一的步不用它，這些步決定一個片段'
       + '的佈局'],
+  'cfg.generate-video.i8_gemm_all_rows': ['',
+      '每一行都用 i8_gemm。关闭——默认值——时，prompt 与配乐的行（只占一段视频'
+      + '十万余行中的几百行）以 16 位运行其 block 投影（在持有 int8 布局的档位上'
+      + '权重展开回 16 位），视频的行用 int8，与 sage_pv8_all_rows 让它们不走 '
+      + 'int8 P*V 的做法一致。magi2 采用；minimax-h3 仍对每一行都用 int8',
+      '每一列都用 i8_gemm。關閉——預設值——時，prompt 與配樂的列（只佔一段影片'
+      + '十萬餘列中的幾百列）以 16 位元執行其 block 投影（在持有 int8 佈局的檔位'
+      + '上權重展開回 16 位元），影片的列用 int8，與 sage_pv8_all_rows 讓它們不走 '
+      + 'int8 P*V 的做法一致。magi2 採用；minimax-h3 仍對每一列都用 int8'],
   'cfg.generate-video.sage_pv8_all_rows': ['',
       '每个 query 行都用 sage_pv8。关闭——默认值——时，位于 MiniMax-H3 序列'
       + '开头的 prompt 与配乐行（不到序列的 1%）在单独的一次 dispatch 里只用 '
@@ -4238,16 +4255,20 @@ const STRINGS = {
       'MiniMax-H3：带参考的请求（video-ref-encoder 在 7 / 8 号端口上的行，'
       + '或仅提示词 Ref2VA 的空列表）同时接收首帧和尾帧（5 / 6 号端口）以及'
       + '引导（12 / 13 号端口），打包在参考块之后、片段自身的网格和时钟上——'
-      + '即关键帧请求打包它们的布局，放在参考之旁。两个模式都没有在这种布局上'
-      + '训练过：尾帧和多帧的引导与单独使用时一样能保住，单独的首帧保住主体，'
-      + '但不一定保住场景。关闭（默认）：带参考的请求丢弃它们，并会说明。'
+      + '即关键帧请求打包它们的布局，放在参考之旁。两个发布的模式都没有在这种'
+      + '布局上训练过：尾帧和多帧的引导与单独使用时一样能保住，单独的首帧保住'
+      + '主体，但不一定保住场景。EverWorld-Omni 训练过（Compose2VA，位置与 '
+      + 'ComfyUI 一致），所以在模型配置称为 `all_modes_trained` 的 DiT 上默认'
+      + '开启。关闭（其他情况的默认）：带参考的请求丢弃它们，并会说明。'
       + 'MiniMax-H3-Image 无论如何都不接收。拆分的片段每个 rank 设置相同',
       'MiniMax-H3：帶參考的請求（video-ref-encoder 在 7 / 8 號埠上的列，'
       + '或僅提示詞 Ref2VA 的空清單）同時接收首幀和尾幀（5 / 6 號埠）以及'
       + '引導（12 / 13 號埠），打包在參考區塊之後、片段自身的網格和時鐘上——'
-      + '即關鍵幀請求打包它們的版面，放在參考之旁。兩個模式都沒有在這種版面上'
-      + '訓練過：尾幀和多幀的引導與單獨使用時一樣能保住，單獨的首幀保住主體，'
-      + '但不一定保住場景。關閉（預設）：帶參考的請求丟棄它們，並會說明。'
+      + '即關鍵幀請求打包它們的版面，放在參考之旁。兩個發布的模式都沒有在這種'
+      + '版面上訓練過：尾幀和多幀的引導與單獨使用時一樣能保住，單獨的首幀保住'
+      + '主體，但不一定保住場景。EverWorld-Omni 訓練過（Compose2VA，位置與 '
+      + 'ComfyUI 一致），所以在模型組態稱為 `all_modes_trained` 的 DiT 上預設'
+      + '開啟。關閉（其他情況的預設）：帶參考的請求丟棄它們，並會說明。'
       + 'MiniMax-H3-Image 無論如何都不接收。拆分的片段每個 rank 設定相同'],
   'port.generate-video.conditioning': ['',
       '来自 diffusion-conditioner 的文本隐状态：bf16 [text_seq, dim]，宽度'
@@ -4408,6 +4429,17 @@ const STRINGS = {
       + 'f32 [1 + z, T, h, w]，先是可見度圖，再是遮罩後的潛變數。被遮罩的'
       + '區域會重新產生，其餘部分跟隨來源片段；若同時接了 `control_latent`'
       + '，重新產生的區域還會跟隨控制。影格數和尺寸要求同 `control_latent`'],
+  'port.generate-video.references': ['',
+      '可选（接受参考素材的注册模型族：MAGI-2）参考潜变量，每个片段一个列表：'
+      + '每项是其编码器写出的潜变量，各自尺寸，边带说明它是什么——'
+      + '`reference_kind` image | video | audio，片段自带的音轨还有 '
+      + '`reference_parent`（该片段在列表视频中的序号）。由 `magi2-references` '
+      + '阶段写出。按列表顺序交给模型族',
+      '可選（接受參考素材的註冊模型族：MAGI-2）參考潛變數，每個片段一個列表：'
+      + '每項是其編碼器寫出的潛變數，各自尺寸，邊帶說明它是什麼——'
+      + '`reference_kind` image | video | audio，片段自帶的音軌還有 '
+      + '`reference_parent`（該片段在列表視訊中的序號）。由 `magi2-references` '
+      + '階段寫出。依列表順序交給模型族'],
   'port.generate-video.latent': ['',
       'f32 潜在视频 [z, T, H/r, W/r]（已白化），边带 {fps, frames}。z/r 即'
       + '常驻模型族的 VAE 几何参数',
@@ -4998,18 +5030,20 @@ const STRINGS = {
       + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
       + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
   'cfg.vae-decode.video_vae_dir': ['',
-      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      'MiniMax-H3（以及 MAGI-2 的 base，见后）：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
       + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
       + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
       + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
       + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
-      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
-      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样'
+      + '。MAGI-2 的 base：其 turbo 视频解码器不在检查点旁时的位置（其目录：sand-ai/MAGI-2-TurboVAED）',
+      'MiniMax-H3（以及 MAGI-2 的 base，見後）：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
       + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
       + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
       + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
       + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
-      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'
+      + '。MAGI-2 的 base：其 turbo 影片解碼器不在檢查點旁時的位置（其目錄：sand-ai/MAGI-2-TurboVAED）'],
   'cfg.vae-decode.audio_vae_dir': ['',
       '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
       + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
@@ -5204,18 +5238,20 @@ const STRINGS = {
       + '編碼器的路徑會按名稱被拒絕。MiniMax-H3-Image：像 encoder_dir 一'
       + '樣指定它的編碼器。P-H3-Image（自帶 Qwen3-VL-4B）忽略此項'],
   'cfg.vae-encode.video_vae_dir': ['',
-      '仅 MiniMax-H3：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
+      'MiniMax-H3（以及 MAGI-2 的 base，见后）：视频 VAE 不在模型根目录时它所在的位置——video_vae/'
       + '（含 source/）、Comfy-Org 的文件（vae/minimax_h3_video_vae_*.saf'
       + 'etensors）、包含 video_vae/ 的根目录（一个分区），或注册表键。配'
       + '置和权重都取自那里。不设置：照旧取模型根目录的。不含 H3 视频 VAE'
       + ' 的路径会按名称被拒绝。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
-      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样',
-      '僅 MiniMax-H3：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
+      + '图像 VAE 并忽略此项，VAE 属于其他模型族的根目录也一样'
+      + '。MAGI-2 的 base：其 Wan2.2 VAE 不在检查点旁时的位置（Wan2.2_VAE.pth，或包含它的目录）',
+      'MiniMax-H3（以及 MAGI-2 的 base，見後）：影片 VAE 不在模型根目錄時它所在的位置——video_vae/'
       + '（含 source/）、Comfy-Org 的檔案（vae/minimax_h3_video_vae_*.saf'
       + 'etensors）、包含 video_vae/ 的根目錄（一個分區），或登錄檔鍵。設'
       + '定和權重都取自那裡。不設定：照舊取模型根目錄的。不含 H3 影片 VAE'
       + ' 的路徑會按名稱被拒絕。MiniMax-H3-Image 和 P-H3-Image 保留自己的'
-      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'],
+      + '影像 VAE 並忽略此項，VAE 屬於其他模型族的根目錄也一樣'
+      + '。MAGI-2 的 base：其 Wan2.2 VAE 不在檢查點旁時的位置（Wan2.2_VAE.pth，或包含它的目錄）'],
   'cfg.vae-encode.audio_vae_dir': ['',
       '仅 MiniMax-H3：音频 VAE 不在模型根目录时它所在的位置——audio_vae/'
       + '、Comfy-Org 的文件（vae/minimax_h3_audio_vae_*.safetensors）、包'
@@ -5394,6 +5430,65 @@ const STRINGS = {
       + '此把原始圖片直接送進參考輸入埠的圖應當設定這一項：一張不限尺寸的 '
       + '4K 靜態圖約合 220 個 VAE 分塊和 8160 個 DiT 列，相當於一次典型請求'
       + '打包序列的一半，另外還要加上相應的視覺 token'],
+  'cfg.video-ref-encoder.codec_pruning': ['',
+      '编解码器剪枝（CodecOPSD）：只把参考里编解码器判为运动或残差'
+      + '较大的 token 交给 DiT 与文本编码器。off（默认）不剪；'
+      + 'exact 用 libx264 重新编码并读出宏块信号（与作者的实现'
+      + '逐位一致，需要加载的 FFmpeg 带有 libx264）；esti'
+      + 'mate 在 GPU 上估计这些信号；auto 有 libx264 '
+      + '时用 exact，否则用 estimate。配合 CodecOPSD'
+      + ' 适配器使用',
+      '編解碼器剪枝（CodecOPSD）：只把參考裡編解碼器判為運動或殘差'
+      + '較大的 token 交給 DiT 與文字編碼器。off（預設）不剪；'
+      + 'exact 用 libx264 重新編碼並讀出巨集區塊訊號（與作者的'
+      + '實作逐位一致，需要載入的 FFmpeg 帶有 libx264）；es'
+      + 'timate 在 GPU 上估計這些訊號；auto 有 libx26'
+      + '4 時用 exact，否則用 estimate。配合 CodecOP'
+      + 'SD 轉接器使用'],
+  'cfg.video-ref-encoder.codec_video_drop': ['',
+      '编解码器剪枝：每段视频参考至少丢弃的 token 比例（0..1）。'
+      + '负数（默认）用 V1.5 的规则：输出面积在 480x832 时为 '
+      + '0.66、768x1344 时为 0.70，未给输出尺寸时为 0.7'
+      + '0。图像参考只按阈值判定',
+      '編解碼器剪枝：每段影片參考至少丟棄的 token 比例（0..1）。'
+      + '負數（預設）用 V1.5 的規則：輸出面積在 480x832 時為 '
+      + '0.66、768x1344 時為 0.70，未給輸出尺寸時為 0.7'
+      + '0。影像參考只按閾值判定'],
+  'cfg.video-ref-encoder.codec_video_drop_select': ['',
+      '编解码器剪枝：max（默认，V1.5 训练时的设定）在阈值判定已丢弃'
+      + '得更多时保留阈值判定；exact 总是恰好丢弃该比例',
+      '編解碼器剪枝：max（預設，V1.5 訓練時的設定）在閾值判定已丟棄'
+      + '得更多時保留閾值判定；exact 總是恰好丟棄該比例'],
+  'cfg.video-ref-encoder.codec_vlm_drop': ['',
+      '编解码器剪枝：文本编码器是否也只读取被保留的视觉 token（V1.'
+      + '5 的训练方式，默认开启）',
+      '編解碼器剪枝：文字編碼器是否也只讀取被保留的視覺 token（V1.'
+      + '5 的訓練方式，預設開啟）'],
+  'cfg.video-ref-encoder.output_width': ['',
+      '生成视频的宽度，与 output_height 一起给出：决定 V1'
+      + '.5 的默认视频丢弃比例，以及 reference_sizing: '
+      + 'codecopsd 下视频参考所在的档位。0：未给出',
+      '生成影片的寬度，與 output_height 一起給出：決定 V1'
+      + '.5 的預設影片丟棄比例，以及 reference_sizing: '
+      + 'codecopsd 下影片參考所在的檔位。0：未給出'],
+  'cfg.video-ref-encoder.output_height': ['',
+      '生成视频的高度，与 output_width 一起给出（见 outp'
+      + 'ut_width）',
+      '生成影片的高度，與 output_width 一起給出（見 outp'
+      + 'ut_width）'],
+  'cfg.video-ref-encoder.reference_sizing': ['',
+      '参考如何缩放：released（默认）按 reference_ima'
+      + 'ge_* / reference_video_* 键；codecop'
+      + 'sd 按 CodecOPSD 学生模型的训练方式——图像保持自身短边'
+      + '并限制在 1024..2048 之间，视频放到输出所在档位的画布上（'
+      + '短边 320 / 480 / 544 / 576 / 768 中达到'
+      + '输出短边的最小一档；未给输出尺寸时为 768）',
+      '參考如何縮放：released（預設）按 reference_ima'
+      + 'ge_* / reference_video_* 鍵；codecop'
+      + 'sd 按 CodecOPSD 學生模型的訓練方式——影像保持自身短邊'
+      + '並限制在 1024..2048 之間，影片放到輸出所在檔位的畫布上（'
+      + '短邊 320 / 480 / 544 / 576 / 768 中達到'
+      + '輸出短邊的最小一檔；未給輸出尺寸時為 768）'],
   'cfg.video-ref-encoder.reference_image_upscale': ['',
       '短边小于 `reference_image_short_edge` 的图像参考，是放大到该短边（'
       + 'true，发布流水线的规则），还是保持自身尺寸（false：该短边只是上限'
@@ -6245,44 +6340,164 @@ const STRINGS = {
       + '+kv_ratio, +sparse_ratio, +local_range}，供 generate-video 的 '
       + 'model_config 輸入埠使用'],
 
+  // ---- MAGI-2 references ----
+  'stage.magi2-references.name': ['', 'MAGI-2 参考素材', 'MAGI-2 參考素材'],
+  'stage.magi2-references.doc': ['',
+      'MAGI-2 的参考生成视频素材：图片、视频片段与音轨按参考实现的方式准备并'
+      + '编码，交给条件编码器与 generate-video。',
+      'MAGI-2 的參考生成視訊素材：圖片、視訊片段與音軌依參考實作的方式準備並'
+      + '編碼，交給條件編碼器與 generate-video。'],
+  'cfg.magi2-references.hf_dir': ['',
+      'MAGI-2 检查点（sand-ai/MAGI-2）：其旁边的 Wan2.2 VAE 与 EAR VAE 按'
+      + '生成器的方式查找，除非 wan_vae / ear_vae 指明其位置',
+      'MAGI-2 檢查點（sand-ai/MAGI-2）：其旁邊的 Wan2.2 VAE 與 EAR VAE 依'
+      + '產生器的方式尋找，除非 wan_vae / ear_vae 指明其位置'],
+  'cfg.magi2-references.references': ['',
+      '参考组，按顺序的 JSON 列表：{"image_path": p}、{"video_path": v}（可'
+      + '附 "audio_path"：其音轨，或片段本身）或 {"audio_path": a}。最多 50 张'
+      + '图片、10 个片段与 10 条独立音轨；每个片段与音轨 2-30 秒，各自合计至多 '
+      + '60 秒。提示词按此顺序称其为 ref_1、ref_2……提示对象自带的 references '
+      + '优先',
+      '參考組，依順序的 JSON 列表：{"image_path": p}、{"video_path": v}（可'
+      + '附 "audio_path"：其音軌，或片段本身）或 {"audio_path": a}。最多 50 張'
+      + '圖片、10 個片段與 10 條獨立音軌；每個片段與音軌 2-30 秒，各自合計至多 '
+      + '60 秒。提示詞依此順序稱其為 ref_1、ref_2……提示物件自帶的 references '
+      + '優先'],
+  'cfg.magi2-references.wan_vae': ['',
+      'Wan2.2 VAE 不在检查点旁时的位置：Wan2.2_VAE.pth、包含它的目录'
+      + '（Wan-AI/Wan2.2-TI2V-5B）或注册表键。指定后从那里读取、不再查找；'
+      + '不含它的路径会按名称被拒绝。不设置：照旧在 hf_dir 旁查找',
+      'Wan2.2 VAE 不在檢查點旁時的位置：Wan2.2_VAE.pth、包含它的目錄'
+      + '（Wan-AI/Wan2.2-TI2V-5B）或登錄檔鍵。指定後從那裡讀取、不再尋找；'
+      + '不含它的路徑會按名稱被拒絕。不設定：照舊在 hf_dir 旁尋找'],
+  'cfg.magi2-references.ear_vae': ['',
+      'EAR 音频 VAE 不在检查点旁时的位置：ear_vae_44k.pyt、其目录'
+      + '（earlab/EAR_VAE）或注册表键。指定后从那里读取、不再查找；不含它的'
+      + '路径会按名称被拒绝。不设置：照旧在 hf_dir 旁查找',
+      'EAR 音訊 VAE 不在檢查點旁時的位置：ear_vae_44k.pyt、其目錄'
+      + '（earlab/EAR_VAE）或登錄檔鍵。指定後從那裡讀取、不再尋找；不含它的'
+      + '路徑會按名稱被拒絕。不設定：照舊在 hf_dir 旁尋找'],
+  'port.magi2-references.in.prompt': ['',
+      '提示词：字符串，或 {text, references}',
+      '提示詞：字串，或 {text, references}'],
+  'port.magi2-references.out.prompt': ['',
+      '{text, references}：接到 diffusion-conditioner 的 prompt，它把参考素材'
+      + '展示给文本编码器',
+      '{text, references}：接到 diffusion-conditioner 的 prompt，它把參考素材'
+      + '展示給文字編碼器'],
+  'port.magi2-references.references': ['',
+      '参考素材的潜变量列表（每项的 reference_kind：image、video 或 audio）：'
+      + '接到 generate-video 的 references',
+      '參考素材的潛變數列表（每項的 reference_kind：image、video 或 audio）：'
+      + '接到 generate-video 的 references'],
+
   // ---- MAGI-2 Model Config (model-specific-config) ----
   'stage.magi2-model-config.name': ['',
       'MAGI-2 模型配置', 'MAGI-2 模型設定'],
   'stage.magi2-model-config.doc': ['',
-      '源：MAGI-2-preview 的采样参数——步数、流的 shift，以及视频与音频的引导'
-      + '强度——以及把预览精修成更大、帧率翻倍的片段（参考实现的 1080p 预设）。'
-      + '发出一个节拍即结束；若接了 trigger 输入端口，则每收到一个节拍发出一个。',
-      '來源：MAGI-2-preview 的取樣參數——步數、流的 shift，以及視訊與音訊的引'
-      + '導強度——以及把預覽精修成更大、影格率加倍的片段（參考實作的 1080p 預'
-      + '設）。發出一個節拍即結束；若接了 trigger 輸入埠，則每收到一個節拍發出'
-      + '一個。'],
+      '源：MAGI-2 的采样参数，可用于 MAGI-2-preview（`model: preview`：步数、'
+      + '流的 shift、视频与音频的引导强度，以及把预览精修成更大、帧率翻倍的片段'
+      + '——参考实现的 1080p 预设）或 MAGI-2 本身（`model: base`：步数与视频、'
+      + '音频的 shift，可选 preview 的精修），以及两者的实时预览。发出一个节拍即结束；若接了 '
+      + 'trigger 输入端口，则每收到一个节拍发出一个。',
+      '來源：MAGI-2 的取樣參數，可用於 MAGI-2-preview（`model: preview`：步數、'
+      + '流的 shift、視訊與音訊的引導強度，以及把預覽精修成更大、影格率加倍的片'
+      + '段——參考實作的 1080p 預設）或 MAGI-2 本身（`model: base`：步數與視'
+      + '訊、音訊的 shift，可選 preview 的精修），以及兩者的即時預覽。發出一個節拍即結束；若接了 '
+      + 'trigger 輸入埠，則每收到一個節拍發出一個。'],
+  'cfg.magi2-model-config.model': ['',
+      '图运行哪个 MAGI-2：preview（sand-ai/MAGI-2-preview，family magi2：有引'
+      + '导，带精修）或 base（sand-ai/MAGI-2，family magi2-base：无引导，16 步，'
+      + '可选 preview 的精修器）。须与 generate-video 载入的检查点一致——给另一个模型的配置'
+      + '会被忽略并给出警告',
+      '圖執行哪個 MAGI-2：preview（sand-ai/MAGI-2-preview，family magi2：有引'
+      + '導，帶精修）或 base（sand-ai/MAGI-2，family magi2-base：無引導，16 步，'
+      + '可選 preview 的精修器）。須與 generate-video 載入的檢查點一致——給另一個模型的設定'
+      + '會被忽略並給出警告'],
+  'cfg.magi2-model-config.dit_dir': ['',
+      '仅 base：代替 generate-video 的 hf_dir 下那个 DiT 运行的 MAGI-2 DiT，'
+      + '音轨统计和其余部件（文本编码器、解码器、精修器）仍照旧查找——单个 '
+      + '.safetensors 或分片文件夹，发布版命名或 ComfyUI 的保存方式'
+      + '（model.diffusion_model.），bf16、int8（普通或 ConvRot）、W4A8、W4A4 '
+      + '或 NVFP4（ComfyUI 或 ModelOpt 的写法）。此时 hf_dir 可以是不带分片的 '
+      + 'MAGI-2 框架（sand-ai/MAGI-2-frame）。也可填模型库名。留空：hf_dir '
+      + '下的 DiT（generate-video 自己的 dit_dir 填写时同样读取）',
+      '僅 base：代替 generate-video 的 hf_dir 下那個 DiT 執行的 MAGI-2 DiT，'
+      + '音軌統計和其餘部件（文字編碼器、解碼器、精修器）仍照舊尋找——單個 '
+      + '.safetensors 或分片資料夾，發佈版命名或 ComfyUI 的儲存方式'
+      + '（model.diffusion_model.），bf16、int8（一般或 ConvRot）、W4A8、W4A4 '
+      + '或 NVFP4（ComfyUI 或 ModelOpt 的寫法）。此時 hf_dir 可以是不帶分片的 '
+      + 'MAGI-2 框架（sand-ai/MAGI-2-frame）。也可填模型庫名。留空：hf_dir '
+      + '下的 DiT（generate-video 自己的 dit_dir 填寫時同樣讀取）'],
+  'cfg.magi2-model-config.text_encoder_dir': ['',
+      '仅 base：Qwen3.5-27B 不在检查点旁时的位置（其目录，含权重索引；或注册'
+      + '表键）。条件编码器通过它自己的 text_encoder_dir 读取',
+      '僅 base：Qwen3.5-27B 不在檢查點旁時的位置（其目錄，含權重索引；或登錄'
+      + '檔鍵）。條件編碼器透過它自己的 text_encoder_dir 讀取'],
+  'cfg.magi2-model-config.turbo_vae_dir': ['',
+      '仅 base：turbo 视频解码器不在检查点旁时的位置（sand-ai/MAGI-2-TurboVAED'
+      + ' 的目录；或注册表键）。vae-decode 通过它的 video_vae_dir 读取',
+      '僅 base：turbo 影片解碼器不在檢查點旁時的位置（sand-ai/MAGI-2-TurboVAED'
+      + ' 的目錄；或登錄檔鍵）。vae-decode 透過它的 video_vae_dir 讀取'],
+  'cfg.magi2-model-config.ear_vae': ['',
+      '仅 base：EAR 音频 VAE 不在检查点旁时的位置（ear_vae_44k.pyt 或 '
+      + 'earlab/EAR_VAE；或注册表键）。audio-vae-decode 通过它的 audio_vae_dir'
+      + ' 读取，magi2-references 通过它的 ear_vae',
+      '僅 base：EAR 音訊 VAE 不在檢查點旁時的位置（ear_vae_44k.pyt 或 '
+      + 'earlab/EAR_VAE；或登錄檔鍵）。audio-vae-decode 透過它的 audio_vae_dir'
+      + ' 讀取，magi2-references 透過它的 ear_vae'],
+  'cfg.magi2-model-config.wan_vae': ['',
+      '仅 base：Wan2.2 VAE 不在检查点旁时的位置（Wan2.2_VAE.pth 或包含它的'
+      + '目录；或注册表键）。vae-encode 通过它的 video_vae_dir 读取，'
+      + 'magi2-references 通过它的 wan_vae',
+      '僅 base：Wan2.2 VAE 不在檢查點旁時的位置（Wan2.2_VAE.pth 或包含它的'
+      + '目錄；或登錄檔鍵）。vae-encode 透過它的 video_vae_dir 讀取，'
+      + 'magi2-references 透過它的 wan_vae'],
+  'cfg.magi2-model-config.refiner_dir': ['',
+      '仅 base：MAGI-2-preview 的精修器不在检查点旁时的位置（其目录，或包含 '
+      + 'refiner/ 的 preview 仓库；或注册表键）。指定后精修从那里读取、不再'
+      + '查找；不含它的路径会给出警告并拒绝精修',
+      '僅 base：MAGI-2-preview 的精修器不在檢查點旁時的位置（其目錄，或包含 '
+      + 'refiner/ 的 preview 儲存庫；或登錄檔鍵）。指定後精修從那裡讀取、不再'
+      + '尋找；不含它的路徑會給出警告並拒絕精修'],
   'cfg.magi2-model-config.steps': ['',
-      '去噪步数，每步是条件与负向两路一起批量的一次前向（不填时取参考实现的 '
-      + '100；填写时优先于 generate-video 自己的 steps）',
-      '去雜訊步數，每步是條件與負向兩路一起批次的一次前向（不填時取參考實作'
-      + '的 100；填寫時優先於 generate-video 自己的 steps）'],
+      '去噪步数（填写时优先于 generate-video 自己的 steps；0 或不填取参考实现'
+      + '的：预览的 100，每步是条件与负向两路一起批量的一次前向；base 的 16）',
+      '去雜訊步數（填寫時優先於 generate-video 自己的 steps；0 或不填取參考實'
+      + '作的：預覽的 100，每步是條件與負向兩路一起批次的一次前向；base 的 16）'],
   'cfg.magi2-model-config.shift': ['',
-      '采样网格的流 shift（不填时取参考实现的 7）：越大，越多步数花在高噪声'
-      + '段',
-      '取樣網格的流 shift（不填時取參考實作的 7）：越大，越多步數花在高雜訊'
-      + '段'],
+      '视频采样网格的流 shift（不填时取参考实现的 7，两个模型相同）：越大，越'
+      + '多步数花在高噪声段',
+      '視訊取樣網格的流 shift（不填時取參考實作的 7，兩個模型相同）：越大，越'
+      + '多步數花在高雜訊段'],
+  'cfg.magi2-model-config.audio_shift': ['',
+      '仅 base：音轨网格的流 shift（不填时取参考实现的 3）',
+      '僅 base：音軌網格的流 shift（不填時取參考實作的 3）'],
   'cfg.magi2-model-config.video_guidance': ['',
-      '视频相对负向提示词的无分类器引导（不填时取参考实现的 5；取 1 时每步只'
-      + '跑一路，不用负向）',
-      '視訊相對負向提示詞的無分類器引導（不填時取參考實作的 5；取 1 時每步只'
-      + '跑一路，不用負向）'],
+      '仅 preview：视频相对负向提示词的无分类器引导（不填时取参考实现的 5；取 '
+      + '1 时每步只跑一路，不用负向）。base 模型无引导',
+      '僅 preview：視訊相對負向提示詞的無分類器引導（不填時取參考實作的 5；取 '
+      + '1 時每步只跑一路，不用負向）。base 模型無引導'],
   'cfg.magi2-model-config.audio_guidance': ['',
-      '音轨的无分类器引导（不填时取参考实现的 7）',
-      '音軌的無分類器引導（不填時取參考實作的 7）'],
+      '仅 preview：音轨的无分类器引导（不填时取参考实现的 7）',
+      '僅 preview：音軌的無分類器引導（不填時取參考實作的 7）'],
   'cfg.magi2-model-config.refine_width': ['',
-      '把预览精修到这个宽度（像素；与 refine_height 一起）：参考实现的 1080p '
-      + '预设，用它的精修器（refiner/）把 896 x 512 的预览精修到 1920 x 1088，'
-      + '片段帧率是预览的两倍（25 fps，2T - 1 个潜变量帧）。向下取整到整 16 像'
-      + '素格。不填时预览就是片段',
-      '把預覽精修到這個寬度（像素；與 refine_height 一起）：參考實作的 1080p '
-      + '預設，用它的精修器（refiner/）把 896 x 512 的預覽精修到 1920 x 1088，'
-      + '片段影格率是預覽的兩倍（25 fps，2T - 1 個潛變數影格）。向下取整到整 '
-      + '16 像素格。不填時預覽就是片段'],
+      '把片段精修到这个宽度（像素；与 refine_height 一起）：preview 发布版的 '
+      + '1080p 预设，用 MAGI-2-preview 的精修器（refiner/）把 896 x 512 的片段'
+      + '精修到 1920 x 1088，帧率翻倍（25 fps，2T - 1 个潜变量帧）。向下取整到'
+      + '整 16 像素格。不填时第一阶段的片段就是成片。`model: base` 时是 base '
+      + '发布版没有的可选项：base 片段须为 12.5 fps（generate-video 的 fps），'
+      + '精修器须在根目录旁（sand-ai/MAGI-2-preview-refiner），且编码器的 '
+      + 'oport1 要接到 generate-video 的 iport1（按 preview 方式编码的精修提示'
+      + '词和负向提示词）',
+      '把片段精修到這個寬度（像素；與 refine_height 一起）：preview 發佈版的 '
+      + '1080p 預設，用 MAGI-2-preview 的精修器（refiner/）把 896 x 512 的片段'
+      + '精修到 1920 x 1088，影格率翻倍（25 fps，2T - 1 個潛變數影格）。向下取'
+      + '整到整 16 像素格。不填時第一階段的片段就是成片。`model: base` 時是 '
+      + 'base 發佈版沒有的可選項：base 片段須為 12.5 fps（generate-video 的 '
+      + 'fps），精修器須在根目錄旁（sand-ai/MAGI-2-preview-refiner），且編碼'
+      + '器的 oport1 要接到 generate-video 的 iport1（按 preview 方式編碼的精'
+      + '修提示詞和負向提示詞）'],
   'cfg.magi2-model-config.refine_height': ['',
       '精修的高度（像素；与 refine_width 一起）',
       '精修的高度（像素；與 refine_width 一起）'],
@@ -6342,16 +6557,16 @@ const STRINGS = {
       + '行）。任何載荷都可以——收到本身就是訊號。不接線時，本階段在整段執行中'
       + '只發出一次'],
   'port.magi2-model-config.model_config': ['',
-      'MAGI-2 参数，作为一个 FlexData 对象 {model_family: magi2, +steps, '
-      + '+shift, +video_guidance, +audio_guidance, +refine_width, '
-      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance, '
-      + '+preview_vae 及其参数}，供 generate-video 的 model_config 输入端口使'
-      + '用',
-      'MAGI-2 參數，作為一個 FlexData 物件 {model_family: magi2, +steps, '
-      + '+shift, +video_guidance, +audio_guidance, +refine_width, '
-      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance, '
-      + '+preview_vae 及其參數}，供 generate-video 的 model_config 輸入埠使'
-      + '用'],
+      'MAGI-2 参数，作为一个 FlexData 对象——preview 为 {model_family: magi2, '
+      + '+steps, +shift, +video_guidance, +audio_guidance, +refine_width, '
+      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance}，base '
+      + '为 {model_family: magi2-base, +steps, +shift, +audio_shift}，两者都可带 '
+      + '+preview_vae 及其参数——供 generate-video 的 model_config 输入端口使用',
+      'MAGI-2 參數，作為一個 FlexData 物件——preview 為 {model_family: magi2, '
+      + '+steps, +shift, +video_guidance, +audio_guidance, +refine_width, '
+      + '+refine_height, +refine_steps, +refine_shift, +refine_guidance}，base '
+      + '為 {model_family: magi2-base, +steps, +shift, +audio_shift}，兩者都可帶 '
+      + '+preview_vae 及其參數——供 generate-video 的 model_config 輸入埠使用'],
 
   // ---- FlashVSR Source Encoder (model-specific-config) ----
   'stage.flashvsr-src-encoder.name': ['',
@@ -7366,6 +7581,26 @@ const STRINGS = {
       + '執行其最前面的若干區塊，每個位置一塊，因為每塊讀取前一塊。不設：'
       + '檔案裡的全部區塊，從 0 起均勻分布在 50 個主區塊上——Union 2.0 的十'
       + '塊每隔五塊一個，第一版的五塊每隔十塊一個'],
+  'cfg.minimax-h3-model-config.audio': ['',
+      '片段的配乐：generate（默认）与画面一同生成；silent 把'
+      + '生成的音频行固定为零、干净、从不步进——只生成画面，这是 Codec'
+      + 'OPSD 的 Ref2VA 学生模型训练与运行的方式',
+      '片段的配樂：generate（預設）與畫面一同生成；silent 把'
+      + '生成的音訊列固定為零、乾淨、從不步進——只生成畫面，這是 Codec'
+      + 'OPSD 的 Ref2VA 學生模型訓練與執行的方式'],
+  'cfg.minimax-h3-model-config.all_modes_trained': ['',
+      'DiT 是否在一个检查点里训练了 H3 的全部模式——EverWorld-Omni（T2VA、'
+      + 'I2VA、FL2VA、Ref2VA 与 Compose2VA）。on：它上面的参考是它自己的任务，'
+      + '而不是 FL2VA 零样本的类 Ref2VA 模式；参考旁的关键帧 / 引导'
+      + '（Compose2VA）是它训练过的布局——generate-video 的 '
+      + '`keyframes_with_references` 默认开启。auto（默认）：文件名为 '
+      + 'everworld_omni* 的 DiT 视为 on',
+      'DiT 是否在一個檢查點裡訓練了 H3 的全部模式——EverWorld-Omni（T2VA、'
+      + 'I2VA、FL2VA、Ref2VA 與 Compose2VA）。on：它上面的參考是它自己的任務，'
+      + '而不是 FL2VA 零樣本的類 Ref2VA 模式；參考旁的關鍵影格 / 引導'
+      + '（Compose2VA）是它訓練過的版面——generate-video 的 '
+      + '`keyframes_with_references` 預設開啟。auto（預設）：檔名為 '
+      + 'everworld_omni* 的 DiT 視為 on'],
   'cfg.minimax-h3-model-config.controlnet_audio': ['',
       'ControlNet 的提示是否作用到配乐的行。关闭（默认）时与发布版的训练和'
       + '运行方式一致：配乐只由主干决定',
@@ -8397,6 +8632,19 @@ const STRINGS = {
       + '編碼按捨入後的這一對值擬合，使模型執行時的反量化正是編碼所擬合的那個。'
       + '留空（預設）：保持原有格式——F16 縮放，編碼按未捨入的縮放擬合'
       + '（MOSS-TTS 為 bf16），bf16 模型載入時會再捨入一次'],
+  'cfg.model-quantize.format': ['',
+      '量化包的布局：affine（MLX 式，每组代码、缩放与偏置）'
+      + '或 int8_convrot（ComfyUI 的 int8_tensorwise 加 convrot：'
+      + '权重经每 256 个输入的正则 Hadamard 旋转后的 int8 代码，'
+      + '每行一个 f32 缩放，每个张量一条 comfy_quant 记录；8 位）。'
+      + '留空（默认）：按模型取——MAGI-2 为 int8_convrot'
+      + '（其路由专家；其余原样复制），其他模型为 affine',
+      '量化包的佈局：affine（MLX 式，每組代碼、縮放與偏置）'
+      + '或 int8_convrot（ComfyUI 的 int8_tensorwise 加 convrot：'
+      + '權重經每 256 個輸入的正則 Hadamard 旋轉後的 int8 代碼，'
+      + '每行一個 f32 縮放，每個張量一條 comfy_quant 記錄；8 位）。'
+      + '留空（預設）：按模型取——MAGI-2 為 int8_convrot'
+      + '（其路由專家；其餘原樣複製），其他模型為 affine'],
   'cfg.model-quantize.arch': ['',
       '模型族标签；留空 => 从 config.json 的 model_type 自动检测',
       '模型族標籤；留空 => 從 config.json 的 model_type 自動偵測'],
@@ -8455,6 +8703,15 @@ const STRINGS = {
       'unsloth 風格的逐層混合精度：把最敏感的 mixed_frac 比例的層提升到 '
       + 'high_bits。適用於任何採用標準命名的模型族（不符合的層會被跳過）。'
       + '要求 bits=4、high_bits=8、group_size=64'],
+  'cfg.model-quantize.quantize_trunk': ['',
+      '仅限 MAGI-2（基础模型）：除路由专家外，也把各层投影（注意力、split / '
+      + 'merge、共享、模态与稠密 MLP）打包为 int8 ConvRot——ComfyUI 的 '
+      + '`.weight` 写法，与社区 INT8 包布局相同；以 int8 舍入换取约一半的'
+      + '主干字节。默认 false（主干按原样复制）',
+      '僅限 MAGI-2（基礎模型）：除路由專家外，也把各層投影（注意力、split / '
+      + 'merge、共享、模態與稠密 MLP）打包為 int8 ConvRot——ComfyUI 的 '
+      + '`.weight` 寫法，與社群 INT8 包佈局相同；以 int8 捨入換取約一半的'
+      + '主幹位元組。預設 false（主幹按原樣複製）'],
   'cfg.model-quantize.high_bits': ['',
       '混合精度中提升后的位宽（8）',
       '混合精度中提升後的位元寬度（8）'],
@@ -8643,6 +8900,71 @@ const STRINGS = {
       '檔案內容，作為一個 FlexData 字串負載'],
 
   // ---- Save Text (text) ----
+  'stage.save-tensor.name': ['', '保存张量', '儲存張量'],
+  'stage.save-tensor.doc': ['',
+      '汇点：把 TensorBeat 原样写入磁盘，让张量比生成它的那次运行活得更'
+      + '久。load-tensor 的搭档。连同 dtype、形状和该 beat 的 sideband 一起'
+      + '保存，这样读取方遇到不匹配时可以拒绝，而不是把字节另作解读。',
+      '匯點：把 TensorBeat 原樣寫入磁碟，讓張量比產生它的那次執行活得更'
+      + '久。load-tensor 的搭檔。連同 dtype、形狀和該 beat 的 sideband 一起'
+      + '儲存，這樣讀取方遇到不匹配時可以拒絕，而不是把位元組另作解讀。'],
+  'cfg.save-tensor.path': ['',
+      '输出文件。开启 `numbered` 时它是一个模板：beat 的序号会插在扩展名'
+      + '之前',
+      '輸出檔案。開啟 `numbered` 時它是一個範本：beat 的序號會插在副檔名'
+      + '之前'],
+  'cfg.save-tensor.numbered': ['',
+      '**每个 beat 写一个文件**，从 1 开始编号——`x.vpt` 变成 '
+      + '`x-000001.vpt`。关闭（默认）则每个 beat 都写到同一路径，最后一个'
+      + '胜出，这正是只输出一个张量的图所需要的',
+      '**每個 beat 寫一個檔案**，從 1 開始編號——`x.vpt` 變成 '
+      + '`x-000001.vpt`。關閉（預設）則每個 beat 都寫到同一路徑，最後一個'
+      + '勝出，這正是只輸出一個張量的圖所需要的'],
+  'port.save-tensor.tensor': ['',
+      '任意 TensorBeat；原样写入',
+      '任意 TensorBeat；原樣寫入'],
+  'stage.load-tensor.name': ['', '加载张量', '載入張量'],
+  'stage.load-tensor.doc': ['',
+      '源：读取由 save-tensor 写出的张量，作为一个 TensorBeat 输出，可选'
+      + '只取其中一个窗口。save-tensor 的搭档，也是让一个 latent 比生成它'
+      + '的那次运行活得更久的方式。',
+      '來源：讀取由 save-tensor 寫出的張量，作為一個 TensorBeat 輸出，可'
+      + '選只取其中一個視窗。save-tensor 的搭檔，也是讓一個 latent 比產生'
+      + '它的那次執行活得更久的方式。'],
+  'cfg.load-tensor.path': ['',
+      '要读取的文件，由 save-tensor 写出',
+      '要讀取的檔案，由 save-tensor 寫出'],
+  'cfg.load-tensor.axis': ['',
+      '`start`/`count` 切片所在的轴。0 是最外层。MiniMax-H3 的视频 latent '
+      + '是 [z, T, H, W]，所以它的**时间**轴是 1；它的音频 latent 是 '
+      + '[2, channels, latents]（generate-video 的 audio_latent 输出端口），'
+      + '所以那里的时间轴是 2',
+      '`start`/`count` 切片所在的軸。0 是最外層。MiniMax-H3 的影片 latent '
+      + '是 [z, T, H, W]，所以它的**時間**軸是 1；它的音訊 latent 是 '
+      + '[2, channels, latents]（generate-video 的 audio_latent 輸出埠），'
+      + '所以那裡的時間軸是 2'],
+  'cfg.load-tensor.start': ['',
+      '`axis` 上的第一个索引。**负数**从末尾数起，所以 -5 就是“最后五个”，'
+      + '无需知道长度——temporal-slice 对同一想法用的也是这种写法',
+      '`axis` 上的第一個索引。**負數**從末尾數起，所以 -5 就是「最後五個」，'
+      + '無需知道長度——temporal-slice 對同一想法用的也是這種寫法'],
+  'cfg.load-tensor.count': ['',
+      '要取多少个；0（默认）表示取到末尾。越过末尾的窗口会被**拒绝**而不是'
+      + '被截短：更短的窗口是另一个请求，悄悄照办会变成一个没人能追查的'
+      + '质量问题',
+      '要取多少個；0（預設）表示取到末尾。越過末尾的視窗會被**拒絕**而不是'
+      + '被截短：更短的視窗是另一個請求，悄悄照辦會變成一個沒人能追查的'
+      + '品質問題'],
+  'cfg.load-tensor.sideband': ['',
+      '一个 JSON 对象，合并进输出 beat 的 sideband，覆盖文件自带的内容。'
+      + '图就在这里告诉下游这个张量**是什么**——MiniMax-H3 的参考端口读到 '
+      + '`latent: true` 就表示“已经编码过，直接打包这些行，不要再跑 VAE”',
+      '一個 JSON 物件，合併進輸出 beat 的 sideband，覆蓋檔案自帶的內容。'
+      + '圖就在這裡告訴下游這個張量**是什麼**——MiniMax-H3 的參考埠讀到 '
+      + '`latent: true` 就表示「已經編碼過，直接打包這些列，不要再跑 VAE」'],
+  'port.load-tensor.tensor': ['',
+      '文件所载的张量；`count` 要求窗口时为切片后的部分',
+      '檔案所載的張量；`count` 要求視窗時為切片後的部分'],
   'stage.save-text.name': ['', '保存文本', '儲存文字'],
   'stage.save-text.doc': ['',
       '汇聚节点：把每个 FlexData 节拍中的某个文本字段（配置项 `key`，默认 "'
@@ -8670,6 +8992,170 @@ const STRINGS = {
   'port.save-text.text': ['',
       '携带待保存文本的 FlexData（见 `key`）',
       '攜帶待儲存文字的 FlexData（見 `key`）'],
+
+  // ---- Multi-client chat ----
+  'stage.multi-chat.name': ['Multi-client Chat',
+      '多客户端聊天',
+      '多用戶端聊天'],
+  'stage.multi-chat.doc': ['',
+      '一个语言模型同时服务多个客户端：各回合在批量解码步中一起解码，对话以共享 K/V 分页的上下文树保存，模型还可把一个回合分派给在其分支中并行解码的子代理。',
+      '一個語言模型同時服務多個用戶端：各回合在批次解碼步中一起解碼，對話以共享 K/V 分頁的上下文樹保存，模型還可把一個回合分派給在其分支中平行解碼的子代理。'],
+  'cfg.multi-chat.hf_dir': ['',
+      '模型：models 数据库中的键（由 model-fetch 注册）或 HF 风格的模型目录',
+      '模型：models 資料庫中的鍵（由 model-fetch 註冊）或 HF 風格的模型目錄'],
+  'cfg.multi-chat.compute_dtype': ['',
+      'bf16 | f16 | f32',
+      'bf16 | f16 | f32'],
+  'cfg.multi-chat.page_tokens': ['',
+      'K/V 分页大小：分支共享整页并在新页上开始自己的部分，分页越小每个分支浪费越少',
+      'K/V 分頁大小：分支共享整頁並在新頁上開始自己的部分，分頁越小每個分支浪費越少'],
+  'cfg.multi-chat.max_pages': ['',
+      '所有客户端上下文共用的分页池（>= 1）',
+      '所有用戶端上下文共用的分頁池（>= 1）'],
+  'cfg.multi-chat.max_new_tokens': ['',
+      '请求未指定时一个回合的生成预算（>= 1）',
+      '請求未指定時一個回合的生成預算（>= 1）'],
+  'cfg.multi-chat.ngram_resident': ['',
+      '带有按行从磁盘读取的 n-gram 嵌入表的模型（Qwen4、Qwen3.8-Flash-Next 的，以及 GGUF 的表文件）改为把表放在内存中（机器在模型旁有空间时）：提示词不再等磁盘',
+      '帶有按列從磁碟讀取的 n-gram 嵌入表的模型（Qwen4、Qwen3.8-Flash-Next 的，以及 GGUF 的表檔案）改為把表放在記憶體中（機器在模型旁有空間時）：提示詞不再等磁碟'],
+  'cfg.multi-chat.speculative': ['',
+      '用模型的草稿器做推测解码（MTP 头、GGUF 旁的 DFlash 2 草稿器或 draft_model）：每个回合一轮一轮地解码，产出的词元与普通解码相同；模型能在一次前向中校验多个回合的草稿时，这些轮次一起进行。auto：模型能一起校验、或没有批量步时使用，否则只在单个回合时使用（或同时解码的回合不超过 speculative_max_turns 时）；on：总是；off：从不',
+      '用模型的草稿器做推測解碼（MTP 頭、GGUF 旁的 DFlash 2 草稿器或 draft_model）：每個回合一輪一輪地解碼，產出的詞元與一般解碼相同；模型能在一次前向中校驗多個回合的草稿時，這些輪次一起進行。auto：模型能一起校驗、或沒有批次步時使用，否則只在單個回合時使用（或同時解碼的回合不超過 speculative_max_turns 時）；on：總是；off：從不'],
+  'cfg.multi-chat.speculative_max_turns': ['',
+      'auto：同时解码的回合不超过此数时才推测解码（0：按上述规则）',
+      'auto：同時解碼的回合不超過此數時才推測解碼（0：按上述規則）'],
+  'cfg.multi-chat.mtp': ['',
+      '加载模型自带的草稿器（MTP 头、GGUF 旁的 DFlash 2 草稿器）',
+      '載入模型自帶的草稿器（MTP 頭、GGUF 旁的 DFlash 2 草稿器）'],
+  'cfg.multi-chat.draft_model': ['',
+      '模型的 DFlash / DFlash 2 草稿器（目录或注册名）；留空：用模型自带的',
+      '模型的 DFlash / DFlash 2 草稿器（目錄或註冊名）；留空：用模型自帶的'],
+  'cfg.multi-chat.draft_bits': ['',
+      'draft_model 的权重以 8 或 4 位保存（0：按存储格式）',
+      'draft_model 的權重以 8 或 4 位元保存（0：按儲存格式）'],
+  'cfg.multi-chat.draft_block': ['',
+      '一轮推测校验的词元数（0：由草稿器测量后选择）',
+      '一輪推測校驗的詞元數（0：由草稿器量測後選擇）'],
+  'cfg.multi-chat.max_batch': ['',
+      '一个批量步最多解码的回合数；其余等待（>= 1）',
+      '一個批次步最多解碼的回合數；其餘等待（>= 1）'],
+  'cfg.multi-chat.max_contexts': ['',
+      '最多同时持有的上下文数（空闲或运行中，含子代理；各自的状态计入内存计划）；空闲的最旧先释放，超过时请求等待、子代理稍后启动（>= 1）',
+      '最多同時持有的上下文數（閒置或執行中，含子代理；各自的狀態計入記憶體計畫）；閒置的最舊先釋放，超過時請求等待、子代理稍後啟動（>= 1）'],
+  'cfg.multi-chat.prefill_chunk': ['',
+      '两个解码步之间读取的提示 token 数：长提示分段读取，正在解码的回合不被阻塞（>= 16）。分段越小预填充越慢：M5 Ultra 上 1024 时 Qwen4 为 6.2K tok/s、Muse Glimmer 为 1.1K，4096 时为 9.3K / 2.1K（解码中的回合每段约等 0.4 / 2 秒）',
+      '兩個解碼步之間讀取的提示 token 數：長提示分段讀取，正在解碼的回合不被阻塞（>= 16）。分段越小預填充越慢：M5 Ultra 上 1024 時 Qwen4 為 6.2K tok/s、Muse Glimmer 為 1.1K，4096 時為 9.3K / 2.1K（解碼中的回合每段約等 0.4 / 2 秒）'],
+  'cfg.multi-chat.system': ['',
+      '由 `text` 开始的对话的系统回合',
+      '由 `text` 開始的對話的系統回合'],
+  'cfg.multi-chat.disable_thinking': ['',
+      'true：关闭思考；false：开启；未设：模型家族默认',
+      'true：關閉思考；false：開啟；未設：模型家族預設'],
+  'cfg.multi-chat.reasoning_effort': ['',
+      'xhigh | high | medium | low | off，检查点模板接受时生效',
+      'xhigh | high | medium | low | off，檢查點範本接受時生效'],
+  'cfg.multi-chat.share_system': ['',
+      '在无法于中途截断上下文的模型（循环层）上，把系统回合保留为锚点，其下所有对话由此分支',
+      '在無法於中途截斷上下文的模型（循環層）上，把系統回合保留為錨點，其下所有對話由此分支'],
+  'cfg.multi-chat.sub_agents': ['',
+      '向模型提供 run_agents(tasks)：每个任务在调用者上下文的分支中批量解码，结果作为该调用的返回',
+      '向模型提供 run_agents(tasks)：每個任務在呼叫者上下文的分支中批次解碼，結果作為該呼叫的回傳'],
+  'cfg.multi-chat.max_agents': ['',
+      '一次 run_agents 调用（或请求的 `agents`）最多分派的任务数（1-64）',
+      '一次 run_agents 呼叫（或請求的 `agents`）最多分派的任務數（1-64）'],
+  'cfg.multi-chat.max_agent_depth': ['',
+      '子代理可再委派的深度（1：只有请求本身的回合可调用 run_agents）',
+      '子代理可再委派的深度（1：只有請求本身的回合可呼叫 run_agents）'],
+  'cfg.multi-chat.max_agent_rounds': ['',
+      '一个回合最多可调用 run_agents 的次数',
+      '一個回合最多可呼叫 run_agents 的次數'],
+  'cfg.multi-chat.agent_prompt': ['',
+      '子代理的用户回合：填入 {task}、{index}（从 1 起）和 {count}；空：使用阶段自带的',
+      '子代理的使用者回合：填入 {task}、{index}（從 1 起）和 {count}；空：使用階段自帶的'],
+  'cfg.multi-chat.batch_invariant': ['',
+      '每一步都用批量内核解码（单个回合也是），使客户端的回复不取决于还有谁在解码（单行内核求和顺序不同：接近平局时结果可能不同）',
+      '每一步都用批次核心解碼（單一回合也是），使用戶端的回覆不取決於還有誰在解碼（單列核心求和順序不同：接近平手時結果可能不同）'],
+  'cfg.multi-chat.stream_words': ['',
+      '输出端口 1 的分块：超过这么多词后在标点处送出；0 = 每个解码片段',
+      '輸出埠 1 的分塊：超過這麼多詞後在標點處送出；0 = 每個解碼片段'],
+  'cfg.multi-chat.max_picture_tokens': ['',
+      '一张图片最多占用的视觉 token（0 为检查点自身的上限，否则 >= 256）',
+      '一張圖片最多佔用的視覺 token（0 為檢查點自身的上限，否則 >= 256）'],
+  'cfg.multi-chat.video_fps': ['',
+      '从视频中每秒读取的帧数（> 0）',
+      '從影片中每秒讀取的影格數（> 0）'],
+  'cfg.multi-chat.video_max_frames': ['',
+      '一个视频最多提供的帧数（1-512）',
+      '一部影片最多提供的影格數（1-512）'],
+  'cfg.multi-chat.video_max_seconds': ['',
+      '在视频中读取帧的最远时间（> 0）',
+      '在影片中讀取影格的最遠時間（> 0）'],
+  'cfg.multi-chat.i8_prefill': ['',
+      '矩阵核心上的 int8 预填充 GEMM（有损）',
+      '矩陣核心上的 int8 預填充 GEMM（有損）'],
+  'cfg.multi-chat.i8_prefill_tier': ['',
+      'accurate | fast | token | token_plain',
+      'accurate | fast | token | token_plain'],
+  'cfg.multi-chat.stream_answer_only': ['',
+      '输出端口 1 只携带答案：推理与工具调用块被剔除（记录仍保留它们）。请求自身的 `stream_answer_only` 优先',
+      '輸出埠 1 只攜帶答案：推理與工具呼叫區塊被剔除（記錄仍保留它們）。請求自身的 `stream_answer_only` 優先'],
+  'cfg.multi-chat.stream_speed': ['',
+      '输出端口 1 的每个节拍携带 `speed`：{phase、prefill_tps（上一段提示的读入速度）、prefill_done、prefill_total、decode_tps（该请求最近 128 个 token 的速度）、decoded、batch_decode_tps（同时解码的所有回合之和）、batch}；250 毫秒内没有节拍时送出一个无文本的节拍。请求自身的 `stream_speed` 优先',
+      '輸出埠 1 的每個節拍攜帶 `speed`：{phase、prefill_tps（上一段提示的讀入速度）、prefill_done、prefill_total、decode_tps（該請求最近 128 個 token 的速度）、decoded、batch_decode_tps（同時解碼的所有回合之和）、batch}；250 毫秒內沒有節拍時送出一個無文字的節拍。請求自身的 `stream_speed` 優先'],
+  'cfg.multi-chat.memory_limit_mb': ['',
+      '本阶段总共最多占用的内存（MB）：模型权重、专家缓存、运行区（所有上下文与页池）、附件区与草稿模型；路由专家放在缓存中的混合专家模型在其余部分之外确定缓存大小。0：整机内存',
+      '本階段總共最多佔用的記憶體（MB）：模型權重、專家快取、執行區（所有上下文與頁池）、附件區與草稿模型；路由專家放在快取中的混合專家模型在其餘部分之外決定快取大小。0：整機記憶體'],
+  'cfg.multi-chat.expert_cache_mb': ['',
+      '混合专家模型的路由专家缓存（MB）：最多这么多，且在 memory_limit_mb 之内（与 text-chat 相同）。0：模型自身的大小',
+      '混合專家模型的路由專家快取（MB）：最多這麼多，且在 memory_limit_mb 之內（與 text-chat 相同）。0：模型自身的大小'],
+  'cfg.multi-chat.far_memory': ['',
+      '借给混合专家模型专家缓存的另一台机器的内存：{"transport", "params"}（与 text-chat 相同）',
+      '借給混合專家模型專家快取的另一台機器的記憶體：{"transport", "params"}（與 text-chat 相同）'],
+  'cfg.multi-chat.wire_weights': ['',
+      '分配时锁定（mlock）模型的缓冲区（与 text-chat 相同），计入锁定内存池',
+      '配置時鎖定（mlock）模型的緩衝區（與 text-chat 相同），計入鎖定記憶體池'],
+  'cfg.multi-chat.mtp_model': ['',
+      '单独的 MTP 草稿头（模型库键名或目录）：模型转换时丢掉的草稿头。留空：模型自带的',
+      '單獨的 MTP 草稿頭（模型庫鍵名或目錄）：模型轉換時丟掉的草稿頭。留空：模型自帶的'],
+  'cfg.multi-chat.vision_model': ['',
+      '检查点本身不带的视觉塔（模型库键名或目录）：DeepSeek-V4.1 GGUF 的视觉塔。留空：模型自带的',
+      '檢查點本身不帶的視覺塔（模型庫鍵名或目錄）：DeepSeek-V4.1 GGUF 的視覺塔。留空：模型自帶的'],
+  'port.multi-chat.requests': ['',
+      '可选：每个节拍一个请求（FlexData 对象，或字符串：无对话的一个用户回合）；未连接时请求以 `chat` 命令到达',
+      '可選：每個節拍一個請求（FlexData 物件，或字串：無對話的一個使用者回合）；未連接時請求以 `chat` 命令到達'],
+  'port.multi-chat.sampler': ['',
+      '可选的采样器规格（sampler-select），只锁存一次；未连接 = 贪心。请求自身的 `sampler` 优先',
+      '可選的取樣器規格（sampler-select），只鎖存一次；未連接 = 貪婪。請求自身的 `sampler` 優先'],
+  'port.multi-chat.replies': ['',
+      '每个请求一条 FlexData 记录',
+      '每個請求一筆 FlexData 記錄'],
+  'port.multi-chat.stream': ['',
+      '回复解码时的流式 FlexData {client, request, context, agent, text, end_of_response}',
+      '回覆解碼時的串流 FlexData {client, request, context, agent, text, end_of_response}'],
+  'cmd.multi-chat.chat': ['Chat',
+      '聊天',
+      '聊天'],
+  'cmd.multi-chat.chat.doc': ['',
+      '一个请求；结束时以其记录回复',
+      '一個請求；結束時以其記錄回覆'],
+  'cmd.multi-chat.cancel': ['Cancel',
+      '取消',
+      '取消'],
+  'cmd.multi-chat.cancel.doc': ['',
+      '立即结束一个请求或某客户端的所有请求',
+      '立即結束一個請求或某用戶端的所有請求'],
+  'cmd.multi-chat.contexts': ['Contexts',
+      '上下文',
+      '上下文'],
+  'cmd.multi-chat.contexts.doc': ['',
+      '上下文树与分页池',
+      '上下文樹與分頁池'],
+  'cmd.multi-chat.release': ['Release',
+      '释放',
+      '釋放'],
+  'cmd.multi-chat.release.doc': ['',
+      '释放一个上下文（有回合正在写入时拒绝）',
+      '釋放一個上下文（有回合正在寫入時拒絕）'],
 
   // ---- Chat (text) ----
   'stage.text-chat.name': ['', '聊天', '聊天'],
@@ -9588,6 +10074,15 @@ const STRINGS = {
       '把續接片段的幾何匹配到參考片段：每個軸一個圍繞畫面中心的縮放加一'
       + '個平移，擬合自區塊比對得到的位移場。用於去掉續接片段回來時高了、'
       + '矮了或偏移了零點幾個百分點的情況'],
+  'cfg.content-aware-continuation.apply_geometry': ['',
+      'false：几何仍会被测量——影调曲线就拟合在它配对的像素上——但帧不会'
+      + '被移动。用于落在**运动**镜头上的接缝：接缝两侧的帧相隔 `window` '
+      + '帧，相机在这段时间里的运动读起来就像一个并非续接漂移造成的平移；'
+      + '若不对齐，影调拟合会配对互不对应的像素，把对比度压平',
+      'false：幾何仍會被測量——影調曲線就擬合在它配對的像素上——但影格不'
+      + '會被移動。用於落在**運動**鏡頭上的接縫：接縫兩側的影格相隔 '
+      + '`window` 格，攝影機在這段時間裡的運動讀起來就像一個並非續接漂移'
+      + '造成的平移；若不對齊，影調擬合會配對互不對應的像素，把對比度壓平'],
   'cfg.content-aware-continuation.window': ['',
       '接缝每一侧参与平均的帧数：参考片段的最后 `window` 帧与续接片段的'
       + '最初 `window` 帧。接缝落在静止镜头上时——续接片段的接缝本就该落在'
@@ -11674,6 +12169,39 @@ const STRINGS = {
   'cfg.segment.sage_pv8': ['',
       '配合 sage_attn：P*V 也用 int8',
       '配合 sage_attn：P*V 也用 int8'],
+  'cfg.segment.ane_ffn': ['',
+      '把主干的前馈按行拆分给 GPU 与 Apple 神经网络引擎（ANE），两者并发运行'
+      + '（SAM 3 的 ViT：ANE 上为 fp16，精确 GELU，偏置随权重一起载入）：一个'
+      + '模块，由资源计划申领，权重在注意力计算期间按层载入。该档位会实测两种'
+      + '引擎，若 GPU 单独更快就只用 GPU。适用于 M4 一类的 Mac（其 GPU 没有 '
+      + 'int8 可用）；被 int8 档位常驻的层仍走 GPU。其他模型族：不起作用',
+      '把主幹的前饋按列拆分給 GPU 與 Apple 神經網路引擎（ANE），兩者並行執行'
+      + '（SAM 3 的 ViT：ANE 上為 fp16，精確 GELU，偏置隨權重一起載入）：一個'
+      + '模組，由資源計畫申領，權重在注意力計算期間按層載入。該檔位會實測兩種'
+      + '引擎，若 GPU 單獨更快就只用 GPU。適用於 M4 一類的 Mac（其 GPU 沒有 '
+      + 'int8 可用）；被 int8 檔位常駐的層仍走 GPU。其他模型族：不起作用'],
+  'cfg.segment.ane_qkv': ['',
+      '与 ane_ffn 一起使用：每层的 q、k、v 也交给 ANE，作为第二个模块（一个'
+      + '矩阵乘；偏置在 GPU 上加），以同样方式拆分，并与前馈一起作为一份申领',
+      '與 ane_ffn 一起使用：每層的 q、k、v 也交給 ANE，作為第二個模組（一個'
+      + '矩陣乘；偏置在 GPU 上加），以同樣方式拆分，並與前饋一起作為一份申領'],
+  'cfg.segment.ane_rows': ['',
+      'ANE 在每次拆分中分到的行比例，向下取整到整块的 2048 行；0（默认）'
+      + '根据两种引擎实测的时间来平衡',
+      'ANE 在每次拆分中分到的列比例，向下取整到整塊的 2048 列；0（預設）'
+      + '根據兩種引擎實測的時間來平衡'],
+  'cfg.segment.ane_int8': ['',
+      '与 ane_ffn 和 ane_qkv 一起使用：q / k / v 模块用 INT8（有损，W8A8），'
+      + '是否旋转由 ane_int8_tier 决定（默认 \'token\' 旋转，\'token_plain\''
+      + ' 不旋转）。前馈保持 fp16。需要 macOS 26',
+      '與 ane_ffn 和 ane_qkv 一起使用：q / k / v 模組用 INT8（有損，W8A8），'
+      + '是否旋轉由 ane_int8_tier 決定（預設 \'token\' 旋轉，\'token_plain\''
+      + ' 不旋轉）。前饋保持 fp16。需要 macOS 26'],
+  'cfg.segment.ane_int8_tier': ['',
+      'ane_int8 使用哪一种 int8：\'token\'（默认；按 256 做 Walsh-Hadamard '
+      + '旋转）或 \'token_plain\'（不旋转）',
+      'ane_int8 使用哪一種 int8：\'token\'（預設；按 256 做 Walsh-Hadamard '
+      + '旋轉）或 \'token_plain\'（不旋轉）'],
   'cfg.segment.autotune': ['',
       'int8 accurate 档的 split-K 调优器是否实测：false 时取认为最快的选择、'
       + '不计时，使运行逐位可重复。默认 true',
@@ -11958,6 +12486,182 @@ const STRINGS = {
       + '图片的 sideband',
       'u8 [output_channels, H, W]：邊緣處 255，其餘 0（invert 時相反），附帶'
       + '影像的 sideband'],
+
+  // ---- Shot Detect ----
+  'stage.shot-detect.name': ['', '镜头检测', '鏡頭偵測'],
+  'stage.shot-detect.doc': ['',
+      '镜头：片段在哪里从一个镜头切换、叠化或淡入淡出到下一个镜头，以及每个'
+      + '镜头里摄像机如何运动（摇、俯仰、变焦、滚转、手持），靠光流计算——不用'
+      + '模型。',
+      '鏡頭：片段在哪裡從一個鏡頭切換、疊化或淡入淡出到下一個鏡頭，以及每個'
+      + '鏡頭裡攝影機如何運動（搖、俯仰、變焦、滾轉、手持），靠光流計算——不用'
+      + '模型。'],
+  'cfg.shot-detect.cut_threshold': ['',
+      '两帧之间的变化至少达到此值才算切换（0..1）。默认 0.08',
+      '兩幀之間的變化至少達到此值才算切換（0..1）。預設 0.08'],
+  'cfg.shot-detect.min_shot_frames': ['',
+      '两个镜头边界之间至少的帧数。默认 5',
+      '兩個鏡頭邊界之間至少的幀數。預設 5'],
+  'cfg.shot-detect.flow_width': ['',
+      '光流所用画面的宽度（像素）。默认 160',
+      '光流所用畫面的寬度（像素）。預設 160'],
+  'cfg.shot-detect.area_x0': ['',
+      '画面的左边缘，占整帧的比例（去掉黑边）',
+      '畫面的左邊緣，佔整幀的比例（去掉黑邊）'],
+  'cfg.shot-detect.area_y0': ['', '画面的上边缘', '畫面的上邊緣'],
+  'cfg.shot-detect.area_x1': ['', '画面的右边缘', '畫面的右邊緣'],
+  'cfg.shot-detect.area_y1': ['', '画面的下边缘', '畫面的下邊緣'],
+  'port.shot-detect.in.frames': ['',
+      '平面 u8 RGB [3, H, W]，每一帧，sideband 带 pts_us',
+      '平面 u8 RGB [3, H, W]，每一幀，sideband 帶 pts_us'],
+  'port.shot-detect.in.people': ['',
+      '可选，每帧一条记录，与帧同步（yolo-detection、byte-track、person-reid '
+      + '的记录或 vpipe.pose/1 记录）：其框不计入摄像机运动；person-reid 的 '
+      + 'person_id 说明每个镜头里有谁',
+      '可選，每幀一條記錄，與幀同步（yolo-detection、byte-track、person-reid '
+      + '的記錄或 vpipe.pose/1 記錄）：其框不計入攝影機運動；person-reid 的 '
+      + 'person_id 說明每個鏡頭裡有誰'],
+  'port.shot-detect.out.shots': ['',
+      '每个镜头一个 FlexData 节拍 {kind: shot, index, start, end, '
+      + 'first_frame, frames, transition, transition_frames, strength, '
+      + 'camera, phases, people}，并不时给出 {kind: progress, end}',
+      '每個鏡頭一個 FlexData 節拍 {kind: shot, index, start, end, '
+      + 'first_frame, frames, transition, transition_frames, strength, '
+      + 'camera, phases, people}，並不時給出 {kind: progress, end}'],
+
+  // ---- Face Track + Crop / Face Stitch ----
+  'stage.face-track.name': ['',
+      '人脸跟踪与裁剪',
+      '人臉追蹤與裁切'],
+  'stage.face-track.doc': ['',
+      '依据姿态记录在片段中跟随一张人脸并逐帧裁剪到画布上供重绘——在每个镜头内平滑、按整个片段确定大小——并输出 face-stitch 把重绘后的裁剪放回所用的变换。',
+      '依據姿態記錄在片段中跟隨一張人臉並逐幀裁切到畫布上供重繪——在每個鏡頭內平滑、按整個片段決定大小——並輸出 face-stitch 把重繪後的裁切放回所用的變換。'],
+  'cfg.face-track.person_id': ['',
+      '要跟随的身份（person-reid 的 person_id，否则为跟踪器的 track_id）；-1（默认）：整个片段中脸最大的人；记录中没有身份时，取每个镜头开头最大的脸并按连续性跟随',
+      '要跟隨的身分（person-reid 的 person_id，否則為追蹤器的 track_id）；-1（預設）：整個片段中臉最大的人；記錄中沒有身分時，取每個鏡頭開頭最大的臉並按連續性跟隨'],
+  'cfg.face-track.crop_factor': ['',
+      '裁剪高度，以脸高为单位（给重绘留的上下文）。默认 2.5',
+      '裁切高度，以臉高為單位（給重繪留的上下文）。預設 2.5'],
+  'cfg.face-track.canvas': ['',
+      '裁剪的尺寸："manual"（默认：canvas_width x canvas_height）、"auto"（最大裁剪高度向上取整到 32，512..1344：不缩小任何一帧）或 "auto_capped_768"',
+      '裁切的尺寸："manual"（預設：canvas_width x canvas_height）、"auto"（最大裁切高度向上取整到 32，512..1344：不縮小任何一幀）或 "auto_capped_768"'],
+  'cfg.face-track.canvas_width': ['',
+      '手动画布宽度（32 的倍数）。默认 768',
+      '手動畫布寬度（32 的倍數）。預設 768'],
+  'cfg.face-track.canvas_height': ['',
+      '手动画布高度（32 的倍数）。默认 768',
+      '手動畫布高度（32 的倍數）。預設 768'],
+  'cfg.face-track.smooth_window': ['',
+      '裁剪中心在一个镜头内平滑的帧数。默认 21',
+      '裁切中心在一個鏡頭內平滑的幀數。預設 21'],
+  'cfg.face-track.size_smooth_window': ['',
+      '裁剪大小平滑的帧数。默认 51',
+      '裁切大小平滑的幀數。預設 51'],
+  'cfg.face-track.smooth_method': ['',
+      '"gaussian"（默认：sigma 为窗口的 1/6）或 "moving_average"',
+      '"gaussian"（預設：sigma 為視窗的 1/6）或 "moving_average"'],
+  'cfg.face-track.size_mode': ['',
+      '"per_frame"（默认）或 "max_of_clip"：整个片段用一个裁剪大小，取其最大',
+      '"per_frame"（預設）或 "max_of_clip"：整個片段用一個裁切大小，取其最大'],
+  'cfg.face-track.drop_absent': ['',
+      '跟随的身份从未出现的镜头不进入裁剪（但保留足够的帧以落在 H3 的 17k + 5 上）。默认 false',
+      '跟隨的身分從未出現的鏡頭不進入裁切（但保留足夠的幀以落在 H3 的 17k + 5 上）。預設 false'],
+  'cfg.face-track.strength_small_face': ['',
+      '脸最小处的 `strength` 输出：重绘处理它的力度，0..1（重绘自身强度的比例）。默认 1',
+      '臉最小處的 `strength` 輸出：重繪處理它的力度，0..1（重繪自身強度的比例）。預設 1'],
+  'cfg.face-track.strength_large_face': ['',
+      '……脸最大处：其细节是真实的，所以轻一些。默认 0.35',
+      '……臉最大處：其細節是真實的，所以輕一些。預設 0.35'],
+  'cfg.face-track.face_px_small': ['',
+      '高度不超过此值（源像素）的脸取 strength_small_face。默认 30',
+      '高度不超過此值（源像素）的臉取 strength_small_face。預設 30'],
+  'cfg.face-track.face_px_large': ['',
+      '高度至少为此值的脸取 strength_large_face。默认 120',
+      '高度至少為此值的臉取 strength_large_face。預設 120'],
+  'cfg.face-track.strength_relative': ['',
+      '在片段自身最小与最大的脸之间缩放，代替 face_px_small / face_px_large。默认 false',
+      '在片段自身最小與最大的臉之間縮放，代替 face_px_small / face_px_large。預設 false'],
+  'cfg.face-track.strength_gamma': ['',
+      '斜坡的曲线：大于 1 时在脸变大之前保持高强度。默认 1',
+      '斜坡的曲線：大於 1 時在臉變大之前保持高強度。預設 1'],
+  'cfg.face-track.strength_smooth': ['',
+      '强度在一个镜头内平滑的帧数（跳变会显为纹理突变）。默认 9',
+      '強度在一個鏡頭內平滑的幀數（跳變會顯為紋理突變）。預設 9'],
+  'cfg.face-track.min_keypoint_score': ['',
+      '关键点分数至少为此值才计入。默认 0.3',
+      '關鍵點分數至少為此值才計入。預設 0.3'],
+  'cfg.face-track.face_detector': ['',
+      '操作系统自带的人脸检测器（Apple Vision；无需下载模型）作为后备："auto"（默认：用于姿态记录找不到脸的帧——转过去或被遮住的头、没有 COCO-WholeBody 脸部关键点——以及未连接姿态时的每一帧）、"always"（每一帧用它的框代替关键点的框）或 "off"。检测到的脸归给头部落在其中的姿态人物，否则作为单独的一张脸（按连续性规则跟随）',
+      '作業系統內建的人臉偵測器（Apple Vision；無需下載模型）作為後備："auto"（預設：用於姿態記錄找不到臉的幀——轉過去或被遮住的頭、沒有 COCO-WholeBody 臉部關鍵點——以及未連接姿態時的每一幀）、"always"（每一幀用它的框代替關鍵點的框）或 "off"。偵測到的臉歸給頭部落在其中的姿態人物，否則作為單獨的一張臉（按連續性規則跟隨）'],
+  'cfg.face-track.face_detector_min_confidence': ['',
+      '检测到的脸置信度至少为此值才计入。默认 0.5',
+      '偵測到的臉信心度至少為此值才計入。預設 0.5'],
+  'cfg.face-stitch.mask_smooth': ['',
+      '连接了 `masks` 时：每个遮罩平均的帧数（奇数；1 为不平均）——逐帧分割会抖动几个像素，不平滑的边缘会闪烁。默认 5',
+      '連接了 `masks` 時：每個遮罩平均的幀數（奇數；1 為不平均）——逐幀分割會抖動幾個像素，不平滑的邊緣會閃爍。預設 5'],
+  'port.face-stitch.in.masks': ['',
+      '可选，每个裁剪一个粘贴遮罩（画布像素），按变换的顺序：segment 的 `mask`（SAM 3 作用于 face-track 的输入裁剪，由其 sideband `objects` 提示），u8 0 / 255 或 f32 [1, h, w]（其他尺寸会被缩放）。按 0.5 二值化，空遮罩用脸框代替，在 mask_smooth 帧上平均，再按 mask_dilation 扩大并羽化——代替 paste_region',
+      '可選，每個裁切一個貼上遮罩（畫布像素），按變換的順序：segment 的 `mask`（SAM 3 作用於 face-track 的輸入裁切，由其 sideband `objects` 提示），u8 0 / 255 或 f32 [1, h, w]（其他尺寸會被縮放）。按 0.5 二值化，空遮罩用臉框代替，在 mask_smooth 幀上平均，再按 mask_dilation 擴大並羽化——代替 paste_region'],
+  'port.face-track.in.frames': ['',
+      '平面 u8 RGB [3, H, W]，每一帧',
+      '平面 u8 RGB [3, H, W]，每一幀'],
+  'port.face-track.in.poses': ['',
+      '每帧一条 vpipe.pose/1 记录，与帧同步（pose-estimate 的；上游 person-reid 给出 person_id）',
+      '每幀一條 vpipe.pose/1 記錄，與幀同步（pose-estimate 的；上游 person-reid 給出 person_id）'],
+  'port.face-track.in.shots': ['',
+      '可选：shot-detect 的节拍——轨迹在其间平滑的切点',
+      '可選：shot-detect 的節拍——軌跡在其間平滑的切點'],
+  'port.face-track.out.crops': ['',
+      '每个保留的帧一个 u8 [3, canvas_height, canvas_width]，带源帧的 sideband 及 `frame`（其序号）与 `objects`（脸的框与中心，作为 segment 的 SAM 3 提示，生成 face-stitch 的 `masks`）',
+      '每個保留的幀一個 u8 [3, canvas_height, canvas_width]，帶源幀的 sideband 及 `frame`（其序號）與 `objects`（臉的框與中心，作為 segment 的 SAM 3 提示，生成 face-stitch 的 `masks`）'],
+  'port.face-track.out.transform': ['',
+      '一条 vpipe.face-crop/1 记录：每个裁剪在其帧中的框、画布中的脸、淡出权重、镜头——face-stitch 放回重绘裁剪所用',
+      '一條 vpipe.face-crop/1 記錄：每個裁切在其幀中的框、畫布中的臉、淡出權重、鏡頭——face-stitch 放回重繪裁切所用'],
+  'port.face-track.out.strength': ['',
+      'f32 [保留帧数]：按脸的大小，重绘处理每个裁剪的力度——generate-video 的 `frame_strength`',
+      'f32 [保留幀數]：按臉的大小，重繪處理每個裁切的力度——generate-video 的 `frame_strength`'],
+  'stage.face-stitch.name': ['',
+      '人脸拼回',
+      '人臉拼回'],
+  'stage.face-stitch.doc': ['',
+      '把 face-track 的裁剪在重绘后放回其片段：脸部区域按裁剪的变换反向映射回去，匹配颜色、羽化边缘，在没看到脸的帧上淡出。',
+      '把 face-track 的裁切在重繪後放回其片段：臉部區域按裁切的變換反向映射回去，匹配顏色、羽化邊緣，在沒看到臉的幀上淡出。'],
+  'cfg.face-stitch.paste_region': ['',
+      '放回什么："face_only"（默认：脸的框——更宽的裁剪是给重绘的上下文，不是用来粘贴的）、"face_ellipse"，或 "full_crop"（头发、肩膀和背景也放回：重绘改变它们之处会露出一个矩形）',
+      '放回什麼："face_only"（預設：臉的框——更寬的裁切是給重繪的上下文，不是用來貼上的）、"face_ellipse"，或 "full_crop"（頭髮、肩膀和背景也放回：重繪改變它們之處會露出一個矩形）'],
+  'cfg.face-stitch.mask_dilation': ['',
+      '模糊前把脸框扩大的量，画布像素。默认 16',
+      '模糊前把臉框擴大的量，畫布像素。預設 16'],
+  'cfg.face-stitch.feather': ['',
+      '粘贴遮罩的模糊，以源像素计（无论脸多远，在帧中宽度都一样）。默认 6',
+      '貼上遮罩的模糊，以源像素計（無論臉多遠，在幀中寬度都一樣）。預設 6'],
+  'cfg.face-stitch.feather_on_canvas': ['',
+      '把 feather 当作画布像素（参考实现的旧行为：脸越小混合越窄）。默认 false',
+      '把 feather 當作畫布像素（參考實作的舊行為：臉越小混合越窄）。預設 false'],
+  'cfg.face-stitch.colour_match': ['',
+      '重绘的脸每通道的均值与标准差匹配到它所替换的部分，0..1。默认 1',
+      '重繪的臉每通道的均值與標準差匹配到它所替換的部分，0..1。預設 1'],
+  'cfg.face-stitch.blend': ['',
+      '重绘的脸的不透明度，0..1。默认 1',
+      '重繪的臉的不透明度，0..1。預設 1'],
+  'cfg.face-stitch.undetected_frames': ['',
+      '没看到脸的帧："fade_out"（默认：face-track 平滑后的权重）、"skip"（那些帧保持原样）、"composite_anyway"',
+      '沒看到臉的幀："fade_out"（預設：face-track 平滑後的權重）、"skip"（那些幀保持原樣）、"composite_anyway"'],
+  'port.face-stitch.in.frames': ['',
+      '片段的帧，平面 u8 RGB [3, H, W]',
+      '片段的幀，平面 u8 RGB [3, H, W]'],
+  'port.face-stitch.in.refined': ['',
+      '每个保留的帧一个重绘后的裁剪，u8 [3, canvas_h, canvas_w]，按变换的顺序（重绘的解码）',
+      '每個保留的幀一個重繪後的裁切，u8 [3, canvas_h, canvas_w]，按變換的順序（重繪的解碼）'],
+  'port.face-stitch.in.transform': ['',
+      'face-track 的 vpipe.face-crop/1 记录',
+      'face-track 的 vpipe.face-crop/1 記錄'],
+  'port.face-stitch.out.frames': ['',
+      '每一帧，u8 [3, H, W]，裁剪处合成了重绘的脸；带帧的 sideband',
+      '每一幀，u8 [3, H, W]，裁切處合成了重繪的臉；帶幀的 sideband'],
+  'port.generate-video.frame_strength': ['',
+      '可选（MiniMax-H3，重绘）每帧重绘的力度：f32 [F]，片段每个像素帧一个 0..1 的值（线性重采样到潜帧上）。为 1 时按重绘的全强度，为 0 时原样返回，其间按比例——即 ComfyUI 沿时间的 noise_mask，如 ComfyUI-H3-FaceRefine 所用。face-track 的 `strength` 输出。用于 Euler 或 er_sde 步（不用于重新加噪的采样器、res_multistep 或 flow map）',
+      '可選（MiniMax-H3，重繪）每幀重繪的力度：f32 [F]，片段每個像素幀一個 0..1 的值（線性重採樣到潛幀上）。為 1 時按重繪的全強度，為 0 時原樣返回，其間按比例——即 ComfyUI 沿時間的 noise_mask，如 ComfyUI-H3-FaceRefine 所用。face-track 的 `strength` 輸出。用於 Euler 或 er_sde 步（不用於重新加噪的取樣器、res_multistep 或 flow map）'],
 
   // ---- Person Re-ID ----
   'stage.person-reid.name': ['', '人物重识别', '人物重識別'],

@@ -21,8 +21,9 @@
 //
 // Buffers: 0 w (uint32 codes, or the dense elt weight), 1 scales,
 // 2 biases (unread when dense), 3 x [rows, K] elt, 4 y [rows, N] elt;
-// constants 5 K, 6 N, 7 rows (1..16).
-// Entry points qmv_nax_<format>_s<SK> (rows 1..8) and _r16 (9..16).
+// constants 5 K, 6 N, 7 rows (1..32).
+// Entry points qmv_nax_<format>_s<SK> (rows 1..8), _r16 (9..16) and
+// _r32 (17..32: two fragments over the same weight loads).
 // Dispatch: {32 SK, ceil(N / 32), 1} threads, tg {32 SK, 1, 1}: a
 // threadgroup a tile of 32 outputs, its SK simdgroups strided over K's
 // steps, their partials added in order. Requires K % G == 0 and
@@ -372,6 +373,238 @@ rows_impl(const device uint* wq, const device elt* scales,
   }
 }
 
+// 17..32 rows: rows_impl's tile with TWO 16-row fragments (rows 0..15,
+// 16..31) over the same weight loads and operands -- each row's matmul,
+// group sums and epilogue the ones rows_impl gives it (a row's sums its
+// own: the matrix unit computes each output row on its own), so a row is
+// the same alone or among 32. Affine (B 4 / 8) and dense only.
+template <int B, int G, int SK>
+METAL_FUNC void
+rows32_impl(const device uint* wq, const device elt* scales,
+            const device elt* biases, const device elt* x, device elt* y,
+            const int K, const int N, const int rows, const uint tgn,
+            const uint sgid, const uint lane, threadgroup float* red)
+{
+  constexpr bool kDense = B == 16;
+  using mt = typename metal::conditional<kDense, elt, half>::type;
+  using fm8 = vec<mt, 8>;
+  constexpr int KT = G / 4;
+  constexpr int NJ = G / 16;
+  constexpr int NW = kDense ? 1 : G * B / 128;
+  constexpr int WPS = kDense ? G : G * B / 32;
+  const short2 sc = Frag::get_coord();
+  const int fn = sc.x, fr = sc.y, qd = fn / 4;
+  const int nb = (int)tgn * 32;
+  // this thread's rows: fragment F, half i -> 16 F + fr + 8 i
+  bool vr[2][2];
+  const device elt* xp[2][2];
+  STEEL_PRAGMA_UNROLL
+  for (int F = 0; F < 2; ++F) {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 2; ++i) {
+      const int m = 16 * F + fr + 8 * i;
+      vr[F][i] = m < rows;
+      xp[F][i] = x + (uint)((vr[F][i] ? m : 0) * K + KT * qd);
+    }
+  }
+  const int gpr = K / G;
+  uint woff[2][2];
+  STEEL_PRAGMA_UNROLL
+  for (int h = 0; h < 2; ++h) {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 2; ++i) {
+      const uint r = (uint)min(nb + 16 * h + fr + 8 * i, N - 1);
+      woff[h][i] = kDense ? r * (uint)K + (uint)(KT * qd)
+                          : r * (uint)(K * B / 32) + (uint)(KT * qd * B / 32);
+    }
+  }
+  uint eoff[2];
+  STEEL_PRAGMA_UNROLL
+  for (int h = 0; h < 2; ++h) {
+    eoff[h] = (uint)min(nb + 16 * h + fn, N - 4) * (uint)gpr;
+  }
+  ff acc[2][2] = {{ff(0.0f), ff(0.0f)}, {ff(0.0f), ff(0.0f)}};
+  const int nsteps = K / G;
+  for (int st = (int)sgid; st < nsteps; st += SK) {
+    const int kof = st * G;
+    mt xv[2][2][KT];
+    float xs[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+    STEEL_PRAGMA_UNROLL
+    for (int F = 0; F < 2; ++F) {
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < 2; ++i) {
+        STEEL_PRAGMA_UNROLL
+        for (int u = 0; u < KT; u += 8) {
+          const vec<elt, 8> a =
+              vr[F][i] ? *(const device vec<elt, 8>*)(xp[F][i] + kof + u)
+                       : vec<elt, 8>(0);
+          STEEL_PRAGMA_UNROLL
+          for (int e = 0; e < 8; ++e) {
+            xv[F][i][u + e] = (mt)a[e];
+            if (!kDense) { xs[F][i] += (float)xv[F][i][u + e]; }
+          }
+        }
+        if (!kDense) {
+          xs[F][i] += simd_shuffle_xor(xs[F][i], 1);
+          xs[F][i] += simd_shuffle_xor(xs[F][i], 8);
+        }
+      }
+    }
+    ff cg[2][2] = {{ff(0.0f), ff(0.0f)}, {ff(0.0f), ff(0.0f)}};
+    uint wv[2][2][NW];
+    vec<elt, 8> dv[2][2][kDense ? KT / 8 : 1];
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < 2; ++i) {
+        const uint wo = woff[h][i] + (uint)(st * WPS);
+        if constexpr (kDense) {
+          const device elt* p = (const device elt*)wq + wo;
+          STEEL_PRAGMA_UNROLL
+          for (int u = 0; u < KT / 8; ++u) {
+            dv[h][i][u] = *(const device vec<elt, 8>*)(p + 8 * u);
+          }
+        } else {
+          const device uint* p = wq + wo;
+          if constexpr (NW == 4) {
+            const uint4 v = *(const device uint4*)p;
+            wv[h][i][0] = v.x; wv[h][i][1] = v.y;
+            wv[h][i][2] = v.z; wv[h][i][3] = v.w;
+          } else if constexpr (NW == 2) {
+            const uint2 v = *(const device uint2*)p;
+            wv[h][i][0] = v.x; wv[h][i][1] = v.y;
+          } else {
+            wv[h][i][0] = p[0];
+          }
+        }
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (int j = 0; j < NJ; ++j) {
+      fm8 bf[2];
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < 2; ++i) {
+          if constexpr (kDense) {
+            STEEL_PRAGMA_UNROLL
+            for (int c = 0; c < 4; ++c) {
+              const int l = lk_<B, G>(j, c);
+              bf[h][4 * i + c] = (mt)dv[h][i][l / 8][l % 8];
+            }
+          } else {
+            uint p0, p1;
+            if (B == 4 && G == 64) {
+              p0 = (wv[h][i][0] >> (4 * j)) & 0x000F000Fu;
+              p1 = (wv[h][i][NW > 1 ? 1 : 0] >> (4 * j)) & 0x000F000Fu;
+            } else if (B == 4) {
+              p0 = (wv[h][i][0] >> (8 * j)) & 0x000F000Fu;
+              p1 = (wv[h][i][0] >> (8 * j + 4)) & 0x000F000Fu;
+            } else if (G == 64) {
+              const int aw = 2 * (j >> 1), s = j & 1;
+              p0 = (wv[h][i][aw] >> (8 * s)) & 0x00FF00FFu;
+              p1 = (wv[h][i][NW > 1 ? aw + 1 : 0] >> (8 * s)) &
+                   0x00FF00FFu;
+            } else {
+              p0 = (wv[h][i][0] >> (8 * j)) & 0x00FF00FFu;
+              p1 = (wv[h][i][NW > 1 ? 1 : 0] >> (8 * j)) & 0x00FF00FFu;
+            }
+            const half2 e0 = pair_(p0), e1 = pair_(p1);
+            bf[h][4 * i + 0] = e0.x;
+            bf[h][4 * i + 1] = e0.y;
+            bf[h][4 * i + 2] = e1.x;
+            bf[h][4 * i + 3] = e1.y;
+          }
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (int F = 0; F < 2; ++F) {
+        fm8 a;
+        STEEL_PRAGMA_UNROLL
+        for (int c = 0; c < 4; ++c) {
+          a[c] = xv[F][0][lk_<B, G>(j, c)];
+          a[4 + c] = xv[F][1][lk_<B, G>(j, c)];
+        }
+        if constexpr (kDense) {
+          Frag::template mma<float, mt, mt>(acc[F][0], acc[F][1], a,
+                                            metal::false_type{}, bf[0],
+                                            bf[1], metal::true_type{});
+        } else {
+          Frag::template mma<float, mt, mt>(cg[F][0], cg[F][1], a,
+                                            metal::false_type{}, bf[0],
+                                            bf[1], metal::true_type{});
+        }
+      }
+    }
+    if (!kDense) {
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int c = 0; c < 4; ++c) {
+          const uint gi = eoff[h] + (uint)(c * gpr + st);
+          const float sv = (float)scales[gi];
+          const float bv = (float)biases[gi];
+          STEEL_PRAGMA_UNROLL
+          for (int F = 0; F < 2; ++F) {
+            acc[F][h][c] =
+                fma(sv, cg[F][h][c], fma(bv, xs[F][0], acc[F][h][c]));
+            acc[F][h][4 + c] =
+                fma(sv, cg[F][h][4 + c], fma(bv, xs[F][1], acc[F][h][4 + c]));
+          }
+        }
+      }
+    }
+  }
+  // the simdgroups' partials, added in order (each fragment's own region)
+  if (SK > 1) {
+    if (sgid > 0) {
+      STEEL_PRAGMA_UNROLL
+      for (int F = 0; F < 2; ++F) {
+        threadgroup float* r = red + ((sgid - 1) * 2 + F) * (16 * 32);
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (int e = 0; e < 8; ++e) {
+            r[(h * 8 + e) * 32 + lane] = acc[F][h][e];
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid > 0) { return; }
+    for (int s = 1; s < SK; ++s) {
+      STEEL_PRAGMA_UNROLL
+      for (int F = 0; F < 2; ++F) {
+        const threadgroup float* r = red + ((s - 1) * 2 + F) * (16 * 32);
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (int e = 0; e < 8; ++e) {
+            acc[F][h][e] += r[(h * 8 + e) * 32 + lane];
+          }
+        }
+      }
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (int F = 0; F < 2; ++F) {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 2; ++i) {
+      const int m = 16 * F + fr + 8 * i;
+      if (m >= rows) { continue; }
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        const int n0 = nb + 16 * h + fn;
+        if (n0 >= N) { continue; }
+        vec<elt, 4> o;
+        STEEL_PRAGMA_UNROLL
+        for (int c = 0; c < 4; ++c) { o[c] = (elt)acc[F][h][4 * i + c]; }
+        *(device vec<elt, 4>*)(y + (long)m * N + n0) = o;
+      }
+    }
+  }
+}
+
 // q4u, a GROUP a thread (the "wide" form): a super-step is 128 of K, four
 // groups of 32; thread qd (of a fragment row's four) owns group 4 S + qd
 // whole -- one 16-byte load of its row's codes, its (scale, min), its
@@ -522,6 +755,166 @@ q4w_impl(const device uint* wq, const device elt* x, device OT* y,
   }
 }
 
+// Q6_K in place (GGUF's 210-byte blocks: ql[128], qh[64], 16 int8
+// scales, f16 d), q4w_impl's tile: a thread's group g = 4 ss + qd is
+// quarter qd of half ss & 1 of block ss / 2 -- its 32 low nibbles the
+// nibble qd >> 1 of 32 contiguous ql bytes, its high pairs bits 2 qd of
+// the half's 32 qh bytes, scales sc[2 qd], sc[2 qd + 1] a 16 each. A
+// weight (d sc) q in f32, rounded once into the operand. Rows' bytes
+// are 2-aligned (210 a block), so the loads are packed ushort4s.
+template <int SK, bool R16, typename OT = elt>
+METAL_FUNC void
+q6k_impl(const device uchar* wb, const device elt* x, device OT* y,
+         const int K, const int N, const int rows, const uint tgn,
+         const uint sgid, const uint lane, threadgroup float* red,
+         const float oscale = 1.0f, const float ocap = 0.0f)
+{
+  using fm8 = vec<half, 8>;
+  const uint rowb = (uint)(K / 256) * 210u;
+  const short2 sc = Frag::get_coord();
+  const int fn = sc.x, fr = sc.y, qd = fn / 4;
+  const int nb = (int)tgn * 32;
+  const bool v0 = fr < rows, v1 = R16 && fr + 8 < rows;
+  const device elt* x0 = x + (uint)((v0 ? fr : 0) * K + 32 * qd);
+  const device elt* x1 = x + (uint)((v1 ? fr + 8 : 0) * K + 32 * qd);
+  const device uchar* rw[2][2];
+  STEEL_PRAGMA_UNROLL
+  for (int h = 0; h < 2; ++h) {
+    STEEL_PRAGMA_UNROLL
+    for (int i = 0; i < 2; ++i) {
+      const uint r = (uint)min(nb + 16 * h + fr + 8 * i, N - 1);
+      rw[h][i] = wb + r * rowb;
+    }
+  }
+  const uint lo_sh = (uint)(qd >> 1) * 4u;      // the low nibble's shift
+  const uint hi_sh = (uint)qd * 2u;             // the high pair's
+  ff acc[2] = {ff(0.0f), ff(0.0f)};
+  const int nss = K / 128;
+  for (int ss = (int)sgid; ss < nss; ss += SK) {
+    const uint bo = (uint)(ss >> 1) * 210u, hn = (uint)(ss & 1);
+    const uint qlo = bo + 64u * hn + 32u * (uint)(qd & 1);
+    const uint qho = bo + 128u + 32u * hn;
+    vec<elt, 8> xa[4], xb[4];
+    STEEL_PRAGMA_UNROLL
+    for (int u = 0; u < 4; ++u) {
+      xa[u] = v0 ? *(const device vec<elt, 8>*)(x0 + 128 * ss + 8 * u)
+                 : vec<elt, 8>(0);
+      xb[u] = v1 ? *(const device vec<elt, 8>*)(x1 + 128 * ss + 8 * u)
+                 : vec<elt, 8>(0);
+    }
+    float ds[2][2][2];                          // (row, 16-half)
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      STEEL_PRAGMA_UNROLL
+      for (int i = 0; i < 2; ++i) {
+        const device uchar* blk = rw[h][i];
+        const float d = float(*(const device half*)(blk + bo + 208u));
+        const char2 s2 = *(const device packed_char2*)(
+            blk + bo + 192u + 8u * hn + 2u * (uint)qd);
+        ds[h][i][0] = d * float(s2.x);
+        ds[h][i][1] = d * float(s2.y);
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (int u = 0; u < 4; ++u) {
+      // this thread's values 8u .. 8u + 7 of its group, a row at a time:
+      // codes a byte each, (lo | hi << 4) - 32
+      uint cw[2][2][2];
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < 2; ++i) {
+          const device uchar* blk = rw[h][i];
+          const ushort4 l4 = ushort4(
+              *(const device packed_ushort4*)(blk + qlo + 8u * (uint)u));
+          const ushort4 h4 = ushort4(
+              *(const device packed_ushort4*)(blk + qho + 8u * (uint)u));
+          const uint l0 = uint(l4.x) | (uint(l4.y) << 16);
+          const uint l1 = uint(l4.z) | (uint(l4.w) << 16);
+          const uint h0 = uint(h4.x) | (uint(h4.y) << 16);
+          const uint h1 = uint(h4.z) | (uint(h4.w) << 16);
+          cw[h][i][0] = ((l0 >> lo_sh) & 0x0F0F0F0Fu) |
+                        (((h0 >> hi_sh) & 0x03030303u) << 4);
+          cw[h][i][1] = ((l1 >> lo_sh) & 0x0F0F0F0Fu) |
+                        (((h1 >> hi_sh) & 0x03030303u) << 4);
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (int jj = 0; jj < 2; ++jj) {
+        const int e0 = 4 * jj;
+        fm8 a;
+        STEEL_PRAGMA_UNROLL
+        for (int c = 0; c < 4; ++c) {
+          a[c] = (half)xa[u][e0 + c];
+          a[4 + c] = (half)xb[u][e0 + c];
+        }
+        fm8 bf[2];
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          STEEL_PRAGMA_UNROLL
+          for (int i = 0; i < 2; ++i) {
+            const uint w = cw[h][i][jj];
+            const float s = ds[h][i][u >> 1];
+            STEEL_PRAGMA_UNROLL
+            for (int c = 0; c < 4; ++c) {
+              const int q = int((w >> (8 * c)) & 0xFFu) - 32;
+              bf[h][4 * i + c] = (half)(s * float(q));
+            }
+          }
+        }
+        Frag::template mma<float, half, half>(acc[0], acc[1], a,
+                                              metal::false_type{}, bf[0],
+                                              bf[1], metal::true_type{});
+      }
+    }
+  }
+  if (SK > 1) {
+    if (sgid > 0) {
+      threadgroup float* r = red + (sgid - 1) * (16 * 32);
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int e = 0; e < 8; ++e) {
+          r[(h * 8 + e) * 32 + lane] = acc[h][e];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid > 0) { return; }
+    for (int s = 1; s < SK; ++s) {
+      const threadgroup float* r = red + (s - 1) * (16 * 32);
+      STEEL_PRAGMA_UNROLL
+      for (int h = 0; h < 2; ++h) {
+        STEEL_PRAGMA_UNROLL
+        for (int e = 0; e < 8; ++e) {
+          acc[h][e] += r[(h * 8 + e) * 32 + lane];
+        }
+      }
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (int i = 0; i < 2; ++i) {
+    const int m = fr + 8 * i;
+    if (m >= rows) { continue; }
+    STEEL_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      const int n0 = nb + 16 * h + fn;
+      if (n0 >= N) { continue; }
+      vec<OT, 4> o;
+      STEEL_PRAGMA_UNROLL
+      for (int c = 0; c < 4; ++c) {
+        float v = acc[h][4 * i + c];
+        if (!is_same<OT, elt>::value) {
+          v *= oscale;
+          if (ocap > 0.0f) { v = ocap * precise::tanh(v / ocap); }
+        }
+        o[c] = (OT)v;
+      }
+      *(device vec<OT, 4>*)(y + (long)m * N + n0) = o;
+    }
+  }
+}
+
 }  // namespace
 
 #define QMV_NAX_ROWS(NAME, B, G, SK, R16)                                    \
@@ -542,6 +935,24 @@ q4w_impl(const device uint* wq, const device elt* x, device OT* y,
                              sgid, lane, red);                               \
   }
 
+#define QMV_NAX_ROWS32(NAME, B, G, SK)                                       \
+  kernel void NAME(const device uint* w [[buffer(0)]],                       \
+                   const device elt* scales [[buffer(1)]],                   \
+                   const device elt* biases [[buffer(2)]],                   \
+                   const device elt* x [[buffer(3)]],                        \
+                   device elt* y [[buffer(4)]],                              \
+                   constant int& K [[buffer(5)]],                            \
+                   constant int& N [[buffer(6)]],                            \
+                   constant int& rows [[buffer(7)]],                         \
+                   uint3 tgid [[threadgroup_position_in_grid]],              \
+                   uint sgid [[simdgroup_index_in_threadgroup]],             \
+                   uint lane [[thread_index_in_simdgroup]])                  \
+  {                                                                          \
+    threadgroup float red[SK > 1 ? (SK - 1) * 2 * 16 * 32 : 1];              \
+    rows32_impl<B, G, SK>(w, scales, biases, x, y, K, N, rows, tgid.y,       \
+                          sgid, lane, red);                                  \
+  }
+
 #define QMV_NAX_ROWS_SET(FMT, B, G)                                          \
   QMV_NAX_ROWS(qmv_nax_##FMT##_s1, B, G, 1, false)                           \
   QMV_NAX_ROWS(qmv_nax_##FMT##_s2, B, G, 2, false)                           \
@@ -550,7 +961,11 @@ q4w_impl(const device uint* wq, const device elt* x, device OT* y,
   QMV_NAX_ROWS(qmv_nax_##FMT##_s1_r16, B, G, 1, true)                        \
   QMV_NAX_ROWS(qmv_nax_##FMT##_s2_r16, B, G, 2, true)                        \
   QMV_NAX_ROWS(qmv_nax_##FMT##_s4_r16, B, G, 4, true)                        \
-  QMV_NAX_ROWS(qmv_nax_##FMT##_s8_r16, B, G, 8, true)
+  QMV_NAX_ROWS(qmv_nax_##FMT##_s8_r16, B, G, 8, true)                        \
+  QMV_NAX_ROWS32(qmv_nax_##FMT##_s1_r32, B, G, 1)                            \
+  QMV_NAX_ROWS32(qmv_nax_##FMT##_s2_r32, B, G, 2)                            \
+  QMV_NAX_ROWS32(qmv_nax_##FMT##_s4_r32, B, G, 4)                            \
+  QMV_NAX_ROWS32(qmv_nax_##FMT##_s8_r32, B, G, 8)
 
 QMV_NAX_ROWS_SET(w4g64, 4, 64)
 QMV_NAX_ROWS_SET(w4g32, 4, 32)
@@ -618,6 +1033,33 @@ QMV_NAX_Q4U_SET(16)
   QMV_NAX_Q4W(qmv_nax_q4w_s##SK##_r16, SK, true, elt)                        \
   QMV_NAX_Q4W(qmv_nax_q4w_s##SK##_f32, SK, false, float)                     \
   QMV_NAX_Q4W(qmv_nax_q4w_s##SK##_r16_f32, SK, true, float)
+#define QMV_NAX_Q6K(NAME, SK, R16, OT)                                       \
+  kernel void NAME(const device uchar* w [[buffer(0)]],                      \
+                   const device elt* x [[buffer(3)]],                        \
+                   device OT* y [[buffer(4)]],                               \
+                   constant int& K [[buffer(5)]],                            \
+                   constant int& N [[buffer(6)]],                            \
+                   constant int& rows [[buffer(7)]],                         \
+                   constant float& oscale [[buffer(8)]],                     \
+                   constant float& ocap [[buffer(9)]],                       \
+                   uint3 tgid [[threadgroup_position_in_grid]],              \
+                   uint sgid [[simdgroup_index_in_threadgroup]],             \
+                   uint lane [[thread_index_in_simdgroup]])                  \
+  {                                                                          \
+    threadgroup float red[SK > 1 ? (SK - 1) * 16 * 32 : 1];                  \
+    q6k_impl<SK, R16, OT>(w, x, y, K, N, rows, tgid.y, sgid, lane, red,      \
+                          oscale, ocap);                                     \
+  }
+#define QMV_NAX_Q6K_SET(SK)                                                  \
+  QMV_NAX_Q6K(qmv_nax_q6k_s##SK, SK, false, elt)                             \
+  QMV_NAX_Q6K(qmv_nax_q6k_s##SK##_r16, SK, true, elt)                        \
+  QMV_NAX_Q6K(qmv_nax_q6k_s##SK##_f32, SK, false, float)                     \
+  QMV_NAX_Q6K(qmv_nax_q6k_s##SK##_r16_f32, SK, true, float)
+QMV_NAX_Q6K_SET(1)
+QMV_NAX_Q6K_SET(2)
+QMV_NAX_Q6K_SET(4)
+QMV_NAX_Q6K_SET(8)
+QMV_NAX_Q6K_SET(16)
 QMV_NAX_Q4W_SET(1)
 QMV_NAX_Q4W_SET(2)
 QMV_NAX_Q4W_SET(4)

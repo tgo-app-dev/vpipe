@@ -4514,6 +4514,95 @@ public:
     emit_model_open_(dst);
   }
 
+  // ---- A conversation, message by message --------------------------
+  // The turns render_user_turn writes, one at a time: a system turn
+  // (`<|turn>system\n` [<|think|>\n] text, tool declarations
+  // `<turn|>\n`), a user turn (`<|turn>user\n` text `<turn|>\n`), a model
+  // turn as the stage leaves one in the context it decoded (the model
+  // open, its text, `<turn|>\n`), and the generation prompt (the model
+  // open). A tool round stays inside its model turn in this family (the
+  // model stops on `<|tool_response>` and resumes), so there is no
+  // separate tool-results message.
+  bool
+  render_system_message(std::string_view           text,
+                        std::string_view           tools_json,
+                        bool                       is_first_turn,
+                        std::vector<std::int32_t>* dst) const override
+  {
+    if (_sot < 0 || _eot < 0) { return false; }
+    if (!tools_json.empty() && !supports_tools()) { return false; }
+    if (is_first_turn) { (void)push_sp_(_bos, dst); }
+    (void)push_sp_(_sot, dst);
+    append_text_(_tok, "system\n", dst);
+    if (_thinking_variant && _thinking_on && _think >= 0) {
+      (void)push_sp_(_think, dst);
+      append_text_(_tok, "\n", dst);
+    }
+    if (!text.empty()) { append_text_(_tok, text, dst); }
+    if (!tools_json.empty()) {
+      GemmaEmit e{_tok, dst, {}};
+      std::size_t pos = 0;
+      while (pos < tools_json.size()) {
+        const std::size_t nl = tools_json.find('\n', pos);
+        const std::string_view line = tools_json.substr(
+            pos, nl == std::string_view::npos ? std::string_view::npos
+                                              : nl - pos);
+        pos = (nl == std::string_view::npos) ? tools_json.size() : nl + 1;
+        if (trim_sv_(line).empty()) { continue; }
+        FlexData tool;
+        try {
+          tool = FlexData::from_json(line);
+        } catch (const std::exception&) {
+          continue;
+        }
+        gemma_render_declaration_(e, _quote, _tool_open, _tool_close,
+                                  tool);
+      }
+      e.flush();
+    }
+    (void)push_sp_(_eot, dst);
+    append_text_(_tok, "\n", dst);
+    return true;
+  }
+
+  bool
+  render_message(std::string_view           role,
+                 std::string_view           content,
+                 bool                       is_first_turn,
+                 std::vector<std::int32_t>* dst) const override
+  {
+    if (_sot < 0 || _eot < 0) { return false; }
+    if (role == "system") {
+      return render_system_message(content, {}, is_first_turn, dst);
+    }
+    if (role != "user" && role != "assistant") { return false; }
+    emit_turn_open_(is_first_turn, dst);
+    if (role == "user") {
+      (void)push_sp_(_sot, dst);
+      append_text_(_tok, "user\n", dst);
+    } else {
+      emit_model_open_(dst);
+    }
+    append_text_(_tok, content, dst);
+    (void)push_sp_(_eot, dst);
+    append_text_(_tok, "\n", dst);
+    return true;
+  }
+
+  bool
+  render_generation_prompt(std::vector<std::int32_t>* dst) const override
+  {
+    if (_sot < 0) { return false; }
+    emit_model_open_(dst);
+    return true;
+  }
+
+  void
+  render_turn_separator(std::vector<std::int32_t>* dst) const override
+  {
+    append_text_(_tok, "\n", dst);
+  }
+
   // ---- VLM surface (image soft tokens) ----------------------------
   std::int32_t image_pad_token_id() const noexcept override
   { return _img_pad; }

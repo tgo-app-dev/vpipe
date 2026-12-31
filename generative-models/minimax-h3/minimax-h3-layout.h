@@ -149,7 +149,10 @@ struct PackedLayout {
   int seq_len            = 0;
   int num_text_rows      = 0;
   int condition_start    = 0;   // first keyframe conditioning row
-  int num_condition_rows = 0;   // leading VIDEO rows that are conditioning
+  // Leading VIDEO rows that are conditioning: a COUNT. On a `ref2va`
+  // layout they are not one run from condition_start (soundtrack rows
+  // sit among them); `video_indices` says where each one is.
+  int num_condition_rows = 0;
   int audio_start        = 0;
   int num_audio_rows     = 0;
   int video_start        = 0;   // first GENERATED video row
@@ -325,6 +328,50 @@ bool build_ref2va_packed_sequence(const std::vector<int>& text_token_tags,
                                   const std::vector<Anchor>& keyframe_anchors =
                                       {},
                                   const std::vector<Guide>& guides = {});
+
+// ---- codec pruning: rows left out of a built layout -------------------
+//
+// CodecOPSD's student reads only some of a request's reference tokens
+// and of its conditioning rows. Its layout is the FULL one -- every
+// reference token and the full presentation's text rows, so positions,
+// clocks and labels are what they are with nothing dropped -- with the
+// rows not kept left out: every kept row keeps its rotary position,
+// tag and modality, the counts and the index vectors shrink, and the
+// runs are rebuilt from the kept indices (a cut reference is no longer
+// one contiguous run in the FULL sequence, but its kept rows are in
+// the pruned one).
+//
+// `keep` is a byte per row of `full` (1 = kept); `out` may be `full`.
+bool prune_packed_layout(const PackedLayout& full,
+                         const std::vector<std::uint8_t>& keep,
+                         PackedLayout* out, std::string* err = nullptr);
+
+// The `keep` of a `ref2va` layout: `text_keep` over its text rows (empty:
+// every row), and per reference in `references` (the list the layout
+// was built from) a byte per row of its video run (empty: every row).
+// Audio rows, anchors, guides and the generated rows are kept.
+bool ref2va_row_keep(const PackedLayout& full,
+                     const std::vector<Reference>& references,
+                     const std::vector<std::uint8_t>& text_keep,
+                     const std::vector<std::vector<std::uint8_t>>& ref_keeps,
+                     std::vector<std::uint8_t>* keep,
+                     std::string* err = nullptr);
+
+// The ranks of a split DiT each prune their own request (every rank runs
+// its own reference encoder), and must cut the same rows. Their RECORD:
+// eight small integers as f32 -- a 64-bit digest of every mask in four
+// 16-bit pieces, the kept rows in two, the number of masks and whether
+// any row was dropped -- exact in f32 however many ranks' records a
+// transport adds (each piece < 2^16). Equal masks, equal records.
+std::vector<float> codec_pruning_record(
+    const std::vector<std::vector<std::uint8_t>>& ref_keeps,
+    const std::vector<std::uint8_t>& text_keep);
+// Whether `theirs` -- the other ranks' records as a transport hands them
+// back: copied (two ranks) or summed (more) -- is `ranks - 1` times
+// `mine`, every rank having pruned alike.
+bool codec_pruning_records_agree(const std::vector<float>& mine,
+                                 const std::vector<float>& theirs,
+                                 int ranks);
 
 // Assign a timestep to every row and reduce it to the transformer's
 // `(distinct timesteps, per-row index)` pair.

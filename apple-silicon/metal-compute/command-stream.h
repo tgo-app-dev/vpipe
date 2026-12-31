@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,20 @@
 #include <vector>
 
 #include "common/vpipe-api.h"
+
+// OPTIONAL TO A PLUGIN: on_completion_timed() and open_buffer() came after
+// plugin ABI 8 began (command-stream-buffers/1). Outside libvpipe they are
+// WEAK imports, null on a host built before them, so a plugin calling them
+// -- the toolkit's GpuFlopsTally, inline in every plugin that uses it --
+// still loads there; buffer_timing_available() says whether they resolved
+// (the tally falls back to its per-flush credits where not). A strong
+// import would be a missing symbol, refused by dyld at dlopen before any
+// version or feature is read.
+#if defined(VPIPE_BUILDING_LIBRARY)
+#define VPIPE_STREAM_BUFFERS_IMPORT
+#else
+#define VPIPE_STREAM_BUFFERS_IMPORT __attribute__((weak_import))
+#endif
 
 VPIPE_API_BEGIN
 
@@ -86,6 +101,49 @@ public:
   // thread, not the caller's, so synchronize access to anything
   // it captures.
   void on_completion(std::function<void()> handler);
+
+  // The same, handed the buffer's GPUStartTime and GPUEndTime (seconds
+  // on host_seconds()'s clock; 0 where Metal reports none): what the GPU
+  // spent on THIS buffer -- the achieved-FLOP/s meter's interval
+  // (generative-models/shared/dit-flops.h), which a handler's own clock
+  // places wrongly when several are hung on one buffer.
+  VPIPE_STREAM_BUFFERS_IMPORT void on_completion_timed(
+      std::function<void(double gpu_start_s, double gpu_end_s)> handler);
+
+  // Which command buffer is open: a number counting the buffers this
+  // stream opened, the open one's (opening one if none is). Two calls
+  // with no commit or auto-split between answer the same; a buffer
+  // committed (or split off) between them, a larger one. 0 on an empty
+  // stream.
+  VPIPE_STREAM_BUFFERS_IMPORT std::uint64_t open_buffer();
+
+  // Whether the two above resolved: always inside libvpipe; in a plugin,
+  // whether its host has command-stream-buffers/1 (the weak imports are
+  // null on one before it). Not trusting open_buffer() without it: an
+  // older host never counts its buffers.
+  static bool
+  buffer_timing_available() noexcept
+  {
+#if defined(VPIPE_BUILDING_LIBRARY)
+    return true;
+#else
+    // A non-virtual member's pointer is its address (Itanium ABI): null
+    // where the weak import did not resolve.
+    auto addr = [](auto pm) {
+      void* p = nullptr;
+      std::memcpy(&p, &pm, sizeof p);
+      return p;
+    };
+    return addr(&CommandStream::open_buffer) != nullptr &&
+           addr(&CommandStream::on_completion_timed) != nullptr;
+#endif
+  }
+
+  // Commit what is encoded so far fire-and-forget -- as the auto-split
+  // does, its failure latched for the next Fence -- and carry on in a
+  // fresh buffer, `enc` retargeted at it. For a caller about to wait on
+  // the CPU (a weight read) with work the GPU could be running.
+  void submit(ComputeEncoder& enc) { split_encoder_(enc); }
 
   // The failure latch shared by a stream and the Fence it hands out.
   //
@@ -268,7 +326,11 @@ private:
   // RESERVED for the next field (plugin ABI): a plugin holds this type BY
   // VALUE, so its size is compiled into every plugin in the support
   // window. A new member takes a reserved slot instead of growing it.
+  // [0] holds the buffers this stream opened (open_buffer(); kOpened),
+  // kept under its reserved name so the layout reads as before: only
+  // libvpipe's own code -- the move, ensure_cb_ -- touches it.
   std::uintptr_t _reserved[2] = {};
+  static constexpr int kOpened = 0;
 };
 
 }  // namespace vpipe::metal_compute

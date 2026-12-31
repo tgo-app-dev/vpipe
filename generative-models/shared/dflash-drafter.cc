@@ -13,7 +13,9 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <utility>
+#include <vector>
 
 namespace vpipe::genai {
 
@@ -525,10 +527,24 @@ struct MetalDFlashDrafter::Impl {
   // Invalid (an older metallib) or VPIPE_DFLASH_ATTN_SPLIT=0: fn_attn.
   ComputeFunction fn_attn_part, fn_attn_comb;
   SharedBuffer attn_part;                  // [Lmax, Hq, P + 1, D + 2] f32
-  static constexpr int kAttnChunk = 128;   // ring slots a chunk, at least
+  static constexpr int kAttnChunk = 32;    // ring slots a chunk, at least
   static constexpr int kAttnParts = 64;    // chunks a row, at most
   static int attn_parts(int cap) {
-    return std::clamp((cap + kAttnChunk - 1) / kAttnChunk, 1, kAttnParts);
+    static const int kChunk = [] {
+      const char* e = std::getenv("VPIPE_DFLASH_ATTN_CHUNK");
+      return e != nullptr ? std::max(8, std::atoi(e)) : kAttnChunk;
+    }();
+    return std::clamp((cap + kChunk - 1) / kChunk, 1, kAttnParts);
+  }
+  // The ring slots a block at p0 can see: the positions [p0 - n, p0), n
+  // at most cap (and the window's reach, and never before 0), as slots
+  // (s0 + j) % cap. Slots past them hold no visible key.
+  static void ring_span(int cap, int window, int p0, int* s0, int* n) {
+    int lo = std::max(0, p0 - cap);
+    if (window > 0) { lo = std::max(lo, p0 - window + 1); }
+    *n = std::max(1, p0 - lo);
+    *s0 = p0 > 0 ? ((lo % cap) + cap) % cap : 0;
+    if (p0 <= 0) { *n = 1; }
   }
   // Boundary converters, used only when the target is f16; and the
   // embedding scale, which acts on the drafter's own bf16 rows.
@@ -538,6 +554,18 @@ struct MetalDFlashDrafter::Impl {
   // the positions ingested [ing_lo, ing_hi) (the attention's keys).
   std::uint64_t flops = 0;
   long long ing_lo = -1, ing_hi = 0;
+  // The conversations' caches kept aside (select_context): each layer's
+  // kc / vc / tags and the ingested range, by key.
+  struct Kept {
+    std::vector<SharedBuffer> kc, vc, tags;
+    long long lo = -1, hi = 0;
+    std::uint64_t used = 0;
+  };
+  std::map<std::uint64_t, Kept> kept;
+  std::uint64_t cur_key = 0, clock = 0;
+  bool has_key = false;
+  int max_kept = 0;
+  std::size_t cache_bytes = 0;   // one conversation's caches
   // Affine GEMM tiers for the held width, and the dense pair.
   ComputeFunction fn_qmv, fn_qmv_b2, fn_qmv_b4, fn_qmv_b8, fn_qmm;
   ComputeFunction fn_dgemm, fn_dgemv;
@@ -1178,10 +1206,11 @@ MetalDFlashDrafter::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
       return fail("failed to allocate the context cache");
     }
     m.scratch_bytes += 2 * kvb + (std::size_t)ly.cap * 4;
+    m.cache_bytes += 2 * kvb + (std::size_t)ly.cap * 4;
   }
 
   // ---- scratch ----
-  m.Lmax = std::max(c.block_size, 16);
+  m.Lmax = std::max(c.block_size, 32);
   const int Lx = m.Lmax, H = c.hidden, V = c.vocab;
   const int nT = (int)c.target_layer_ids.size();
   const int ks = std::max(c.conv_kernel, 1);
@@ -1246,7 +1275,160 @@ MetalDFlashDrafter::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
 std::size_t
 MetalDFlashDrafter::resident_bytes() const noexcept
 {
-  return _impl ? _impl->weight_bytes + _impl->scratch_bytes : 0;
+  return _impl ? _impl->weight_bytes + _impl->scratch_bytes +
+                     kept_context_bytes()
+               : 0;
+}
+
+std::size_t
+MetalDFlashDrafter::context_cache_bytes(const DFlashConfig& c,
+                                        int max_context)
+{
+  std::size_t b = 0;
+  for (int L = 0; L < c.n_layers; ++L) {
+    const int w = L < (int)c.layer_window.size()
+                      ? c.layer_window[(std::size_t)L] : 0;
+    const std::size_t cap =
+        (std::size_t)(w > 0 ? w : std::max(max_context, 1024));
+    b += 2 * (std::size_t)c.n_kv_heads * cap * c.head_dim * 2 + cap * 4;
+  }
+  return b;
+}
+
+std::size_t
+MetalDFlashDrafter::kept_context_bytes() const noexcept
+{
+  return _impl ? _impl->kept.size() * _impl->cache_bytes : 0;
+}
+
+std::size_t
+MetalDFlashDrafter::cache_bytes() const noexcept
+{
+  return _impl ? _impl->cache_bytes : 0;
+}
+
+int
+MetalDFlashDrafter::max_contexts() const noexcept
+{
+  return _impl ? _impl->max_kept : 0;
+}
+
+int
+MetalDFlashDrafter::max_rows() const noexcept
+{
+  return _impl ? _impl->Lmax : 0;
+}
+
+void
+MetalDFlashDrafter::set_max_contexts(int n)
+{
+  Impl& m = *_impl;
+  m.max_kept = std::max(0, n);
+  while ((int)m.kept.size() > m.max_kept) {
+    auto lru = m.kept.begin();
+    for (auto it = m.kept.begin(); it != m.kept.end(); ++it) {
+      if (it->second.used < lru->second.used) { lru = it; }
+    }
+    m.kept.erase(lru);
+  }
+}
+
+bool
+MetalDFlashDrafter::select_context(std::uint64_t key)
+{
+  Impl& m = *_impl;
+  if (m.has_key && m.cur_key == key) { return true; }
+  const std::size_t nl = m.layers.size();
+  // The current cache aside (when it is somebody's and room is allowed).
+  Impl::Kept spare;
+  bool have_spare = false;
+  if (m.has_key && m.max_kept > 0) {
+    if ((int)m.kept.size() >= m.max_kept) {
+      // the least recently used goes; its buffers take the newcomer
+      auto lru = m.kept.begin();
+      for (auto it = m.kept.begin(); it != m.kept.end(); ++it) {
+        if (it->second.used < lru->second.used) { lru = it; }
+      }
+      spare = std::move(lru->second);
+      have_spare = true;
+      m.kept.erase(lru);
+    }
+    Impl::Kept k;
+    k.kc.resize(nl);
+    k.vc.resize(nl);
+    k.tags.resize(nl);
+    k.lo = m.ing_lo;
+    k.hi = m.ing_hi;
+    k.used = ++m.clock;
+    for (std::size_t L = 0; L < nl; ++L) {
+      k.kc[L] = std::move(m.layers[L].kc);
+      k.vc[L] = std::move(m.layers[L].vc);
+      k.tags[L] = std::move(m.layers[L].tags);
+    }
+    m.kept[m.cur_key] = std::move(k);
+  }
+  m.has_key = true;
+  m.cur_key = key;
+  if (auto it = m.kept.find(key); it != m.kept.end()) {
+    for (std::size_t L = 0; L < nl; ++L) {
+      m.layers[L].kc = std::move(it->second.kc[L]);
+      m.layers[L].vc = std::move(it->second.vc[L]);
+      m.layers[L].tags = std::move(it->second.tags[L]);
+    }
+    m.ing_lo = it->second.lo;
+    m.ing_hi = it->second.hi;
+    m.kept.erase(it);
+    return true;
+  }
+  // A fresh cache: the evicted conversation's buffers, else new ones
+  // (the layers' own when nothing was put aside).
+  for (std::size_t L = 0; L < nl; ++L) {
+    DLayer& ly = m.layers[L];
+    if (!ly.kc.empty()) { continue; }
+    if (have_spare) {
+      ly.kc = std::move(spare.kc[L]);
+      ly.vc = std::move(spare.vc[L]);
+      ly.tags = std::move(spare.tags[L]);
+      continue;
+    }
+    const std::size_t kvb =
+        (std::size_t)_cfg.n_kv_heads * ly.cap * _cfg.head_dim * 2;
+    ly.kc = m.mc->make_shared_buffer(kvb);
+    ly.vc = m.mc->make_shared_buffer(kvb);
+    ly.tags = m.mc->make_shared_buffer((std::size_t)ly.cap * 4);
+  }
+  for (const DLayer& ly : m.layers) {
+    if (ly.kc.empty() || ly.vc.empty() || ly.tags.empty()) {
+      // no memory for another: forget every conversation kept aside and
+      // run on one cache, as before there were several
+      for (auto& [k, v] : m.kept) {
+        (void)k;
+        for (std::size_t L = 0; L < nl; ++L) {
+          if (m.layers[L].kc.empty()) {
+            m.layers[L].kc = std::move(v.kc[L]);
+            m.layers[L].vc = std::move(v.vc[L]);
+            m.layers[L].tags = std::move(v.tags[L]);
+          }
+        }
+      }
+      m.kept.clear();
+      break;
+    }
+  }
+  reset();
+  return false;
+}
+
+void
+MetalDFlashDrafter::drop_context(std::uint64_t key)
+{
+  Impl& m = *_impl;
+  if (m.has_key && m.cur_key == key) {
+    reset();
+    m.has_key = false;
+    return;
+  }
+  m.kept.erase(key);
 }
 
 void
@@ -1299,6 +1481,24 @@ const SharedBuffer&
 MetalDFlashDrafter::last_confidence() const noexcept
 {
   return _impl->conf;
+}
+
+const SharedBuffer&
+MetalDFlashDrafter::last_selector_hidden() const noexcept
+{
+  return _impl->hpo;
+}
+
+const SharedBuffer&
+MetalDFlashDrafter::predecessor_codebook() const noexcept
+{
+  return _impl->pred_cb;
+}
+
+const SharedBuffer&
+MetalDFlashDrafter::successor_codebook() const noexcept
+{
+  return _impl->succ_cb;
 }
 
 void
@@ -1454,6 +1654,9 @@ MetalDFlashDrafter::encode_draft(ComputeEncoder& enc, DFlashTarget& target,
       m.flops += attention_flops(Hq, pairs, D);
     }
     const bool split = !m.attn_part.empty();
+    int rs0 = 0, rn = ly.cap;
+    Impl::ring_span(ly.cap, c.layer_window[(std::size_t)li], pos0, &rs0,
+                    &rn);
     enc.set_function(split ? m.fn_attn_part : m.fn_attn);
     enc.set_buffer(0, m.qkv, 0);
     enc.set_buffer(1, m.qkv, (std::size_t)qd * es);
@@ -1474,9 +1677,11 @@ MetalDFlashDrafter::encode_draft(ComputeEncoder& enc, DFlashTarget& target,
     enc.set_constant(14, causal);
     enc.set_constant(15, scale);
     enc.set_constant(16, ldq);
+    enc.set_constant(19, rs0);
+    enc.set_constant(20, rn);
     if (split) {
-      const int P = Impl::attn_parts(ly.cap);
-      const int C = (ly.cap + P - 1) / P;
+      const int P = Impl::attn_parts(rn);
+      const int C = (rn + P - 1) / P;
       enc.set_constant(17, C);
       enc.set_constant(18, P);
       enc.dispatch({(unsigned)(32 * L * (P + 1)), (unsigned)Hq, 1},
@@ -1611,6 +1816,445 @@ MetalDFlashDrafter::encode_draft(ComputeEncoder& enc, DFlashTarget& target,
   enc.set_buffer(10, m.conf);
   enc.dispatch({(unsigned)c.selector_rank, 1, 1},
                {(unsigned)c.selector_rank, 1, 1});
+}
+
+bool
+MetalDFlashDrafter::encode_draft_many(ComputeEncoder& enc,
+                                      DFlashTarget& target,
+                                      const SharedBuffer& block_ids,
+                                      std::span<const DraftSeg> segs,
+                                      const SharedBuffer& out_ids)
+{
+  Impl& m = *_impl;
+  const DFlashConfig& c = _cfg;
+  const int ns = (int)segs.size();
+  if (ns == 0) { return false; }
+  // each segment's cache: the layers' own (the current key) or kept aside
+  struct SegC {
+    int r0 = 0, L = 0, pos0 = 0, out_off = 0;
+    long long lo = -1, hi = 0;
+    const std::vector<SharedBuffer>* kc = nullptr;   // kept aside
+    const std::vector<SharedBuffer>* vc = nullptr;
+    const std::vector<SharedBuffer>* tags = nullptr;
+  };
+  std::vector<SegC> sc((std::size_t)ns);
+  int T = 0;
+  for (int g = 0; g < ns; ++g) {
+    const DraftSeg& d = segs[(std::size_t)g];
+    SegC& s = sc[(std::size_t)g];
+    if (d.L < 2) { return false; }
+    s.r0 = T;
+    s.L = d.L;
+    s.pos0 = d.pos0;
+    s.out_off = d.out_off;
+    T += d.L;
+    if (m.has_key && m.cur_key == d.key) {
+      s.lo = m.ing_lo;
+      s.hi = m.ing_hi;
+    } else {
+      auto it = m.kept.find(d.key);
+      if (it == m.kept.end()) { return false; }
+      s.lo = it->second.lo;
+      s.hi = it->second.hi;
+      s.kc = &it->second.kc;
+      s.vc = &it->second.vc;
+      s.tags = &it->second.tags;
+    }
+  }
+  if (T > m.Lmax) { return false; }
+  const int H = c.hidden, D = c.head_dim, Hq = c.n_heads, Hkv = c.n_kv_heads;
+  const int qd = c.qd(), kvd = c.kvd(), ldq = qd + 2 * kvd;
+  const std::size_t es = m.esz;
+  const float eps = c.rms_eps;
+  const int ks = c.conv_kernel, gsz = c.conv_group;
+  const int G = c.v2() ? H / gsz : 0;
+  const int dstride = 2 * ks * G;
+
+  if (m.target_bf16) {
+    target.encode_embed(enc, block_ids, 0, m.hb, T);
+  } else {
+    target.encode_embed(enc, block_ids, 0, m.emb_t, T);
+    enc.set_function(m.fn_h2b);
+    enc.set_buffer(0, m.emb_t);
+    enc.set_buffer(1, m.hb);
+    const int ne = T * H;
+    enc.set_constant(2, ne);
+    enc.dispatch({(unsigned)ne, 1, 1}, {256, 1, 1});
+  }
+  if (c.input_embedding_scale != 1.0f) {
+    enc.set_function(m.fn_scale_d);
+    enc.set_buffer(0, m.hb);
+    const int n = T * H;
+    enc.set_constant(1, n);
+    enc.set_constant(2, c.input_embedding_scale);
+    enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
+  }
+  // the convolution along each segment's rows alone
+  auto conv = [&](const SharedBuffer& x, const SharedBuffer& base,
+                  std::size_t base_off, const SharedBuffer& out,
+                  int dyn_off) {
+    auto cg = enc.concurrent_scope(sc.size() > 1);
+    for (const SegC& s : sc) {
+      enc.set_function(m.fn_conv);
+      enc.set_buffer(0, x, (std::size_t)s.r0 * H * es);
+      enc.set_buffer(1, m.dyn, (std::size_t)s.r0 * dstride * es);
+      enc.set_buffer(2, base, base_off);
+      enc.set_buffer(3, out, (std::size_t)s.r0 * H * es);
+      enc.set_constant(4, H);
+      enc.set_constant(5, s.L);
+      enc.set_constant(6, ks);
+      enc.set_constant(7, gsz);
+      enc.set_constant(8, dstride);
+      enc.set_constant(9, dyn_off);
+      enc.dispatch({(unsigned)H, (unsigned)s.L, 1}, {256, 1, 1});
+    }
+  };
+  const float scale = 1.0f / std::sqrt((float)D);
+  for (int li = 0; li < c.n_layers; ++li) {
+    DLayer& ly = m.layers[(std::size_t)li];
+    m.rms(enc, m.hb, 0, ly.in_ln, m.xn, 0, T, H, eps);
+    const SharedBuffer* a_in = &m.xn;
+    if (c.v2()) {
+      m.gemm(enc, ly.attn_kp, m.xn, 0, m.dyn, 0, T);
+      conv(m.xn, ly.attn_base, 0, m.xc, 0);
+      a_in = &m.xc;
+    }
+    m.gemm(enc, ly.qkv, *a_in, 0, m.qkv, 0, T);
+    const int win = c.layer_window[(std::size_t)li];
+    const bool cz = c.layer_causal[(std::size_t)li];
+    const int causal = cz ? 1 : 0;
+    const bool split = !m.attn_part.empty();
+    // the segments' attention side by side: their q / k preps, then
+    // their attentions, then their merges (each phase's dispatches touch
+    // disjoint rows)
+    static const bool kConc = [] {
+      const char* e = std::getenv("VPIPE_DFLASH_MANY_CONC");
+      return e == nullptr || std::atoi(e) != 0;
+    }();
+    struct SegA {
+      int rs0 = 0, rn = 0, P = 1, C = 1;
+      std::size_t qo = 0, po = 0;
+    };
+    std::vector<SegA> sa(sc.size());
+    for (std::size_t g = 0; g < sc.size(); ++g) {
+      const SegC& s = sc[g];
+      SegA& A = sa[g];
+      A.rn = ly.cap;
+      Impl::ring_span(ly.cap, win, s.pos0, &A.rs0, &A.rn);
+      A.P = Impl::attn_parts(A.rn);
+      A.C = (A.rn + A.P - 1) / A.P;
+      A.qo = (std::size_t)s.r0 * ldq * es;
+      // (rows' partials at the widest a ring can take: segments of other
+      // chunk counts never overlap)
+      A.po = (std::size_t)s.r0 * Hq * (Impl::attn_parts(ly.cap) + 1) *
+             (D + 2) * 4;
+      long long pairs = 0;
+      for (int i = 0; i < s.L; ++i) {
+        const long long q = (long long)s.pos0 + i;
+        long long lo = std::max<long long>(std::max(s.lo, 0LL),
+                                           (long long)s.pos0 - ly.cap);
+        if (win > 0) { lo = std::max(lo, q - win + 1); }
+        const long long hi = std::min<long long>(s.hi, s.pos0);
+        pairs += (s.lo >= 0 && hi > lo ? hi - lo : 0) + (cz ? i + 1 : s.L);
+      }
+      m.flops += attention_flops(Hq, pairs, D);
+    }
+    {
+      {
+        auto cg = enc.concurrent_scope(kConc && sc.size() > 1);
+        for (std::size_t g = 0; g < sc.size(); ++g) {
+          const SegC& s = sc[g];
+          m.qk_prep(enc, m.qkv, sa[g].qo, ly.q_norm, s.L, Hq, D, eps,
+                    s.pos0, ldq);
+          m.qk_prep(enc, m.qkv, sa[g].qo + (std::size_t)qd * es, ly.k_norm,
+                    s.L, Hkv, D, eps, s.pos0, ldq);
+        }
+      }
+      {
+        auto cg = enc.concurrent_scope(kConc && sc.size() > 1);
+        for (std::size_t g = 0; g < sc.size(); ++g) {
+          const SegC& s = sc[g];
+          const SegA& A = sa[g];
+          const SharedBuffer& kc =
+              s.kc != nullptr ? (*s.kc)[(std::size_t)li] : ly.kc;
+          const SharedBuffer& vc =
+              s.vc != nullptr ? (*s.vc)[(std::size_t)li] : ly.vc;
+          const SharedBuffer& tg =
+              s.tags != nullptr ? (*s.tags)[(std::size_t)li] : ly.tags;
+          enc.set_function(split ? m.fn_attn_part : m.fn_attn);
+          enc.set_buffer(0, m.qkv, A.qo);
+          enc.set_buffer(1, m.qkv, A.qo + (std::size_t)qd * es);
+          enc.set_buffer(2, m.qkv, A.qo + (std::size_t)(qd + kvd) * es);
+          enc.set_buffer(3, kc);
+          enc.set_buffer(4, vc);
+          enc.set_buffer(5, tg);
+          if (split) {
+            enc.set_buffer(6, m.attn_part, A.po);
+          } else {
+            enc.set_buffer(6, m.att, (std::size_t)s.r0 * qd * es);
+          }
+          enc.set_constant(7, s.L);
+          enc.set_constant(8, Hq);
+          enc.set_constant(9, Hkv);
+          enc.set_constant(10, D);
+          enc.set_constant(11, ly.cap);
+          enc.set_constant(12, s.pos0);
+          enc.set_constant(13, win);
+          enc.set_constant(14, causal);
+          enc.set_constant(15, scale);
+          enc.set_constant(16, ldq);
+          enc.set_constant(19, A.rs0);
+          enc.set_constant(20, A.rn);
+          if (split) {
+            enc.set_constant(17, A.C);
+            enc.set_constant(18, A.P);
+            enc.dispatch({(unsigned)(32 * s.L * (A.P + 1)), (unsigned)Hq, 1},
+                         {32, (unsigned)(Hq / Hkv), 1});
+          } else {
+            enc.dispatch({(unsigned)(32 * s.L), (unsigned)Hq, 1},
+                         {32, (unsigned)(Hq / Hkv), 1});
+          }
+        }
+      }
+      if (split) {
+        auto cg = enc.concurrent_scope(kConc && sc.size() > 1);
+        for (std::size_t g = 0; g < sc.size(); ++g) {
+          const SegC& s = sc[g];
+          enc.set_function(m.fn_attn_comb);
+          enc.set_buffer(0, m.attn_part, sa[g].po);
+          enc.set_buffer(1, m.att, (std::size_t)s.r0 * qd * es);
+          enc.set_constant(2, Hq);
+          enc.set_constant(3, D);
+          enc.set_constant(4, sa[g].P);
+          enc.dispatch({(unsigned)(32 * s.L), (unsigned)Hq, 1}, {32, 1, 1});
+        }
+      }
+    }
+    m.gemm(enc, ly.o, m.att, 0, m.ao, 0, T);
+    if (c.v2()) {
+      conv(m.ao, ly.attn_base, (std::size_t)ks * H * es, m.ao2, ks * G);
+      m.residual(enc, m.hb, m.ao2, T * H);
+    } else {
+      m.residual(enc, m.hb, m.ao, T * H);
+    }
+    m.rms(enc, m.hb, 0, ly.post_ln, m.xn, 0, T, H, eps);
+    const SharedBuffer* m_in = &m.xn;
+    if (c.v2()) {
+      m.gemm(enc, ly.mlp_kp, m.xn, 0, m.dyn, 0, T);
+      conv(m.xn, ly.mlp_base, 0, m.xc, 0);
+      m_in = &m.xc;
+    }
+    m.gemm(enc, ly.gate, *m_in, 0, m.g, 0, T);
+    m.gemm(enc, ly.up, *m_in, 0, m.u, 0, T);
+    enc.set_function(m.fn_swiglu);
+    enc.set_buffer(0, m.g);
+    enc.set_buffer(1, m.u);
+    enc.set_buffer(2, m.g);
+    const int nf = T * c.ffn;
+    enc.set_constant(3, nf);
+    enc.dispatch({(unsigned)nf, 1, 1}, {256, 1, 1});
+    m.gemm(enc, ly.down, m.g, 0, m.ao, 0, T);
+    if (c.v2()) {
+      conv(m.ao, ly.mlp_base, (std::size_t)ks * H * es, m.ao2, ks * G);
+      m.residual(enc, m.hb, m.ao2, T * H);
+    } else {
+      m.residual(enc, m.hb, m.ao, T * H);
+    }
+  }
+  m.rms(enc, m.hb, 0, m.norm, m.hn, 0, T, H, eps);
+
+  // ---- the head over every row (anchors included: rows cost little) --
+  const int V = c.vocab;
+  m.flops += gemm_flops(T, V, H);
+  if (m.target_bf16) {
+    target.encode_head(enc, m.hn, 0, m.logits, T);
+  } else {
+    enc.set_function(m.fn_b2h);
+    enc.set_buffer(0, m.hn);
+    enc.set_buffer(1, m.hn_t);
+    const int nh = T * H;
+    enc.set_constant(2, nh);
+    enc.dispatch({(unsigned)nh, 1, 1}, {256, 1, 1});
+    target.encode_head(enc, m.hn_t, 0, m.logits, T);
+  }
+  if (c.output_multiplier != 1.0f) {
+    enc.set_function(m.fn_scale);
+    enc.set_buffer(0, m.logits);
+    const int n = T * V;
+    enc.set_constant(1, n);
+    enc.set_constant(2, c.output_multiplier);
+    enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
+  }
+  if (c.final_logit_softcap > 0.0f) {
+    enc.set_function(m.fn_softcap);
+    enc.set_buffer(0, m.logits);
+    enc.set_buffer(1, m.logits);
+    const int n = T * V;
+    enc.set_constant(2, n);
+    enc.set_constant(3, c.final_logit_softcap);
+    enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
+  }
+  const std::size_t lrow = (std::size_t)V * 2;   // the target's dtype
+  if (!c.v2()) {
+    for (const SegC& s : sc) {
+      enc.set_function(m.fn_argmax);
+      enc.set_buffer(0, m.logits, (std::size_t)(s.r0 + 1) * lrow);
+      enc.set_buffer(1, out_ids);
+      enc.set_constant(2, V);
+      enc.set_constant(3, s.out_off);
+      enc.dispatch({(unsigned)(256 * (s.L - 1)), 1, 1}, {256, 1, 1});
+    }
+    return true;
+  }
+  const int P = Impl::kTopkParts;
+  const int chunk = (V + P - 1) / P;
+  enc.set_function(m.fn_topk_part);
+  enc.set_buffer(0, m.logits);
+  enc.set_buffer(1, m.pval);
+  enc.set_buffer(2, m.pidx);
+  enc.set_constant(3, V);
+  enc.set_constant(4, chunk);
+  enc.set_constant(5, P);
+  enc.dispatch({(unsigned)(256 * P), (unsigned)T, 1}, {256, 1, 1});
+  enc.set_function(m.fn_topk_merge);
+  enc.set_buffer(0, m.pval);
+  enc.set_buffer(1, m.pidx);
+  enc.set_buffer(2, m.cval);
+  enc.set_buffer(3, m.cidx);
+  enc.set_constant(4, P);
+  enc.dispatch({(unsigned)(256 * T), 1, 1}, {256, 1, 1});
+  m.gemm(enc, m.hp, m.hn, 0, m.hpo, 0, T);
+  const std::size_t rank = (std::size_t)c.selector_rank;
+  auto cg = enc.concurrent_scope(sc.size() > 1);
+  for (const SegC& s : sc) {
+    const std::size_t r1 = (std::size_t)s.r0 + 1;
+    const int R = s.L - 1;
+    enc.set_function(m.fn_select);
+    enc.set_buffer(0, m.cval, r1 * 16 * 4);
+    enc.set_buffer(1, m.cidx, r1 * 16 * 4);
+    enc.set_buffer(2, m.hpo, r1 * rank * es);
+    enc.set_buffer(3, m.pred_cb);
+    enc.set_buffer(4, m.succ_cb);
+    enc.set_buffer(5, block_ids, (std::size_t)s.r0 * 4);
+    enc.set_buffer(6, out_ids);
+    enc.set_constant(7, R);
+    enc.set_constant(8, c.selector_rank);
+    enc.set_constant(9, s.out_off);
+    enc.set_buffer(10, m.conf, r1 * 4);
+    enc.dispatch({(unsigned)c.selector_rank, 1, 1},
+                 {(unsigned)c.selector_rank, 1, 1});
+  }
+  return true;
+}
+
+bool
+MetalDFlashDrafter::build_tree(std::int32_t anchor, int rows, int cand_row,
+                               int R, std::vector<std::int32_t>* toks,
+                               std::vector<int>* parent) const
+{
+  const MetalDFlashDrafter* dfl = this;
+  if (!config().v2() || rows < 2 || cand_row < 0 || R < 1 ||
+      toks == nullptr || parent == nullptr) {
+    return false;
+  }
+  constexpr int K = 16;
+  const int rank = dfl->config().selector_rank;
+  const auto* cv = (const float*)dfl->last_cand_val().contents() +
+                   (std::size_t)cand_row * K;
+  const auto* ci = (const int*)dfl->last_cand_idx().contents() +
+                   (std::size_t)cand_row * K;
+  const auto* hp = (const std::uint16_t*)
+      dfl->last_selector_hidden().contents() + (std::size_t)cand_row * rank;
+  const auto* pc = (const std::uint16_t*)dfl->predecessor_codebook().contents();
+  const auto* sc = (const std::uint16_t*)dfl->successor_codebook().contents();
+  if (cv == nullptr || ci == nullptr || hp == nullptr || pc == nullptr ||
+      sc == nullptr) {
+    return false;
+  }
+  auto bf = [](std::uint16_t u) {
+    const std::uint32_t w = (std::uint32_t)u << 16;
+    float f;
+    std::memcpy(&f, &w, 4);
+    return f;
+  };
+  // the 16 candidates' shares at position p after token a
+  std::vector<float> wr((std::size_t)rank);
+  auto shares = [&](int p, int a, float* sh) {
+    for (int r = 0; r < rank; ++r) {
+      wr[(std::size_t)r] = bf(pc[(std::size_t)a * rank + r]) *
+                           bf(hp[(std::size_t)p * rank + r]);
+    }
+    float s[K], mx = -INFINITY;
+    for (int k = 0; k < K; ++k) {
+      const int b = ci[p * K + k];
+      if (b < 0) { s[k] = -INFINITY; continue; }
+      float d = 0.0f;
+      const std::uint16_t* sb = sc + (std::size_t)b * rank;
+      for (int r = 0; r < rank; ++r) { d += wr[(std::size_t)r] * bf(sb[r]); }
+      s[k] = cv[p * K + k] + d;
+      mx = std::max(mx, s[k]);
+    }
+    float z = 0.0f;
+    for (int k = 0; k < K; ++k) {
+      sh[k] = std::isfinite(s[k]) ? std::exp(s[k] - mx) : 0.0f;
+      z += sh[k];
+    }
+    for (int k = 0; k < K; ++k) { sh[k] /= z; }
+  };
+  struct Node { int tok, depth, parent; double prob; };
+  std::vector<Node> nodes;
+  nodes.push_back({anchor, -1, -1, 1.0});
+  struct Pend { double prob; int tok, depth, parent; };
+  auto cmp = [](const Pend& x, const Pend& y) { return x.prob < y.prob; };
+  std::vector<Pend> q;
+  auto expand = [&](int ni) {
+    const int p = nodes[(std::size_t)ni].depth + 1;
+    if (p >= R) { return; }
+    float sh[K];
+    shares(p, nodes[(std::size_t)ni].tok, sh);
+    for (int k = 0; k < K; ++k) {
+      const int b = ci[p * K + k];
+      if (b >= 0 && sh[k] > 0.0f) {
+        q.push_back({nodes[(std::size_t)ni].prob * sh[k], b, p, ni});
+        std::push_heap(q.begin(), q.end(), cmp);
+      }
+    }
+  };
+  expand(0);
+  while ((int)nodes.size() < rows && !q.empty()) {
+    std::pop_heap(q.begin(), q.end(), cmp);
+    const Pend e = q.back();
+    q.pop_back();
+    nodes.push_back({e.tok, e.depth, e.parent, e.prob});
+    expand((int)nodes.size() - 1);
+  }
+  // depth first, the likeliest child first
+  std::vector<std::vector<int>> kids(nodes.size());
+  for (std::size_t i = 1; i < nodes.size(); ++i) {
+    kids[(std::size_t)nodes[i].parent].push_back((int)i);
+  }
+  for (auto& k : kids) {
+    std::stable_sort(k.begin(), k.end(), [&](int a, int b) {
+      return nodes[(std::size_t)a].prob > nodes[(std::size_t)b].prob;
+    });
+  }
+  std::vector<int> order, at(nodes.size(), -1), stack{0};
+  while (!stack.empty()) {
+    const int n = stack.back();
+    stack.pop_back();
+    at[(std::size_t)n] = (int)order.size();
+    order.push_back(n);
+    const auto& k = kids[(std::size_t)n];
+    for (auto it = k.rbegin(); it != k.rend(); ++it) { stack.push_back(*it); }
+  }
+  toks->clear();
+  parent->assign(1, -1);
+  for (std::size_t i = 1; i < order.size(); ++i) {
+    const Node& nd = nodes[(std::size_t)order[i]];
+    toks->push_back(nd.tok);
+    parent->push_back(at[(std::size_t)nd.parent]);
+  }
+  return true;
 }
 
 }  // namespace vpipe::genai

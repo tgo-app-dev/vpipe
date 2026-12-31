@@ -208,6 +208,8 @@ MetalSparkAttention::load(MetalCompute* mc, bool bf16, std::string* err)
   s->_fn_route = s->_lib.function("spark_route");
   s->_fn_scatter = s->_lib.function("spark_scatter");
   s->_fn_merge = s->_lib_sol.function("sol_merge_ml_mma");
+  // Optional (sinks_available()).
+  s->_fn_merge_sinks = s->_lib_sol.function("sol_merge_ml_sinks_mma");
   // Optional (rect_available()): a host older than them leaves both
   // invalid, and encode_rect refuses.
   s->_fn_route_rect = s->_lib.function("spark_route_rect");
@@ -407,6 +409,11 @@ MetalSparkAttention::ensure_steel_(std::string* err)
       .set_bool(201, (_tokens % 32) == 0)
       .set_bool(300, false).set_bool(301, false).set_bool(302, false);
   _fn_dense = steel_(fd);
+  FunctionConstants fds;
+  fds.set_bool(200, (g.td % 64) == 0)
+      .set_bool(201, (_tokens % 32) == 0)
+      .set_bool(300, false).set_bool(301, false).set_bool(302, true);
+  _fn_dense_sinks = steel_(fds);
   if (!_fn_exact.valid() || !_fn_approx.valid() || !_fn_dense.valid()) {
     if (err != nullptr) { *err = "spark_attn: steel did not specialise"; }
     return false;
@@ -460,8 +467,16 @@ MetalSparkAttention::encode(ComputeEncoder& enc, const SharedBuffer& q,
   if (heads <= 0 || !supports(tokens, seg0, n, d, &why)) {
     return fail("spark_attn: " + why);
   }
+  if (_sinks != nullptr && !sinks_available()) {
+    return fail("spark_attn: this host's Sol has no sink merge "
+                "(sol_merge_ml_sinks_mma) -- a sink logit is refused");
+  }
   if (!ensure_scratch_(heads, tokens, n, d, err)) { return false; }
   if (!ensure_steel_(err)) { return false; }
+  if (_sinks != nullptr && !_fn_dense_sinks.valid()) {
+    return fail("spark_attn: the dense rows' sink kernel did not "
+                "specialise");
+  }
   const Geometry g = geometry(tokens, n, _bq, _bk, cfg.topk_ratio);
   const int H = heads, D = d, P = g.placed, NB = g.nb, R = g.rem;
   const int reblock = cfg.reblock ? 1 : 0;
@@ -662,21 +677,23 @@ MetalSparkAttention::encode(ComputeEncoder& enc, const SharedBuffer& q,
   // 9. the merge, into the (dead) permuted queries.
   {
     const float bonus = 0.0f;
-    enc.set_function(_fn_merge);
+    enc.set_function(_sinks != nullptr ? _fn_merge_sinks : _fn_merge);
     enc.set_buffer(0, _o_e); enc.set_buffer(1, _m_e); enc.set_buffer(2, _l_e);
     enc.set_buffer(3, _o_a); enc.set_buffer(4, _m_a); enc.set_buffer(5, _l_a);
     enc.set_buffer(6, _qp);
     enc.set_constant(7, P); enc.set_constant(8, D);
     enc.set_constant(9, bonus); enc.set_constant(10, P);
+    if (_sinks != nullptr) { enc.set_buffer(11, *_sinks); }
     enc.dispatch({uD, uH, (unsigned)P}, {uD, 1, 1});
   }
   if (stop <= 9) { return true; }
   // 10. the dense rows.
   if (g.td > 0) {
     const unsigned nqd = (unsigned)((g.td + _bq - 1) / _bq);
-    enc.set_function(_fn_dense);
+    enc.set_function(_sinks != nullptr ? _fn_dense_sinks : _fn_dense);
     enc.set_buffer(0, _qd); enc.set_buffer(1, k); enc.set_buffer(2, v);
     enc.set_buffer(3, _od); enc.set_buffer(4, _p_dense);
+    if (_sinks != nullptr) { enc.set_buffer(7, *_sinks); }
     enc.dispatch({32u * nqd, 4u * uH, 1}, {32, 4, 1});
   }
   if (stop <= 10) { return true; }

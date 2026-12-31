@@ -129,8 +129,10 @@ MetalMuseGlimmerModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   per += 4 * qd * 2 + 2 * kd * 2;              // q, g, at, og, k, v
   per += 2 * qd * 2 + 2 * kd * 2;              // qh, ah, kh, vh
   per += 2 * F * 2 + 8;                        // fg, fu, ids, pos
+  per += 17 * 4 + 2 * 4;                       // tree, moves
   std::size_t b = R * per;
   b += (std::size_t)std::max(draft_taps, 0) * R * H * 2;   // _s.taps
+  b += (std::size_t)std::max(draft_taps, 0) * R * 2 * 4;   // their moves
   b += F * H * 2;                                       // the widening
   if (i8) {
     // the activation codes and g64 scales at the widest K (and the
@@ -147,7 +149,7 @@ MetalMuseGlimmerModel::run_bytes(const Config& c, std::int64_t kv_tokens,
            (R * K + 2 * R * (K / 64) * 2);
     }
   }
-  b += (std::size_t)kFewRows * (H * 2 + (std::size_t)c.vocab * 4);
+  b += (std::size_t)kVerifyRows * (H * 2 + (std::size_t)c.vocab * 4);
   b += (std::size_t)kFewRows * c.n_heads * 32 * (D + 2) * 4;   // parts
   const std::size_t pt = (std::size_t)std::max(c.page_tokens, 1);
   const std::size_t pages =
@@ -158,7 +160,11 @@ MetalMuseGlimmerModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   if (c.max_pages > 0) { cap = std::min(cap, (std::size_t)c.max_pages); }
   const std::size_t layer_page = pt * 2 * kd * 2;
   b += cap * layer_page * (std::size_t)c.n_layers + (cap / 2) * layer_page;
-  b += cap * 3 * 4 * (1 + (std::size_t)kFewRows);       // page tables
+  // page tables: a segment each (a batched round's turns, at most one a
+  // row), its own and a window a row, at most every page of the pool
+  // the run books (a context cannot hold more)
+  b += (std::size_t)kVerifyRows * (1 + (std::size_t)kFewRows) *
+       (cap + 2) * 3 * 4;
   return b;
 }
 
@@ -276,6 +282,11 @@ MetalMuseGlimmerModel::load(std::shared_ptr<WeightSet> ws,
   // (its 16-head entry: GQA 32 / 2 -- the 8-head one's threadgroup
   // slices would overflow)
   m->_fn_dec_kbl = m->_lib_sdpa.function("sdpa_paged_gqa_kbl128_g16_f16");
+  // a draft tree's verify (optional: without it a round drafts a chain)
+  m->_fn_dec_kbl_tree =
+      m->_lib_sdpa.function("sdpa_paged_gqa_kbl128_g16_tree_f16");
+  m->_fn_kv_move = m->_lib.function("mg_kv_move");
+  m->_fn_row_move = m->_lib.function("mg_row_move");
   m->_fn_dec_merge = m->_lib_sdpa.function("sdpa_gqa_merge_f16");
   m->_fn_attn = m->_lib_attn.function("attn_steel_paged_bd128");
   m->_fn_attn_win = m->_lib_attn.function("attn_steel_paged_win_bd128");
@@ -331,6 +342,17 @@ MetalMuseGlimmerModel::load(std::shared_ptr<WeightSet> ws,
                                 (r ? "_r16" : "") + (f ? "_f32" : "");
           m->_fn_nq[a][r][f] = m->_lib_nax.function(n);
           all = all && m->_fn_nq[a][r][f].valid();
+        }
+      }
+      static const bool kQ6 = [] {
+        const char* e = std::getenv("VPIPE_MUSE_NAX_Q6K");
+        return e == nullptr || std::atoi(e) != 0;
+      }();
+      for (int r = 0; r < 2 && kQ6; ++r) {
+        for (int f = 0; f < 2; ++f) {
+          m->_fn_nq6[a][r][f] = m->_lib_nax.function(
+              std::string("qmv_nax_q6k_s") + sks[a] + (r ? "_r16" : "") +
+              (f ? "_f32" : ""));
         }
       }
     }
@@ -512,7 +534,8 @@ MetalMuseGlimmerModel::specialize_(std::uint32_t type, int N, int K,
 }
 
 bool
-MetalMuseGlimmerModel::ensure_scratch_(int rows, int logit_rows, int segs)
+MetalMuseGlimmerModel::ensure_scratch_(int rows, int logit_rows, int segs,
+                                       int tbl_pages)
 {
   const Config& c = _cfg;
   const std::size_t H = (std::size_t)c.hidden, F = (std::size_t)c.ffn;
@@ -535,6 +558,8 @@ MetalMuseGlimmerModel::ensure_scratch_(int rows, int logit_rows, int segs)
     _s.fu = buf(R * F * 2);
     _s.ids = buf(R * 4);
     _s.pos = buf(R * 4);
+    _s.tree = buf(R * 17 * 4);
+    _s.moves = buf(R * 2 * 4);
     _s.taps = {};
     _s.rows = rows;
   }
@@ -543,7 +568,7 @@ MetalMuseGlimmerModel::ensure_scratch_(int rows, int logit_rows, int segs)
   }
   logit_rows = std::max(logit_rows, 1);
   if (logit_rows > _s.logit_rows) {
-    const std::size_t L = (std::size_t)std::min(logit_rows, kFewRows);
+    const std::size_t L = (std::size_t)std::min(logit_rows, kVerifyRows);
     _s.lrows = buf((std::size_t)logit_rows * H * 2);
     _s.lg = buf(L * (std::size_t)c.vocab * 4);
     _s.logit_rows = logit_rows;
@@ -557,16 +582,16 @@ MetalMuseGlimmerModel::ensure_scratch_(int rows, int logit_rows, int segs)
   }
   // the widening of a quantized projection: only a prefill piece's GEMMs
   // read it (a decode row's GEMVs read the blocks), so not before one
-  if (rows > kFewRows && _s.deq.empty()) {
+  if (rows > kVerifyRows && _s.deq.empty()) {
     _s.deq = buf(std::max(F * H, std::max(qd, kd) * H) * 2);
   }
   const std::size_t pgt = (std::size_t)std::max(segs, 1) *
                           (1 + (std::size_t)kFewRows) *
-                          (std::size_t)_ctx->max_pages() * 3 * 4;
+                          (std::size_t)std::max(tbl_pages, 1) * 3 * 4;
   if (_s.pgt.byte_size() < pgt) { _s.pgt = buf(pgt); }
   _s.segs = std::max(segs, _s.segs);
   return !_s.x.empty() && !_s.fg.empty() && !_s.fu.empty() &&
-         (rows <= kFewRows || !_s.deq.empty()) && !_s.lg.empty() &&
+         (rows <= kVerifyRows || !_s.deq.empty()) && !_s.lg.empty() &&
          !_s.pgt.empty() &&
          (_dfl == nullptr || !_s.taps.empty());
 }
@@ -628,6 +653,9 @@ MetalMuseGlimmerModel::gemv_(ComputeEncoder& enc, const Lin& w,
     q4u_gemv_(enc, w, x, xoff, y, yoff, M, f32, scale, cap);
     return;
   }
+  if (nax_q6k_gemv_(enc, w, x, xoff, y, yoff, M, f32, scale, cap)) {
+    return;
+  }
   const std::size_t ey = f32 ? 4 : 2;
   for (int r0 = 0; r0 < M; r0 += kGemvRows) {
     const int m = std::min(kGemvRows, M - r0);
@@ -663,20 +691,65 @@ constexpr int kQ4uKP = 2;
 
 }  // namespace
 
-// The q4u projections' few rows (a decode step, a verify) on the matrix
-// units: flat in rows from 1 to 16 where the ALU tiles grow a row's FMAs,
-// one row slower (a decode step ~27 against ~22 ms on an M5 Ultra). Taken
-// while a drafter is attached (a verify's rows must be the decode's, so
-// both run it); VPIPE_MUSE_NAX_ROWS=0 / 1 forces it off / on.
+// The q4u projections' few rows (a decode step, a batched step, a
+// verify) on the matrix units wherever the GPU has them: flat in rows from
+// 1 to 16 where the ALU tiles grow a row's FMAs. One row is ~6% slower
+// (M5 Ultra, 512 tokens: 39.3 against 41.8 tok/s), 3-4 batched rows
+// faster (104.5 / 131.0 against 94.4 / 115.0). ONE route whether a
+// drafter is attached or not, and whatever the rows: a verify's rows must
+// be the decode's, and a reply must not follow the drafter or the batch
+// (at a near tie the two kernels' sums split). VPIPE_MUSE_NAX_ROWS=0 runs
+// the ALU tiles (an A/B; a drafter then verifies on them too).
 bool
 MetalMuseGlimmerModel::nax_rows_() const
 {
   if (!_fn_nq[0][0][0].valid()) { return false; }
-  static const int kEnv = [] {
+  static const bool kOn = [] {
     const char* e = std::getenv("VPIPE_MUSE_NAX_ROWS");
-    return e != nullptr ? std::atoi(e) : -1;
+    return e == nullptr || std::atoi(e) != 0;
   }();
-  return kEnv >= 0 ? kEnv != 0 : _dfl != nullptr;
+  return kOn;
+}
+
+bool
+MetalMuseGlimmerModel::nax_q6k_gemv_(ComputeEncoder& enc, const Lin& w,
+                                     const SharedBuffer& x, std::size_t xoff,
+                                     const SharedBuffer& y, std::size_t yoff,
+                                     int M, bool f32, float scale, float cap)
+{
+  if (w.type == ggml::kQ6_K) { ++_q6k_seen; }
+  if (w.type != ggml::kQ6_K || !nax_rows_() || w.K % 256 != 0 ||
+      w.N % 4 != 0) {
+    return false;
+  }
+  static const int kSk = [] {
+    const char* e = std::getenv("VPIPE_MUSE_NAX_SK");
+    const int v = e != nullptr ? std::atoi(e) : 0;
+    return v == 1 ? 0 : v == 2 ? 1 : v == 4 ? 2 : v == 8 ? 3
+         : v == 16 ? 4 : -1;
+  }();
+  const int sk = kSk >= 0 ? kSk : 4;
+  if (!_fn_nq6[sk][0][f32 ? 1 : 0].valid() ||
+      !_fn_nq6[sk][1][f32 ? 1 : 0].valid()) {
+    return false;
+  }
+  const std::size_t ey = f32 ? 4 : 2;
+  for (int r0 = 0; r0 < M; r0 += kFewRows) {
+    const int m = std::min(kFewRows, M - r0);
+    enc.set_function(_fn_nq6[sk][m > 8 ? 1 : 0][f32 ? 1 : 0]);
+    enc.set_buffer(0, w.w);
+    enc.set_buffer(3, x, xoff + (std::size_t)r0 * w.K * 2);
+    enc.set_buffer(4, y, yoff + (std::size_t)r0 * w.N * ey);
+    enc.set_constant(5, w.K);
+    enc.set_constant(6, w.N);
+    enc.set_constant(7, m);
+    enc.set_constant(8, scale);
+    enc.set_constant(9, cap);
+    const unsigned t = 32u << sk;
+    enc.dispatch({t, (unsigned)((w.N + 31) / 32), 1}, {t, 1, 1});
+    ++_q6k_nax;
+  }
+  return true;
 }
 
 void
@@ -693,6 +766,16 @@ MetalMuseGlimmerModel::nax_gemv_(ComputeEncoder& enc, const Lin& w,
          : v == 16 ? 4 : -1;
   }();
   const int sk = kSk >= 0 ? kSk : 4;
+  if (M > kFewRows) {
+    // a batched round's rows kFewRows at a time (a row's sums its own)
+    const std::size_t ey = f32 ? 4 : 2;
+    for (int r0 = 0; r0 < M; r0 += kFewRows) {
+      nax_gemv_(enc, w, x, xoff + (std::size_t)r0 * w.K * 2, y,
+                yoff + (std::size_t)r0 * w.N * ey,
+                std::min(kFewRows, M - r0), f32, scale, cap);
+    }
+    return;
+  }
   enc.set_function(_fn_nq[sk][M > 8 ? 1 : 0][f32 ? 1 : 0]);
   enc.set_buffer(0, w.w);
   enc.set_buffer(1, w.w);
@@ -824,7 +907,7 @@ MetalMuseGlimmerModel::lin_(ComputeEncoder& enc, const Lin& w,
                             const SharedBuffer& x, std::size_t xoff,
                             const SharedBuffer& y, std::size_t yoff, int M)
 {
-  if (M <= kFewRows) {
+  if (M <= kFewRows || (_few && M <= kVerifyRows)) {
     gemv_(enc, w, x, xoff, y, yoff, M, false, 1.0f, 0.0f);
     return;
   }
@@ -922,9 +1005,23 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     return false;
   }
   const int nlog = logits != nullptr ? total - logits_from : 0;
-  if (!ensure_scratch_(total, nlog, (int)segs.size())) { return false; }
+  // a page table's entries: the most pages a segment's context holds
+  // once this forward's rows are appended (a fresh page each, a cut one)
+  int maxp = 1;
+  {
+    const int pt = std::max(_cfg.page_tokens, 1);
+    for (const Segment& s : segs) {
+      maxp = std::max(maxp, _ctx->page_count_of(s.cid) +
+                                (s.n + pt - 1) / pt + 1);
+    }
+  }
+  if (!ensure_scratch_(total, nlog, (int)segs.size(), maxp)) {
+    return false;
+  }
   // A forward of few rows runs each one as a decode step does.
-  const bool few = total <= kFewRows;
+  bool few = total <= kVerifyRows;
+  for (const Segment& s : segs) { few = few && s.n <= kFewRows; }
+  _few = few;
 
   // ---- append every segment's rows; its page tables ---------------
   struct Chunk { std::size_t page_off; int slot; int src_off; int cnt; };
@@ -935,7 +1032,6 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     std::vector<Chunk> chunks;
   };
   std::vector<Plan> plans(segs.size());
-  const int maxp = _ctx->max_pages();
   const std::size_t tbl = (std::size_t)maxp * 3 * 4;
   auto* pg = static_cast<std::uint8_t*>(_s.pgt.contents());
   for (std::size_t i = 0; i < segs.size(); ++i) {
@@ -962,10 +1058,49 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     }
   }
   auto* posp = static_cast<std::int32_t*>(_s.pos.contents());
+  // a draft tree's rows: each at its depth, its ancestors' slots listed
+  // (element offsets into a pool, as the tree kernel reads them)
+  // (a chain's rows: depth = the row within its segment)
+  const bool treed = !_tree_par.empty();
+  std::vector<int> dep((std::size_t)total, 0);
+  for (const Segment& s : segs) {
+    for (int r = 0; r < s.n; ++r) { dep[(std::size_t)(s.row0 + r)] = r; }
+  }
+  if (treed) {
+    auto* tr = static_cast<std::int32_t*>(_s.tree.contents());
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+      const Segment& s = segs[i];
+      const Plan& pl = plans[i];
+      auto slot_of = [&](int x) -> std::int32_t {
+        for (const Chunk& ch : pl.chunks) {
+          if (x >= ch.src_off && x < ch.src_off + ch.cnt) {
+            return (std::int32_t)(ch.page_off / 2 +
+                                  (std::size_t)(ch.slot + x - ch.src_off) *
+                                      (std::size_t)D);
+          }
+        }
+        return 0;
+      };
+      for (int r = 0; r < s.n; ++r) {
+        const int par = _tree_par[(std::size_t)(s.row0 + r)];
+        dep[(std::size_t)(s.row0 + r)] =
+            par < 0 ? 0 : dep[(std::size_t)(s.row0 + par)] + 1;
+        std::int32_t* e = tr + (std::size_t)(s.row0 + r) * 17;
+        const int d = dep[(std::size_t)(s.row0 + r)];
+        e[0] = d;
+        for (int x = r, j = d; j >= 0; --j) {
+          e[1 + j] = slot_of(x);
+          x = x > 0 ? _tree_par[(std::size_t)(s.row0 + x)] : 0;
+        }
+      }
+    }
+  }
   for (std::size_t i = 0; i < segs.size(); ++i) {
     Plan& pl = plans[i];
     const Segment& s = segs[i];
-    for (int r = 0; r < s.n; ++r) { posp[s.row0 + r] = pl.p0 + r; }
+    for (int r = 0; r < s.n; ++r) {
+      posp[s.row0 + r] = pl.p0 + dep[(std::size_t)(s.row0 + r)];
+    }
     pl.pgt_off = i * (1 + (std::size_t)kFewRows) * tbl;
     auto* t = reinterpret_cast<std::int32_t*>(pg + pl.pgt_off);
     pl.n_pages = _ctx->fill_page_table(s.cid, t);
@@ -974,7 +1109,7 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     // position shifted by wlo (the decode kernel reads a key's position
     // only as gstart + slot, so its [0, q'] is the window).
     for (int r = 0; r < s.n; ++r) {
-      const int q = pl.p0 + r;
+      const int q = pl.p0 + dep[(std::size_t)(s.row0 + r)];
       const int wlo = std::max(0, q - c.window + 1);
       pl.win_q[r] = q - wlo;
       auto* w = reinterpret_cast<std::int32_t*>(pg + pl.pgt_off +
@@ -1008,7 +1143,8 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     long long lin = 0, pairs_s = 0, pairs_g = 0;
     for (std::size_t i = 0; i < segs.size(); ++i) {
       for (int r = 0; r < segs[i].n; ++r) {
-        const long long q = plans[i].p0 + r;
+        const long long q =
+            plans[i].p0 + dep[(std::size_t)(segs[i].row0 + r)];
         pairs_g += q + 1;
         pairs_s += std::min<long long>(q + 1, c.window);
       }
@@ -1027,24 +1163,21 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     head_flops = gemm_flops(nlog, _output.N, _output.K);
   }
 
-  // The drafter: which segment, if any, feeds it.
-  int feed = -1;
+  // The drafter: every segment feeds its own conversation's cache (the
+  // drafter keeps one a conversation aside), at the segment's positions.
+  // A segment starting at 0 starts its conversation over; one starting
+  // later than what the drafter saw leaves holes, which cost acceptance
+  // only (a branch of a context the drafter never followed).
+  std::vector<int> feeds;
   if (_dfl != nullptr && ingest) {
     for (std::size_t i = 0; i < segs.size(); ++i) {
       if (plans[i].p0 == 0) {
-        // a context starting over: the drafter follows it from here
-        _ing = false;
-        _dfl->reset();
-        _dfl_cid = segs[i].cid;
-        _dfl_pos = 0;
+        // owed to a conversation now starting over: dropped
+        std::erase_if(_ing, [&](const Owed& o) {
+          return o.cid.v == segs[i].cid.v;
+        });
       }
-      if (_dfl_cid.valid() && segs[i].cid.v == _dfl_cid.v) {
-        if (plans[i].p0 == _dfl_pos) {
-          feed = (int)i;
-        } else {
-          _dfl_cid = {};   // out of step: it follows nothing now
-        }
-      }
+      feeds.push_back((int)i);
     }
   }
 
@@ -1241,8 +1374,9 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
           const char* e = std::getenv("VPIPE_MUSE_ATTN_ROWS");
           return e == nullptr || std::atoi(e) != 0;
         }();
+        auto depth = [&](int rr) { return dep[(std::size_t)(s.row0 + rr)]; };
         for (int r = 0; r < s.n; ) {
-          const int qpos = ly.sliding ? pl.win_q[r] : pl.p0 + r;
+          const int qpos = ly.sliding ? pl.win_q[r] : pl.p0 + depth(r);
           const int keys = qpos + 1;
           static const int kKeys = [] {
             const char* e = std::getenv("VPIPE_MUSE_ATTN_KEYS");
@@ -1257,16 +1391,33 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
           }();
           const int split = std::clamp(keys / kKeys, 1, 32);
           int nr = 1;
-          while (kRows && r + nr < s.n &&
-                 std::clamp((qpos + nr + 1) / kKeys, 1, 32) == split &&
-                 (!ly.sliding || pl.p0 + r + nr < c.window)) {
-            ++nr;
+          if (treed) {
+            // rows of one split and one table (a sliding row's unshifted)
+            // go together, each at its depth
+            const bool shifted = ly.sliding && pl.p0 + depth(r) >= c.window;
+            while (kRows && !shifted && r + nr < s.n &&
+                   std::clamp((pl.p0 + depth(r + nr) + 1) / kKeys, 1, 32) ==
+                       split &&
+                   (!ly.sliding || pl.p0 + depth(r + nr) < c.window)) {
+              ++nr;
+            }
+          } else {
+            while (kRows && r + nr < s.n &&
+                   std::clamp((qpos + nr + 1) / kKeys, 1, 32) == split &&
+                   (!ly.sliding || pl.p0 + r + nr < c.window)) {
+              ++nr;
+            }
           }
           const int npg = ly.sliding ? pl.n_win[r] : pl.n_pages;
           const std::size_t toff =
               pl.pgt_off + (ly.sliding ? (1 + (std::size_t)r) * tbl : 0);
           const std::size_t row_b = (std::size_t)(s.row0 + r) * qd * 2;
-          enc.set_function(kKbl ? _fn_dec_kbl : _fn_dec_attn);
+          enc.set_function(treed ? _fn_dec_kbl_tree
+                                 : kKbl ? _fn_dec_kbl : _fn_dec_attn);
+          if (treed) {
+            enc.set_buffer(15, _s.tree,
+                           (std::size_t)(s.row0 + r) * 17 * 4);
+          }
           enc.set_buffer(0, _s.qh, row_b);
           enc.set_buffer(1, kp);
           enc.set_buffer(2, vp);
@@ -1277,7 +1428,9 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
           enc.set_constant(7, D);
           enc.set_constant(8, Hq);
           enc.set_constant(9, Hkv);
-          enc.set_constant(10, qpos);
+          // (a tree's rows: the depth-0 row's position in this table)
+          const int q_off = treed ? qpos - depth(r) : qpos;
+          enc.set_constant(10, q_off);
           enc.set_constant(11, page_tokens);
           enc.set_constant(12, npg);
           enc.set_buffer(13, _s.pgt, toff);
@@ -1342,7 +1495,7 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     if (!skip('n')) { post_add_rms(ly.post_attn_norm, ly.ffn_norm); }
     mark(kSnorm);
     if (skip('g')) {
-    } else if (total <= kFewRows && ly.ffn_gate.q4u && ly.ffn_up.q4u &&
+    } else if (few && ly.ffn_gate.q4u && ly.ffn_up.q4u &&
                !nax_rows_()) {
       // gate and up in one GEMV, the SwiGLU in its epilogue
       q4u_swiglu_(enc, ly.ffn_gate, ly.ffn_up, _s.hn, _s.fg, total);
@@ -1387,10 +1540,12 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     }
   }
   _tap_rows = _dfl != nullptr ? total : 0;
-  if (feed >= 0) {
-    const Segment& s = segs[(std::size_t)feed];
-    _dfl->encode_ingest(enc, _s.taps, total, s.row0, s.n, _dfl_pos);
-    _dfl_pos += s.n;
+  for (int fi : feeds) {
+    const Segment& s = segs[(std::size_t)fi];
+    dfl_select_(s.cid, plans[(std::size_t)fi].p0 == 0);
+    _dfl->encode_ingest(enc, _s.taps, total, s.row0, s.n,
+                        plans[(std::size_t)fi].p0);
+    _dfl_known.insert(s.cid.v);
   }
   if (nlog > 0) {
     rms(_s.x, (std::size_t)logits_from * H * 4, _output_norm, _s.lrows, 0,
@@ -1401,9 +1556,9 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
     logits->resize((std::size_t)nlog * c.vocab);
   }
   mark(kSnorm);
-  // The head in pieces of kFewRows rows (its f32 logits scratch).
-  for (int r0 = 0; r0 < nlog; r0 += kFewRows) {
-    const int m = std::min(kFewRows, nlog - r0);
+  // The head in pieces of kVerifyRows rows (its f32 logits scratch).
+  for (int r0 = 0; r0 < nlog; r0 += kVerifyRows) {
+    const int m = std::min(kVerifyRows, nlog - r0);
     gemv_(enc, _output, _s.lrows, (std::size_t)r0 * H * 2, _s.lg, 0, m,
           true, c.logit_scale, c.logit_cap);
     if (head_flops > 0) {
@@ -1432,7 +1587,7 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
   }
   const auto t_done = Clock::now();
   if (nlog > 0) {
-    const int r0 = (nlog - 1) / kFewRows * kFewRows;
+    const int r0 = (nlog - 1) / kVerifyRows * kVerifyRows;
     const auto* lg = static_cast<const float*>(_s.lg.contents());
     std::memcpy(logits->data() + (std::size_t)r0 * c.vocab, lg,
                 (std::size_t)(nlog - r0) * c.vocab * 4);
@@ -1442,9 +1597,12 @@ MetalMuseGlimmerModel::forward_(std::span<const Segment> segs,
       return std::chrono::duration<double, std::milli>(d).count();
     };
     std::fprintf(stderr, "MetalMuseGlimmerModel: %d rows in %zu segments "
-                 "(%s) | host %.2f ms, encode %.2f, GPU %.2f\n", total,
+                 "(%s) | host %.2f ms, encode %.2f, GPU %.2f | Q6_K %d, "
+                 "on the matrix units %d\n", total,
                  segs.size(), few ? "decode rows" : "prefill",
-                 ms(t_enc - t_in), ms(t_gpu0 - t_enc), ms(t_done - t_gpu0));
+                 ms(t_enc - t_in), ms(t_gpu0 - t_enc), ms(t_done - t_gpu0),
+                 _q6k_seen, _q6k_nax);
+    _q6k_seen = _q6k_nax = 0;
     if (kSect) {
       std::fprintf(stderr, "  sections ms: q|k|v|gate %.2f, heads + K/V "
                    "%.2f, attention %.2f, o %.2f, norms %.2f, gate|up "
@@ -1589,7 +1747,7 @@ MetalMuseGlimmerModel::attach_drafter(std::unique_ptr<MetalDFlashDrafter> d,
   _tap_layers = dc.target_layer_ids;
   _hooks = std::make_unique<Hooks>(this);
   _dfl_cid = {};
-  _dfl_pos = 0;
+  _dfl_known.clear();
   _s.taps = {};
   if (_dids.empty()) {
     _dids = _mc->make_shared_buffer(64 * 4);
@@ -1605,8 +1763,8 @@ MetalMuseGlimmerModel::detach_drafter()
   _hooks.reset();
   _tap_layers.clear();
   _dfl_cid = {};
-  _dfl_pos = 0;
-  _ing = false;
+  _dfl_known.clear();
+  _ing.clear();
   _s.taps = {};
 }
 
@@ -1620,8 +1778,17 @@ MetalMuseGlimmerModel::dflash_target() noexcept
 bool
 MetalMuseGlimmerModel::drafter_ready(ContextId cid) const
 {
-  return _dfl != nullptr && _dfl_cid.valid() && _dfl_cid.v == cid.v &&
-         _dfl_pos == _ctx->seq_len_of(cid);
+  return _dfl != nullptr && cid.valid() && _dfl_known.count(cid.v) > 0;
+}
+
+void
+MetalMuseGlimmerModel::dfl_select_(ContextId cid, bool fresh)
+{
+  if (!_dfl_cid.valid() || _dfl_cid.v != cid.v) {
+    _dfl->select_context(cid.v);
+    _dfl_cid = cid;
+  }
+  if (fresh) { _dfl->reset(); }
 }
 
 bool
@@ -1638,11 +1805,13 @@ MetalMuseGlimmerModel::draft(ContextId cid, std::int32_t anchor, int L,
   {
     ComputeEncoder enc = stream.begin_compute();
     flush_ingest_(enc);
-    _dfl->encode_draft(enc, *_hooks, _dids, L, _dfl_pos, _dout, 0);
+    dfl_select_(cid, false);
+    _dfl->encode_draft(enc, *_hooks, _dids, L, _ctx->seq_len_of(cid), _dout,
+                       0);
   }
   flush_flops_(stream);
   if (!stream.commit().wait_ok()) {
-    _dfl_cid = {};
+    _dfl_known.erase(cid.v);
     return false;
   }
   const auto* o = static_cast<const std::int32_t*>(_dout.contents());
@@ -1665,58 +1834,284 @@ MetalMuseGlimmerModel::verify(ContextId cid,
 bool
 MetalMuseGlimmerModel::commit_verify(ContextId cid, int rows, int keep)
 {
+  return commit_at(cid, rows, 0, rows, keep);
+}
+
+bool
+MetalMuseGlimmerModel::commit_at(ContextId cid, int tap_rows, int row0,
+                                 int rows, int keep)
+{
   if (keep < 0 || keep > rows) { return false; }
   if (keep < rows) { _ctx->kv_rollback(cid, rows - keep); }
-  if (keep == 0 || _dfl == nullptr || !_dfl_cid.valid() ||
-      _dfl_cid.v != cid.v || _tap_rows != rows) {
+  if (keep == 0 || _dfl == nullptr || !drafter_ready(cid) ||
+      _tap_rows != tap_rows) {
     return true;
   }
-  if (_dfl_pos + keep != _ctx->seq_len_of(cid)) {
-    _dfl_cid = {};
-    return true;
-  }
+  const int pos = _ctx->seq_len_of(cid) - keep;
   // fed with the next command buffer (VPIPE_MUSE_INGEST_NOW=1: its own,
-  // waited for -- the A/B)
+  // waited for -- the A/B), ahead of anything that writes the taps
+  _ing.push_back(Owed{cid, tap_rows, row0, keep, pos});
   static const bool kNow = std::getenv("VPIPE_MUSE_INGEST_NOW") != nullptr;
-  if (!kNow) {
-    _ing = true;
-    _ing_rows = rows;
-    _ing_keep = keep;
-    _ing_pos = _dfl_pos;
-    _dfl_pos += keep;
-    return true;
+  if (!kNow) { return true; }
+  metal_compute::CommandStream& stream = stream_();
+  {
+    ComputeEncoder enc = stream.begin_compute();
+    flush_ingest_(enc);
+  }
+  flush_flops_(stream);
+  if (!stream.commit().wait_ok()) {
+    _dfl_known.erase(cid.v);
+    return false;
+  }
+  return true;
+}
+
+bool
+MetalMuseGlimmerModel::verify_tree(std::span<const Segment> segs,
+                                   std::span<const std::int32_t> ids,
+                                   std::span<const int> parent,
+                                   std::vector<float>* logits)
+{
+  if (!_fn_dec_kbl_tree.valid() || !_fn_kv_move.valid() ||
+      !_fn_row_move.valid() || segs.empty()) {
+    return false;
+  }
+  int total = 0;
+  for (const Segment& s : segs) {
+    if (s.n <= 0 || s.n > kFewRows) { return false; }
+    total = std::max(total, s.row0 + s.n);
+  }
+  if (total > kVerifyRows || (int)parent.size() < total) { return false; }
+  for (const Segment& s : segs) {
+    if (parent[(std::size_t)s.row0] != -1) { return false; }
+    for (int r = 1; r < s.n; ++r) {
+      const int p = parent[(std::size_t)(s.row0 + r)];
+      if (p < 0 || p >= r) { return false; }
+    }
+  }
+  _tree_par.assign(parent.begin(), parent.begin() + total);
+  const bool ok = forward_(segs, ids, nullptr, 0, logits, nullptr, false);
+  _tree_par.clear();
+  return ok;
+}
+
+bool
+MetalMuseGlimmerModel::commit_path(ContextId cid, int tap_rows, int row0,
+                                   int rows, std::span<const int> path)
+{
+  const int keep = (int)path.size();
+  if (keep <= 0 || keep > rows || path[0] != 0) { return false; }
+  bool moved = false;
+  for (int j = 0; j < keep; ++j) {
+    if (path[(std::size_t)j] < j || path[(std::size_t)j] >= rows ||
+        (j > 0 && path[(std::size_t)j] <= path[(std::size_t)(j - 1)])) {
+      return false;
+    }
+    moved = moved || path[(std::size_t)j] != j;
+  }
+  if (moved) {
+    // the kept rows' slots, found before the rollback gives them back
+    const int D = _cfg.head_dim, p0 = _ctx->seq_len_of(cid) - rows;
+    std::vector<std::int32_t> tbl(
+        (std::size_t)std::max(1, _ctx->page_count_of(cid)) * 3);
+    const int np = _ctx->fill_page_table(cid, tbl.data());
+    auto slot_of = [&](int pos) -> std::int32_t {
+      for (int p = 0; p < np; ++p) {
+        const int g = tbl[(std::size_t)p * 3 + 2];
+        if (pos >= g && pos < g + tbl[(std::size_t)p * 3 + 1]) {
+          return (std::int32_t)((std::size_t)tbl[(std::size_t)p * 3] *
+                                    (_ctx->page_stride_bytes() / 2) +
+                                (std::size_t)(pos - g) * (std::size_t)D);
+        }
+      }
+      return -1;
+    };
+    // each segment's moves in a region of their own (from its first
+    // row): a round commits its segments without waiting, so one
+    // segment's list must not be rewritten before the GPU has read it
+    if (row0 < 0 || row0 + rows > _s.rows) { return false; }
+    const std::size_t mv_off = (std::size_t)row0 * 2 * 4;
+    auto* mv = reinterpret_cast<std::int32_t*>(
+        static_cast<std::uint8_t*>(_s.moves.contents()) + mv_off);
+    int n = 0;
+    std::vector<std::int32_t> rmv;
+    for (int j = 1; j < keep; ++j) {
+      if (path[(std::size_t)j] == j) { continue; }
+      const std::int32_t a = slot_of(p0 + path[(std::size_t)j]);
+      const std::int32_t b = slot_of(p0 + j);
+      if (a < 0 || b < 0) { return false; }
+      mv[2 * n] = a;
+      mv[2 * n + 1] = b;
+      rmv.push_back(row0 + path[(std::size_t)j]);
+      rmv.push_back(row0 + j);
+      ++n;
+    }
+    metal_compute::CommandStream& stream = stream_();
+    {
+      ComputeEncoder enc = stream.begin_compute();
+      const int Hkv = _cfg.n_kv_heads, pt = _ctx->page_tokens();
+      const unsigned tg = (unsigned)std::min(D, 256);
+      for (int L = 0; L < _cfg.n_layers; ++L) {
+        for (const SharedBuffer* pool : {_ctx->kpool(L), _ctx->vpool(L)}) {
+          enc.set_function(_fn_kv_move);
+          enc.set_buffer(0, *pool);
+          enc.set_buffer(1, _s.moves, mv_off);
+          enc.set_constant(2, n);
+          enc.set_constant(3, D);
+          enc.set_constant(4, pt);
+          enc.dispatch({(unsigned)D, (unsigned)Hkv, 1}, {tg, 1, 1});
+        }
+      }
+      if (_dfl != nullptr && !_s.taps.empty() && _tap_rows == tap_rows) {
+        // each tap layer's rows [nT][tap_rows][H]: the moves a layer
+        const int H = _cfg.hidden;
+        // (a region a segment, as the K/V moves': 2 ints a row a layer)
+        const std::size_t nT = _tap_layers.size();
+        const std::size_t need = (std::size_t)_s.rows * 2 * nT * 4;
+        if (_s.tmoves.empty() || _s.tmoves.byte_size() < need) {
+          _s.tmoves = _mc->make_shared_buffer(need);
+        }
+        const std::size_t tm_off = (std::size_t)row0 * 2 * nT * 4;
+        auto* tm = reinterpret_cast<std::int32_t*>(
+            static_cast<std::uint8_t*>(_s.tmoves.contents()) + tm_off);
+        for (std::size_t t = 0; t < _tap_layers.size(); ++t) {
+          for (std::size_t i = 0; i < rmv.size(); ++i) {
+            tm[t * rmv.size() + i] =
+                (std::int32_t)(t * (std::size_t)tap_rows) + rmv[i];
+          }
+        }
+        enc.set_function(_fn_row_move);
+        enc.set_buffer(0, _s.taps);
+        enc.set_buffer(1, _s.tmoves, tm_off);
+        const int nm = n * (int)_tap_layers.size();
+        enc.set_constant(2, nm);
+        enc.set_constant(3, H);
+        enc.dispatch({(unsigned)H, 1, 1}, {256, 1, 1});
+      }
+    }
+    (void)stream.commit();   // in order with what the stream runs next
+  }
+  return commit_at(cid, tap_rows, row0, rows, keep);
+}
+
+bool
+MetalMuseGlimmerModel::verify_many(std::span<const Segment> segs,
+                                   std::span<const std::int32_t> ids,
+                                   std::vector<float>* logits)
+{
+  return forward_(segs, ids, nullptr, 0, logits, nullptr, false);
+}
+
+bool
+MetalMuseGlimmerModel::draft_many(std::span<const DraftReq> reqs)
+{
+  if (_dfl == nullptr || reqs.empty()) { return false; }
+  int out = 0;
+  for (const DraftReq& r : reqs) {
+    if (!drafter_ready(r.cid) || r.L < 2 ||
+        r.L > _dfl->config().block_size || r.L > 64 ||
+        r.drafts == nullptr) {
+      return false;
+    }
+    out += r.L;
+  }
+  while (_dids_many.size() < reqs.size()) {
+    _dids_many.push_back(_mc->make_shared_buffer(64 * 4));
+    if (_dids_many.back().empty()) { return false; }
+  }
+  if ((int)(_dout.byte_size() / 4) < out) {
+    _dout = _mc->make_shared_buffer((std::size_t)out * 4);
+    if (_dout.empty()) { return false; }
+  }
+  // Every conversation's block in ONE drafter forward (the projections
+  // read once for every row; each block's attention over its own cache)
+  // where the caches are all held and the rows fit; else a forward each.
+  // VPIPE_DFLASH_DRAFT_MANY=0 drafts a forward each (an A/B).
+  static const bool kMany = [] {
+    const char* e = std::getenv("VPIPE_DFLASH_DRAFT_MANY");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  bool many = kMany && reqs.size() > 1 && out <= _dfl->max_rows() &&
+              (int)reqs.size() <= _dfl->max_contexts() + 1;
+  if (many && (_dcat.empty() ||
+               (int)(_dcat.byte_size() / 4) < _dfl->max_rows())) {
+    _dcat = _mc->make_shared_buffer((std::size_t)_dfl->max_rows() * 4);
+    many = !_dcat.empty();
   }
   metal_compute::CommandStream& stream = stream_();
   {
     ComputeEncoder enc = stream.begin_compute();
-    _dfl->encode_ingest(enc, _s.taps, rows, 0, keep, _dfl_pos);
+    flush_ingest_(enc);
+    if (many) {
+      // (each cache selected once, so every key is current or kept)
+      for (const DraftReq& r : reqs) { dfl_select_(r.cid, false); }
+      auto* ids = static_cast<std::int32_t*>(_dcat.contents());
+      std::vector<MetalDFlashDrafter::DraftSeg> segs;
+      int off = 0;
+      for (const DraftReq& r : reqs) {
+        _dfl->fill_block_ids(ids + off, r.anchor, r.L);
+        segs.push_back({r.cid.v, r.L, _ctx->seq_len_of(r.cid), off});
+        off += r.L;
+      }
+      many = _dfl->encode_draft_many(enc, *_hooks, _dcat, segs, _dout);
+    }
+    // each request's candidates: its block's rows 1.. in one forward; a
+    // forward each leaves the last request's at row 0
+    _draft_cand.assign(reqs.size(), -1);
+    for (std::size_t i = 0, off = 0; i < reqs.size(); ++i) {
+      _draft_cand[i] = many ? (int)off + 1
+                            : i + 1 == reqs.size() ? 0 : -1;
+      off += (std::size_t)reqs[i].L;
+    }
+    if (!many) {
+      int off = 0;
+      for (std::size_t i = 0; i < reqs.size(); ++i) {
+        const DraftReq& r = reqs[i];
+        _dfl->fill_block_ids(
+            static_cast<std::int32_t*>(_dids_many[i].contents()), r.anchor,
+            r.L);
+        dfl_select_(r.cid, false);
+        _dfl->encode_draft(enc, *_hooks, _dids_many[i], r.L,
+                           _ctx->seq_len_of(r.cid), _dout, off);
+        off += r.L;
+      }
+    }
   }
   flush_flops_(stream);
   if (!stream.commit().wait_ok()) {
-    _dfl_cid = {};
+    for (const DraftReq& r : reqs) { _dfl_known.erase(r.cid.v); }
     return false;
   }
-  _dfl_pos += keep;
+  const auto* o = static_cast<const std::int32_t*>(_dout.contents());
+  int off = 0;
+  for (const DraftReq& r : reqs) {
+    r.drafts->assign(o + off, o + off + (r.L - 1));
+    off += r.L;
+  }
   return true;
 }
 
 void
 MetalMuseGlimmerModel::flush_ingest_(ComputeEncoder& enc)
 {
-  if (!_ing) { return; }
-  _ing = false;
-  if (_dfl == nullptr || !_dfl_cid.valid()) { return; }
-  _dfl->encode_ingest(enc, _s.taps, _ing_rows, 0, _ing_keep, _ing_pos);
+  if (_ing.empty()) { return; }
+  std::vector<Owed> owed;
+  owed.swap(_ing);
+  if (_dfl == nullptr) { return; }
+  for (const Owed& o : owed) {
+    if (!drafter_ready(o.cid)) { continue; }
+    dfl_select_(o.cid, false);
+    _dfl->encode_ingest(enc, _s.taps, o.tap_rows, o.row0, o.keep, o.pos);
+  }
 }
 
 void
 MetalMuseGlimmerModel::drop_context(ContextId cid)
 {
-  if (_dfl_cid.valid() && _dfl_cid.v == cid.v) {
-    _dfl_cid = {};
-    _dfl_pos = 0;
-    _ing = false;
-  }
+  _dfl_known.erase(cid.v);
+  std::erase_if(_ing, [&](const Owed& o) { return o.cid.v == cid.v; });
+  if (_dfl != nullptr) { _dfl->drop_context(cid.v); }
+  if (_dfl_cid.valid() && _dfl_cid.v == cid.v) { _dfl_cid = {}; }
 }
 
 }  // namespace vpipe::genai

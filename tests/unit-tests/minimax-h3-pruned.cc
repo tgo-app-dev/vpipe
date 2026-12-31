@@ -291,8 +291,13 @@ struct PairChannel final : TpChannel {
 
 }  // namespace
 
+// Run at ComfyUI's centred 8-wide curve, then at EverWorld-Omni's: a
+// 12-wide table, an uncentred SVD of the released curve (its converter's
+// compute_adaln_curve_basis), the AdaLN bias as released. RW the table's
+// width; `centred` ComfyUI's form (the curve's mean in the bias).
 TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
 {
+  auto pruned_case_ = [this](int RW, bool centred) {
   Session sess;
   metal_compute::MetalCompute* mc = sess.metal_compute();
   if (mc == nullptr) { return; }
@@ -406,14 +411,17 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
       S[(std::size_t)g * M + o] = a / (1.0 + std::exp(-a));
     }
   }
-  // Its principal directions.
+  // Its principal directions -- about its mean (ComfyUI's), or about 0
+  // (an uncentred SVD, EverWorld-Omni's converter's).
   std::vector<double> mean((std::size_t)M, 0.0), cov((std::size_t)M * M, 0.0);
-  for (int g = 0; g < GRID; ++g) {
-    for (int j = 0; j < M; ++j) {
-      mean[(std::size_t)j] += S[(std::size_t)g * M + j];
+  if (centred) {
+    for (int g = 0; g < GRID; ++g) {
+      for (int j = 0; j < M; ++j) {
+        mean[(std::size_t)j] += S[(std::size_t)g * M + j];
+      }
     }
+    for (double& x : mean) { x /= GRID; }
   }
-  for (double& x : mean) { x /= GRID; }
   for (int g = 0; g < GRID; ++g) {
     for (int a = 0; a < M; ++a) {
       const double ca = S[(std::size_t)g * M + a] - mean[(std::size_t)a];
@@ -433,39 +441,40 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   double all = 0.0, rest = 0.0;
   for (int i = 0; i < M; ++i) {
     all += std::max(0.0, val[(std::size_t)order[(std::size_t)i]]);
-    if (i >= 8) {
+    if (i >= RW) {
       rest += std::max(0.0, val[(std::size_t)order[(std::size_t)i]]);
     }
   }
-  std::printf("[minimax_h3_pruned] the synthetic curve: %.3g of its energy "
-              "outside 8 dimensions\n", rest / all);
+  std::printf("[minimax_h3_pruned] %d wide, %s: the synthetic curve: %.3g of "
+              "its energy outside %d dimensions\n", RW,
+              centred ? "centred" : "uncentred", rest / all, RW);
   ASSERT_TRUE(rest / all < 1e-7);
   if (!(rest / all < 1e-7)) { return; }
-  // V [M, 8], the table T = (S - m) V.
-  std::vector<double> V((std::size_t)M * 8);
+  // V [M, RW], the table T = (S - m) V (m 0 uncentred).
+  std::vector<double> V((std::size_t)M * RW);
   for (int j = 0; j < M; ++j) {
-    for (int k = 0; k < 8; ++k) {
-      V[(std::size_t)j * 8 + k] =
+    for (int k = 0; k < RW; ++k) {
+      V[(std::size_t)j * RW + k] =
           vec[(std::size_t)j * M + order[(std::size_t)k]];
     }
   }
-  std::vector<float> table((std::size_t)GRID * 8);
+  std::vector<float> table((std::size_t)GRID * RW);
   for (int g = 0; g < GRID; ++g) {
-    for (int k = 0; k < 8; ++k) {
+    for (int k = 0; k < RW; ++k) {
       double a = 0.0;
       for (int j = 0; j < M; ++j) {
         a += (S[(std::size_t)g * M + j] - mean[(std::size_t)j]) *
-             V[(std::size_t)j * 8 + k];
+             V[(std::size_t)j * RW + k];
       }
-      table[(std::size_t)g * 8 + k] = (float)a;
+      table[(std::size_t)g * RW + k] = (float)a;
     }
   }
-  // P's AdaLN: W8 = W V, b8 = b + W m, F32.
+  // P's AdaLN: W' = W V, b' = b + W m, F32.
   std::vector<std::vector<float>> pw(LAYERS + 1), pb(LAYERS + 1);
   for (int L = 0; L <= LAYERS; ++L) {
     const int n = L < LAYERS ? D : FD;
     const std::vector<float>& w = aw[(std::size_t)L];
-    pw[(std::size_t)L].resize((std::size_t)n * 8);
+    pw[(std::size_t)L].resize((std::size_t)n * RW);
     pb[(std::size_t)L].resize((std::size_t)n);
     for (int r = 0; r < n; ++r) {
       double bm = ab[(std::size_t)L][(std::size_t)r];
@@ -473,12 +482,12 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
         bm += (double)w[(std::size_t)r * M + j] * mean[(std::size_t)j];
       }
       pb[(std::size_t)L][(std::size_t)r] = (float)bm;
-      for (int k = 0; k < 8; ++k) {
+      for (int k = 0; k < RW; ++k) {
         double a = 0.0;
         for (int j = 0; j < M; ++j) {
-          a += (double)w[(std::size_t)r * M + j] * V[(std::size_t)j * 8 + k];
+          a += (double)w[(std::size_t)r * M + j] * V[(std::size_t)j * RW + k];
         }
-        pw[(std::size_t)L][(std::size_t)r * 8 + k] = (float)a;
+        pw[(std::size_t)L][(std::size_t)r * RW + k] = (float)a;
       }
     }
   }
@@ -486,19 +495,19 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
                          const std::vector<std::vector<float>>& w,
                          const std::vector<std::vector<float>>& b) {
     std::vector<T> ts = shared;
-    ts.push_back(f32_(P + "adaln_t_table", {GRID, 8}, table));
+    ts.push_back(f32_(P + "adaln_t_table", {GRID, RW}, table));
     for (int L = 0; L <= LAYERS; ++L) {
       const int n = L < LAYERS ? D : FD;
       const std::string nm = L < LAYERS
           ? "blocks." + std::to_string(L) + ".adaln_proj.linear"
           : std::string("final_layer.adaln_proj.linear");
-      ts.push_back(f32_(P + nm + ".weight", {n, 8}, w[(std::size_t)L]));
+      ts.push_back(f32_(P + nm + ".weight", {n, RW}, w[(std::size_t)L]));
       ts.push_back(f32_(P + nm + ".bias", {n}, b[(std::size_t)L]));
     }
     return write_st_(p, ts);
   };
-  const fs::path fr = tmp_("released.safetensors");
-  const fs::path fp = tmp_("pruned.safetensors");
+  const fs::path fr = tmp_(std::to_string(RW) + "-released.safetensors");
+  const fs::path fp = tmp_(std::to_string(RW) + "-pruned.safetensors");
   {
     std::vector<T> ts = shared;
     for (T& t : rel) { ts.push_back(t); }
@@ -507,16 +516,16 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   ASSERT_TRUE(pruned_file(fp, pw, pb));
   // The same file with BARE names, as Comfy-Org's official pruned files
   // ship (no model prefix, no metadata): read as ComfyUI's, qkv flat.
-  const fs::path fbare = tmp_("pruned-bare.safetensors");
+  const fs::path fbare = tmp_(std::to_string(RW) + "-pruned-bare.safetensors");
   {
     std::vector<T> ts = shared;
-    ts.push_back(f32_(P + "adaln_t_table", {GRID, 8}, table));
+    ts.push_back(f32_(P + "adaln_t_table", {GRID, RW}, table));
     for (int L = 0; L <= LAYERS; ++L) {
       const int n = L < LAYERS ? D : FD;
       const std::string nm = L < LAYERS
           ? "blocks." + std::to_string(L) + ".adaln_proj.linear"
           : std::string("final_layer.adaln_proj.linear");
-      ts.push_back(f32_(P + nm + ".weight", {n, 8}, pw[(std::size_t)L]));
+      ts.push_back(f32_(P + nm + ".weight", {n, RW}, pw[(std::size_t)L]));
       ts.push_back(f32_(P + nm + ".bias", {n}, pb[(std::size_t)L]));
     }
     for (T& t : ts) { t.name = t.name.substr(P.size()); }
@@ -532,7 +541,7 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
     ts->push_back(bf16_(mod + ".lora_B.weight", {n, RANK}, b));
   };
   // A full-model adapter on the AdaLN.
-  const fs::path la = tmp_("lora-adaln.safetensors");
+  const fs::path la = tmp_(std::to_string(RW) + "-lora-adaln.safetensors");
   {
     std::vector<T> ts;
     for (int L = 0; L < LAYERS; ++L) {
@@ -543,14 +552,14 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
     ASSERT_TRUE(write_st_(la, ts));
   }
   // One on the timestep MLP.
-  const fs::path lt = tmp_("lora-time.safetensors");
+  const fs::path lt = tmp_(std::to_string(RW) + "-lora-time.safetensors");
   {
     std::vector<T> ts;
     factors(&ts, "time_embedder.proj_out", M, TH, 0.4f, 0.4f);
     ASSERT_TRUE(write_st_(lt, ts));
   }
   // A flow map: both embedders adapted, a header.
-  const fs::path lf = tmp_("lora-flow.safetensors");
+  const fs::path lf = tmp_(std::to_string(RW) + "-lora-flow.safetensors");
   {
     std::vector<T> ts;
     factors(&ts, "time_embedder.proj_in", TH, FREQ, 0.2f, 0.2f);
@@ -564,8 +573,8 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   }
   // ComfyUI weight diffs, and the file they patch.
   const float ks = 0.7f;
-  const fs::path ld = tmp_("lora-diff.safetensors");
-  const fs::path fpd = tmp_("pruned-patched.safetensors");
+  const fs::path ld = tmp_(std::to_string(RW) + "-lora-diff.safetensors");
+  const fs::path fpd = tmp_(std::to_string(RW) + "-pruned-patched.safetensors");
   {
     std::vector<T> ts;
     std::vector<std::vector<float>> w2p = pw, b2p = pb;
@@ -574,9 +583,9 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
       const std::string nm = L < LAYERS
           ? "blocks." + std::to_string(L) + ".adaln_proj.linear"
           : std::string("final_layer.adaln_proj.linear");
-      const std::vector<float> dw = rnd((std::size_t)n * 8, 0.05f);
+      const std::vector<float> dw = rnd((std::size_t)n * RW, 0.05f);
       const std::vector<float> db = rnd((std::size_t)n, 0.02f);
-      ts.push_back(f32_("diffusion_model." + nm + ".diff", {n, 8}, dw));
+      ts.push_back(f32_("diffusion_model." + nm + ".diff", {n, RW}, dw));
       ts.push_back(f32_("diffusion_model." + nm + ".diff_b", {n}, db));
       for (std::size_t i = 0; i < dw.size(); ++i) {
         w2p[(std::size_t)L][i] = std::fma(ks, dw[i], pw[(std::size_t)L][i]);
@@ -595,7 +604,39 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   ASSERT_TRUE(H3::config_from_json(fr.string(), rc, &err));
   ASSERT_TRUE(H3::config_from_json(fp.string(), pc, &err));
   EXPECT_TRUE(!rc.pruned() && pc.pruned() && pc.curve_grid == GRID &&
-              pc.time_dim == 8 && rc.time_dim == M);
+              pc.time_dim == RW && rc.time_dim == M);
+  // A RANK of the pruned DiT holds its share and the AdaLN projections
+  // whole, as stored, and no tables (a pruned DiT never bakes): what the
+  // plan books for it (tp_held_bytes), to the byte, held and streamed,
+  // whatever schedule the plan bounds its bake by.
+  for (const bool stream : {false, true}) {
+    for (int r = 0; r < 2; ++r) {
+      H3::Config c = pc;
+      c.tp = TpShare{};
+      c.tp.rank = r;
+      c.tp.ranks = 2;
+      c.tp.n_heads = pc.n_heads;
+      c.tp.n_ffn = pc.ffn;
+      c.tp.head0 = r == 0 ? 0 : 1;
+      c.tp.head1 = r == 0 ? 1 : pc.n_heads;
+      c.tp.ffn0 = r == 0 ? 0 : F / 2;
+      c.tp.ffn1 = r == 0 ? F / 2 : F;
+      std::unique_ptr<H3> m = H3::load(fp.string(), mc, c, stream, {});
+      ASSERT_TRUE(m != nullptr);
+      if (m == nullptr) { return; }
+      const std::size_t held = m->held_bytes();
+      std::size_t floor = 0;
+      const std::size_t booked =
+          H3::tp_held_bytes(fp.string(), c, 24, mc, &floor);
+      // Streamed and before a forward, it holds the floor less the two
+      // blocks a forward runs and reads under it.
+      std::printf("[minimax_h3_pruned] %d-wide rank %d%s: held %zu, "
+                  "booked %zu (floor %zu) bytes\n", RW, r,
+                  stream ? " streamed" : "", held, booked, floor);
+      EXPECT_TRUE(stream ? held <= floor && held > floor / 3
+                         : held == booked);
+    }
+  }
   const int latf = 2, lath = 8, latw = 8, naud = 8, ntext = 8;
   h3::PackedLayout lay;
   const std::vector<int> tags((std::size_t)ntext, h3::kTextTag);
@@ -631,51 +672,96 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   }
   struct Out {
     std::vector<std::uint16_t> v;
+    std::vector<std::uint16_t> v1;   // rank 1's, split
+    std::uint64_t exchanges = 0;
     int modules = 0;
     bool loaded = false;
   };
   // Two forwards (the second compared), baked over both when asked --
-  // which a pruned DiT under a moved embedding requires.
+  // which a pruned DiT under a moved embedding requires. SPLIT: two
+  // ranks in this process (one head and half the feed-forward each),
+  // each its own forward on its own thread, the AdaLN whole on both.
   auto run = [&](const fs::path& file, H3::Config cfg,
                  const std::vector<H3::LoraSpec>& loras, bool bake,
-                 bool flow, float live = -1.0f) -> Out {
+                 bool flow, float live = -1.0f, bool split = false,
+                 bool stream = false) -> Out {
     Out o;
-    std::unique_ptr<H3> m;
-    try {
-      m = H3::load(file.string(), mc, cfg, false, loras);
-    } catch (const std::exception& e) {
-      std::printf("[minimax_h3_pruned] refused: %s\n", e.what());
-    }
-    if (m == nullptr) { return o; }
-    o.loaded = true;
-    o.modules = loras.empty() ? 0 : m->lora_modules(0);
-    if (live >= 0.0f) { m->set_lora_scale(0, live); }
-    m->set_gemm_route(H3::GemmRoute::kSteelBm32);
-    std::string berr;
-    if (bake && !m->bake_adaln(uniqs, &berr, flow ? &ends : nullptr)) {
-      std::printf("[minimax_h3_pruned] bake: %s\n", berr.c_str());
-      return o;
-    }
-    H3::Velocity out;
-    for (int i = 0; i < 2; ++i) {
-      H3::Step st;
-      st.video = &vb;
-      st.audio = &abuf;
-      st.text = &tb;
-      st.layout = &lay;
-      st.timesteps = &uniqs[(std::size_t)i];
-      st.row_timestep_index = &ridx[(std::size_t)i];
-      if (flow) { st.endpoints = &ends[(std::size_t)i]; }
-      if (bake) { st.schedule_index = i; }
-      std::string ferr;
-      out = m->forward(st, &ferr);
-      if (out.empty()) {
-        std::printf("[minimax_h3_pruned] forward: %s\n", ferr.c_str());
+    const int nr = split ? 2 : 1;
+    std::unique_ptr<H3> m[2];
+    auto link = std::make_shared<PairLink>();
+    std::shared_ptr<PairChannel> ch[2];
+    for (int r = 0; r < nr; ++r) {
+      H3::Config c = cfg;
+      if (split) {
+        c.tp = TpShare{};
+        c.tp.rank = r;
+        c.tp.ranks = 2;
+        c.tp.n_heads = cfg.n_heads;
+        c.tp.n_ffn = cfg.ffn;
+        c.tp.head0 = r == 0 ? 0 : 1;
+        c.tp.head1 = r == 0 ? 1 : cfg.n_heads;
+        c.tp.ffn0 = r == 0 ? 0 : cfg.ffn / 2;
+        c.tp.ffn1 = r == 0 ? cfg.ffn / 2 : cfg.ffn;
+      }
+      try {
+        m[r] = H3::load(file.string(), mc, c, stream, loras);
+      } catch (const std::exception& e) {
+        std::printf("[minimax_h3_pruned] refused: %s\n", e.what());
+      }
+      if (m[r] == nullptr) { return o; }
+      if (live >= 0.0f) { m[r]->set_lora_scale(0, live); }
+      m[r]->set_gemm_route(H3::GemmRoute::kSteelBm32);
+      std::string berr;
+      if (bake && !m[r]->bake_adaln(uniqs, &berr, flow ? &ends : nullptr)) {
+        std::printf("[minimax_h3_pruned] bake: %s\n", berr.c_str());
         return o;
       }
+      if (split) {
+        ch[r] = std::make_shared<PairChannel>(link, r);
+        if (!m[r]->begin_tp_generation(ch[r], &berr)) {
+          std::printf("[minimax_h3_pruned] begin: %s\n", berr.c_str());
+          return o;
+        }
+      }
     }
-    const auto* p = static_cast<const std::uint16_t*>(out.video.contents());
-    o.v.assign(p, p + out.video.byte_size() / 2);
+    o.loaded = true;
+    o.modules = loras.empty() ? 0 : m[0]->lora_modules(0);
+    std::vector<std::uint16_t>* got[2] = {&o.v, &o.v1};
+    bool ok[2] = {false, false};
+    auto fwd = [&](int r) {
+      H3::Velocity out;
+      for (int i = 0; i < 2; ++i) {
+        H3::Step st;
+        st.video = &vb;
+        st.audio = &abuf;
+        st.text = &tb;
+        st.layout = &lay;
+        st.timesteps = &uniqs[(std::size_t)i];
+        st.row_timestep_index = &ridx[(std::size_t)i];
+        if (flow) { st.endpoints = &ends[(std::size_t)i]; }
+        if (bake) { st.schedule_index = i; }
+        std::string ferr;
+        out = m[r]->forward(st, &ferr);
+        if (out.empty()) {
+          std::printf("[minimax_h3_pruned] forward %d: %s\n", r,
+                      ferr.c_str());
+          return;
+        }
+      }
+      const auto* p =
+          static_cast<const std::uint16_t*>(out.video.contents());
+      got[r]->assign(p, p + out.video.byte_size() / 2);
+      ok[r] = true;
+    };
+    if (split) {
+      std::thread t1([&]() { fwd(1); });
+      fwd(0);
+      t1.join();
+      o.exchanges = ch[0]->exchanges.load();
+    } else {
+      fwd(0);
+    }
+    if (!ok[0] || (split && !ok[1])) { o.v.clear(); }
     return o;
   };
   H3::Config pcm = pc;
@@ -717,10 +803,10 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   const double da = rel_delta_(pa.v, p0.v, ra.v, r0.v);
   const double dt = rel_(pt.v, rt.v);
   const double df = rel_(pf.v, rf.v);
-  std::printf("[minimax_h3_pruned] P against R: alone %.3g; under a "
+  std::printf("[minimax_h3_pruned] (%d wide) P against R: alone %.3g; under a "
               "full-model AdaLN adapter, its effect carried to %.3g (it "
               "moves R %.3g); under a timestep-MLP adapter %.3g (it moves "
-              "R %.3g); under a flow map %.3g (it moves R %.3g)\n",
+              "R %.3g); under a flow map %.3g (it moves R %.3g)\n", RW,
               base, da, rel_(ra.v, r0.v), dt, rel_(rt.v, r0.v), df,
               rel_(rf.v, r0.v));
   std::printf("[minimax_h3_pruned] ComfyUI .diff: %s the patched file, %s "
@@ -741,6 +827,45 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   EXPECT_TRUE(pd.modules > 0 && !pd.v.empty() && pd.v == pdt.v);
   EXPECT_TRUE(pd0.v == p0.v);
   EXPECT_TRUE(!pt_none.loaded && !pf_none.loaded);
+  // SPLIT across two ranks, the AdaLN whole on each: alone, under the
+  // timestep adapter and under the flow map (both of which bake the
+  // off-curve remainder on every rank), loaded whole and streamed. The
+  // ranks agree bit for bit; against the unsplit model the split is the
+  // bf16 rounding of two partial sums in place of one.
+  struct SplitArm {
+    const char* name;
+    std::vector<H3::LoraSpec> lo;
+    bool bake, flow;
+    const Out* whole;
+  };
+  const SplitArm arms[] = {
+      {"alone", {}, false, false, &p0},
+      {"timestep adapter", {{lt.string(), kts}}, true, false, &pt},
+      {"flow map", {{lf.string(), 1.0f}}, true, true, &pf},
+  };
+  double split_base = 0.0;
+  for (const SplitArm& a : arms) {
+    for (const bool stream : {false, true}) {
+      const Out sp = run(fp, pcm, a.lo, a.bake, a.flow, -1.0f, true, stream);
+      const double d = sp.v.empty() ? 1.0 : rel_(sp.v, a.whole->v);
+      const double moved =
+          a.whole == &p0 ? 0.0 : rel_(a.whole->v, p0.v);
+      if (a.whole == &p0 && !stream) { split_base = d; }
+      std::printf("[minimax_h3_pruned] (%d wide) split, %s%s: ranks %s, "
+                  "%llu exchanges, against unsplit %.3g (the adapter moves "
+                  "the base %.3g)\n", RW, a.name, stream ? ", streamed" : "",
+                  !sp.v.empty() && sp.v == sp.v1 ? "IDENTICAL" : "DIFFER",
+                  (unsigned long long)sp.exchanges, d, moved);
+      EXPECT_TRUE(sp.loaded && !sp.v.empty() && sp.v == sp.v1 &&
+                  sp.exchanges > 0);
+      // Within a few times the split's own rounding, and far under what
+      // the adapter moves.
+      EXPECT_TRUE(d < 1e-2);
+      if (a.whole != &p0) {
+        EXPECT_TRUE(d < 0.1 * moved && d < 4.0 * split_base + 2e-3);
+      }
+    }
+  }
   std::printf("[minimax_h3_pruned] bare names (Comfy-Org's official form): "
               "%s, %s the prefixed file\n", bare_read ? "read flat" : "REFUSED",
               pbare.v == p0.v ? "IDENTICAL to" : "DIFFERENT from");
@@ -748,6 +873,9 @@ TEST(minimax_h3_pruned, runs_as_the_released_model_it_was_pruned_from)
   for (const fs::path& f : {fr, fp, fbare, la, lt, lf, ld, fpd}) {
     fs::remove(f);
   }
+  };
+  pruned_case_(8, true);
+  pruned_case_(12, false);
 }
 
 // pi-H3 (Lakonik/pi-H3): a LoRA plus WHOLE-TENSOR OVERWRITES in the

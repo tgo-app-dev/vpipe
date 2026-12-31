@@ -544,6 +544,19 @@ class I8GemmContext {
                            const metal_compute::SharedBuffer& b,
                            const metal_compute::SharedBuffer& y,
                            std::size_t ye, int M, int N, int K);
+  // ...or the activation quantized by the CALLER'S own kernel (a norm or
+  // a gate fused into the quantizer): the scratch quantize_fast would
+  // fill, for M rows of K at group gc, handed out as views -- codes
+  // [M, K] int8, row-major, in the order quantize_fast writes them (the
+  // fast tier and the rotated token tier rotate each group / 256-block
+  // by i8c_fwht first); scales [M, K / gc] in the element type, or [M]
+  // f32 at kTokenGroup -- and marked filled, so the gemm_fast_quantized
+  // after it reads them. False (nothing handed out) where gc does not fit
+  // K or an allocation fails. Grown like quantize_fast's scratch: reserve
+  // it first where a command buffer is open.
+  bool fast_act_scratch(int M, int K, int gc,
+                        metal_compute::SharedBuffer* codes,
+                        metal_compute::SharedBuffer* scales);
   // ComfyUI's int8 CONVROT weights on the TOKEN tier, run as stored: the
   // activation rotated as they were -- comfy_kitchen's normalized regular
   // Hadamard over each 256-block of K -- and quantized per row into the

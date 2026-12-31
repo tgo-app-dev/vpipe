@@ -132,6 +132,17 @@ class MetalSparkAttention {
   void set_sage(const MetalSageAttention* sage, const sage::Config& cfg);
   bool sage_engaged() const noexcept { return _sage_on; }
 
+  // PER-HEAD SINK LOGITS ([H], the element type; borrowed for the
+  // following encodes, nullptr none): each query row's softmax carries
+  // one more term, exp(sink), with no value -- in the merge of the two
+  // halves (Sol's sink merge) and in the dense rows' steel kernel.
+  // Optional: a host whose Sol has no sink merge leaves
+  // sinks_available() false and an encode with sinks is refused.
+  void set_sinks(const metal_compute::SharedBuffer* sinks) noexcept {
+    _sinks = sinks;
+  }
+  bool sinks_available() const noexcept { return _fn_merge_sinks.valid(); }
+
   // THE ORDERS the last encode built, read back after its command buffer
   // ran: [H, n] each, segment-local ([placed | remainder]). For tests.
   // The last call's orders (a rectangular one's: q [H, q.n], k [H, k.n]).
@@ -180,9 +191,11 @@ class MetalSparkAttention {
   metal_compute::ComputeLibrary _lib, _lib_sol, _lib_steel, _lib_nax;
   metal_compute::ComputeFunction _fn_m2, _fn_ridge, _fn_norm, _fn_init,
       _fn_fit, _fn_split, _fn_gather, _fn_means, _fn_anchor, _fn_reweight,
-      _fn_route, _fn_scatter, _fn_merge;
+      _fn_route, _fn_scatter, _fn_merge, _fn_merge_sinks;
   metal_compute::ComputeFunction _fn_route_rect, _fn_means_side;
-  metal_compute::ComputeFunction _fn_exact, _fn_approx, _fn_dense;
+  metal_compute::ComputeFunction _fn_exact, _fn_approx, _fn_dense,
+      _fn_dense_sinks;
+  const metal_compute::SharedBuffer* _sinks = nullptr;
   // The exact half with Sage's QK (1) and its P*V too (2).
   metal_compute::ComputeFunction _fn_exact_sage[2];
   MetalSageAttention* _sage = nullptr;

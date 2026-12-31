@@ -19,6 +19,8 @@
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
 #include "apple-silicon/metal-compute/metal-compute.h"
+#include "generative-models/minimax-h3/codec-estimate.h"
+#include "generative-models/minimax-h3/codec-x264.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-references.h"
@@ -279,6 +281,52 @@ constexpr ConfigKey kAttrs[] = {
           "noised), so the two must AGREE; they are separate keys only "
           "because the packing and the denoise are separate stages",
    .def_real = 0.999},
+  {.key = "codec_pruning", .type = ConfigType::String, .required = false,
+   .doc = "CodecOPSD's codec pruning of the references (off | auto | "
+          "exact | estimate), for a LoRA trained with it: every picture "
+          "and clip is judged by what an H.264 encoder spends on it, and "
+          "the DiT reads only the reference tokens that move or carry "
+          "detail (a clip a share of them: `codec_video_drop`); the text "
+          "encoder reads the matching vision tokens (`codec_vlm_drop`). "
+          "exact re-encodes with the loaded FFmpeg's libx264 and reads "
+          "the stream back -- the authors' masks bit for bit, where that "
+          "FFmpeg has libx264; estimate computes the signals on the GPU; "
+          "auto takes exact where it can. Off for the released models, "
+          "which were not trained on pruned references",
+   .def_str = "off"},
+  {.key = "reference_sizing", .type = ConfigType::String,
+   .required = false,
+   .doc = "how references are sized: 'released' (default), by the "
+          "reference_image_* / reference_video_* keys; 'codecopsd', as "
+          "CodecOPSD's student was trained -- a picture keeps its own short "
+          "edge within 1024..2048, a clip goes on the canvas of the "
+          "output's tier (short edge 320 / 480 / 544 / 576 / 768, the "
+          "smallest reaching the output's; 768 when `output_width` / "
+          "`output_height` are not said)",
+   .def_str = "released"},
+  {.key = "codec_video_drop", .type = ConfigType::Real, .required = false,
+   .doc = "codec pruning: the share of a reference clip's tokens dropped "
+          "(lowest priority first). Negative: V1.5's rule by the output's "
+          "area (0.66 at 480x832 to 0.70 at 768x1344; 0.70 when "
+          "`output_width` / `output_height` are not said)",
+   .def_real = -1.0},
+  {.key = "codec_video_drop_select", .type = ConfigType::String,
+   .required = false,
+   .doc = "codec pruning: 'max' (default, V1.5's training) keeps a clip's "
+          "threshold decision where it already drops more than "
+          "`codec_video_drop`; 'exact' always drops exactly the share",
+   .def_str = "max"},
+  {.key = "codec_vlm_drop", .type = ConfigType::Bool, .required = false,
+   .doc = "codec pruning: the text encoder reads only the kept vision "
+          "tokens of the references (pictures at a quarter of the DiT's "
+          "thresholds, or anything the DiT keeps), as V1.5 was trained",
+   .def_bool = true},
+  {.key = "output_width", .type = ConfigType::Int, .required = false,
+   .doc = "the generated canvas's width, for codec pruning's default "
+          "video drop. 0: not said", .def_int = 0},
+  {.key = "output_height", .type = ConfigType::Int, .required = false,
+   .doc = "the generated canvas's height, for codec pruning's default "
+          "video drop. 0: not said", .def_int = 0},
   {.key = "max_prompt_tokens", .type = ConfigType::Int, .required = false,
    .doc = "the conditioner's sequence pool. A ref2va presentation is FAR "
           "longer than a text-only prompt -- a single 2048-short-edge image "
@@ -529,6 +577,39 @@ VideoRefEncoderStage::VideoRefEncoderStage(const SessionContextIntf* s,
   _vid_max_pixels   = attr_int("reference_video_max_pixels");
   _img_max_pixels   = attr_int("reference_image_max_pixels");
   _img_upscale      = attr_bool("reference_image_upscale");
+  _codec_mode       = attr_str("codec_pruning");
+  _sizing           = attr_str("reference_sizing");
+  if (_sizing != "released" && _sizing != "codecopsd") {
+    fail_config(fmt("VideoRefEncoderStage('{}'): reference_sizing '{}' is "
+                    "not released or codecopsd", this->id(), _sizing));
+  }
+  _codec_drop       = attr_real("codec_video_drop");
+  {
+    const std::string sel = attr_str("codec_video_drop_select");
+    if (sel != "max" && sel != "exact") {
+      fail_config(fmt("VideoRefEncoderStage('{}'): codec_video_drop_select "
+                      "'{}' is not max or exact", this->id(), sel));
+    }
+    _codec_select_max = sel == "max";
+  }
+  _codec_vlm        = attr_bool("codec_vlm_drop");
+  _out_w            = attr_int("output_width");
+  _out_h            = attr_int("output_height");
+  if (_codec_mode != "off" && _codec_mode != "auto" &&
+      _codec_mode != "exact" && _codec_mode != "estimate") {
+    fail_config(fmt("VideoRefEncoderStage('{}'): codec_pruning '{}' is "
+                    "not one of off, auto, exact, estimate", this->id(),
+                    _codec_mode));
+  }
+  if (_codec_drop >= 1.0) {
+    fail_config(fmt("VideoRefEncoderStage('{}'): codec_video_drop {} "
+                    "leaves nothing", this->id(), _codec_drop));
+  }
+  if (_out_w < 0 || _out_h < 0 || (_out_w > 0) != (_out_h > 0)) {
+    fail_config(fmt("VideoRefEncoderStage('{}'): output_width and "
+                    "output_height are said together, both positive",
+                    this->id()));
+  }
   {
     auto c = this->config().as_object();
     // A list of reference iport numbers, 1..kNumRefPorts.
@@ -1038,6 +1119,8 @@ VideoRefEncoderStage::launch_reference_bytes_(const std::string& root,
   plan.reference_image_max_pixels = (std::int64_t)_img_max_pixels;
   plan.reference_image_upscale = _img_upscale;
   plan.video_sample_fps = _video_sample_fps;
+  apply_reference_sizing_(&plan);
+  plan_codec_pruning_(&plan, nullptr);
   const bool h3i = genai::h3i::is_root(root);
   genai::ph3::Manifest man;
   const bool ph3 = genai::ph3::is_root(root) &&
@@ -2420,6 +2503,7 @@ VideoRefEncoderStage::process(RuntimeContext& ctx)
   plan.reference_image_max_pixels = (std::int64_t)_img_max_pixels;
   plan.reference_image_upscale = _img_upscale;
   plan.video_sample_fps = _video_sample_fps;
+  apply_reference_sizing_(&plan);
   plan.condition_noise_aug = _cond_noise_aug;
   {
     // The DiT's patch, from the checkpoint rather than assumed: the
@@ -2552,6 +2636,7 @@ VideoRefEncoderStage::process(RuntimeContext& ctx)
   // clips' own canvases, the tower's grids, the presentation's length --
   // before any of it is allocated. The most a request has needed, since
   // the encoder's K/V pool keeps what it grew to while it is loaded.
+  if (!set_codec_pruning_(&plan)) { co_return; }
   if (auto* mgr = session()->services()->generative_model_manager()) {
     _refenc_booked = std::max(
         _refenc_booked,
@@ -2664,9 +2749,25 @@ VideoRefEncoderStage::process(RuntimeContext& ctx)
         ro.insert_or_assign(ck::kPosteriorDraws,
                             FlexData::make_int(enc.posterior_draws[li]));
       }
+      if (li < enc.row_keep.size() && !enc.row_keep[li].empty()) {
+        FlexData k = FlexData::make_array();
+        auto ka = k.as_array();
+        for (std::uint8_t b : enc.row_keep[li]) {
+          ka.push_back(FlexData::make_int(b != 0 ? 1 : 0));
+        }
+        ro.insert_or_assign(ck::kRowKeep, std::move(k));
+      }
       rl.as_array().push_back(std::move(r));
     }
     o.insert_or_assign(ck::kReferences, std::move(rl));
+    if (!enc.text_row_keep.empty()) {
+      FlexData k = FlexData::make_array();
+      auto ka = k.as_array();
+      for (std::uint8_t b : enc.text_row_keep) {
+        ka.push_back(FlexData::make_int(b != 0 ? 1 : 0));
+      }
+      o.insert_or_assign(ck::kTextRowKeep, std::move(k));
+    }
     t->sideband = std::move(sb);
     co_await ctx.write(0, std::move(t));
   }
@@ -2691,6 +2792,135 @@ VideoRefEncoderStage::process(RuntimeContext& ctx)
   report_fits_(enc);
   ++_emitted;
   if (_unload_idle && !_batch) { unload_models_(); }
+}
+
+// `reference_sizing: codecopsd` (minimax_h3_ref2va.yaml `references`).
+void
+VideoRefEncoderStage::apply_reference_sizing_(h3::ReferencePlan* plan) const
+{
+  if (_sizing != "codecopsd" || _h3i || _ph3) { return; }
+  plan->reference_image_short_edge = 2048;
+  plan->reference_image_min_short_edge = 1024;
+  plan->reference_image_max_pixels = 0;
+  // The video tiers: the smallest whose short edge reaches the output's.
+  static constexpr std::int64_t kTiers[][2] = {
+      {320, 184320}, {480, 399360}, {544, 522240}, {576, 589824},
+      {768, 1032192}};
+  const int out = _out_w > 0 ? std::min(_out_w, _out_h) : 768;
+  const auto* t = &kTiers[4];
+  for (const auto& tier : kTiers) {
+    if (tier[0] >= out) { t = &tier; break; }
+  }
+  plan->canvas_short_edge = (int)(*t)[0];
+  plan->canvas_max_pixels = (*t)[1];
+}
+
+// Codec pruning's route for this request (`codec_pruning`; empty: off)
+// and its booking, with a stand-in source.
+std::string
+VideoRefEncoderStage::plan_codec_pruning_(h3::ReferencePlan* plan,
+                                          bool* x264_out) const
+{
+  if (_codec_mode == "off" || _h3i || _ph3) { return {}; }
+  const FFmpegLibraries* libs = nullptr;
+  try {
+    libs = session()->services()->ffmpeg_libraries();
+  } catch (...) {
+    libs = nullptr;
+  }
+  const bool x264 =
+      libs != nullptr && genai::codecopsd::x264_available(*libs);
+  std::string route = _codec_mode;
+  if (route == "auto") { route = x264 ? "exact" : "estimate"; }
+  // What the route holds while it runs: the estimate's GPU scratch, or
+  // x264's and the reader's host working set (exact_scratch_bytes).
+  if (route == "estimate") {
+    plan->codec.scratch_bytes = [](int f, int h, int w) {
+      return (std::size_t)genai::codecopsd::GpuEstimator::scratch_bytes(
+          f, h, w);
+    };
+  } else {
+    plan->codec.scratch_bytes = [](int f, int h, int w) {
+      return genai::codecopsd::exact_scratch_bytes(f, h, w);
+    };
+  }
+  // The plan only has to say pruning runs; set_codec_pruning_ puts the
+  // real source in.
+  plan->codec.signals = [](const std::uint8_t*, int, int, int,
+                           genai::codecopsd::Kind,
+                           genai::codecopsd::MacroblockSignals*,
+                           std::string*) { return false; };
+  if (x264_out != nullptr) { *x264_out = x264; }
+  return route;
+}
+
+// Its real source. False: the request is refused (said).
+bool
+VideoRefEncoderStage::set_codec_pruning_(h3::ReferencePlan* plan)
+{
+  bool x264 = false;
+  const std::string route = plan_codec_pruning_(plan, &x264);
+  if (route.empty()) { return true; }
+  const FFmpegLibraries* libs = nullptr;
+  try {
+    libs = session()->services()->ffmpeg_libraries();
+  } catch (...) {
+    libs = nullptr;
+  }
+  if (route == "exact" && !x264) {
+    session()->warn(fmt(
+        "VideoRefEncoderStage('{}'): codec_pruning 'exact' needs libx264 "
+        "in the loaded FFmpeg, which this one does not have; skipping "
+        "(auto falls back to the estimate)", this->id()));
+    return false;
+  }
+  if (route == "estimate") {
+    if (_codec_est == nullptr) {
+      std::string cerr;
+      _codec_est = genai::codecopsd::GpuEstimator::create(
+          session()->services()->metal_compute(), &cerr);
+      if (_codec_est == nullptr) {
+        session()->warn(fmt(
+            "VideoRefEncoderStage('{}'): codec pruning's estimate could not "
+            "start ({}); skipping", this->id(), cerr));
+        return false;
+      }
+    }
+    genai::codecopsd::GpuEstimator* est = _codec_est.get();
+    plan->codec.signals = [est](const std::uint8_t* rgb, int frames, int h,
+                                int w, genai::codecopsd::Kind kind,
+                                genai::codecopsd::MacroblockSignals* out,
+                                std::string* err) {
+      const bool ok = est->run(rgb, frames, h, w, kind, out, err);
+      est->release_scratch();
+      return ok;
+    };
+  } else {
+    plan->codec.signals = [libs](const std::uint8_t* rgb, int frames, int h,
+                                 int w, genai::codecopsd::Kind kind,
+                                 genai::codecopsd::MacroblockSignals* out,
+                                 std::string* err) {
+      return genai::codecopsd::exact_signals(*libs, rgb, frames, h, w,
+                                             kind, out, err);
+    };
+  }
+  if (!_codec_warned) {
+    _codec_warned = true;
+    session()->info(fmt(
+        "VideoRefEncoderStage('{}'): codec pruning by {}", this->id(),
+        route == "exact" ? "x264's re-encode, read back (exact)"
+                         : "the GPU's estimate (the loaded FFmpeg has no "
+                           "libx264, or `estimate` was asked)"));
+  }
+  plan->codec.vlm_drop = _codec_vlm;
+  plan->codec.select_max = _codec_select_max;
+  plan->codec.video_drop = _codec_drop;
+  if (_codec_drop < 0.0 && _out_w <= 0) {
+    plan->codec.video_drop = 0.70;   // codec_pruning.yaml video_default
+  }
+  plan->codec.out_h = _out_h;
+  plan->codec.out_w = _out_w;
+  return true;
 }
 
 #endif  // VPIPE_BUILD_APPLE_SILICON

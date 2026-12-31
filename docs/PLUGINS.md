@@ -498,6 +498,12 @@ that calls `perf_flops::credit()` itself must check `available()` first.
 Never list `perf-flops/1` in `required_features` for this: that would
 refuse a host the plugin runs on perfectly well.
 
+`GpuFlopsTally` credits each command buffer once over its GPU time through
+`CommandStream::open_buffer()` and `on_completion_timed()` -- weak imports
+too (`command-stream-buffers/1`): on a host before them
+(`CommandStream::buffer_timing_available()` false) it credits each flush
+by its completion handler's clock, as it did. Nothing to do in your code.
+
 Credit a DiT -- or a VAE, an audio codec, any GPU stage -- on the GPU's
 clock with the toolkit's `GpuFlopsTally`
 (`generative-models/shared/dit-flops.h`). Count as you encode, and flush
@@ -1768,20 +1774,24 @@ adapter is bound at the checkpoint's widths and cut as its projection is
 and down projections' A by columns -- so the partials carry the adapter's
 share and the sums its whole. No ANE tier (the family has none).
 
-MAGI-2-preview runs split through generate-video's `tensor_parallel`
-(feature `"tensor-parallel-magi2/1"`): its preview DiT by its query heads
-and by EXPERTS -- a share's feed-forward rows count each MoE head's routed
-experts, a rank holding a run of every head's (one read a head) and the
-shared, modality and mm-layer MLPs cut by rows at the same fraction; the
-routing whole on every rank, each computing only the picks on its own
-experts. TWO partials a layer a sample, a guided step's two samples
+MAGI-2-preview and MAGI-2 run split through generate-video's
+`tensor_parallel` (feature `"tensor-parallel-magi2-moe-heads/1"`): the
+DiT by its query heads and by MoE HEADS -- a share's feed-forward counts
+the DiT's MoE heads, a rank holding its heads whole (their rows of
+split_linear, their router and bias, every one of their experts, their
+columns of merge_linear) and the shared, modality and mm-layer MLPs cut by
+rows at the same fraction; a head's routing and experts its own, as an
+attention head is, joined by the one sum after merge_linear. (An earlier
+build cut each head's experts instead, `"tensor-parallel-magi2/1"`; no
+host lists that now, and a rank refuses a share cut the other way by
+name.) TWO partials a layer a sample, a guided step's two samples
 interleaved so each one's exchange crosses under the other's work. A
 refine splits its refiner at the preview share's fractions (its heads in
 whole kv groups) on the clip's one channel after the preview, its output
 projection and MLP in row bands whose partials cross under the next band. A
 MODEL-QUANTIZE PACK of it (an 8- or 4-bit compressed copy) splits where
 every host lists `"tensor-parallel-magi2-packs/1"`: each rank's
-projections widened to bf16 and cut, its experts its run of each part
+projections widened to bf16 and cut, its experts its MoE heads' parts
 of the pack. Every rank must run ONE checkpoint (each routes on its own
 split projection and router): stated `checkpoint_id: true` alike to
 every rank where all list `"tensor-parallel-checkpoint-id/1"`, a
@@ -2106,6 +2116,7 @@ constant, never the spelling:
 | `GpuSamplerParams::extra` (the penalty seen-set's start) | `genai::gpu_sampler` (`generative-models/model-exec.h`) |
 | speculative decoding: the exec extension id, the drafter kinds | `genai::spec_decode` (`generative-models/speculative-decode.h`) |
 | the conditioning sideband | `genai::cond_sideband` (`gen-input.h`) |
+| a reference list item's `extra` (`VideoGenRequest::references`: what it was encoded from, a clip's own soundtrack) | `genai::reference` (`gen-input.h`) |
 | `TpShare::extra` (a rank's band floor; which stage's channel) | `genai::tp_extra` (`generative-models/tensor-parallel.h`) |
 | what a stage tells a family it loads (`ImageModelCreateArgs` / `VideoModelCreateArgs` `borrowed_extra`: the CoreML label) | `genai::create_args` (`gen-input.h`) |
 | beats and TensorBeat sidebands | `beat`, `sideband` (`common/beat-keys.h`) |
@@ -2255,10 +2266,12 @@ settings, the adapter saved whole by rank 0) and `"data-parallel-train/1"`
 (train-lora's `data_parallel`: any family's LoRA trained with each step's
 samples shared between hosts, the gradients summed) and
 `"tensor-parallel-train-images/1"` (train-lora's `tensor_parallel` for
-Qwen-Image-2.1 and MiniMax-H3-Image too) and `"tensor-parallel-magi2/1"`
-(generate-video's `tensor_parallel` for MAGI-2-preview: its preview DiT by
-heads and experts, its refiner at the same fractions; a host asks a peer
-for it before handing it a MAGI-2 rank) and
+Qwen-Image-2.1 and MiniMax-H3-Image too) and
+`"tensor-parallel-magi2-moe-heads/1"` (generate-video's `tensor_parallel`
+for MAGI-2-preview and MAGI-2: the DiT by query heads and MoE heads, the
+preview's refiner at the same fractions; a host asks a peer for it before
+handing it a MAGI-2 rank -- `"tensor-parallel-magi2/1"`, the earlier
+expert split, is no longer listed) and
 `"tensor-parallel-magi2-packs/1"` (the same over a model-quantize pack of
 it, an 8- or 4-bit compressed copy; a host asks a peer for it before
 handing it a pack's rank) and
@@ -2346,7 +2359,48 @@ is the picture's camera: K = [f, 0, W/2; 0, f, H/2] at the identity on the
 cameras port, an any-view model with a camera encoder conditioned on it,
 DA3METRIC's depth in metres. An older libvpipe refuses the mono / metric
 checkpoints and ignores `f_px` on Depth Anything 3, so an application
-relies on either only where this is listed; docs/DEPTH-PRO2.md).
+relies on either only where this is listed; docs/DEPTH-PRO2.md) and
+`"magi2-dit-dir/1"` (MAGI-2's base model on a DiT given apart: the model
+config's `dit_dir` -- magi2-model-config's, or generate-video's folded
+into it -- a `.safetensors` or a folder of shards read in place of the
+root's, claimed, split and identified off the given weights; an older
+libvpipe ignores the key) and `"magi2-comfy-forms/1"` (MAGI-2 DiTs as
+ComfyUI and ModelOpt save them: the `model.diffusion_model.` prefix,
+plain int8 W8A8 beside the ConvRot / W4A4 / W4A8 / ComfyUI NVFP4 forms,
+NVFP4 in ModelOpt's spelling; other forms refused by name) and
+`"magi2-frame/1"` (a root of sand-ai/MAGI-2's files without its shards --
+the catalogue's sand-ai/MAGI-2-frame -- reads as the base model's root
+when its DiT is given apart, and is refused by name when it is not;
+docs/MAGI2.md "A DiT of your own") and `"magi2-parts/1"` (MAGI-2's
+base model with its text encoder, turbo decoder, EAR VAE, Wan2.2 VAE
+and refiner each named where it is -- magi2-model-config's and
+magi2-references' keys, and the generic stages' `text_encoder_dir` /
+`video_vae_dir` / `audio_vae_dir`; a named part is never searched for
+beside the checkpoint, and a path holding none is refused by name;
+docs/MAGI2.md "Parts kept apart") and
+`"minimax-h3-everworld-omni/1"` (a pruned H3 DiT whose AdaLN curve is any
+width up to 32 -- EverWorld-Omni's 12 -- and the model config's
+`all_modes_trained`, under which keyframes beside references default on;
+an older libvpipe refuses a pruned file not 8 wide and defaults the
+keyframes off, so on a split clip every peer must list it, or the graph
+says `keyframes_with_references` outright; docs/MINIMAX-H3.md "Every mode
+in one DiT") and
+`"minimax-h3-int8-video-vae/1"` (Comfy-Org's int8 ConvRot H3 video VAE,
+which an older libvpipe refuses) and
+`"minimax-h3-codec-pruning/1"` (CodecOPSD's codec-pruned Ref2VA
+references: the conditioning beat's `row_keep` / `text_row_keep`, which
+an older libvpipe ignores, packing every row -- on a split clip every peer
+must list it; docs/MINIMAX-H3.md "Fewer reference tokens") and
+`"tensor-parallel-codec-pruning/1"` (a split H3 clip's share key
+`codec_pruning: true`: each rank's first exchange its pruned references'
+keep masks, ranks that pruned differently refusing the clip; unsaid, a
+rank refuses a pruned clip),
+`"shot-detect/1"` (the host's `shot-detect` stage: a clip's shots and
+camera moves, docs/SHOT-DETECT.md -- a plugin carrying its own copy
+registers it only where this is not listed) and
+`"face-refine/1"` (the host's `face-track` / `face-stitch` stages and
+generate-video's `frame_strength` and a soundtrack held on a refine,
+docs/FACE-REFINE.md).
 
 ## Where your stages show up
 

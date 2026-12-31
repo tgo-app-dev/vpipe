@@ -28,6 +28,8 @@ class SessionContextIntf;
 
 namespace vpipe::genai {
 
+struct LmSpecTurn;   // spec-batch-ext.h (host-only)
+
 struct SamplerParams;
 class AudioEncoder;
 class ChatTemplate;
@@ -350,6 +352,35 @@ public:
   // page on first append. Returns an empty vector on failure.
   std::vector<Context> branch(const Context& parent, int n_branches);
 
+  // ---- a context tree on the model's own pages (context-tree-ext.h) ----
+  // All host-only (hidden): not symbols a plugin can import.
+  //
+  // A branch of `parent` that sees only its first `n_tokens`
+  // (ContextManager::branch_at: the pages below the point shared, nothing
+  // copied). Where the model cannot cut there -- a recurrent layer's state
+  // holds the context at its end -- invalid, unless n_tokens is the
+  // parent's length (then branch(parent)). The child continues as an
+  // ordinary text context (no mROPE position carried).
+  __attribute__((visibility("hidden"))) Context
+  branch_at(const Context& parent, int n_tokens);
+  // Whether branch_at may cut a context short of its end.
+  __attribute__((visibility("hidden"))) bool can_branch_at() const;
+  // The page pool every context of the model draws from; false where the
+  // exec's K/V is not a ContextManager's pages.
+  struct KvPool {
+    int           page_tokens = 0;
+    std::uint32_t max_pages   = 0;
+    std::uint32_t free_pages  = 0;
+    std::uint32_t in_use      = 0;
+  };
+  __attribute__((visibility("hidden"))) bool kv_pool(KvPool* out) const;
+  // `ctx` idle for a while: what it holds only to speculate given back.
+  __attribute__((visibility("hidden"))) void trim_context(const Context& ctx);
+  // Pages only `ctx` holds -- what releasing it gives back; -1 where the
+  // exec cannot say.
+  __attribute__((visibility("hidden"))) int
+  exclusive_pages(const Context& ctx) const;
+
   // Run prefill over `tokens`. Returns the argmax of the next-token
   // logits, or -1 on failure. Also stashes the predicted id on the
   // Context so a subsequent next_token() picks it up.
@@ -626,6 +657,28 @@ public:
       std::span<const std::int32_t> prompt = {}, int block = 0,
       SpecDecodeResult* stats = nullptr);
 
+
+  // ---- Speculative rounds of several contexts (spec-batch-ext.h) ----
+  // Rows one batched verify holds, 0 where the backend cannot verify
+  // several contexts' drafts in one forward. Host-only (hidden): the
+  // turn type is not in the SDK.
+  __attribute__((visibility("hidden"))) int spec_batch_rows() const;
+  // A DFlash drafter keeping a cache for `n` conversations beside the
+  // one it follows (0: one cache, reset at every switch); the bytes of
+  // one cache, 0 where there is no such drafter.
+  __attribute__((visibility("hidden"))) std::size_t
+  set_drafter_contexts(int n);
+  // An attached DFlash drafter's own bytes (weights, scratch, the cache
+  // it follows) besides the caches kept aside; 0 where there is none.
+  __attribute__((visibility("hidden"))) std::size_t
+  drafter_held_bytes() const;
+  // One speculative round of each of `n` turns, verified in one forward;
+  // each turn's ctx a context of this model (LmSpecTurn::ctx its id).
+  // False when nothing ran.
+  __attribute__((visibility("hidden"))) bool
+  spec_round_batch(LmSpecTurn* turns, int n,
+                   const std::function<bool(std::int32_t)>& is_stop,
+                   int block = 0);
 
   // ---- Per-stage profile (for perf comparison vs mlx-lm) ------
   // Enables eval() fences around each forward-pass stage in the

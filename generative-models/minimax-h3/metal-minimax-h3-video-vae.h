@@ -7,6 +7,7 @@
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/shared/dit-block-progress.h"
 #include "generative-models/shared/dit-flops.h"
+#include "generative-models/shared/fp8-expand.h"
 #include "generative-models/shared/mma-splitk.h"
 
 #include <cstddef>
@@ -226,8 +227,12 @@ class MetalMiniMaxH3VideoVae {
   // (bf16, or a pack as stored). Each half loads at its first use -- the
   // encoder at the first encode, the decoder at the first decode -- so a
   // stage that only encodes holds the encoder alone.
+  // A ComfyUI int8 decoder (Comfy-Org's int8 ConvRot VAE) also holds
+  // one widening scratch, the widest int8 linear at bf16
+  // (int8_widen_bytes), counted in the decoder's figure.
   enum class Half { kEncoder, kDecoder };
   static std::size_t held_bytes(const std::string& vae_dir, Half half);
+  static std::size_t int8_widen_bytes(const std::string& vae_dir);
 
   // What decode_video() allocates beside the weights for an LT x lh x lw
   // latent, the clip it returns included: the clip ([out_channels,
@@ -499,7 +504,17 @@ class MetalMiniMaxH3VideoVae {
     metal_compute::SharedBuffer codes, scales, qbias;
     bool quantized = false;
     int  bits = 0;
-    bool empty() const { return quantized ? codes.empty() : w.empty(); }
+    // ComfyUI's INT8 (`int8_tensorwise`, Comfy-Org's
+    // minimax_h3_video_vae_int8_convrot): `codes` the file's signed
+    // codes [N, K] as stored, `scales` its f32 row scale [N], `rot` the
+    // ConvRot group (0 unrotated). Widened per GEMM into `_w_deq`
+    // (fp8::Expander: un-rotated, scaled, one rounding -- the file's
+    // dense decode to the bit).
+    bool int8 = false;
+    int  rot  = 0;
+    bool empty() const {
+      return quantized || int8 ? codes.empty() : w.empty();
+    }
   };
 
   struct Block {
@@ -594,6 +609,10 @@ class MetalMiniMaxH3VideoVae {
                  const metal_compute::SharedBuffer& x, std::size_t x_off,
                  const Linear& l, const metal_compute::SharedBuffer& y,
                  std::size_t y_off, int M, int N, int K);
+  // An int8 linear widened into _w_deq for one GEMM, [N, K] bf16; null
+  // when it cannot be (nothing encoded).
+  const metal_compute::SharedBuffer* widen_int8_(
+      metal_compute::ComputeEncoder& enc, const Linear& l, int N, int K);
 
   // cos/sin over the [-1, 1) normalized (t, h, w) grid of ONE tile, plus
   // the register and cls rows, which all sit at position 0.
@@ -738,6 +757,10 @@ class MetalMiniMaxH3VideoVae {
   metal_compute::ComputeFunction _fn_dense_mma, _fn_dense_mma_deep;
   metal_compute::ComputeFunction _fn_dequant4, _fn_dequant8;
   metal_compute::SharedBuffer _w_deq;
+  // ComfyUI int8 linears' widening (Linear::int8); loaded at the first
+  // such linear. dense_of_ widens into _w_deq on every GPU.
+  fp8::Expander _f8x;
+  bool _f8x_tried = false;
   // Deep-K split for the encoder's conv GEMMs (a 3x3x3 conv is an im2col
   // GEMM with K = 27*cin, so the deep levels contract over 13824 / 27648).
   // Tuned per shape in encode(), which is the only place the band size --

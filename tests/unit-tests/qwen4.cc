@@ -791,7 +791,7 @@ std::string
 nax_rows_name_(const NaxFmt& f, int sk, int rows)
 {
   return std::string("qmv_nax_") + f.name + "_s" + std::to_string(sk) +
-         (rows > 8 ? "_r16" : "");
+         (rows > 16 ? "_r32" : rows > 8 ? "_r16" : "");
 }
 
 // Random weights of a format: codes (or the dense values) and the
@@ -902,7 +902,7 @@ TEST(qwen4_kernels, matrix_rows_match_f64)
   using metal_compute::ComputeEncoder;
   using metal_compute::SharedBuffer;
   CommandStream st = mc->make_command_stream();
-  const int kRows[] = {1, 3, 8, 13, 16};
+  const int kRows[] = {1, 3, 8, 13, 16, 17, 24, 32};
   for (const bool bf16 : {false, true}) {
     auto lib = mc->load_library(bf16 ? "qmv_nax_rows_bf16" : "qmv_nax_rows");
     ASSERT_TRUE(lib.valid());
@@ -915,7 +915,7 @@ TEST(qwen4_kernels, matrix_rows_match_f64)
       const NaxWeights w = nax_weights_(f, N, K, bf16, 7u + f.bits);
       const NaxBufs wb = nax_upload_(mc, w);
       std::uint32_t sx = 99u;
-      std::vector<std::uint16_t> xh((std::size_t)16 * K);
+      std::vector<std::uint16_t> xh((std::size_t)32 * K);
       std::vector<double> xd(xh.size());
       for (std::size_t i = 0; i < xh.size(); ++i) {
         sx = sx * 1664525u + 1013904223u;
@@ -926,7 +926,7 @@ TEST(qwen4_kernels, matrix_rows_match_f64)
       SharedBuffer x = mc->make_shared_buffer(xh.size() * 2);
       std::memcpy(x.contents(), xh.data(), xh.size() * 2);
       SharedBuffer x1 = mc->make_shared_buffer((std::size_t)K * 2);
-      SharedBuffer y = mc->make_shared_buffer((std::size_t)16 * N * 2);
+      SharedBuffer y = mc->make_shared_buffer((std::size_t)32 * N * 2);
       SharedBuffer y1 = mc->make_shared_buffer((std::size_t)N * 2);
       const int nt = 1;
       {
@@ -1024,10 +1024,27 @@ TEST(qwen4_kernels, matrix_rows_bench)
     }
   }
   struct Shape { const char* what; int N, K, copies; };
-  const Shape shapes[] = {{"gdn in", 12352, 2048, 16},
-                          {"out", 2048, 4096, 24},
-                          {"attn qkv", 9216, 2048, 16},
-                          {"lm head", 248320, 2048, 2}};
+  std::vector<Shape> shapes = {{"gdn in", 12352, 2048, 16},
+                               {"out", 2048, 4096, 24},
+                               {"attn qkv", 9216, 2048, 16},
+                               {"lm head", 248320, 2048, 2}};
+  // VPIPE_NAX_ROWS_SHAPES="NxK,NxK": these shapes instead (an A/B against
+  // another library's kernels at the same weights).
+  if (const char* e = std::getenv("VPIPE_NAX_ROWS_SHAPES")) {
+    shapes.clear();
+    for (const char* p = e; *p != 0;) {
+      const int n = std::atoi(p);
+      while (*p != 0 && *p != 'x') { ++p; }
+      if (*p == 'x') { ++p; }
+      const int k = std::atoi(p);
+      while (*p != 0 && *p != ',') { ++p; }
+      if (*p == ',') { ++p; }
+      const long long wb = (long long)n * k;
+      shapes.push_back({"env", n, k,
+                        (int)std::max(2LL, std::min(24LL,
+                                                    (1LL << 30) / wb))});
+    }
+  }
   CommandStream st = mc->make_command_stream();
   SharedBuffer x = mc->make_shared_buffer((std::size_t)16 * 4096 * 2);
   std::memset(x.contents(), 0, x.byte_size());
@@ -2815,4 +2832,487 @@ TEST(qwen4, the_expert_cache_is_resident)
               "(a %zu-row prefill, 24 decode steps)\n", differ,
               cached.size(), P);
   EXPECT_TRUE(differ == 0);
+}
+
+// A BATCHED DECODE STEP IS EACH CONTEXT'S OWN DECODE: three conversations
+// of different lengths -- one past the QSA indexer's line (budget + ratio
+// - 1 tokens), the others under it -- stepped together by
+// decode_batched_step (forward_hc_'s batched rows: one context a row, the
+// weights read once) give, step after step, the logits each gives decoded
+// alone by forward() BIT FOR BIT: every per-row kernel (matrix-unit rows,
+// the fused MoE and HC launches) computes a row as a decode step does, and
+// each context's state, page table and keys are its own. Then the step's
+// time against the serial decode's. Env VPIPE_QWEN4_TEST_MODEL_PATH
+// (VPIPE_QWEN4_CACHE_MB=0 holds every expert); VPIPE_QWEN4_BATCH_STEPS
+// (default 12).
+TEST(qwen4, a_batched_step_is_each_contexts_decode)
+{
+  if (std::getenv("VPIPE_QWEN4_TEST_MODEL_PATH") == nullptr) { return; }
+  Session sess;
+  genai::MetalQwenModel::Config c;
+  auto m = load_q4_(sess, &c);
+  ASSERT_TRUE(m != nullptr);
+  if (m == nullptr) { return; }
+  const std::vector<std::int32_t> base = spec_prompt_(sess);
+  if (base.size() < 24) { return; }
+  int T = 12;
+  if (const char* e = std::getenv("VPIPE_QWEN4_BATCH_STEPS")) {
+    T = std::max(2, std::atoi(e));
+  }
+  // past QSA's line: the passage repeated to ~2300 tokens
+  std::vector<std::int32_t> longp;
+  while (longp.size() < 2300) {
+    longp.insert(longp.end(), base.begin(), base.end());
+  }
+  // VPIPE_QWEN4_BATCH_LONG=1: every conversation past the line (a chat's
+  // usual case), at three lengths
+  std::vector<std::vector<std::int32_t>> prompts = {
+      base, std::vector<std::int32_t>(base.begin(), base.begin() + 17),
+      longp};
+  if (std::getenv("VPIPE_QWEN4_BATCH_LONG") != nullptr) {
+    prompts[0] = longp;
+    prompts[0].insert(prompts[0].end(), base.begin(), base.end());
+    prompts[1] = std::vector<std::int32_t>(longp.begin(), longp.end() - 40);
+  }
+  const std::size_t V = (std::size_t)m->config().vocab;
+  const int B = (int)prompts.size();
+  using clk = std::chrono::steady_clock;
+  auto* cm = m->context_manager();
+  // Alone.
+  std::vector<std::vector<std::vector<float>>> alone((std::size_t)B);
+  double serial_ms = 0.0;
+  for (int b = 0; b < B; ++b) {
+    const auto cx = cm->acquire_root();
+    std::vector<float> lg = m->prefill(cx, prompts[(std::size_t)b]);
+    alone[(std::size_t)b].push_back(lg);
+    for (int t = 1; t < T; ++t) {
+      const std::int32_t tok = argmax_(lg.data(), V);
+      const auto t0 = clk::now();
+      lg = m->forward(cx, tok);
+      serial_ms +=
+          std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+      ASSERT_TRUE(lg.size() == V);
+      if (lg.size() != V) { return; }
+      alone[(std::size_t)b].push_back(lg);
+    }
+  }
+  // Together.
+  std::vector<genai::ContextId> cxs;
+  std::vector<std::int32_t> toks;
+  for (int b = 0; b < B; ++b) {
+    const auto cx = cm->acquire_root();
+    const std::vector<float> lg = m->prefill(cx, prompts[(std::size_t)b]);
+    ASSERT_TRUE(std::memcmp(lg.data(), alone[(std::size_t)b][0].data(),
+                            V * 4) == 0);
+    cxs.push_back(cx);
+    toks.push_back(argmax_(lg.data(), V));
+  }
+  double batch_ms = 0.0;
+  int differ_steps = 0;
+  const bool no_batch = std::getenv("VPIPE_QWEN4_BATCH_ONLY_CONT") != nullptr;
+  for (int t = 1; t < T && !no_batch; ++t) {
+    std::vector<float> out;
+    const auto t0 = clk::now();
+    const bool ok = m->decode_batched_step(
+        std::span<const genai::ContextId>(cxs.data(), cxs.size()),
+        std::span<const std::int32_t>(toks.data(), toks.size()), {}, out);
+    batch_ms +=
+        std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    ASSERT_TRUE(ok && out.size() == (std::size_t)B * V);
+    if (!ok || out.size() != (std::size_t)B * V) { return; }
+    for (int b = 0; b < B; ++b) {
+      const float* row = out.data() + (std::size_t)b * V;
+      const std::vector<float>& ref = alone[(std::size_t)b][(std::size_t)t];
+      if (std::memcmp(row, ref.data(), V * 4) != 0) {
+        ++differ_steps;
+        std::printf("[qwen4] batched step %d, context %d (%zu-token "
+                    "prompt): rel-L2 %.3g from its decode alone, argmax "
+                    "%d / %d\n", t, b, prompts[(std::size_t)b].size(),
+                    rel_l2_(ref.data(), row, V), argmax_(row, V),
+                    argmax_(ref.data(), V));
+      }
+      toks[(std::size_t)b] = argmax_(row, V);
+    }
+  }
+  // (a digest of every logit decoded alone: equal across builds and A/Bs
+  // that claim the same bits)
+  std::uint64_t dg = 1469598103934665603ull;
+  for (const auto& per : alone) {
+    for (const auto& v : per) {
+      const auto* b = reinterpret_cast<const unsigned char*>(v.data());
+      for (std::size_t i = 0; i < v.size() * 4; ++i) {
+        dg = (dg ^ b[i]) * 1099511628211ull;
+      }
+    }
+  }
+  std::printf("[qwen4] logits decoded alone: digest %016llx\n",
+              (unsigned long long)dg);
+  // The same rows as ONE context's: a 3-token continuation (the decode
+  // rows' kernels, one context's state) -- what three rows cost, apart
+  // from three contexts' own work.
+  double cont_ms = 0.0;
+  if (std::getenv("VPIPE_QWEN4_BATCH_NO_CONT") == nullptr) {
+    const auto cx = cm->acquire_root();
+    (void)m->prefill(cx, prompts[0]);
+    std::vector<std::int32_t> three(base.begin(), base.begin() + B);
+    for (int t = 1; t < T; ++t) {
+      const auto t0 = clk::now();
+      (void)m->prefill(cx, three);
+      cont_ms +=
+          std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    }
+    cm->release(cx);
+  }
+  std::printf("[qwen4] a %d-row continuation of one context: %.2f ms\n", B,
+              cont_ms / (double)(T - 1));
+  const double steps = (double)(T - 1);
+  std::printf("[qwen4] batched decode of %d contexts: %d of %d steps "
+              "differ from each decoded alone; %.2f ms a step (%.0f tok/s) "
+              "against %.2f ms a token alone (%.0f tok/s)\n", B,
+              differ_steps, T - 1, batch_ms / steps,
+              1000.0 * B * steps / batch_ms, serial_ms / (B * steps),
+              1000.0 * B * steps / serial_ms);
+  EXPECT_TRUE(differ_steps == 0);
+}
+
+// SPECULATIVE ROUNDS ACROSS CONTEXTS KEEP EACH CONTEXT'S TOKENS: three
+// conversations, each decoded alone greedily (forward()), then together
+// in rounds -- every context's DFlash block drafted in one buffer
+// (hc_draft_many), every anchor + drafts verified in ONE forward, a
+// segment a context (hc_verify_many: each row a decode row), the agreeing
+// prefixes kept (hc_commit_many) -- must give every context's tokens.
+// Then the rounds' aggregate rate against the batched plain step's.
+// Env VPIPE_QWEN4_TEST_MODEL_PATH + VPIPE_QWEN4_DFLASH;
+// VPIPE_QWEN4_SPEC_BATCH_TOKENS (default 96), _ROWS (a context's rows a
+// round, default the verify's 8 shared out), VPIPE_QWEN4_BATCH_LONG=1
+// (every conversation past QSA's line).
+TEST(qwen4, batched_rounds_keep_each_contexts_tokens)
+{
+  const char* dp = std::getenv("VPIPE_QWEN4_DFLASH");
+  if (dp == nullptr ||
+      std::getenv("VPIPE_QWEN4_TEST_MODEL_PATH") == nullptr) {
+    return;
+  }
+  Session sess;
+  genai::MetalQwenModel::Config c;
+  auto m = load_q4_(sess, &c);
+  ASSERT_TRUE(m != nullptr);
+  if (m == nullptr) { return; }
+  const std::vector<std::int32_t> base = spec_prompt_(sess);
+  if (base.size() < 40) { return; }
+  int N = 96;
+  if (const char* e = std::getenv("VPIPE_QWEN4_SPEC_BATCH_TOKENS")) {
+    N = std::max(8, std::atoi(e));
+  }
+  std::vector<std::int32_t> longp;
+  while (longp.size() < 2300) {
+    longp.insert(longp.end(), base.begin(), base.end());
+  }
+  std::vector<std::vector<std::int32_t>> prompts = {
+      base, std::vector<std::int32_t>(base.begin(), base.begin() + 29),
+      std::vector<std::int32_t>(base.begin() + 7, base.end())};
+  if (std::getenv("VPIPE_QWEN4_SPEC_BATCH_LONGER") != nullptr) {
+    prompts[1] = std::vector<std::int32_t>(base.begin() + 20, base.end());
+  }
+  if (std::getenv("VPIPE_QWEN4_BATCH_LONG") != nullptr) {
+    prompts[0] = longp;
+    prompts[1] = std::vector<std::int32_t>(longp.begin(), longp.end() - 40);
+    prompts[2] = longp;
+    prompts[2].insert(prompts[2].end(), base.begin(), base.end());
+  }
+  if (const char* e = std::getenv("VPIPE_QWEN4_SPEC_BATCH_N")) {
+    prompts.resize((std::size_t)std::clamp(std::atoi(e), 1, 3));
+  }
+  const int B = (int)prompts.size();
+  const std::size_t V = (std::size_t)m->config().vocab;
+  using clk = std::chrono::steady_clock;
+  auto* cm = m->context_manager();
+  auto ms_since = [](clk::time_point t0) {
+    return std::chrono::duration<double, std::milli>(clk::now() - t0)
+        .count();
+  };
+  // Alone, greedy.
+  std::vector<std::vector<std::int32_t>> alone((std::size_t)B);
+  for (int b = 0; b < B; ++b) {
+    const auto cx = cm->acquire_root();
+    std::vector<float> lg = m->prefill(cx, prompts[(std::size_t)b]);
+    auto& out = alone[(std::size_t)b];
+    out.push_back(argmax_(lg.data(), V));
+    while ((int)out.size() < N) {
+      lg = m->forward(cx, out.back());
+      ASSERT_TRUE(lg.size() == V);
+      if (lg.size() != V) { return; }
+      out.push_back(argmax_(lg.data(), V));
+    }
+    cm->release(cx);
+  }
+  // The batched plain step's rate (no drafter yet).
+  double plain_ms = 0.0;
+  {
+    std::vector<genai::ContextId> cxs;
+    std::vector<std::int32_t> toks;
+    for (int b = 0; b < B; ++b) {
+      const auto cx = cm->acquire_root();
+      const std::vector<float> lg = m->prefill(cx, prompts[(std::size_t)b]);
+      cxs.push_back(cx);
+      toks.push_back(argmax_(lg.data(), V));
+    }
+    for (int t = 1; t < N; ++t) {
+      std::vector<float> out;
+      const auto t0 = clk::now();
+      const bool ok = m->decode_batched_step(cxs, toks, {}, out);
+      plain_ms += ms_since(t0);
+      ASSERT_TRUE(ok);
+      if (!ok) { return; }
+      for (int b = 0; b < B; ++b) {
+        toks[(std::size_t)b] = argmax_(out.data() + (std::size_t)b * V, V);
+      }
+    }
+    for (const auto cx : cxs) { cm->release(cx); }
+  }
+  genai::MetalDFlashDrafter::Options opt;
+  opt.target_bf16 = c.use_bf16;
+  std::string err;
+  auto d = genai::MetalDFlashDrafter::load(
+      genai::WeightSet::open(dp, &sess), sess.metal_compute(), opt, &err);
+  ASSERT_TRUE(d != nullptr);
+  if (d == nullptr) {
+    std::printf("[qwen4] drafter: %s\n", err.c_str());
+    return;
+  }
+  d->set_max_contexts(B + 1);
+  const int bsz = d->config().block_size;
+  std::printf("[qwen4] drafter: %.1f MB held (file %.1f MB), a "
+              "conversation's cache %.1f MB\n",
+              d->resident_bytes() / 1048576.0,
+              (double)std::filesystem::file_size(dp) / 1048576.0,
+              d->cache_bytes() / 1048576.0);
+  ASSERT_TRUE(m->attach_dflash(std::move(d), &err));
+  if (!m->has_dflash()) { return; }
+  int R = genai::MetalQwenModel::kHcBatchRows;
+  if (const char* e = std::getenv("VPIPE_QWEN4_SPEC_BATCH_CAP")) {
+    R = std::clamp(std::atoi(e), B, R);
+  }
+  int rows_want = 0;
+  if (const char* e = std::getenv("VPIPE_QWEN4_SPEC_BATCH_ROWS")) {
+    rows_want = std::atoi(e);
+  }
+  // VPIPE_QWEN4_SPEC_BATCH_DEFER=0: each commit's work its own submission
+  const char* de = std::getenv("VPIPE_QWEN4_SPEC_BATCH_DEFER");
+  const bool defer = de == nullptr || std::atoi(de) != 0;
+  genai::MetalQwenModel::HcDraftShare share;
+  double theta = 0.3;
+  if (const char* e = std::getenv("VPIPE_QWEN4_SPEC_BATCH_THETA")) {
+    theta = std::atof(e);
+  }
+  // VPIPE_QWEN4_SPEC_BATCH_TREE=1: each drafted context a DRAFT TREE of
+  // its rows off the candidates (hc_verify_many's parents, the kept path
+  // by hc_commit_paths) -- the same tokens as its decode alone.
+  const bool tree = std::getenv("VPIPE_QWEN4_SPEC_BATCH_TREE") != nullptr;
+  if (tree) {
+    ASSERT_TRUE(m->hc_tree_ready());
+    std::printf("[qwen4] draft trees\n");
+  }
+  long tree_rounds = 0, branched = 0, off_chain = 0;
+  // Together, in rounds.
+  std::vector<genai::ContextId> cxs;
+  std::vector<std::vector<std::int32_t>> got((std::size_t)B);
+  for (int b = 0; b < B; ++b) {
+    const auto cx = cm->acquire_root();
+    const std::vector<float> lg = m->prefill(cx, prompts[(std::size_t)b]);
+    cxs.push_back(cx);
+    got[(std::size_t)b].push_back(argmax_(lg.data(), V));
+  }
+  std::vector<std::int32_t> anchor((std::size_t)B);
+  for (int b = 0; b < B; ++b) { anchor[(std::size_t)b] = got[b][0]; }
+  got.assign((std::size_t)B, {});
+  double spec_ms = 0.0, draft_ms = 0.0, verify_ms = 0.0;
+  long rounds = 0, drafted = 0, kept = 0;
+  std::vector<long> ctx_d((std::size_t)B), ctx_k((std::size_t)B);
+  bool failed = false;
+  for (;;) {
+    std::vector<int> live;
+    for (int b = 0; b < B; ++b) {
+      if ((int)got[(std::size_t)b].size() < N) { live.push_back(b); }
+    }
+    if (live.empty()) { break; }
+    const int n = (int)live.size();
+    const auto t0 = clk::now();
+    std::vector<int> nd((std::size_t)n);
+    if (rows_want > 0) {
+      int left = R - n;
+      for (int i = 0; i < n; ++i) {
+        const int share = left / (n - i) + (left % (n - i) > 0 ? 1 : 0);
+        const int need = N - (int)got[(std::size_t)live[(std::size_t)i]]
+                                 .size() - 1;
+        nd[(std::size_t)i] = std::max(
+            0, std::min({share, bsz - 1, need, rows_want - 1}));
+        left -= nd[(std::size_t)i];
+      }
+    } else {
+      std::vector<genai::ContextId> lc;
+      std::vector<int> maxd;
+      for (int i = 0; i < n; ++i) {
+        const int b = live[(std::size_t)i];
+        lc.push_back(cxs[(std::size_t)b]);
+        maxd.push_back(std::max(0, std::min(
+            bsz - 1, N - (int)got[(std::size_t)b].size() - 1)));
+      }
+      share.plan(lc, maxd, R, theta, nd);
+    }
+    std::vector<std::vector<std::int32_t>> dr((std::size_t)n);
+    std::vector<genai::MetalQwenModel::HcDraftReq> reqs;
+    std::vector<int> req_of((std::size_t)n, -1);
+    for (int i = 0; i < n; ++i) {
+      if (nd[(std::size_t)i] > 0) {
+        req_of[(std::size_t)i] = (int)reqs.size();
+        reqs.push_back({cxs[(std::size_t)live[(std::size_t)i]],
+                        anchor[(std::size_t)live[(std::size_t)i]],
+                        nd[(std::size_t)i] + 1, &dr[(std::size_t)i]});
+      }
+    }
+    if (!reqs.empty()) {
+      ASSERT_TRUE(m->hc_draft_many(reqs));
+    }
+    const auto t1 = clk::now();
+    std::vector<std::vector<int>> par((std::size_t)n);
+    bool any_tree = false;
+    for (int i = 0; i < n; ++i) {
+      const int k = nd[(std::size_t)i];
+      if (tree && k >= 2) {
+        std::vector<std::int32_t> tk;
+        if (m->dflash()->build_tree(
+                anchor[(std::size_t)live[(std::size_t)i]], k + 1,
+                m->hc_draft_cand_row((std::size_t)req_of[(std::size_t)i]),
+                k, &tk, &par[(std::size_t)i])) {
+          dr[(std::size_t)i] = std::move(tk);
+          nd[(std::size_t)i] = (int)dr[(std::size_t)i].size();
+          any_tree = true;
+          for (int r = 1; r < (int)par[(std::size_t)i].size(); ++r) {
+            if (par[(std::size_t)i][(std::size_t)r] != r - 1) {
+              ++branched;
+              break;
+            }
+          }
+          continue;
+        }
+      }
+      dr[(std::size_t)i].resize((std::size_t)k);
+      par[(std::size_t)i].assign(1, -1);
+      for (int r = 1; r <= k; ++r) { par[(std::size_t)i].push_back(r - 1); }
+    }
+    tree_rounds += any_tree;
+    std::vector<int> parents;
+    std::vector<genai::ContextId> sc;
+    std::vector<int> rows, r0s;
+    std::vector<std::int32_t> ids;
+    for (int i = 0; i < n; ++i) {
+      const int b = live[(std::size_t)i];
+      parents.insert(parents.end(), par[(std::size_t)i].begin(),
+                     par[(std::size_t)i].end());
+      sc.push_back(cxs[(std::size_t)b]);
+      rows.push_back(1 + nd[(std::size_t)i]);
+      r0s.push_back((int)ids.size());
+      ids.push_back(anchor[(std::size_t)b]);
+      ids.insert(ids.end(), dr[(std::size_t)i].begin(),
+                 dr[(std::size_t)i].end());
+    }
+    std::vector<std::int32_t> picks;
+    const bool vok = m->hc_verify_many(
+        sc, rows, ids, &picks, nullptr,
+        any_tree ? std::span<const int>(parents) : std::span<const int>{});
+    ASSERT_TRUE(vok);
+    if (!vok) { failed = true; break; }
+    const auto t2 = clk::now();
+    std::vector<int> keep((std::size_t)n);
+    std::vector<std::vector<int>> paths((std::size_t)n);
+    std::vector<std::int32_t> nexts((std::size_t)n);
+    for (int i = 0; i < n; ++i) {
+      // each pick to the child holding it
+      const int r0 = r0s[(std::size_t)i];
+      auto& path = paths[(std::size_t)i];
+      path.assign(1, 0);
+      int cur = 0;
+      for (;;) {
+        const std::int32_t p = picks[(std::size_t)(r0 + cur)];
+        int child = -1;
+        for (int c = cur + 1; c <= nd[(std::size_t)i]; ++c) {
+          if (par[(std::size_t)i][(std::size_t)c] == cur &&
+              dr[(std::size_t)i][(std::size_t)(c - 1)] == p) {
+            child = c;
+            break;
+          }
+        }
+        if (child < 0) { nexts[(std::size_t)i] = p; break; }
+        path.push_back(child);
+        cur = child;
+      }
+      keep[(std::size_t)i] = (int)path.size();
+      for (int q = 1; q < (int)path.size(); ++q) {
+        if (path[(std::size_t)q] != q) {
+          ++off_chain;
+          break;
+        }
+      }
+    }
+    ASSERT_TRUE(tree ? m->hc_commit_paths(paths, defer)
+                     : m->hc_commit_many(keep, defer));
+    spec_ms += ms_since(t0);
+    draft_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    verify_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    ++rounds;
+    for (int i = 0; i < n; ++i) {
+      const int b = live[(std::size_t)i];
+      auto& g = got[(std::size_t)b];
+      g.push_back(anchor[(std::size_t)b]);
+      for (int q = 1; q < keep[(std::size_t)i]; ++q) {
+        g.push_back(dr[(std::size_t)i][(std::size_t)(
+            paths[(std::size_t)i][(std::size_t)q] - 1)]);
+      }
+      drafted += nd[(std::size_t)i];
+      kept += keep[(std::size_t)i] - 1;
+      share.note(cxs[(std::size_t)b], nd[(std::size_t)i],
+                 keep[(std::size_t)i] - 1);
+      ctx_d[(std::size_t)b] += nd[(std::size_t)i];
+      ctx_k[(std::size_t)b] += keep[(std::size_t)i] - 1;
+      anchor[(std::size_t)b] = nexts[(std::size_t)i];
+    }
+  }
+  int wrong = 0;
+  for (int b = 0; b < B && !failed; ++b) {
+    auto& g = got[(std::size_t)b];
+    g.resize(std::min(g.size(), (std::size_t)N));
+    int first = -1;
+    for (std::size_t i = 0; i < g.size(); ++i) {
+      if (g[i] != alone[(std::size_t)b][i]) { first = (int)i; break; }
+    }
+    if (first >= 0 || (int)g.size() != N) {
+      ++wrong;
+      std::printf("[qwen4] context %d: rounds' tokens part from its "
+                  "decode alone at %d (of %zu)\n", b, first, g.size());
+    }
+  }
+  ASSERT_TRUE(m->hc_settle());
+  for (const auto cx : cxs) { cm->release(cx); }
+  for (int b = 0; b < B; ++b) {
+    std::printf("[qwen4] context %d (%zu-token prompt): %ld of %ld drafts "
+                "kept\n", b, prompts[(std::size_t)b].size(),
+                ctx_k[(std::size_t)b], ctx_d[(std::size_t)b]);
+  }
+  const double toks = (double)B * N;
+  std::printf("[qwen4] %d contexts x %d tokens: batched rounds %.0f tok/s "
+              "(%ld rounds, %.2f ms a round: draft %.2f, verify %.2f; %ld "
+              "of %ld drafts kept, %.2f tokens a context a round); batched "
+              "plain step %.0f tok/s\n", B, N, 1000.0 * toks / spec_ms,
+              rounds, spec_ms / rounds, draft_ms / rounds,
+              verify_ms / rounds, kept, drafted,
+              toks / ((double)rounds * B),
+              1000.0 * B * (N - 1) / plain_ms);
+  if (tree) {
+    std::printf("[qwen4] %ld of %ld rounds verified a tree (%ld trees "
+                "branched, %ld kept paths off the first branch)\n",
+                tree_rounds, rounds, branched, off_chain);
+    EXPECT_TRUE(tree_rounds > 0);
+  }
+  EXPECT_TRUE(wrong == 0);
 }

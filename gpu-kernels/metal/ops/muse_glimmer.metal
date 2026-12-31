@@ -968,3 +968,42 @@ kernel void mg_q4u_gemv_(const device uchar* w [[buffer(0)]],
 MG_Q4U_SET(1, 4, 2, 2)
 MG_Q4U_SET(2, 4, 2, 2)
 MG_Q4U_SET(4, 2, 2, 2)
+
+// ---------------------------------------------------------------------
+// A draft tree's kept path into place: move i copies D elements a head
+// from element offset mv[2 i] to mv[2 i + 1] of a paged pool (the page's
+// base included; head h at + h * page_tokens * D), the moves IN ORDER --
+// each thread walks its (element, head) through all of them, so a move
+// reading a slot an earlier one wrote reads the new row, and a slot is
+// never written before a later move reads it (the kept path's moves go
+// to lower slots, in path order).
+//   0:pool 1:mv (int, 2 a move) 2:n 3:D 4:page_tokens
+//   grid {D, Hkv}, threadgroup {min(D, 256), 1}
+kernel void mg_kv_move(device T* pool [[buffer(0)]],
+                       const device int* mv [[buffer(1)]],
+                       constant int& n [[buffer(2)]],
+                       constant int& D [[buffer(3)]],
+                       constant int& page_tokens [[buffer(4)]],
+                       uint2 gid [[thread_position_in_grid]])
+{
+  if ((int)gid.x >= D) { return; }
+  const uint h = gid.y * (uint)page_tokens * (uint)D + gid.x;
+  for (int i = 0; i < n; ++i) {
+    pool[(uint)mv[2 * i + 1] + h] = pool[(uint)mv[2 * i] + h];
+  }
+}
+
+// The same for row-major rows of `cols` (the drafter's taps): row
+// mv[2 i] to row mv[2 i + 1], in order.   grid {cols}, tg {256}
+kernel void mg_row_move(device T* rows [[buffer(0)]],
+                        const device int* mv [[buffer(1)]],
+                        constant int& n [[buffer(2)]],
+                        constant int& cols [[buffer(3)]],
+                        uint gid [[thread_position_in_grid]])
+{
+  if ((int)gid >= cols) { return; }
+  for (int i = 0; i < n; ++i) {
+    rows[(uint)mv[2 * i + 1] * (uint)cols + gid] =
+        rows[(uint)mv[2 * i] * (uint)cols + gid];
+  }
+}

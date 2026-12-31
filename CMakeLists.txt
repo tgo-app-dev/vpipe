@@ -298,7 +298,8 @@ if(VPIPE_SOURCES)
         # the Apple-native media path (apple-silicon/media) -- ProRes,
         # HEVC Main10/HDR, OpenEXR and 16-bit stills; CoreImage and
         # UniformTypeIdentifiers: camera RAW, developed. CoreText: a
-        # caption drawn into frames (Vidu-S3's watermark).
+        # caption drawn into frames (Vidu-S3's watermark). Vision: the
+        # OS's face detector (face-track's fallback).
         target_link_libraries(vpipe_link INTERFACE
             "-framework Accelerate"
             "-framework AVFoundation"
@@ -314,6 +315,7 @@ if(VPIPE_SOURCES)
             "-framework Metal"
             "-framework UniformTypeIdentifiers"
             "-framework VideoToolbox"
+            "-framework Vision"
             metal_cpp_foundation)
         target_link_options(vpipe_link INTERFACE
             "LINKER:-undefined,dynamic_lookup")

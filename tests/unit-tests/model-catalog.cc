@@ -1358,9 +1358,9 @@ TEST(model_catalog, several_models_can_share_one_repo) {
   // (minimax_h3_partitions_resolve_from_their_variant).
   for (const char* repo : {"Comfy-Org/MiniMax-H3", "MiniMaxAI/MiniMax-H3"}) {
     const auto h3 = catalog_all_by_path(repo);
-    EXPECT_TRUE(h3.size() == (std::string(repo) == "MiniMaxAI/MiniMax-H3"
-                                  ? 7u
-                                  : 6u));
+    // MiniMaxAI: two partitions + their pieces; Comfy-Org: two
+    // partitions, two pruned DiTs each, and the int8 video VAE.
+    EXPECT_TRUE(h3.size() == 7u);
     bool fl = false, ref = false;
     std::vector<std::string> keys;
     for (const auto* e : h3) {
@@ -1388,8 +1388,10 @@ TEST(model_catalog, several_models_can_share_one_repo) {
     return false;
   };
   // A pruned DiT's model_type is the DiT's, not the partition's: its
-  // name says which partition it was pruned from.
+  // name says which partition it was pruned from. The int8 video VAE is
+  // both partitions' (no partition to pin).
   for (const auto* e : h3) {
+    if (e->model_type == "minimax-h3-vae") { continue; }
     const bool is_ref = e->model_type == "minimax-h3-ref2va" ||
                         e->name.find("Ref2VA") != std::string::npos;
     EXPECT_TRUE(pins(e, is_ref ? "ref2va" : "fl2va"));

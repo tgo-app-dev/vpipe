@@ -412,6 +412,9 @@ private:
   // like a built-in's, but every dispatch below is guarded on the
   // POINTER, never on the string.
   genai::VaeModelFamily*             _vae_family = nullptr;
+  // What _vae_family points at when the family reads this stage's part
+  // keys (genai::claim_with_parts); the registry's own otherwise.
+  std::shared_ptr<genai::VaeModelFamily> _vae_family_ref;
   std::unique_ptr<genai::VaeDecoder> _plugin_dec;
   // The probe reads a checkpoint header, so it runs once rather than on
   // every idle-unload reload.

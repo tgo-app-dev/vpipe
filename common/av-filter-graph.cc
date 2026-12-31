@@ -85,7 +85,9 @@ AvFilterGraph::open(const FFmpegLibraries* libs, const VideoIn& in,
   // The time base is 1/rate, so an input frame's pts is its INDEX. That
   // is the one stamping scheme with no rounding to accumulate over a
   // long clip.
-  _in_tb = AVRational{in.frame_rate.den, in.frame_rate.num};
+  _in_tb = in.time_base.num > 0 && in.time_base.den > 0
+               ? in.time_base
+               : AVRational{in.frame_rate.den, in.frame_rate.num};
   char args[256];
   std::snprintf(args, sizeof args,
                 "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:"
@@ -96,7 +98,8 @@ AvFilterGraph::open(const FFmpegLibraries* libs, const VideoIn& in,
   // a chain whose filters only speak YUV (minterpolate) is converted
   // there and back by libavfilter rather than by the stage.
   char fmt[64];
-  std::snprintf(fmt, sizeof fmt, "format=%d", in.pix_fmt);
+  std::snprintf(fmt, sizeof fmt, "format=%d",
+                in.out_pix_fmt >= 0 ? in.out_pix_fmt : in.pix_fmt);
   const string full = chain.empty() ? string(fmt) : chain + "," + fmt;
   return build_(libs, "buffer", args, "buffersink", full, err);
 }
@@ -109,9 +112,16 @@ AvFilterGraph::open(const FFmpegLibraries* libs, const AudioIn& in,
     set_err_(err, "filter graph: the input sample rate is not positive");
     return false;
   }
-  if (in.channels != 1 && in.channels != 2) {
-    set_err_(err, "filter graph: mono or stereo only, got " +
-                  to_string(in.channels) + " channels");
+  if (in.channels < 1 || (in.channels > 2 && in.mask == 0 &&
+                          in.out_channels == 0)) {
+    set_err_(err, "filter graph: " + to_string(in.channels) +
+                  " channels need a layout mask or an output channel "
+                  "count");
+    return false;
+  }
+  if (in.out_channels != 0 && in.out_channels != 1 &&
+      in.out_channels != 2) {
+    set_err_(err, "filter graph: the output is mono or stereo");
     return false;
   }
   if (libs == nullptr || libs->avutil().api.get_sample_fmt_name == nullptr) {
@@ -125,19 +135,52 @@ AvFilterGraph::open(const FFmpegLibraries* libs, const AudioIn& in,
     return false;
   }
   _in_tb = AVRational{1, in.sample_rate};
-  const char* layout = in.channels == 2 ? "stereo" : "mono";
+  char in_layout[64];
+  if (in.mask != 0) {
+    std::snprintf(in_layout, sizeof in_layout, "channel_layout=0x%llx",
+                  (unsigned long long)in.mask);
+  } else if (in.channels <= 2) {
+    std::snprintf(in_layout, sizeof in_layout, "channel_layout=%s",
+                  in.channels == 2 ? "stereo" : "mono");
+  } else {
+    std::snprintf(in_layout, sizeof in_layout, "channels=%d", in.channels);
+  }
   char args[256];
   std::snprintf(args, sizeof args,
-                "time_base=1/%d:sample_rate=%d:sample_fmt=%s:"
-                "channel_layout=%s",
-                in.sample_rate, in.sample_rate, sfmt, layout);
+                "time_base=1/%d:sample_rate=%d:sample_fmt=%s:%s",
+                in.sample_rate, in.sample_rate, sfmt, in_layout);
   // Same idea as the video `format`: whatever the chain converted to
-  // internally, what leaves the sink is the caller's own layout. The
-  // RATE is deliberately NOT pinned -- a chain ending in `aresample`
-  // owns the output rate, and pinning it here would silently undo it.
-  char af[128];
-  std::snprintf(af, sizeof af,
-                "aformat=sample_fmts=%s:channel_layouts=%s", sfmt, layout);
+  // internally, what leaves the sink is the caller's own layout -- or
+  // the one asked for. The RATE is pinned only when asked: a chain
+  // ending in `aresample` owns the output rate otherwise.
+  const char* ofmt = sfmt;
+  if (in.out_sample_fmt >= 0) {
+    ofmt = libs->avutil().api.get_sample_fmt_name(
+        (enum AVSampleFormat)in.out_sample_fmt);
+    if (ofmt == nullptr) {
+      set_err_(err, "filter graph: unknown output sample format");
+      return false;
+    }
+  }
+  const int och = in.out_channels != 0 ? in.out_channels : in.channels;
+  char olayout[48];
+  if (och <= 2) {
+    std::snprintf(olayout, sizeof olayout, ":channel_layouts=%s",
+                  och == 2 ? "stereo" : "mono");
+  } else if (in.mask != 0) {
+    std::snprintf(olayout, sizeof olayout, ":channel_layouts=0x%llx",
+                  (unsigned long long)in.mask);
+  } else {
+    olayout[0] = '\0';
+  }
+  char orate[32] = "";
+  if (in.out_sample_rate > 0) {
+    std::snprintf(orate, sizeof orate, ":sample_rates=%d",
+                  in.out_sample_rate);
+  }
+  char af[160];
+  std::snprintf(af, sizeof af, "aformat=sample_fmts=%s%s%s", ofmt, orate,
+                olayout);
   const string full = chain.empty() ? string(af) : chain + "," + af;
   return build_(libs, "abuffer", args, "abuffersink", full, err);
 }

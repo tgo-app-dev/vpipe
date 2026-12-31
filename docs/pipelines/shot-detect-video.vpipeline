@@ -1,0 +1,57 @@
+{
+  "id": "shot-detect-video",
+  "stages": [
+    {
+      "id": "load-video",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "input.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "video-to-rgb",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "shot-detect",
+      "type": "shot-detect",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "cut_threshold": 0.08,
+        "min_shot_frames": 5
+      }
+    },
+    {
+      "id": "save-text",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "shot-detect",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "shots.jsonl",
+        "format": "json"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

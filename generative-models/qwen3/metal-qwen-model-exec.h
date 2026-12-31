@@ -9,11 +9,14 @@
 // Each LoadedLanguageModel ContextId maps to one metal context.
 
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/qwen3/copy-index.h"
 #include "generative-models/context-io.h"
+#include "generative-models/context-tree-ext.h"
 #include "generative-models/i8-prefill-tier.h"
 #include "generative-models/model-exec.h"
 #include "generative-models/prefill-progress.h"
 #include "generative-models/speculative-decode.h"
+#include "generative-models/spec-batch-ext.h"
 
 #include <cstdint>
 #include <functional>
@@ -32,7 +35,10 @@ namespace vpipe::genai {
 class MetalQwenModelExec : public ModelExec, private SpecDecodeExt,
                            private ContextIoExt,
                            private PrefillProgressExt,
-                           private I8PrefillTierExt {
+                           private I8PrefillTierExt,
+                           private ContextTreeExt,
+                           private DrafterContextsExt,
+                           private SpecBatchExt {
 public:
   MetalQwenModelExec(const std::string&            model_dir,
                      metal_compute::MetalCompute*  mc,
@@ -101,14 +107,13 @@ public:
   // affine (OptiQ) -- encode_batched_step_ de-fuses the mixed projections
   // per-tensor (vqmm_), exactly as the verify/single decode. (Native k-quant is
   // excluded: its q6_K embed gather isn't wired into the affine-embed batched
-  // step yet -- a separate follow-on.) Nor a hyper-connection model
-  // (Qwen3.8-Flash-Next, Qwen4): its forward (forward_hc_) carries one
-  // context -- its streams, PLE history and QSA keys -- and the batched
-  // body is the plain stack's, so its branches decode one at a time.
+  // step yet -- a separate follow-on.) A hyper-connection model
+  // (Qwen3.8-Flash-Next, Qwen4) steps its branches through forward_hc_'s
+  // batched step (a context a row); it has no pipelined one.
   bool supports_batched_decode() const override
   {
-    return _model != nullptr && !_model->uses_kquant() &&
-           !_model->config().hc();
+    return _model != nullptr &&
+           (_model->config().hc() || !_model->uses_kquant());
   }
   bool batched_decode_logits(
       std::span<const ContextId>    cids,
@@ -177,12 +182,44 @@ public:
   // spec_decode::kExtensionId -> the speculative decode below.
   void* query_extension(std::string_view id) noexcept override;
 
+  // DrafterContextsExt: a DFlash drafter's conversations' caches.
+  void set_drafter_contexts(int n) override;
+  void trim_context(ContextId ctx) override;
+  std::size_t drafter_context_bytes() const override;
+
 private:
   // ---- SpecDecodeExt: DFlash when a drafter is attached, else MTP ----
   std::string_view drafter() const noexcept override;
   bool attach_drafter(const std::string& dir, int bits,
                       std::string* err) override;
   bool generate(const SpecDecodeRequest& rq, SpecDecodeResult* out) override;
+
+  // ---- SpecBatchExt: a hyper-connection model's rounds across contexts,
+  // verified in one forward (a DFlash drafter attached) ----
+  int max_rows() const override;
+  bool spec_round_batch(LmSpecTurn* turns, int n,
+                        const std::function<bool(std::int32_t)>& is_stop,
+                        int block) override;
+  // drafts a turn the batched rounds take, by each turn's record
+  MetalQwenModel::HcDraftShare _hshare;
+  // DRAFT TREES in a batched round (DFlash 2): a lone turn's rows (at most
+  // 8, a tree segment's bound), several turns' each the rows its share
+  // gives it. VPIPE_QWEN_HC_TREE=<rows> sets the lone turn's (0: chains).
+  int _tree_rows = [] {
+    const char* e = std::getenv("VPIPE_QWEN_HC_TREE");
+    return e != nullptr ? std::clamp(std::atoi(e), 0, 8) : 8;
+  }();
+  // Context copy in a batched round, a conversation each: its tokens
+  // indexed as they grow, and whether its copies pay.
+  struct CopyLane {
+    CopyIndex ci;
+    int  off = 0;         // rounds left sitting out
+    bool paid = false;    // its last copy kept a token
+  };
+  std::unordered_map<std::int64_t, CopyLane> _copy;
+  std::size_t drafter_held_bytes() const override;
+  void flush_();
+  std::vector<float> _blogits;
 
   // ---- PrefillProgressExt: each piece of a prefill read in pieces -----
   void set_prefill_progress(prefill_progress::Fn fn) override
@@ -195,6 +232,13 @@ private:
   {
     if (_model != nullptr) { _model->set_i8_tier(tier); }
   }
+
+  // ---- ContextTreeExt: a context tree on the model's own pages --------
+  bool pool(context_tree::Pool* out) const override;
+  bool branch_context_at(ContextId parent, ContextId child,
+                         int n_tokens) override;
+  bool can_branch_at() const override;
+  int exclusive_pages(ContextId ctx) const override;
 
   // ---- ContextIoExt: a context written out and read back --------------
   bool export_context(ContextId ctx,

@@ -35,6 +35,7 @@
 // + w in f32, as the reference forms it.
 
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/qwen3/copy-index.h"
 #include "apple-silicon/metal-compute/wire-on-alloc.h"
 #include "generative-models/shared/ggml-blocks.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
@@ -54,6 +55,7 @@
 #include "common/vpipe-format.h"
 #include "interfaces/session-context-intf.h"
 
+#include <array>
 #include <optional>
 #include <dispatch/dispatch.h>
 #include <Metal/Metal.hpp>
@@ -1114,7 +1116,8 @@ MetalQwenModel::hc_run_bytes(const Config& c, std::int64_t ctx_tokens)
   // (at most 8 rows) beside it.
   const std::size_t set_rows =
       c.head_dim == 256
-          ? (std::size_t)9 * c.n_heads * 256 * (c.head_dim + 2) * 4
+          ? (std::size_t)kSetRows * c.n_heads * DecodeGqaAttnSet::kMaxSplit *
+                (c.head_dim + 2) * 4
           : 0;
   return fwd + kv_tok * (std::size_t)std::max<std::int64_t>(ctx_tokens, 0) +
          state + set_rows;
@@ -1180,7 +1183,8 @@ std::size_t
 MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
                           int contexts, bool one_pass, bool plain_mlp,
                           bool matrix_cores, std::int64_t prompt_rows,
-                          bool dense, bool i8, int i8_tier)
+                          bool dense, bool i8, int i8_tier,
+                          int ring_contexts)
 {
   const std::size_t ctxs = (std::size_t)std::max(contexts, 1);
   // a context's recurrent state: every linear layer's conv tail (f16) and
@@ -1202,8 +1206,30 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   const std::size_t xhs = handshake_bytes(c);
   if (c.hc()) {
     // its own figure books one context (and its slots)
-    return hc_run_bytes(c, kv_tokens) + xhs +
-           (ctxs - 1) * state * (c.is_moe() ? 3 : 1) +
+    // a batched verify's DRAFT TREES (forward_hc_): a tree a verifying
+    // context (at most 8), four DeltaNet state snapshots each, and the
+    // rows' tables
+    const std::size_t trees =
+        ring_contexts > 0
+            ? (std::size_t)std::min(ring_contexts, 8) * 4 *
+                      (std::size_t)c.gdn_v_heads * c.gdn_v_dim *
+                      c.gdn_k_dim * 4 +
+                  (std::size_t)kHcBatchRows * (17 + 12) * 4
+            : 0;
+    // Every other context's state; the ring's two more slots only while
+    // a context is in a forward -- a cached step's handshake rings its
+    // one context, a batched round its contexts (at most kHcBatchRows
+    // segments) -- given back to the manager's pool once it waited
+    // (gdn_ring_free). ring_contexts < 0: a caller that does not give
+    // them back (every context holds its ring); 0: no speculative rounds
+    // (the handshake's one).
+    const std::size_t rings =
+        ring_contexts < 0
+            ? ctxs
+            : std::min(ctxs, (std::size_t)std::clamp(ring_contexts, 1,
+                                                     kHcBatchRows));
+    return hc_run_bytes(c, kv_tokens) + xhs + trees +
+           (ctxs - 1) * state + (rings - 1) * state * 2 +
            (i8 && matrix_cores ? hc_i8_bytes(c, i8_tier) : 0);
   }
   // the prompt, and the rows a forward takes of it (balanced pieces of at
@@ -1330,7 +1356,12 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   if (one_pass) {
     b += (std::size_t)MtpHead::kCtxTokens * c.n_kv_heads * D * 2 * 2;
   }
-  return b + xhs + ctxs * state * (1 + ring);
+  // (the ring's slots: every context, or the ones decoding at once where
+  // the caller gives them back when a turn ends)
+  const std::size_t rc =
+      ring_contexts < 0 ? ctxs
+                        : std::min(ctxs, (std::size_t)ring_contexts);
+  return b + xhs + ctxs * state + rc * state * ring;
 }
 
 bool
@@ -1460,7 +1491,27 @@ MetalQwenModel::hc_nax_rows_(ComputeEncoder& enc, const SharedBuffer& w,
                              int K, int N, int rows, int dense)
 {
   const std::size_t nk = (std::size_t)N * (std::size_t)K;
-  if (!_nax_rows || rows < 1 || rows > 16 || N % 16 != 0 || K < 64 ||
+  if (rows > kHcBatchRows) { return false; }   // (a prefill's GEMMs)
+  static const bool kR32 = [] {
+    const char* e = std::getenv("VPIPE_QWEN_NAX_R32");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  if (rows > 16 && (!kR32 || rows > 32)) {
+    // a batched forward's rows 16 at a time (a row's sums its own)
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+      const int m = std::min(16, rows - r0);
+      if (!hc_nax_rows_(enc, w, s, b,
+                        xin.subview((std::size_t)r0 * K * 2,
+                                    (std::size_t)m * K * 2),
+                        yo.subview((std::size_t)r0 * N * 2,
+                                   (std::size_t)m * N * 2),
+                        K, N, m, dense)) {
+        return false;   // (the first, as every chunk takes one shape)
+      }
+    }
+    return true;
+  }
+  if (!_nax_rows || rows < 1 || N % 16 != 0 || K < 64 ||
       nk >= (std::size_t{1} << 31)) {
     return false;
   }
@@ -1501,7 +1552,25 @@ MetalQwenModel::hc_nax_rows_(ComputeEncoder& enc, const SharedBuffer& w,
 
   const int ki = sk >= 8 ? 3 : sk >= 4 ? 2 : sk >= 2 ? 1 : 0;
   const unsigned tg = 32u << ki;
-  enc.set_function(_fn_nax_rows[f][ki][rows > 8 ? 1 : 0]);
+  if (rows > 16) {
+    // 17..32 rows: two fragments over one weight load, where built
+    if (!_fn_nax_rows32[f][ki].valid()) {
+      bool ok = true;
+      for (int r0 = 0; r0 < rows && ok; r0 += 16) {
+        const int m = std::min(16, rows - r0);
+        ok = hc_nax_rows_(enc, w, s, b,
+                          xin.subview((std::size_t)r0 * K * 2,
+                                      (std::size_t)m * K * 2),
+                          yo.subview((std::size_t)r0 * N * 2,
+                                     (std::size_t)m * N * 2),
+                          K, N, m, dense);
+      }
+      return ok;
+    }
+    enc.set_function(_fn_nax_rows32[f][ki]);
+  } else {
+    enc.set_function(_fn_nax_rows[f][ki][rows > 8 ? 1 : 0]);
+  }
   enc.set_buffer(0, w);
   enc.set_buffer(1, f == 3 ? w : s);   // (unread when dense)
   enc.set_buffer(2, f == 3 ? w : b);
@@ -2419,7 +2488,8 @@ MetalQwenModel::ple_note_(const SharedBuffer* state_out, std::int64_t h0,
 bool
 MetalQwenModel::ple_rows_(std::int64_t h0, std::int64_t h1,
                           std::span<const std::int32_t> ids,
-                          SharedBuffer& out, std::string* err)
+                          SharedBuffer& out, std::string* err,
+                          std::span<const int> parent)
 {
   const Config& c = _cfg;
   const Ple& P = *_ple;
@@ -2434,15 +2504,37 @@ MetalQwenModel::ple_rows_(std::int64_t h0, std::int64_t h1,
   // token `s` back is EOS when an EOS lies strictly between it and this
   // one -- then each order's mix of the shifted tokens, hashed per head.
   std::vector<std::int64_t> rows((std::size_t)n * heads);
+  const bool tree = !parent.empty() && (int)parent.size() == n;
   for (int t = 0; t < n; ++t) {
     const int pos = t + 2;
     std::int64_t sh[8];
+    if (tree) {
+      // the token s back along t's path (then the history's two)
+      std::int64_t loc[8];
+      int x = t, past = 0;
+      for (int s = 0; s < G; ++s) {
+        if (x >= 0) {
+          loc[s] = ids[(std::size_t)x];
+          x = parent[(std::size_t)x];
+        } else {
+          loc[s] = past++ == 0 ? h1 : h0;
+        }
+      }
+      for (int s = 0; s < G; ++s) {
+        bool cut = false;
+        for (int q = 1; q <= s - 1; ++q) {
+          if (loc[q] == eos) { cut = true; }
+        }
+        sh[s] = cut ? eos : loc[s];
+      }
+    } else {
     for (int s = 0; s < G; ++s) {
       bool cut = false;
       for (int q = pos - s + 1; q <= pos - 1; ++q) {
         if (h[(std::size_t)q] == eos) { cut = true; }
       }
       sh[s] = cut ? eos : h[(std::size_t)(pos - s)];
+    }
     }
     for (int g = 2; g <= G; ++g) {
       std::int64_t mix = sh[0] * P.mult[0];
@@ -2877,6 +2969,61 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
   const Config& c = _cfg;
   const int n = (int)ids.size();
   if (n <= 0) { return {}; }
+  // A batched decode step: a context a row (HcRun::seg_cids).
+  const bool bat = !run.seg_cids.empty();
+  // Every row a DECODE row -- a decode step's, a verify's few, a batched
+  // forward's up to kHcBatchRows (kernels limited to 8 rows take them in
+  // runs of 8): the prefill's kernels never run.
+  const bool drows = n <= 8 || bat;
+  // VPIPE_QWEN_HC_BATCH_SKIP=<letters> (TIMING ONLY, wrong answers): the
+  // per-context work skipped for every context but the first -- g the
+  // linear layers, a the attention, q the QSA keys -- to price each.
+  static const std::string kBatSkip = [] {
+    const char* e = std::getenv("VPIPE_QWEN_HC_BATCH_SKIP");
+    return std::string(e != nullptr ? e : "");
+  }();
+  auto bskip = [&](char k, int t) {
+    return t > 0 && kBatSkip.find(k) != std::string::npos;
+  };
+  // Its segments: a context's rows each (a row apiece unless seg_rows).
+  const int nseg = (int)run.seg_cids.size();
+  bool seg_ok = !bat || (run.seg_rows.empty() ? nseg == n
+                         : (int)run.seg_rows.size() == nseg);
+  if (bat && seg_ok && !run.seg_rows.empty()) {
+    int tot = 0;
+    for (const int r : run.seg_rows) {
+      // (a context's rows at most 8: the GDN prework keeps a row's conv
+      // outputs and norm partials in 8-deep arrays)
+      seg_ok = seg_ok && r >= 1 && r <= 8;
+      tot += r;
+    }
+    seg_ok = seg_ok && tot == n;
+  }
+  if (bat && !run.seg_verify.empty() &&
+      (int)run.seg_verify.size() != nseg) {
+    seg_ok = false;
+  }
+  if (bat &&
+      (!seg_ok || n > kHcBatchRows ||
+       (!run.seg_rope.empty() && (int)run.seg_rope.size() != n) ||
+       run.verify != nullptr || run.mtp_in != nullptr ||
+       run.dev_ids != nullptr || run.ple_ahead != nullptr ||
+       (run.tap_layers != nullptr && run.tap_row0 != 0) ||
+       run.resid != nullptr ||
+       run.mrope_pos != nullptr || run.pick != nullptr || run.no_head ||
+       embeds != nullptr || mrope_cos != nullptr ||
+       (all_logits == nullptr && !run.all_rows) ||
+       !_decode_set.ready() || _cfg.head_dim != 256 ||
+       _cfg.rotary_dim > _cfg.head_dim ||
+       !_fn_hc_attn_prework.valid() || !_fn_hc_attn_post.valid() ||
+       // the fused linear layers' kernels (a context a dispatch)
+       _cfg.gdn_k_dim != 128 || _cfg.gdn_v_dim != 128 ||
+       _cfg.gdn_conv_kernel > 9 || _cfg.key_dim() % 128 != 0 ||
+       _cfg.gdn_v_heads * _cfg.gdn_v_dim != _cfg.value_dim() ||
+       !_cfg.gdn_gate_sigmoid || !_fn_gdn_prework.valid() ||
+       !_fn_gdn_step_ng.valid())) {
+    return {};
+  }
   // The ids on the GPU: `ids` is their count; nothing here reads them.
   const SharedBuffer* const dev = run.dev_ids;
   if (dev != nullptr &&
@@ -2903,7 +3050,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
   // The int8 prefill's split, for shapes an earlier piece recorded (as
   // forward_chunk_: its own command streams, no encoder open here; a
   // decode step's few rows never reach the int8 gate).
-  if (_i8 && n > 8 && !mtp) { _i8->tune_pending(_mc); }
+  if (_i8 && !drows && !mtp) { _i8->tune_pending(_mc); }
   if (!mtp) { tune_gdn_ndv_(n); }   // the DeltaNet step's dv rows
   const HcBlock& mixer = mtp ? _hc_mtp->mix : _hc_mix;
   const bool ple_on = _ple != nullptr && !mtp;
@@ -2993,7 +3140,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
   const bool xprof = kProfLevel >= 2 && (n > 8 || kProfLevel >= 4) && !mtp;
   XhsRun xr;
   int xring = 0;
-  const bool xhs = _xhs_ok && _xc != nullptr && !_xhs_redo &&
+  const bool xhs = !bat && _xhs_ok && _xc != nullptr && !_xhs_redo &&
                    n <= kXhsRows && !xprof && run.ple_ahead == nullptr &&
                    (xring = xhs_ring_(cx, cid)) >= 0 && xhs_begin_(xr, n);
   // the ring turned on here goes at every way out, keeping what the
@@ -3003,10 +3150,148 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     ContextManager& cx;
     ContextId cid;
     bool on, keep = false;
-    ~XRing() { if (on) { m->xhs_ring_off_(cx, cid, keep); } }
+    ~XRing() {
+      if (!on) { return; }
+      m->xhs_ring_off_(cx, cid, keep);
+      // a forward that kept its state has waited for its GPU work: the
+      // slots back to the pool, so a context between steps holds only
+      // its state (a failed one keeps them -- work may be in flight; and
+      // not in xhs_ring_off_, whose decode-step callers have only
+      // encoded)
+      if (keep) { cx.gdn_ring_free(cid); }
+    }
   } xring_off{this, cx, cid, xring > 0};
   std::int64_t ple_h0 = 0, ple_h1 = 0;
-  if (ple_on && dev == nullptr) {
+  // A segment's first row and count (a batched forward's).
+  std::vector<int> seg_r0((std::size_t)std::max(nseg, 0) + 1, 0);
+  for (int g = 0; g < nseg; ++g) {
+    seg_r0[(std::size_t)g + 1] =
+        seg_r0[(std::size_t)g] +
+        (run.seg_rows.empty() ? 1 : run.seg_rows[(std::size_t)g]);
+  }
+  auto seg_nr = [&](int g) {
+    return seg_r0[(std::size_t)g + 1] - seg_r0[(std::size_t)g];
+  };
+  // DRAFT TREES (HcRun::seg_parent): a row's depth and its ancestors (its
+  // own last) within its segment; a segment whose rows are not a chain is
+  // TREED, and runs every per-row kernel's _tree twin.
+  std::vector<int> t_depth((std::size_t)n, 0);
+  std::vector<std::array<int, 8>> t_anc((std::size_t)n);
+  std::vector<char> seg_treed((std::size_t)std::max(nseg, 0), 0);
+  if (bat && !run.seg_parent.empty()) {
+    if ((int)run.seg_parent.size() != n || !run.seg_rope.empty() ||
+        !hc_tree_ready()) {
+      return {};
+    }
+    for (int g = 0; g < nseg; ++g) {
+      const int r0 = seg_r0[(std::size_t)g], nr = seg_nr(g);
+      for (int j = 0; j < nr; ++j) {
+        const int p = run.seg_parent[(std::size_t)(r0 + j)];
+        if (j == 0 ? p != -1 : (p < 0 || p >= j)) { return {}; }
+        auto& a = t_anc[(std::size_t)(r0 + j)];
+        if (j == 0) {
+          a[0] = 0;
+          continue;
+        }
+        const int d = t_depth[(std::size_t)(r0 + p)] + 1;
+        if (d >= 8) { return {}; }
+        a = t_anc[(std::size_t)(r0 + p)];
+        a[(std::size_t)d] = j;
+        t_depth[(std::size_t)(r0 + j)] = d;
+        if (p != j - 1) { seg_treed[(std::size_t)g] = 1; }
+      }
+    }
+  }
+  const bool any_treed =
+      std::find(seg_treed.begin(), seg_treed.end(), 1) != seg_treed.end();
+  // A segment's linear-layer state in and out: ring slots 0 and 1 where
+  // its verify keeps them, else the read / write slots.
+  auto seg_ring = [&](int g) {
+    return !run.seg_verify.empty() && run.seg_verify[(std::size_t)g] &&
+           run.seg_verify[(std::size_t)g]->ring;
+  };
+  auto sconv_in = [&](int g, int L) {
+    const ContextId ci = run.seg_cids[(std::size_t)g];
+    return seg_ring(g) ? cx.conv_slot(ci, L, 0) : cx.conv_read(ci, L);
+  };
+  auto sconv_out = [&](int g, int L) {
+    const ContextId ci = run.seg_cids[(std::size_t)g];
+    return seg_ring(g) ? cx.conv_slot(ci, L, 1) : cx.conv_write(ci, L);
+  };
+  auto sssm_in = [&](int g, int L) {
+    const ContextId ci = run.seg_cids[(std::size_t)g];
+    return seg_ring(g) ? cx.ssm_slot(ci, L, 0) : cx.ssm_read(ci, L);
+  };
+  auto sssm_out = [&](int g, int L) {
+    const ContextId ci = run.seg_cids[(std::size_t)g];
+    return seg_ring(g) ? cx.ssm_slot(ci, L, 1) : cx.ssm_write(ci, L);
+  };
+  if (ple_on && bat) {
+    // Each segment after ITS context's last two tokens, into one buffer.
+    std::vector<std::int64_t> h0s((std::size_t)nseg), h1s((std::size_t)nseg);
+    std::vector<const SharedBuffer*> souts((std::size_t)nseg);
+    for (int g = 0; g < nseg; ++g) {
+      souts[(std::size_t)g] = sconv_out(g, c.ple_layer);
+      if (!ple_prev_(sconv_in(g, c.ple_layer), souts[(std::size_t)g],
+                     &h0s[(std::size_t)g], &h1s[(std::size_t)g], &pj.err)) {
+        if (sess != nullptr) { sess->warn(fmt("[qwen] PLE: {}", pj.err)); }
+        return {};
+      }
+    }
+    // (a tree's rows: each after its own path -- its parents)
+    std::vector<int> ple_par;
+    if (any_treed) {
+      ple_par.assign(run.seg_parent.begin(), run.seg_parent.end());
+    }
+    std::vector<char> ple_treed = seg_treed;
+    pj.fn = [this, h0s, h1s, souts, seg_r0, nseg, ids, n, ple_par, ple_treed,
+             &ple_emb, &pj] {
+      const std::size_t rb = (std::size_t)_cfg.ple_dim * 2;
+      ple_emb = _mc->make_shared_buffer((std::size_t)n * rb);
+      if (ple_emb.empty()) {
+        pj.ok = false;
+        pj.err = "no memory for the n-gram rows";
+        return;
+      }
+      for (int g = 0; g < nseg && pj.ok; ++g) {
+        SharedBuffer rows;
+        const int r0 = seg_r0[(std::size_t)g];
+        const int nr = seg_r0[(std::size_t)g + 1] - r0;
+        const auto part = ids.subspan((std::size_t)r0, (std::size_t)nr);
+        pj.ok = ple_rows_(h0s[(std::size_t)g], h1s[(std::size_t)g], part,
+                          rows, &pj.err,
+                          ple_treed[(std::size_t)g]
+                              ? std::span<const int>(ple_par.data() + r0,
+                                                     (std::size_t)nr)
+                              : std::span<const int>{});
+        if (!pj.ok) { break; }
+        std::memcpy(static_cast<std::uint8_t*>(ple_emb.contents()) +
+                        (std::size_t)r0 * rb,
+                    rows.contents(), (std::size_t)nr * rb);
+      }
+      if (!pj.ok) { return; }
+      for (int g = 0; g < nseg; ++g) {
+        const int r0 = seg_r0[(std::size_t)g];
+        const int nr = seg_r0[(std::size_t)g + 1] - r0;
+        ple_note_(souts[(std::size_t)g], h0s[(std::size_t)g],
+                  h1s[(std::size_t)g],
+                  ids.subspan((std::size_t)r0, (std::size_t)nr));
+      }
+    };
+    if (kPleAsync) {
+      pj.group = dispatch_group_create();
+      std::function<void()>* const job = &pj.fn;
+      dispatch_group_async(
+          pj.group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+          ^{ (*job)(); });
+    } else {
+      pj.fn();
+      if (!pj.ok) {
+        if (sess != nullptr) { sess->warn(fmt("[qwen] PLE: {}", pj.err)); }
+        return {};
+      }
+    }
+  } else if (ple_on && dev == nullptr) {
     const SharedBuffer* si = conv_in(c.ple_layer);
     const SharedBuffer* so = conv_out(c.ple_layer);
     if (!ple_prev_(si, so, &ple_h0, &ple_h1, &pj.err)) {
@@ -3052,7 +3337,148 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
   struct Chunk { std::size_t page_off; int slot, src_off, cnt; };
   std::vector<Chunk> chunks;
   int q_offset = -1;
-  for (int written = 0; written < n;) {
+  // A batched forward's rows, a segment of a context each: each row's KV
+  // slot and position, its segment's page table (a region of _hc_bpgt)
+  // and whether that context's keys lie in page order.
+  struct Seg {
+    ContextId cid;
+    int row0 = 0, nrows = 1, pos0 = 0, n_pages = 0, pt_uniform = 0;
+    std::size_t pgt_off = 0;
+  };
+  struct Row {
+    int seg = 0, pos = 0, rpos = 0;
+    std::size_t page_off = 0;
+    int slot = 0;
+  };
+  std::vector<Seg> segs;
+  std::vector<Row> rows_of;
+  const std::size_t bpgt_stride = (std::size_t)cx.max_pages() * 3;
+  auto seg_rollback = [&] {
+    for (const Seg& done : segs) { cx.kv_rollback(done.cid, done.nrows); }
+  };
+  if (bat) {
+    if (_hc_bpgt.empty() ||
+        _hc_bpgt.byte_size() < (std::size_t)kHcBatchRows * bpgt_stride * 4) {
+      _hc_bpgt = _mc->make_shared_buffer((std::size_t)kHcBatchRows *
+                                         bpgt_stride * 4);
+      if (_hc_bpgt.empty()) { return {}; }
+    }
+    const int ptk = cx.page_tokens();
+    rows_of.resize((std::size_t)n);
+    for (int g = 0; g < nseg; ++g) {
+      Seg sg;
+      sg.cid = run.seg_cids[(std::size_t)g];
+      sg.row0 = seg_r0[(std::size_t)g];
+      sg.nrows = seg_nr(g);
+      for (int j = 0; j < sg.nrows; ++j) {
+        ContextManager::AppendSlot s = cx.append(sg.cid, 1);
+        if (!s.valid()) {
+          if (j > 0) { cx.kv_rollback(sg.cid, j); }
+          seg_rollback();
+          return {};
+        }
+        if (j == 0) { sg.pos0 = s.position; }
+        const int t = sg.row0 + j;
+        Row& rw = rows_of[(std::size_t)t];
+        rw.seg = g;
+        rw.page_off = (std::size_t)s.page_id.v * cx.page_stride_bytes();
+        rw.slot = s.slot_offset;
+        // (a tree's row: its LOGICAL position, the pos0 + its depth a
+        // decode of its path would have it at; its K/V at its own slot)
+        rw.pos = seg_treed[(std::size_t)g]
+                     ? sg.pos0 + t_depth[(std::size_t)t] : s.position;
+        // (a negative position: the KV slot's, as decode_batched_step's)
+        rw.rpos = run.seg_rope.empty() || run.seg_rope[(std::size_t)t] < 0
+                      ? rw.pos : run.seg_rope[(std::size_t)t];
+      }
+      sg.pgt_off = (std::size_t)g * bpgt_stride * 4;
+      auto* pt = reinterpret_cast<std::int32_t*>(
+          static_cast<std::uint8_t*>(_hc_bpgt.contents()) + sg.pgt_off);
+      sg.n_pages = cx.fill_page_table(sg.cid, pt);
+      sg.pt_uniform = 1;
+      for (int p = 0; p < sg.n_pages && sg.pt_uniform != 0; ++p) {
+        if (pt[p * 3 + 2] != p * ptk ||
+            (p + 1 < sg.n_pages && pt[p * 3 + 1] != ptk)) {
+          sg.pt_uniform = 0;
+        }
+      }
+      segs.push_back(sg);
+    }
+  }
+  // A tree's tables: [n][17] the attention's (depth, each ancestor's
+  // element offset in a pool at kv head 0 -- its page's start and slot),
+  // [n][12] the linear layers' and the n-gram conv's (depth, each
+  // ancestor's row within its segment, the state snapshot to keep after
+  // the row and to start it from). A row with a later child that is not
+  // the next row keeps its state (a branch: at most 3 in 8 rows, each with
+  // two children or more); a row whose parent is not the row before
+  // starts from its parent's. Snapshots: 4 a treed segment, in its order.
+  const std::size_t snap_n = (std::size_t)c.gdn_v_heads * c.gdn_v_dim *
+                             c.gdn_k_dim;
+  std::vector<int> seg_snap((std::size_t)std::max(nseg, 0), -1);
+  if (any_treed) {
+    auto grow = [&](SharedBuffer& b, std::size_t bytes) {
+      if (b.empty() || b.byte_size() < bytes) {
+        b = _mc->make_shared_buffer(bytes);
+      }
+      return !b.empty();
+    };
+    int ntree = 0;
+    for (int g = 0; g < nseg; ++g) {
+      if (seg_treed[(std::size_t)g]) { seg_snap[(std::size_t)g] = ntree++; }
+    }
+    if (!grow(_hc_ttab, (std::size_t)n * 17 * 4) ||
+        !grow(_hc_gtab, (std::size_t)n * 12 * 4) ||
+        !grow(_hc_snap, (std::size_t)ntree * 4 * snap_n * 4)) {
+      seg_rollback();
+      return {};
+    }
+    auto* tt = static_cast<std::int32_t*>(_hc_ttab.contents());
+    auto* gt = static_cast<std::int32_t*>(_hc_gtab.contents());
+    const int D0 = c.head_dim;
+    for (int g = 0; g < nseg; ++g) {
+      const int r0 = seg_r0[(std::size_t)g], nr = seg_nr(g);
+      std::array<int, 8> slot;
+      slot.fill(-1);
+      int ns = 0;
+      for (int j = 0; j < nr && seg_treed[(std::size_t)g]; ++j) {
+        for (int q = j + 2; q < nr; ++q) {
+          if (run.seg_parent[(std::size_t)(r0 + q)] == j) {
+            slot[(std::size_t)j] = ns++;
+            break;
+          }
+        }
+      }
+      if (ns > 4) {
+        seg_rollback();
+        return {};
+      }
+      for (int j = 0; j < nr; ++j) {
+        const int t = r0 + j;
+        const int d = t_depth[(std::size_t)t];
+        std::int32_t* e = tt + (std::size_t)t * 17;
+        std::int32_t* f = gt + (std::size_t)t * 12;
+        e[0] = d;
+        f[0] = d;
+        for (int k = 0; k <= d; ++k) {
+          const Row& ra = rows_of[(std::size_t)(r0 + t_anc[(std::size_t)t]
+                                                           [(std::size_t)k])];
+          e[1 + k] = (std::int32_t)(ra.page_off / 2 + (std::size_t)ra.slot *
+                                    D0);
+          f[1 + k] = t_anc[(std::size_t)t][(std::size_t)k];
+        }
+        const int p = run.seg_parent.empty()
+                          ? j - 1 : run.seg_parent[(std::size_t)t];
+        f[9] = slot[(std::size_t)j];
+        f[10] = j > 0 && p != j - 1 ? slot[(std::size_t)p] : -1;
+        if (f[10] < 0 && j > 0 && p != j - 1) {
+          seg_rollback();
+          return {};
+        }
+      }
+    }
+  }
+  for (int written = bat ? n : 0; written < n;) {
     const int cap = cx.next_append_capacity(cid);
     const int cnt = std::min(n - written, cap);
     ContextManager::AppendSlot s = cx.append(cid, cnt);
@@ -3093,8 +3519,23 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
   }
 
   SharedBuffer xg;
-  if (embeds == nullptr && dev != nullptr) {
-    // gathered from the GPU's ids in the stream, below
+  // The host's ids gathered IN THE STREAM too (encode_embed_ids_: the
+  // muxer's kernel and table, the same rows): fetch_text made a queue of
+  // its own a call and waited for it -- ~0.5 ms of every decode step on
+  // an M5 Ultra before its first dispatch was encoded.
+  // VPIPE_QWEN_HC_EMBED_QUEUE=1 keeps fetch_text (an A/B).
+  static const bool kEmbedQueue =
+      std::getenv("VPIPE_QWEN_HC_EMBED_QUEUE") != nullptr;
+  SharedBuffer host_ids;
+  if (embeds == nullptr && dev == nullptr && !kEmbedQueue &&
+      embed_in_stream_ok_()) {
+    host_ids = _mc->make_shared_buffer((std::size_t)n * 4);
+    if (!host_ids.empty()) {
+      std::memcpy(host_ids.contents(), ids.data(), (std::size_t)n * 4);
+    }
+  }
+  if (embeds == nullptr && (dev != nullptr || !host_ids.empty())) {
+    // gathered from the ids in the stream, below
     xg = _mc->make_shared_buffer((std::size_t)n * c.hidden * 2);
   } else if (embeds == nullptr) {
     xg = _muxer->fetch_text(ids);
@@ -3196,7 +3637,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
   auto* const f_ph = hcf_dense ? _fn_hcf_pre_half_d : _fn_hcf_pre_half;
   auto& f_ua = hcf_dense ? _fn_hcf_up_all_d : _fn_hcf_up_all;
   const bool hcf =
-      !kHcfOff && n <= 8 && S == 4 && (H == 2560 || H == 2048) &&
+      !kHcfOff && drows && S == 4 && (H == 2560 || H == 2048) &&
       R % 64 == 0 && R <= 512 && H % (8 << kHcfH) == 0 &&
       (blocks_q || hcf_dense) && f_pre[kHcfA].valid() &&
       f_up[kHcfH].valid();
@@ -3216,7 +3657,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     return e != nullptr && std::atoi(e) == 0;
   }();
   const bool hcp =
-      !kHcpOff && !hcf && n > 8 && _use_mma && n >= _mma_min_m &&
+      !kHcpOff && !hcf && !drows && _use_mma && n >= _mma_min_m &&
       S == 4 && H % 64 == 0 && H <= 4096 && blocks_q &&
       (c.hc_group == 32 || c.hc_group == 64) && _fn_dequant8.valid() &&
       _fn_hc_rms8_pre.valid() && _fn_hc_down_silu.valid() &&
@@ -3254,8 +3695,23 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     gvn_own = sbuf((std::size_t)n * SH);
     if (verify != nullptr) { verify->gvn = buf((std::size_t)n * SH); }
   }
+  // A batched forward's segments keep their rows' gated n-gram streams
+  // (a replay reads them): one buffer, a window of it each.
+  SharedBuffer bat_gvn;
+  if (ple_on && bat && !run.seg_verify.empty()) {
+    bat_gvn = buf((std::size_t)n * SH);
+    if (bat_gvn.empty()) { seg_rollback(); return {}; }
+    for (int g = 0; g < nseg; ++g) {
+      if (HcVerify* v = run.seg_verify[(std::size_t)g]) {
+        v->gvn = bat_gvn.subview(
+            (std::size_t)seg_r0[(std::size_t)g] * SH * 2,
+            (std::size_t)seg_nr(g) * SH * 2);
+      }
+    }
+  }
   const SharedBuffer& gvn =
-      verify != nullptr && ple_on ? verify->gvn : gvn_own;
+      !bat_gvn.empty() ? bat_gvn
+      : verify != nullptr && ple_on ? verify->gvn : gvn_own;
   if (ple_on && dev != nullptr) {
     ple_emb = sbuf((std::size_t)n * c.ple_dim);
   }
@@ -3323,9 +3779,19 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     qtd = sbuf((std::size_t)r_s * qd + (std::size_t)32 * D);
     atd = sbuf((std::size_t)r_s * qd);
   }
-  const int nb_cap = (q_offset + n) / std::max(ratio, 1);
+  // A batched step: a context's row at a time, so the scores are one
+  // row's, at the longest context's block count.
+  int bat_far = 0;                 // the furthest position among its rows
+  bool bat_sparse = false;         // a row past budget + ratio - 1
+  for (const Row& rw : rows_of) {
+    bat_far = std::max(bat_far, rw.pos);
+    bat_sparse = bat_sparse || (qsa && rw.pos >= thr);
+  }
+  const int nb_cap = bat ? (bat_far + 1) / std::max(ratio, 1)
+                         : (q_offset + n) / std::max(ratio, 1);
   const int qrb =
-      std::min(qsa_batch_rows_(q_offset + n, ratio, sel_w), n - r_s);
+      bat ? (bat_sparse ? 1 : 0)
+          : std::min(qsa_batch_rows_(q_offset + n, ratio, sel_w), n - r_s);
   SharedBuffer ixb, ixq, qs_sc, qs_sel, qs_nsel, qpos, qs_part;
   // A decode step's and a verify's sparse rows: their selected keys in
   // chunks over many threadgroups, then combined (qsa_attn_part_f16).
@@ -3348,10 +3814,10 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     return e != nullptr ? std::atoi(e) : 1;
   }();
   const int qs_nch = (sel_w + kQsaChunk - 1) / kQsaChunk;
-  const bool qtwo = qsa && kQsaTwo > 0 && n <= 8 && 8 * kblk <=
+  const bool qtwo = qsa && kQsaTwo > 0 && drows && 8 * kblk <=
                     kQsaTopkChunk && _fn_qsa_topk_chunk.valid() &&
                     _fn_qsa_topk_merge.valid();
-  const bool qpart = qsa && kQsaPart && n <= 8 && D <= 256 &&
+  const bool qpart = qsa && kQsaPart && drows && D <= 256 &&
                      qs_nch <= 64 && _fn_qsa_attn_part.valid() &&
                      _fn_qsa_attn_comb.valid();
   if (qsa) {
@@ -3364,7 +3830,8 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     for (int i = 0; i < n; ++i) {
       for (int a = 0; a < 3; ++a) {
         qp[(std::size_t)i * 3 + a] =
-            run.mrope_pos != nullptr
+            bat ? rows_of[(std::size_t)i].rpos
+            : run.mrope_pos != nullptr
                 ? run.mrope_pos[(std::size_t)a * n + i] : rpos0 + i;
       }
     }
@@ -3486,9 +3953,9 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     // on an M5 past its floor, else the steel GEMM) or a dense one (no
     // scales; a verify's few rows each as a decode step's one, as the
     // dense router's).
-    auto mm = [&](const SharedBuffer& w, const SharedBuffer& s,
-                  const SharedBuffer& b, const SharedBuffer& xin,
-                  const SharedBuffer& yo, int Kk, int N, int rows) {
+    auto mm_one = [&](const SharedBuffer& w, const SharedBuffer& s,
+                      const SharedBuffer& b, const SharedBuffer& xin,
+                      const SharedBuffer& yo, int Kk, int N, int rows) {
       // A decode's or a verify's few rows on the matrix units, every
       // format (hc_nax_rows_): one kernel whatever the rows.
       if (hc_nax_rows_(enc, w, s, b, xin, yo, Kk, N, rows)) { return; }
@@ -3601,12 +4068,30 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
       enc.dispatch({(unsigned)(((N + 31) / 32) * 32),
                     (unsigned)(((rows + 31) / 32) * 2), 2}, {32, 2, 2});
     };
+    // A batched forward's rows past 8 a projection the matrix-unit rows
+    // do not take: in runs of 8 (each run's rows decode rows).
+    auto mm = [&](const SharedBuffer& w, const SharedBuffer& s,
+                  const SharedBuffer& b, const SharedBuffer& xin,
+                  const SharedBuffer& yo, int Kk, int N, int rows) {
+      if (rows <= 8 || !drows ||
+          hc_nax_rows_(enc, w, s, b, xin, yo, Kk, N, rows)) {
+        if (rows <= 8 || !drows) { mm_one(w, s, b, xin, yo, Kk, N, rows); }
+        return;
+      }
+      for (int r0 = 0; r0 < rows; r0 += 8) {
+        const int m = std::min(8, rows - r0);
+        mm_one(w, s, b,
+               xin.subview((std::size_t)r0 * Kk * 2, (std::size_t)m * Kk * 2),
+               yo.subview((std::size_t)r0 * N * 2, (std::size_t)m * N * 2),
+               Kk, N, m);
+      }
+    };
     // Grouped RMS with f32 (1 + w): `groups` H-wide groups a row.
     auto grms = [&](const SharedBuffer& xin, const SharedBuffer& w,
                     const SharedBuffer& yo, int Hd, int groups, int rows) {
       // A prefill's rows: 8 values a load (a decode step and a verify
       // keep the other kernel's sums).
-      const bool v8 = n > 8 && Hd % 8 == 0 && Hd <= 4096 &&
+      const bool v8 = !drows && Hd % 8 == 0 && Hd <= 4096 &&
                       _fn_hc_rms8.valid();
       enc.set_function(v8 ? _fn_hc_rms8 : _fn_hc_rms);
       enc.set_buffer(0, xin); enc.set_buffer(1, w); enc.set_buffer(2, yo);
@@ -3819,7 +4304,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
       mark3(kSecHcInj);
       grms(X, b.norm, hcn, H, S, n);
       mark3(kSecHcNorm);
-      if (b.inject && n > 8) {
+      if (b.inject && !drows) {
         // A prefill: the matrix's down rows and its injection's as views,
         // apart -- one 324-wide GEMM pads a sixth 64-wide int8 tile, the
         // injection's GEMV is cheaper.
@@ -3853,7 +4338,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
         enc.set_buffer(2, inj);
       }
       enc.set_constant(3, R); enc.set_constant(4, S); enc.set_constant(5, n);
-      enc.set_constant(6, b.inject && n > 8 ? 1 : 0);
+      enc.set_constant(6, b.inject && !drows ? 1 : 0);
       enc.dispatch({(unsigned)(n * (R + S)), 1, 1}, {256, 1, 1});
       mark3(kSecHcIp);
       mm(b.uw, b.us, b.ub, hcd, hcu, R, SH, n);
@@ -3879,6 +4364,8 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
 
     if (dev != nullptr && embeds == nullptr) {
       (void)encode_embed_ids_(enc, *dev, 0, xg, n);
+    } else if (!host_ids.empty()) {
+      (void)encode_embed_ids_(enc, host_ids, 0, xg, n);
     }
     if (mtp) {
       // The head's streams: fc_hidden of each stream of the normed main
@@ -3936,8 +4423,8 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
         }
         hc_flush();
         // X += gv + silu(conv(gvn)): the n-gram rows gated per stream.
-        const SharedBuffer& cs = *conv_in(L);
-        const SharedBuffer& cs_out = *conv_out(L);
+        const SharedBuffer* csp = bat ? nullptr : conv_in(L);
+        const SharedBuffer* csop = bat ? nullptr : conv_out(L);
         mm(_ple->kvw, _ple->kvs, _ple->kvb, ple_emb, kvp, c.ple_dim, SH + H,
            n);
         enc.set_function(_fn_ple_gate);
@@ -3948,20 +4435,52 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
         enc.set_constant(7, H); enc.set_constant(8, S);
         enc.set_constant(9, eps);
         enc.dispatch({256, (unsigned)S, (unsigned)n}, {256, 1, 1});
+        if (bat) {
+          // each segment over its own context's conv history
+          for (int g = 0; g < nseg; ++g) {
+            const int nr = seg_nr(g);
+            const std::size_t ro = (std::size_t)seg_r0[(std::size_t)g] *
+                                   SH * 2;
+            const SharedBuffer& si = *sconv_in(g, L);
+            const SharedBuffer& so = *sconv_out(g, L);
+            const bool tg_ = seg_treed[(std::size_t)g] != 0;
+            enc.set_function(tg_ ? _fn_ple_conv_tree : _fn_ple_conv);
+            if (tg_) {
+              enc.set_buffer(9, _hc_gtab,
+                             (std::size_t)seg_r0[(std::size_t)g] * 12 * 4);
+            }
+            enc.set_buffer(0, X, ro); enc.set_buffer(1, gv, ro);
+            enc.set_buffer(2, gvn, ro);
+            enc.set_buffer(3, si, _ple->hist_off);
+            enc.set_buffer(4, _ple->conv);
+            enc.set_constant(5, SH); enc.set_constant(6, nr);
+            enc.set_constant(7, c.ple_conv_kernel);
+            enc.set_constant(8, c.ple_ngram);
+            enc.dispatch({(unsigned)SH, (unsigned)nr, 1}, {256, 1, 1});
+            enc.set_function(_fn_ple_state);
+            enc.set_buffer(0, si, _ple->hist_off);
+            enc.set_buffer(1, gvn, ro);
+            enc.set_buffer(2, so, _ple->hist_off);
+            enc.set_constant(3, SH); enc.set_constant(4, nr);
+            enc.set_constant(5, _ple->hist);
+            enc.dispatch({(unsigned)SH, 1, 1}, {256, 1, 1});
+          }
+        } else {
         enc.set_function(_fn_ple_conv);
         enc.set_buffer(0, X); enc.set_buffer(1, gv); enc.set_buffer(2, gvn);
-        enc.set_buffer(3, cs, _ple->hist_off);
+        enc.set_buffer(3, *csp, _ple->hist_off);
         enc.set_buffer(4, _ple->conv);
         enc.set_constant(5, SH); enc.set_constant(6, n);
         enc.set_constant(7, c.ple_conv_kernel);
         enc.set_constant(8, c.ple_ngram);
         enc.dispatch({(unsigned)SH, (unsigned)n, 1}, {256, 1, 1});
         enc.set_function(_fn_ple_state);
-        enc.set_buffer(0, cs, _ple->hist_off); enc.set_buffer(1, gvn);
-        enc.set_buffer(2, cs_out, _ple->hist_off);
+        enc.set_buffer(0, *csp, _ple->hist_off); enc.set_buffer(1, gvn);
+        enc.set_buffer(2, *csop, _ple->hist_off);
         enc.set_constant(3, SH); enc.set_constant(4, n);
         enc.set_constant(5, _ple->hist);
         enc.dispatch({(unsigned)SH, 1, 1}, {256, 1, 1});
+        }
       }
       if (ple_on && L == c.ple_layer) { mark(kSecPle); }
       hc_pre(ly.hc_attn, hn);
@@ -4017,8 +4536,13 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
         const bool set_attn = kHcSet && af && r_s == n && !part_dense &&
                               _decode_set.ready() && Hq == c.n_heads &&
                               Hkv == c.n_kv_heads;
+        if (!bat) {
         if (af) {
-          struct KvRows { std::uint32_t rb[8]; } kvr{};
+          struct KvRows {
+            std::uint32_t rb[8];
+            std::int32_t pos[8];
+          } kvr{};
+          for (int t = 0; t < n; ++t) { kvr.pos[t] = rpos0 + t; }
           for (const Chunk& ch : chunks) {
             for (int t = ch.src_off; t < ch.src_off + ch.cnt; ++t) {
               kvr.rb[t] = (std::uint32_t)(ch.page_off / 2 +
@@ -4116,8 +4640,9 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
           if (n == 1) {
             _decode_set.dispatch(enc, a);
           } else if (one) {
-            // partials [rows, Hq, 256 splits, D] (and m / l), kept
-            const std::size_t rp = (std::size_t)n * Hq * 256;
+            // partials [rows, Hq, kMaxSplit splits, D] (and m / l), kept
+            const std::size_t rp =
+                (std::size_t)n * Hq * DecodeGqaAttnSet::kMaxSplit;
             auto grow = [&](SharedBuffer& b, std::size_t bytes) {
               if (b.empty() || b.byte_size() < bytes) {
                 b = _mc->make_shared_buffer(bytes);
@@ -4379,6 +4904,313 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
           enc.set_buffer(2, att); enc.set_constant(3, n * qd);
           enc.dispatch({(unsigned)(n * qd), 1, 1}, {256, 1, 1});
         }
+        } else {
+          // A BATCHED STEP: every row's q / k / v in one launch, each
+          // row's K / V into its own context's slot, turned at its own
+          // position; then each context's keys and attention apart.
+          struct KvRows {
+            std::uint32_t rb[8];
+            std::int32_t pos[8];
+          };
+          struct {
+            std::uint32_t rb[kHcBatchRows];
+            std::int32_t pos[kHcBatchRows];
+          } kvr{};
+          for (int t = 0; t < n; ++t) {
+            const Row& rw = rows_of[(std::size_t)t];
+            kvr.rb[t] = (std::uint32_t)(rw.page_off / 2 +
+                                        (std::size_t)rw.slot * D);
+            kvr.pos[t] = rw.rpos;
+          }
+          const int zero = 0, one = 1;
+          // (in runs of 8 rows: the kernel's row table holds 8)
+          for (int r0 = 0; r0 < n; r0 += 8) {
+            const int m = std::min(8, n - r0);
+            KvRows kv8{};
+            for (int t = 0; t < m; ++t) {
+              kv8.rb[t] = kvr.rb[r0 + t];
+              kv8.pos[t] = kvr.pos[r0 + t];
+            }
+            enc.set_function(_fn_hc_attn_prework);
+            enc.set_buffer(0, qfull, (std::size_t)r0 * Nfqkv * 2);
+            enc.set_buffer(1, ly.q_norm);
+            enc.set_buffer(2, ly.k_norm); enc.set_buffer(3, _inv_freq);
+            enc.set_buffer(4, qt, (std::size_t)r0 * Hq * D * 2);
+            enc.set_buffer(5, kp);
+            enc.set_buffer(6, vp);
+            enc.set_constant(7, m); enc.set_constant(8, Nfqkv);
+            enc.set_constant(9, Hq); enc.set_constant(10, Hkv);
+            enc.set_constant(11, c.rotary_dim); enc.set_constant(12, zero);
+            enc.set_constant(13, page_tokens); enc.set_constant(14, eps);
+            enc.set_constant(15, kv8);
+            enc.set_constant(16, one);         // q row-major [n, Hq, D]
+            enc.dispatch({256, (unsigned)(Hq + 2 * Hkv), (unsigned)m},
+                         {256, 1, 1});
+          }
+          const int f = qsa ? full_ord[(std::size_t)L] : 0;
+          const SharedBuffer* xkp = qsa ? cx.kpool(nL + f / 4) : nullptr;
+          const SharedBuffer* xvp = qsa ? cx.vpool(nL + f / 4) : nullptr;
+          const int xhead = (f % 4) / 2, xoff = ((f % 4) % 2) * qdim;
+          if (qsa) {
+            mm(ly.ixw, ly.ixs, ly.ixb, hn, ixb, H, qW, n);
+            for (int g = 0; g < nseg; ++g) {
+              if (bskip('q', g)) { continue; }
+              const Seg& sg = segs[(std::size_t)g];
+              const int nr = sg.nrows;
+              const bool tg_ = seg_treed[(std::size_t)g] != 0;
+              enc.set_function(tg_ ? _fn_qsa_store_tree : _fn_qsa_store);
+              if (tg_) {
+                enc.set_buffer(17, _hc_ttab, (std::size_t)sg.row0 * 17 * 4);
+              }
+              enc.set_buffer(0, ixb, (std::size_t)sg.row0 * qW * 2);
+              enc.set_buffer(1, *xkp);
+              enc.set_buffer(2, _hc_bpgt, sg.pgt_off);
+              enc.set_constant(3, sg.n_pages);
+              enc.set_constant(4, page_tokens);
+              enc.set_constant(5, Hkv); enc.set_constant(6, D);
+              enc.set_constant(7, sg.pos0); enc.set_constant(8, qW);
+              enc.set_constant(9, qh * qdim); enc.set_constant(10, xhead);
+              enc.set_constant(11, xoff); enc.set_constant(12, qdim);
+              enc.set_constant(13, nr);
+              enc.set_buffer(14, *xvp);
+              enc.set_buffer(15, qpos, (std::size_t)sg.row0 * 3 * 4);
+              enc.set_constant(16, ratio);
+              enc.dispatch({(unsigned)qdim, (unsigned)nr, 1},
+                           {(unsigned)qdim, 1, 1});
+              const int b0 = sg.pos0 / ratio, b1 = (sg.pos0 + nr) / ratio;
+              if (tg_) {
+                // the blocks its rows end, each along its row's path, at
+                // that row's slot
+                enc.set_function(_fn_qsa_pool_tree);
+                enc.set_buffer(0, *xkp); enc.set_buffer(1, *xvp);
+                enc.set_buffer(2, _hc_bpgt, sg.pgt_off);
+                enc.set_buffer(3, ly.ix_kn);
+                enc.set_buffer(4, _inv_freq);
+                enc.set_constant(5, sg.n_pages);
+                enc.set_constant(6, page_tokens);
+                enc.set_constant(7, Hkv); enc.set_constant(8, D);
+                enc.set_constant(9, xhead); enc.set_constant(10, xoff);
+                enc.set_constant(11, qdim); enc.set_constant(12, ratio);
+                enc.set_constant(13, sg.pos0);
+                enc.set_constant(14, c.rotary_dim);
+                enc.set_buffer(15, _hc_axis); enc.set_constant(16, eps);
+                enc.set_buffer(17, _hc_ttab, (std::size_t)sg.row0 * 17 * 4);
+                enc.dispatch({(unsigned)(qdim * nr), 1, 1},
+                             {(unsigned)qdim, 1, 1});
+              } else if (b1 > b0) {
+                enc.set_function(_fn_qsa_pool);
+                enc.set_buffer(0, *xkp); enc.set_buffer(1, *xvp);
+                enc.set_buffer(2, _hc_bpgt, sg.pgt_off);
+                enc.set_buffer(3, ly.ix_kn);
+                enc.set_buffer(4, _inv_freq);
+                enc.set_constant(5, sg.n_pages);
+                enc.set_constant(6, page_tokens);
+                enc.set_constant(7, Hkv); enc.set_constant(8, D);
+                enc.set_constant(9, xhead); enc.set_constant(10, xoff);
+                enc.set_constant(11, qdim); enc.set_constant(12, ratio);
+                enc.set_constant(13, b0);
+                enc.set_constant(14, c.rotary_dim);
+                enc.set_buffer(15, _hc_axis); enc.set_constant(16, eps);
+                enc.dispatch({(unsigned)(qdim * (b1 - b0)), 1, 1},
+                             {(unsigned)qdim, 1, 1});
+              }
+            }
+          }
+          mark(kSecAttnPre);
+          if (bat_sparse) {
+            // every row's index query (row-local), for the sparse rows
+            enc.set_function(_fn_qsa_query);
+            enc.set_buffer(0, ixb); enc.set_buffer(1, ixq);
+            enc.set_buffer(2, ly.ix_qn); enc.set_buffer(3, _inv_freq);
+            enc.set_constant(4, qW); enc.set_constant(5, qdim);
+            enc.set_constant(6, qh); enc.set_constant(7, c.rotary_dim);
+            enc.set_buffer(8, qpos); enc.set_constant(9, eps);
+            enc.set_buffer(10, _hc_axis);
+            enc.dispatch({(unsigned)qdim, (unsigned)qh, (unsigned)n},
+                         {(unsigned)qdim, 1, 1});
+          }
+          // The rows under the budget: a decode step's attention each,
+          // at its context's keys -- every row's partials, then every
+          // row's merge, each set at once (dispatch_many: partials of
+          // their own). VPIPE_QWEN_HC_BATCH_ATTN_SERIAL=1 runs them a row
+          // after another through the set's own scratch (an A/B; the same
+          // bits).
+          static const bool kAttnSerial =
+              std::getenv("VPIPE_QWEN_HC_BATCH_ATTN_SERIAL") != nullptr;
+          std::vector<DecodeGqaAttnSet::Attn> dense_rows;
+          for (int t = 0; t < n; ++t) {
+            const Row& rw = rows_of[(std::size_t)t];
+            const Seg& sg = segs[(std::size_t)rw.seg];
+            if ((qsa && rw.pos >= thr) || bskip('a', rw.seg)) { continue; }
+            const std::size_t qo = (std::size_t)t * Hq * D * 2;
+            DecodeGqaAttnSet::Attn a;
+            a.q = &qt; a.q_off = qo;
+            a.kpool = &kp; a.vpool = &vp;
+            a.out = &at; a.out_off = qo;
+            a.page_table = &_hc_bpgt; a.pgt_off = sg.pgt_off;
+            a.pos = rw.pos; a.page_tokens = page_tokens;
+            a.n_pages = sg.n_pages; a.scale = scale;
+            if (seg_treed[(std::size_t)rw.seg]) {
+              a.tree = &_hc_ttab;
+              a.tree_off = (std::size_t)t * 17 * 4;
+              a.tree_depth = t_depth[(std::size_t)t];
+            }
+            dense_rows.push_back(a);
+          }
+          if (kAttnSerial || dense_rows.size() == 1) {
+            for (const auto& a : dense_rows) { _decode_set.dispatch(enc, a); }
+          } else if (!dense_rows.empty()) {
+            // partials at each row's own split, in runs within what
+            // hc_run_bytes books (kSetRows rows at kMaxSplit)
+            const std::span<const DecodeGqaAttnSet::Attn> ds(
+                dense_rows.data(), dense_rows.size());
+            const std::size_t cap = std::min(
+                _decode_set.splits_of(ds),
+                (std::size_t)kSetRows * DecodeGqaAttnSet::kMaxSplit);
+            const std::size_t rp = cap * (std::size_t)Hq;
+            auto grow = [&](SharedBuffer& b, std::size_t bytes) {
+              if (b.empty() || b.byte_size() < bytes) {
+                b = _mc->make_shared_buffer(bytes);
+              }
+            };
+            grow(_hc_set_o, rp * D * 4);
+            grow(_hc_set_m, rp * 4);
+            grow(_hc_set_l, rp * 4);
+            _decode_set.dispatch_many(enc, ds, _hc_set_o, _hc_set_m,
+                                      _hc_set_l, cap);
+          }
+          for (int t = 0; t < n; ++t) {
+            const Row& rw = rows_of[(std::size_t)t];
+            const Seg& sg = segs[(std::size_t)rw.seg];
+            const std::size_t qo = (std::size_t)t * Hq * D * 2;
+            if (!(qsa && rw.pos >= thr) || bskip('a', rw.seg)) { continue; }
+            // past the budget: the blocks the indexer picks
+            const int nbm = (rw.pos + 1) / ratio;
+            const bool trw = seg_treed[(std::size_t)rw.seg] != 0;
+            const bool ssimd = qdim <= 128 && qdim % 32 == 0 &&
+                               _fn_qsa_score_simd.valid();
+            if (trw) {
+              // (hc_tree_ready asked for the simdgroup twin: d fits it)
+              enc.set_function(_fn_qsa_score_simd_tree);
+              enc.set_buffer(16, _hc_ttab, (std::size_t)t * 17 * 4);
+            } else {
+              enc.set_function(ssimd ? _fn_qsa_score_simd : _fn_qsa_score);
+            }
+            enc.set_buffer(0, ixq, (std::size_t)t * qh * qdim * 2);
+            enc.set_buffer(1, *xvp);
+            enc.set_buffer(2, _hc_bpgt, sg.pgt_off);
+            enc.set_buffer(3, qs_sc);
+            enc.set_constant(4, sg.n_pages);
+            enc.set_constant(5, page_tokens);
+            enc.set_constant(6, Hkv); enc.set_constant(7, D);
+            enc.set_constant(8, xhead); enc.set_constant(9, xoff);
+            enc.set_constant(10, qdim); enc.set_constant(11, qh);
+            enc.set_constant(12, ratio); enc.set_constant(13, rw.pos);
+            enc.set_constant(14, zero); enc.set_constant(15, nbm);
+            if (ssimd || trw) {
+              enc.dispatch({32u * (unsigned)nbm, 1, 1}, {256, 1, 1});
+            } else {
+              enc.dispatch({(unsigned)nbm, 1, 1}, {256, 1, 1});
+            }
+            const int nch = (nbm + kQsaTopkChunk - 1) / kQsaTopkChunk;
+            if (qtwo && (kQsaTwo > 1 || nch >= 8)) {
+              const int Rr = std::clamp(3 * kblk / 2 / nch, 1,
+                                        std::min(kblk, 3072 / nch));
+              const std::size_t ck = (std::size_t)nch * kblk;
+              SharedBuffer tkk = si32n(ck), tkp = si32n(ck);
+              SharedBuffer tkt = si32n((std::size_t)nch);
+              SharedBuffer tkr = si32n((std::size_t)nch * Rr);
+              enc.set_function(_fn_qsa_topk_chunk);
+              enc.set_buffer(0, qs_sc); enc.set_buffer(1, tkk);
+              enc.set_buffer(2, tkp); enc.set_buffer(3, tkt);
+              enc.set_buffer(4, tkr);
+              enc.set_constant(5, nbm); enc.set_constant(6, kblk);
+              enc.set_constant(7, Rr); enc.set_constant(8, ratio);
+              enc.set_constant(9, rw.pos); enc.set_constant(10, zero);
+              enc.dispatch({256u * (unsigned)nch, 1, 1}, {256, 1, 1});
+              enc.set_function(_fn_qsa_topk_merge);
+              enc.set_buffer(0, tkk); enc.set_buffer(1, tkp);
+              enc.set_buffer(2, tkt); enc.set_buffer(3, tkr);
+              enc.set_buffer(4, qs_sel); enc.set_buffer(5, qs_nsel);
+              enc.set_constant(6, nbm); enc.set_constant(7, kblk);
+              enc.set_constant(8, Rr); enc.set_constant(9, ratio);
+              enc.set_constant(10, rw.pos); enc.set_constant(11, zero);
+              enc.dispatch({256u, 1, 1}, {256, 1, 1});
+              ++_qsa_two;
+            } else {
+              enc.set_function(_fn_qsa_select);
+              enc.set_buffer(0, qs_sc); enc.set_buffer(1, qs_sel);
+              enc.set_buffer(2, qs_nsel);
+              enc.set_constant(3, nbm); enc.set_constant(4, kblk);
+              enc.set_constant(5, ratio); enc.set_constant(6, rw.pos);
+              enc.set_constant(7, zero);
+              enc.dispatch({256u, 1, 1}, {256, 1, 1});
+            }
+            if (qpart) {
+              enc.set_function(trw ? _fn_qsa_attn_part_tree
+                                   : _fn_qsa_attn_part);
+              if (trw) {
+                enc.set_buffer(17, _hc_ttab, (std::size_t)t * 17 * 4);
+                enc.set_constant(18, sg.pos0);
+              }
+              enc.set_buffer(0, qt, qo); enc.set_buffer(1, kp);
+              enc.set_buffer(2, vp); enc.set_buffer(3, qs_part);
+              enc.set_buffer(4, _hc_bpgt, sg.pgt_off);
+              enc.set_buffer(5, qs_sel);
+              enc.set_buffer(6, qs_nsel);
+              enc.set_constant(7, scale); enc.set_constant(8, D);
+              enc.set_constant(9, Hq); enc.set_constant(10, Hkv);
+              enc.set_constant(11, one); enc.set_constant(12, page_tokens);
+              enc.set_constant(13, sg.n_pages);
+              enc.set_constant(14, sel_w);
+              enc.set_constant(15, zero); enc.set_constant(16, qs_nch);
+              enc.dispatch({128, (unsigned)Hq, (unsigned)qs_nch},
+                           {128, 1, 1});
+              enc.set_function(_fn_qsa_attn_comb);
+              enc.set_buffer(0, qs_part); enc.set_buffer(1, at, qo);
+              enc.set_buffer(2, qs_nsel);
+              enc.set_constant(3, D); enc.set_constant(4, Hq);
+              enc.set_constant(5, one); enc.set_constant(6, zero);
+              enc.set_constant(7, qs_nch);
+              enc.dispatch({256, (unsigned)Hq, 1}, {256, 1, 1});
+            } else {
+              // (a tree's rows: hc_tree_ready asked for D <= 256 and the
+              // split twin)
+              const bool qsplit = D <= 256 && _fn_qsa_attn_split.valid();
+              enc.set_function(trw ? _fn_qsa_attn_split_tree
+                               : qsplit ? _fn_qsa_attn_split : _fn_qsa_attn);
+              if (trw) {
+                enc.set_buffer(16, _hc_ttab, (std::size_t)t * 17 * 4);
+                enc.set_constant(17, sg.pos0);
+              }
+              enc.set_buffer(0, qt, qo); enc.set_buffer(1, kp);
+              enc.set_buffer(2, vp); enc.set_buffer(3, at, qo);
+              enc.set_buffer(4, _hc_bpgt, sg.pgt_off);
+              enc.set_buffer(5, qs_sel);
+              enc.set_buffer(6, qs_nsel);
+              enc.set_constant(7, scale); enc.set_constant(8, D);
+              enc.set_constant(9, Hq); enc.set_constant(10, Hkv);
+              enc.set_constant(11, one); enc.set_constant(12, page_tokens);
+              enc.set_constant(13, sg.n_pages);
+              enc.set_constant(14, sel_w);
+              enc.set_constant(15, zero);
+              if (qsplit) {
+                enc.dispatch({32, 16u * (unsigned)Hq, 1}, {32, 16, 1});
+              } else {
+                enc.dispatch({32, (unsigned)Hq, 1}, {32, 1, 1});
+              }
+            }
+          }
+          mark(kSecAttn);
+          enc.set_function(_fn_hc_attn_post);
+          enc.set_buffer(0, at); enc.set_buffer(1, at);
+          enc.set_buffer(2, qfull); enc.set_buffer(3, att);
+          enc.set_constant(4, n); enc.set_constant(5, Hq);
+          enc.set_constant(6, D); enc.set_constant(7, Nfqkv);
+          enc.set_constant(8, zero);
+          enc.set_constant(9, one);            // `at` row-major
+          enc.dispatch({(unsigned)(n * qd), 1, 1}, {256, 1, 1});
+        }
         mark(kSecAttnPre);
         mm(ly.ow, ly.os, ly.ob, att, y, qd, H, n);
         mark(kSecProj);
@@ -4401,9 +5233,10 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
           return e == nullptr || std::atoi(e) != 0;
         }();
         const bool gfused =
-            kGdnFused && n <= 8 && Dk == 128 && Dv == 128 && Kc <= 9 &&
+            bat ||   // (checked at the top)
+            (kGdnFused && n <= 8 && Dk == 128 && Dv == 128 && Kc <= 9 &&
             keyd % 128 == 0 && Hv * Dv == vald && c.gdn_gate_sigmoid &&
-            _fn_gdn_prework.valid() && _fn_gdn_step_ng.valid();
+            _fn_gdn_prework.valid() && _fn_gdn_step_ng.valid());
         // A verify keeps this layer's step inputs for a replay of the kept
         // prefix: the pre-conv qkv rows -- the whole in-projection rows
         // where the layer runs fused, which the replay then runs through
@@ -4423,7 +5256,171 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
           lg = &gc.gbuf.back();
           lb = &gc.betabuf.back();
         }
-        if (gfused) {
+        if (bat) {
+          // a context's row at a time over its own state; the contexts'
+          // convs, then their steps, each set a concurrent scope
+          // (VPIPE_QWEN_HC_BATCH_CONC=0 keeps them serial: an A/B)
+          static const bool kBatConc = [] {
+            const char* e = std::getenv("VPIPE_QWEN_HC_BATCH_CONC");
+            return e == nullptr || std::atoi(e) != 0;
+          }();
+          // ONE launch a phase for every context (the _ctx twins: a row's
+          // state bound at buffer 20 + its row, read and written in place
+          // -- each row's values the one-row launch's). Needs every
+          // context's state in place (no ring). VPIPE_QWEN_HC_BATCH_CTX=0
+          // keeps a launch a context (an A/B; the same bits).
+          static const bool kBatCtx = [] {
+            const char* e = std::getenv("VPIPE_QWEN_HC_BATCH_CTX");
+            return e == nullptr || std::atoi(e) != 0;
+          }();
+          bool inplace = kBatCtx && kBatSkip.empty() &&
+                         run.seg_verify.empty() && nseg == n && n <= 8 &&
+                         _fn_gdn_prework_ctx.valid() &&
+                         _fn_gdn_step_ng_ctx.valid();
+          for (int t = 0; inplace && t < n; ++t) {
+            const ContextId ci = segs[(std::size_t)t].cid;
+            inplace = cx.conv_read(ci, L) == cx.conv_write(ci, L) &&
+                      cx.ssm_read(ci, L) == cx.ssm_write(ci, L);
+          }
+          // A segment's verify keeps this layer's step inputs (its rows of
+          // the in-projection, its g / beta) for a replay of its kept rows.
+          std::vector<const SharedBuffer*> sg_g((std::size_t)nseg, nullptr);
+          std::vector<const SharedBuffer*> sg_b((std::size_t)nseg, nullptr);
+          for (int g = 0; !run.seg_verify.empty() && g < nseg; ++g) {
+            HcVerify* v = run.seg_verify[(std::size_t)g];
+            if (v == nullptr) { continue; }
+            GdnVerifyCache& gc = v->gdn;
+            const int nr = seg_nr(g);
+            gc.layers.push_back(L);
+            gc.full = true;
+            gc.qkv.push_back(buf((std::size_t)nr * Nf));
+            gc.gbuf.push_back(f32b((std::size_t)nr * Hv));
+            gc.betabuf.push_back(f32b((std::size_t)nr * Hv));
+            enc.set_function(_fn_copy);
+            enc.set_buffer(0, mixqkv,
+                           (std::size_t)seg_r0[(std::size_t)g] * Nf * 2);
+            enc.set_buffer(1, gc.qkv.back());
+            const int zero = 0, cnt = nr * Nf;
+            enc.set_constant(2, zero); enc.set_constant(3, cnt);
+            enc.dispatch({(unsigned)cnt, 1, 1}, {256, 1, 1});
+            sg_g[(std::size_t)g] = &gc.gbuf.back();
+            sg_b[(std::size_t)g] = &gc.betabuf.back();
+          }
+          if (inplace) {
+            enc.set_function(_fn_gdn_prework_ctx);
+            enc.set_buffer(1, mixqkv);
+            enc.set_buffer(2, ly.conv_w);
+            enc.set_buffer(3, convout);
+            enc.set_constant(5, Cd);
+            enc.set_constant(6, Kc); enc.set_constant(7, Nf);
+            enc.set_constant(8, keyd);
+            enc.set_buffer(10, _gdn_qscale);
+            enc.set_buffer(11, _gdn_kscale);
+            enc.set_buffer(12, ly.A_log); enc.set_buffer(13, ly.dt_bias);
+            enc.set_buffer(14, *lg);
+            enc.set_buffer(15, *lb);
+            enc.set_constant(16, Hv); enc.set_constant(17, eps);
+            for (int t = 0; t < 8; ++t) {
+              const int r = t < n ? t : 0;
+              enc.set_buffer(20 + t,
+                             *cx.conv_read(segs[(std::size_t)r].cid, L));
+            }
+            enc.dispatch({(unsigned)(128 * (2 * keyd / 128 + Hv)),
+                          (unsigned)n, 1},
+                         {128, 1, 1});
+            enc.set_function(_fn_gdn_step_ng_ctx);
+            enc.set_buffer(0, convout);
+            enc.set_buffer(3, *lg);
+            enc.set_buffer(4, *lb);
+            enc.set_constant(9, Hk);
+            enc.set_constant(10, Hv); enc.set_buffer(11, ly.gdn_norm);
+            enc.set_buffer(12, mixqkv);
+            enc.set_constant(13, Nf);
+            enc.set_constant(14, Cd); enc.set_constant(15, eps);
+            enc.set_buffer(16, normout);
+            enc.set_constant(17, keyd);
+            for (int t = 0; t < 8; ++t) {
+              const int r = t < n ? t : 0;
+              enc.set_buffer(20 + t,
+                             *cx.ssm_read(segs[(std::size_t)r].cid, L));
+            }
+            enc.dispatch({32, 32, (unsigned)(Hv * n)}, {32, 32, 1});
+          }
+          if (!inplace) {
+            auto _g = enc.concurrent_scope(kBatConc && nseg > 1);
+            for (int g = 0; g < nseg; ++g) {
+              if (bskip('g', g)) { continue; }
+              const int r0 = seg_r0[(std::size_t)g], nr = seg_nr(g);
+              const SharedBuffer* vg = sg_g[(std::size_t)g];
+              const SharedBuffer* vb = sg_b[(std::size_t)g];
+              const SharedBuffer& gg = vg != nullptr ? *vg : *lg;
+              const SharedBuffer& gb = vb != nullptr ? *vb : *lb;
+              const std::size_t go =
+                  vg != nullptr ? 0 : (std::size_t)r0 * Hv * 4;
+              const bool tg_ = seg_treed[(std::size_t)g] != 0;
+              enc.set_function(tg_ ? _fn_gdn_prework_tree : _fn_gdn_prework);
+              if (tg_) {
+                enc.set_buffer(18, _hc_gtab, (std::size_t)r0 * 12 * 4);
+              }
+              enc.set_buffer(0, *sconv_in(g, L));
+              enc.set_buffer(1, mixqkv, (std::size_t)r0 * Nf * 2);
+              enc.set_buffer(2, ly.conv_w);
+              enc.set_buffer(3, convout, (std::size_t)r0 * Cd * 2);
+              enc.set_constant(4, nr); enc.set_constant(5, Cd);
+              enc.set_constant(6, Kc); enc.set_constant(7, Nf);
+              enc.set_constant(8, keyd);
+              enc.set_buffer(9, *sconv_out(g, L));
+              enc.set_buffer(10, _gdn_qscale);
+              enc.set_buffer(11, _gdn_kscale);
+              enc.set_buffer(12, ly.A_log); enc.set_buffer(13, ly.dt_bias);
+              enc.set_buffer(14, gg, go);
+              enc.set_buffer(15, gb, go);
+              enc.set_constant(16, Hv); enc.set_constant(17, eps);
+              enc.dispatch({(unsigned)(128 * (2 * keyd / 128 + Hv)), 1, 1},
+                           {128, 1, 1});
+            }
+          }
+          if (!inplace) {
+            auto _g = enc.concurrent_scope(kBatConc && nseg > 1);
+            for (int g = 0; g < nseg; ++g) {
+              if (bskip('g', g)) { continue; }
+              const int r0 = seg_r0[(std::size_t)g], nr = seg_nr(g);
+              const SharedBuffer* vg = sg_g[(std::size_t)g];
+              const SharedBuffer* vb = sg_b[(std::size_t)g];
+              const SharedBuffer& gg = vg != nullptr ? *vg : *lg;
+              const SharedBuffer& gb = vb != nullptr ? *vb : *lb;
+              const std::size_t go =
+                  vg != nullptr ? 0 : (std::size_t)r0 * Hv * 4;
+              const std::size_t co = (std::size_t)r0 * Cd * 2;
+              const std::size_t kb = (std::size_t)nr * keyd * 2;
+              const bool tg_ = seg_treed[(std::size_t)g] != 0;
+              enc.set_function(tg_ ? _fn_gdn_step_ng_tree : _fn_gdn_step_ng);
+              if (tg_) {
+                enc.set_buffer(17, _hc_gtab, (std::size_t)r0 * 12 * 4);
+                enc.set_buffer(18, _hc_snap,
+                               (std::size_t)seg_snap[(std::size_t)g] * 4 *
+                                   snap_n * 4);
+              }
+              enc.set_buffer(0, convout, co);
+              enc.set_buffer(1, convout, co + kb);
+              enc.set_buffer(2, convout, co + 2 * kb);
+              enc.set_buffer(3, gg, go);
+              enc.set_buffer(4, gb, go);
+              enc.set_buffer(5, *sssm_in(g, L));
+              enc.set_buffer(7, *sssm_out(g, L));
+              enc.set_constant(8, nr); enc.set_constant(9, Hk);
+              enc.set_constant(10, Hv); enc.set_buffer(11, ly.gdn_norm);
+              enc.set_buffer(12, mixqkv, (std::size_t)r0 * Nf * 2);
+              enc.set_constant(13, Nf);
+              enc.set_constant(14, Cd); enc.set_constant(15, eps);
+              enc.set_buffer(16, normout, (std::size_t)r0 * vald * 2);
+              enc.dispatch({32, 32, (unsigned)Hv}, {32, 32, 1});
+            }
+          }
+          mark(kSecGdn);
+          mm(ly.gow, ly.gos, ly.gob, normout, y, vald, H, n);
+          mark(kSecProj);
+        } else if (gfused) {
           enc.set_function(_fn_gdn_prework);
           enc.set_buffer(0, *csb); enc.set_buffer(1, mixqkv);
           enc.set_buffer(2, ly.conv_w); enc.set_buffer(3, convout);
@@ -4492,14 +5489,16 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
           const bool gdn4 = _fn_gdn_step_ndv4.valid() && (Dv % 4 == 0) &&
                             !_gdn_force_v1;
           mark(kSecGdn);
-          enc.set_function(gdn_step_fn_(gdn4));
+          const bool gdnc = gdn_chunked_(n);
+          enc.set_function(gdnc ? _fn_gdn_chunk16 : gdn_step_fn_(gdn4));
           enc.set_buffer(0, convout, 0); enc.set_buffer(1, convout, kb_off);
           enc.set_buffer(2, convout, vb_off); enc.set_buffer(3, *lg);
           enc.set_buffer(4, *lb); enc.set_buffer(5, *ssb);
           enc.set_buffer(6, ygdn); enc.set_buffer(7, *ssw);
           enc.set_constant(8, n); enc.set_constant(9, Hk);
           enc.set_constant(10, Hv);
-          enc.dispatch({32, gdn_step_ys_(gdn4, Dv),
+          enc.dispatch({32, gdnc ? (unsigned)(Dv / 16)
+                                 : gdn_step_ys_(gdn4, Dv),
                         (unsigned)Hv}, {32, 4, 1});
           mark(kSecGdnStep);
           rms(ygdn, 0, ly.gdn_norm, normout, 0, n * Hv, Dv);
@@ -4531,9 +5530,27 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
         grp.steel = steel;
         grp.items = steel ? &g_items : nullptr;
       }
-      encode_moe_mlp_(enc, ly, n, y, hn, moe_logits, moe_eid, moe_w, moe_act,
-                      moe_part, moe_out, moe_ssg, moe_sout, moe_gate,
-                      grouped ? &grp : nullptr);
+      _moe_drows = drows;
+      const int mrun = drows ? moe_rows_at_once_(ly) : n;
+      if (drows && n > mrun) {
+        // a batched forward's rows in runs (the fused decode launches'
+        // rows; each run's rows decode rows), the scratch reused in turn
+        for (int r0 = 0; r0 < n; r0 += mrun) {
+          const int m = std::min(mrun, n - r0);
+          auto rv = [&](const SharedBuffer& bf, std::size_t per) {
+            return bf.subview((std::size_t)r0 * per, (std::size_t)m * per);
+          };
+          encode_moe_mlp_(enc, ly, m, rv(y, (std::size_t)H * 2),
+                          rv(hn, (std::size_t)H * 2), moe_logits, moe_eid,
+                          moe_w, moe_act, moe_part, moe_out, moe_ssg,
+                          moe_sout, moe_gate, nullptr);
+        }
+      } else {
+        encode_moe_mlp_(enc, ly, n, y, hn, moe_logits, moe_eid, moe_w,
+                        moe_act, moe_part, moe_out, moe_ssg, moe_sout,
+                        moe_gate, grouped ? &grp : nullptr);
+      }
+      _moe_drows = false;
       hc_post(y);
       // The DFlash drafter's taps: this layer's output, stream-averaged.
       if (run.tap_layers != nullptr && !mtp && _dflash_tap_mode == 0) {
@@ -4625,7 +5642,11 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
                       "given back; the first layer's state is not)",
                       pj.err));
     }
-    cx.kv_rollback(cid, n);
+    if (bat) {
+      seg_rollback();
+    } else {
+      cx.kv_rollback(cid, n);
+    }
     return {};
   }
   if (!xok) {
@@ -4644,10 +5665,10 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     xring_off.keep = !out.empty();
     return out;
   }
-  if (sprof && n <= 8 && sess != nullptr) {
+  if (sprof && drows && n <= kHcBatchRows && sess != nullptr) {
     // Few-row forwards' sections, averaged by row count (a profile only).
-    static double acc[9][kSecs] = {};
-    static int cnt[9] = {};
+    static double acc[kHcBatchRows + 1][kSecs] = {};
+    static int cnt[kHcBatchRows + 1] = {};
     for (int s = 0; s < kSecs; ++s) { acc[n][s] += sec_ms[s]; }
     if (++cnt[n] % 32 == 0) {
       const double k = 1.0 / cnt[n];
@@ -4754,6 +5775,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
       sess->warn(fmt("[qwen] Qwen3.8-Flash-Next: the forward's command "
                      "buffer failed"));
     }
+    seg_rollback();
     return {};
   }
   xring_off.keep = true;
@@ -4791,90 +5813,35 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
     *run.pick = static_cast<const std::int32_t*>(_hc_pick.contents())[0];
     return std::vector<float>(1, 0.0f);
   }
+  // (a loop a dtype: the branch out of the 248320-element loop, which
+  // the compiler then widens a vector at a time)
+  auto widen = [&](const std::uint16_t* src, float* dst, std::size_t cnt) {
+    if (c.use_bf16) {
+      for (std::size_t i = 0; i < cnt; ++i) {
+        const std::uint32_t u = (std::uint32_t)src[i] << 16;
+        std::memcpy(&dst[i], &u, 4);
+      }
+    } else {
+      const auto* h = reinterpret_cast<const _Float16*>(src);
+      for (std::size_t i = 0; i < cnt; ++i) { dst[i] = (float)h[i]; }
+    }
+  };
   std::vector<float> last((std::size_t)c.vocab);
   const auto* lg = static_cast<const std::uint16_t*>(_hc_logits.contents());
   const std::size_t lrow = (std::size_t)(n_out - 1) * c.vocab;
-  for (int v = 0; v < c.vocab; ++v) {
-    last[(std::size_t)v] = elt_f32_(lg[lrow + (std::size_t)v], c.use_bf16);
-  }
   if (all_logits != nullptr) {
     all_logits->resize((std::size_t)n * c.vocab);
-    for (std::size_t i = 0; i < (std::size_t)n * c.vocab; ++i) {
-      (*all_logits)[i] = elt_f32_(lg[i], c.use_bf16);
-    }
+    widen(lg, all_logits->data(), (std::size_t)n * c.vocab);
+    std::memcpy(last.data(), all_logits->data() + lrow,
+                (std::size_t)c.vocab * 4);
+  } else {
+    widen(lg + lrow, last.data(), (std::size_t)c.vocab);
   }
   return last;
 }
 
 // ---- Lightning MTP speculative decode ------------------------------------
 
-namespace {
-
-// CONTEXT COPY: the context's tokens -- the prompt, then what was kept --
-// and where each 6-gram of them ended, so a round whose tail occurred
-// before drafts the tokens that followed it there (a reply quoting,
-// rewriting or re-emitting what it was given) in place of the head's one.
-// The match rule is MTPLX's: a 6-gram, the longest run back of up to 10
-// among its last 32 occurrences, the most recent on a tie.
-class CopyIndex {
-public:
-  static constexpr int kN = 6, kNmax = 10, kCands = 32;
-  std::vector<std::int32_t> h;
-
-  // Every 6-gram ending by h's end into the index.
-  void sync() {
-    for (std::size_t e = std::max<std::size_t>(_indexed + 1, kN);
-         e <= h.size(); ++e) {
-      _grams[key_(e)].push_back((int)e);
-    }
-    _indexed = h.size();
-  }
-  // Where the continuation of h's tail starts in an earlier occurrence,
-  // and how far back that occurrence matches past the 6; -1 none.
-  int find(int* ext_out) const {
-    const int L = (int)h.size();
-    if (L < kN + 1) { return -1; }
-    const auto it = _grams.find(key_((std::size_t)L));
-    if (it == _grams.end()) { return -1; }
-    const std::vector<int>& c = it->second;
-    int best = -1, best_ext = -1;
-    const int lo = std::max(0, (int)c.size() - kCands);
-    for (int i = (int)c.size() - 1; i >= lo; --i) {
-      const int pos = c[(std::size_t)i];
-      if (pos >= L) { continue; }                     // the tail itself
-      if (!std::equal(h.begin() + (pos - kN), h.begin() + pos,
-                      h.begin() + (L - kN))) {
-        continue;                                     // a hash collision
-      }
-      int ext = 0;
-      while (ext < kNmax - kN && pos - kN - 1 - ext >= 0 &&
-             h[(std::size_t)(pos - kN - 1 - ext)] ==
-                 h[(std::size_t)(L - kN - 1 - ext)]) {
-        ++ext;
-      }
-      if (ext > best_ext) {
-        best_ext = ext;
-        best = pos;
-        if (ext == kNmax - kN) { break; }
-      }
-    }
-    if (ext_out != nullptr) { *ext_out = best_ext; }
-    return best;
-  }
-
-private:
-  std::uint64_t key_(std::size_t e) const {
-    std::uint64_t k = 1469598103934665603ull;
-    for (std::size_t i = e - kN; i < e; ++i) {
-      k = (k ^ (std::uint64_t)(std::uint32_t)h[i]) * 1099511628211ull;
-    }
-    return k;
-  }
-  std::unordered_map<std::uint64_t, std::vector<int>> _grams;
-  std::size_t _indexed = 0;
-};
-
-}  // namespace
 
 void
 MetalQwenModel::encode_hc_replay_(ComputeEncoder& enc, ContextId cid,
@@ -5405,6 +6372,9 @@ MetalQwenModel::mtp_decode_hc_(ContextId cid, std::int32_t first_token,
     }
     drafted += nv - 1;
     if (keep > 1) { accepted += keep - 1; }
+    if (ctl.next_token && keep > 0) {
+      *ctl.next_token = preds[(std::size_t)keep - 1];
+    }
     if (!copy.empty()) {
       ++copy_rounds;
       copy_drafted += (long)copy.size();
@@ -5576,8 +6546,7 @@ MetalQwenModel::hc_taps_begin_(ContextId cid, int n, int piece)
   }
   // A prefill at position 0 is a fresh context, whatever its id: ids are
   // recycled, and a recycled one must not see the last conversation.
-  if (t.pos0 == 0) { _dflash_cid = {}; }
-  dflash_bind_ctx_(cid);
+  dflash_bind_ctx_(cid, t.pos0 == 0);
   return t;
 }
 
@@ -5994,6 +6963,9 @@ MetalQwenModel::dflash_decode_hc_(ContextId cid, std::int32_t first_token,
     }
     st.drafted += L - 1;
     if (keep > 1) { st.accepted += keep - 1; }
+    if (ctl.next_token && keep > 0) {
+      *ctl.next_token = preds[(std::size_t)keep - 1];
+    }
     // The rejected rows out of the KV; the GDN and PLE state the kept
     // rows' (slot 1 whole, else replayed into it -- owed to the next
     // buffer), and the kept rows' taps to the drafter (owed likewise).
@@ -6128,6 +7100,502 @@ MetalQwenModel::dflash_decode_hc_(ContextId cid, std::int32_t first_token,
     }
   }
   return !failed || !out_ids.empty();
+}
+
+double
+MetalQwenModel::HcDraftShare::chance(std::uint32_t key, int k) const
+{
+  auto it = rec.find(key);
+  if (it == rec.end() || k < 0 || k >= kPos) { return prior; }
+  const double re = it->second.reached[k], ke = it->second.kept[k];
+  // the prior worth two rounds
+  return (ke + 2.0 * prior) / (re + 2.0);
+}
+
+void
+MetalQwenModel::HcDraftShare::plan(std::span<const ContextId> cids,
+                                   std::span<const int> maxd, int rows,
+                                   double min_reach,
+                                   std::vector<int>& nd) const
+{
+  const int n = (int)cids.size();
+  nd.assign((std::size_t)n, 0);
+  std::vector<double> reach((std::size_t)n, 1.0);
+  int left = rows - n;
+  while (left > 0) {
+    int best = -1;
+    double bv = min_reach;
+    for (int i = 0; i < n; ++i) {
+      const int k = nd[(std::size_t)i];
+      if (k >= maxd[(std::size_t)i] || k >= kPos) { continue; }
+      const double v =
+          reach[(std::size_t)i] * chance(cids[(std::size_t)i].v, k);
+      if (v > bv || (best < 0 && v >= bv)) {
+        bv = v;
+        best = i;
+      }
+    }
+    if (best < 0) { break; }
+    reach[(std::size_t)best] = bv;
+    ++nd[(std::size_t)best];
+    --left;
+  }
+}
+
+void
+MetalQwenModel::HcDraftShare::note(ContextId cid, int drafted, int kept)
+{
+  Rec& r = rec[cid.v];
+  for (int k = 0; k < kPos; ++k) {
+    r.reached[k] *= 0.95;
+    r.kept[k] *= 0.95;
+  }
+  for (int k = 0; k < drafted && k < kPos && k <= kept; ++k) {
+    r.reached[k] += 1.0;
+    if (k < kept) { r.kept[k] += 1.0; }
+  }
+}
+
+bool
+MetalQwenModel::hc_draft_many(std::span<const HcDraftReq> reqs)
+{
+  DFlashTarget* hooks = dflash_target();
+  if (!_dflash || hooks == nullptr || reqs.empty() ||
+      (hc_round_pending() && !_hcr.settling)) {
+    return false;
+  }
+  // a deferred commit's work at the head of this buffer
+  const bool settle = _hcr.settling;
+  const int bmax = _dflash->config().block_size;
+  int out = 0;
+  for (const HcDraftReq& r : reqs) {
+    if (!r.cid.valid() || r.L < 2 || r.L > bmax || r.L > 64 ||
+        r.drafts == nullptr) {
+      return false;
+    }
+    out += r.L;
+  }
+  while (_hcd_blk.size() < reqs.size()) {
+    _hcd_blk.push_back(_mc->make_shared_buffer(64 * 4));
+    if (_hcd_blk.back().empty()) { return false; }
+  }
+  if (_hcd_out.empty() || (int)(_hcd_out.byte_size() / 4) < out) {
+    _hcd_out = _mc->make_shared_buffer((std::size_t)out * 4);
+    if (_hcd_out.empty()) { return false; }
+  }
+  metal_compute::CommandStream& st = spec_stream_();
+  // Every conversation's block in ONE drafter forward (the projections
+  // read once for every row; each block's attention over its own cache)
+  // where the caches are all held and the rows fit; else a forward each.
+  // VPIPE_DFLASH_DRAFT_MANY=0 drafts a forward each (an A/B).
+  static const bool kMany = [] {
+    const char* e = std::getenv("VPIPE_DFLASH_DRAFT_MANY");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  bool many = kMany && reqs.size() > 1 && out <= _dflash->max_rows() &&
+              (int)reqs.size() <= _dflash->max_contexts() + 1;
+  if (many) {
+    if (_hcd_cat.empty()) {
+      _hcd_cat = _mc->make_shared_buffer(
+          (std::size_t)_dflash->max_rows() * 4);
+      if (_hcd_cat.empty()) { many = false; }
+    }
+  }
+  {
+    ComputeEncoder enc = st.begin_compute();
+    if (settle) { hc_settle_encode_(enc); }
+    if (many) {
+      for (const HcDraftReq& r : reqs) { dflash_bind_ctx_(r.cid); }
+      auto* ids = static_cast<std::int32_t*>(_hcd_cat.contents());
+      std::vector<MetalDFlashDrafter::DraftSeg> segs;
+      int off = 0;
+      for (const HcDraftReq& r : reqs) {
+        _dflash->fill_block_ids(ids + off, r.anchor, r.L);
+        segs.push_back({r.cid.v, r.L, _ctx->seq_len_of(r.cid), off});
+        off += r.L;
+      }
+      many = _dflash->encode_draft_many(enc, *hooks, _hcd_cat, segs,
+                                        _hcd_out);
+    }
+    // each request's candidates: its block's rows 1.. in one forward; a
+    // forward each leaves the last request's at row 0
+    _hcd_cand.assign(reqs.size(), -1);
+    for (std::size_t i = 0, off = 0; i < reqs.size(); ++i) {
+      _hcd_cand[i] = many ? (int)off + 1
+                          : i + 1 == reqs.size() ? 0 : -1;
+      off += (std::size_t)reqs[i].L;
+    }
+    if (!many) {
+      int off = 0;
+      for (std::size_t i = 0; i < reqs.size(); ++i) {
+        const HcDraftReq& r = reqs[i];
+        _dflash->fill_block_ids(
+            static_cast<std::int32_t*>(_hcd_blk[i].contents()), r.anchor,
+            r.L);
+        dflash_bind_ctx_(r.cid);
+        _dflash->encode_draft(enc, *hooks, _hcd_blk[i], r.L,
+                              _ctx->seq_len_of(r.cid), _hcd_out, off);
+        off += r.L;
+      }
+    }
+  }
+  const bool dok = st.commit().wait_ok();
+  if (settle) { hc_settle_finish_(dok); }
+  if (!dok) { return false; }
+  const auto* o = static_cast<const std::int32_t*>(_hcd_out.contents());
+  int off = 0;
+  for (const HcDraftReq& r : reqs) {
+    r.drafts->assign(o + off, o + off + (r.L - 1));
+    off += r.L;
+  }
+  return true;
+}
+
+bool
+MetalQwenModel::hc_verify_many(std::span<const ContextId> cids,
+                               std::span<const int> seg_rows,
+                               std::span<const std::int32_t> ids,
+                               std::vector<std::int32_t>* picks,
+                               std::vector<float>* logits,
+                               std::span<const int> parents)
+{
+  if (_hcr.settling && !hc_settle()) { return false; }
+  const int ns = (int)cids.size();
+  const int n = (int)ids.size();
+  if (!_cfg.hc() || ns <= 0 || (int)seg_rows.size() != ns ||
+      n > kHcBatchRows || hc_round_pending() ||
+      (picks == nullptr) == (logits == nullptr) || !_fn_argmax.valid() ||
+      (!parents.empty() && ((int)parents.size() != n || !hc_tree_ready()))) {
+    return false;
+  }
+  HcRound& R = _hcr;
+  R = HcRound{};
+  R.n = n;
+  int r0 = 0;
+  for (int g = 0; g < ns; ++g) {
+    R.cids.push_back(cids[(std::size_t)g]);
+    R.rows.push_back(seg_rows[(std::size_t)g]);
+    R.row0.push_back(r0);
+    R.pos0.push_back(_ctx->seq_len_of(cids[(std::size_t)g]));
+    r0 += seg_rows[(std::size_t)g];
+  }
+  if (r0 != n) { R = HcRound{}; return false; }
+  R.ids.assign(ids.begin(), ids.end());
+  R.parent.assign(parents.begin(), parents.end());
+  R.mv.clear();     // (hc_commit_paths sets them)
+  // each context's linear layers read ring slot 0, write slot 1
+  for (int g = 0; g < ns; ++g) {
+    if (!_ctx->gdn_ring_begin(R.cids[(std::size_t)g], 2)) {
+      for (int q = 0; q < g; ++q) {
+        _ctx->gdn_ring_end(R.cids[(std::size_t)q]);
+      }
+      R = HcRound{};
+      return false;
+    }
+  }
+  R.verify.resize((std::size_t)ns);
+  std::vector<HcVerify*> vp((std::size_t)ns);
+  for (int g = 0; g < ns; ++g) {
+    R.verify[(std::size_t)g].ring = true;
+    vp[(std::size_t)g] = &R.verify[(std::size_t)g];
+  }
+  HcRun run;
+  run.seg_cids = std::span<const ContextId>(R.cids);
+  run.seg_rows = std::span<const int>(R.rows);
+  run.seg_verify = std::span<HcVerify* const>(vp);
+  run.seg_parent = std::span<const int>(R.parent);
+  const std::vector<int>* tl =
+      _dflash ? &_dflash->config().target_layer_ids : nullptr;
+  if (tl != nullptr && !tl->empty()) {
+    R.taps = _mc->make_shared_buffer(tl->size() * (std::size_t)n *
+                                     _cfg.hidden * 2);
+    if (!R.taps.empty()) {
+      run.tap_layers = tl;
+      run.taps = &R.taps;
+    }
+  }
+  const std::size_t V = (std::size_t)_cfg.vocab;
+  if (picks != nullptr) {
+    R.picks = _mc->make_shared_buffer((std::size_t)n * 4);
+    run.all_rows = true;
+    run.tail = [&](ComputeEncoder& enc) {
+      for (int i = 0; i < n; ++i) {
+        encode_argmax_(enc, _hc_logits, (std::size_t)i * V * 2, R.picks,
+                       (std::size_t)i * 4, _cfg.vocab);
+      }
+    };
+  }
+  const bool ok = !forward_hc_(ContextId{}, ids, nullptr, nullptr, nullptr,
+                               -1, logits, &run).empty();
+  if (!ok) {
+    for (const ContextId c : R.cids) { _ctx->gdn_ring_end(c); }
+    R = HcRound{};
+    return false;
+  }
+  if (picks != nullptr) {
+    const auto* p = static_cast<const std::int32_t*>(R.picks.contents());
+    picks->assign(p, p + n);
+  }
+  return true;
+}
+
+bool
+MetalQwenModel::hc_commit_many(std::span<const int> keep, bool defer)
+{
+  HcRound& R = _hcr;
+  const int ns = (int)R.cids.size();
+  if (ns == 0 || R.settling || (int)keep.size() != ns) { return false; }
+  // the rejected rows out of each context's KV (at once: a context's
+  // length is what it kept)
+  R.keep.resize((std::size_t)ns);
+  for (int g = 0; g < ns; ++g) {
+    const int k = std::clamp(keep[(std::size_t)g], 0, R.rows[(std::size_t)g]);
+    R.keep[(std::size_t)g] = k;
+    if (k < R.rows[(std::size_t)g]) {
+      _ctx->kv_rollback(R.cids[(std::size_t)g], R.rows[(std::size_t)g] - k);
+    }
+  }
+  R.settling = true;
+  if (defer) { return true; }
+  return hc_settle();
+}
+
+void
+MetalQwenModel::hc_settle_encode_(ComputeEncoder& enc)
+{
+  // each partial accept's replay, each context's kept taps
+  HcRound& R = _hcr;
+  const int ns = (int)R.cids.size();
+  for (int g = 0; g < ns; ++g) {
+    const int nr = R.rows[(std::size_t)g];
+    const int k = R.keep[(std::size_t)g];
+    if (k <= 0) { continue; }
+    const ContextId cid = R.cids[(std::size_t)g];
+    if (g < (int)R.mv.size()) { hc_encode_path_moves_(enc, g); }
+    if (k < nr) {
+      encode_hc_replay_(enc, cid, k, R.verify[(std::size_t)g],
+                        std::span<const std::int32_t>(
+                            R.ids.data() + R.row0[(std::size_t)g],
+                            (std::size_t)nr));
+    }
+    if (!R.taps.empty() && _dflash) {
+      dflash_bind_ctx_(cid);
+      _dflash->encode_ingest(enc, R.taps, R.n, R.row0[(std::size_t)g], k,
+                             R.pos0[(std::size_t)g]);
+    }
+  }
+}
+
+void
+MetalQwenModel::hc_settle_finish_(bool ok)
+{
+  HcRound& R = _hcr;
+  for (std::size_t g = 0; g < R.cids.size(); ++g) {
+    if (ok && R.keep[g] > 0) { _ctx->gdn_ring_advance(R.cids[g]); }
+    _ctx->gdn_ring_end(R.cids[g]);
+    // (both callers waited for the round's work: its slots to the pool,
+    // so only a round's contexts hold them)
+    if (ok) { _ctx->gdn_ring_free(R.cids[g]); }
+  }
+  R = HcRound{};
+}
+
+bool
+MetalQwenModel::hc_settle()
+{
+  HcRound& R = _hcr;
+  if (!R.settling) { return true; }
+  bool any = false;
+  for (std::size_t g = 0; g < R.cids.size(); ++g) {
+    any = any || (R.keep[g] > 0 &&
+                  (R.keep[g] < R.rows[g] || !R.taps.empty()));
+  }
+  for (const HcRound::Moves& m : R.mv) {
+    any = any || m.kv_n > 0 || m.row_n > 0 || m.tap_n > 0;
+  }
+  bool ok = true;
+  if (any) {
+    metal_compute::CommandStream& st = spec_stream_();
+    {
+      ComputeEncoder enc = st.begin_compute();
+      hc_settle_encode_(enc);
+    }
+    ok = st.commit().wait_ok();
+  }
+  hc_settle_finish_(ok);
+  return ok;
+}
+
+bool
+MetalQwenModel::hc_tree_ready() const
+{
+  const Config& c = _cfg;
+  if (!c.hc() || !_decode_set.tree_ready() || c.head_dim > 256 ||
+      !_fn_gdn_prework_tree.valid() || !_fn_gdn_step_ng_tree.valid() ||
+      !_fn_hc_kv_move.valid() || !_fn_hc_row_move.valid() ||
+      c.gdn_v_heads * c.gdn_v_dim % 2 != 0) {
+    return false;
+  }
+  if (_ple != nullptr && !_fn_ple_conv_tree.valid()) { return false; }
+  if (c.qsa_heads > 0) {
+    // a tree's sparse rows: the simdgroup score and both attentions' twins
+    if (c.qsa_head_dim > 128 || c.qsa_head_dim % 32 != 0 ||
+        !_fn_qsa_store_tree.valid() || !_fn_qsa_pool_tree.valid() ||
+        !_fn_qsa_score_simd_tree.valid() ||
+        !_fn_qsa_attn_part_tree.valid() ||
+        !_fn_qsa_attn_split_tree.valid()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+MetalQwenModel::hc_commit_paths(std::span<const std::vector<int>> paths,
+                                bool defer)
+{
+  HcRound& R = _hcr;
+  const int ns = (int)R.cids.size();
+  if (ns == 0 || R.settling || (int)paths.size() != ns) { return false; }
+  R.mv.assign((std::size_t)ns, HcRound::Moves{});
+  std::vector<std::int32_t> mv;       // every segment's, at its own offset
+  std::vector<int> keep((std::size_t)ns);
+  const std::size_t estride = _ctx->page_stride_bytes() / 2;
+  const int D = _cfg.head_dim;
+  std::vector<std::int32_t> pt;
+  const std::vector<int>* tl =
+      _dflash ? &_dflash->config().target_layer_ids : nullptr;
+  const int ntl = tl != nullptr && !R.taps.empty() ? (int)tl->size() : 0;
+  for (int g = 0; g < ns; ++g) {
+    const std::vector<int>& path = paths[(std::size_t)g];
+    const int nr = R.rows[(std::size_t)g];
+    const int r0 = R.row0[(std::size_t)g];
+    const int k = (int)path.size();
+    if (k < 1 || k > nr || path[0] != 0) { return false; }
+    bool moved = false;
+    for (int j = 1; j < k; ++j) {
+      const int x = path[(std::size_t)j];
+      // each the child of the one before, in row order
+      if (x <= path[(std::size_t)j - 1] || x >= nr ||
+          (R.parent.empty() ? x != j
+                            : R.parent[(std::size_t)(r0 + x)] !=
+                                  path[(std::size_t)j - 1])) {
+        return false;
+      }
+      moved = moved || x != j;
+    }
+    keep[(std::size_t)g] = k;
+    if (!moved) { continue; }
+    // the segment's rows' slots (before they are given back): row r at
+    // position pos0 + r of the context's pages
+    const ContextId cid = R.cids[(std::size_t)g];
+    pt.resize((std::size_t)std::max(1, _ctx->page_count_of(cid)) * 3);
+    const int np = _ctx->fill_page_table(cid, pt.data());
+    auto elem = [&](int r) -> std::int64_t {
+      const int x = R.pos0[(std::size_t)g] + r;
+      for (int q = np - 1; q >= 0; --q) {
+        const int gs = pt[(std::size_t)q * 3 + 2];
+        if (gs <= x && x < gs + pt[(std::size_t)q * 3 + 1]) {
+          return (std::int64_t)pt[(std::size_t)q * 3] * (std::int64_t)estride +
+                 (std::int64_t)(x - gs) * D;
+        }
+      }
+      return -1;
+    };
+    HcRound::Moves& m = R.mv[(std::size_t)g];
+    m.kv_off = (int)mv.size();
+    for (int j = 1; j < k; ++j) {
+      const int x = path[(std::size_t)j];
+      if (x == j) { continue; }
+      const std::int64_t dst = elem(j), src = elem(x);
+      if (dst < 0 || src < 0 || src > INT32_MAX) { return false; }
+      mv.push_back((std::int32_t)dst);
+      mv.push_back((std::int32_t)src);
+      ++m.kv_n;
+    }
+    m.row_off = (int)mv.size();
+    for (int j = 1; j < k; ++j) {
+      const int x = path[(std::size_t)j];
+      if (x == j) { continue; }
+      mv.push_back(j);
+      mv.push_back(x);
+      ++m.row_n;
+      R.ids[(std::size_t)(r0 + j)] = R.ids[(std::size_t)(r0 + x)];
+    }
+    m.tap_off = (int)mv.size();
+    for (int l = 0; l < ntl; ++l) {
+      for (int j = 1; j < k; ++j) {
+        const int x = path[(std::size_t)j];
+        if (x == j) { continue; }
+        mv.push_back(l * R.n + r0 + j);
+        mv.push_back(l * R.n + r0 + x);
+        ++m.tap_n;
+      }
+    }
+  }
+  if (!mv.empty()) {
+    R.moves = _mc->make_shared_buffer(mv.size() * 4);
+    if (R.moves.empty()) { return false; }
+    std::memcpy(R.moves.contents(), mv.data(), mv.size() * 4);
+  }
+  return hc_commit_many(keep, defer);
+}
+
+void
+MetalQwenModel::hc_encode_path_moves_(ComputeEncoder& enc, int g)
+{
+  // a tree's kept path into place, ahead of the replay and the drafter's
+  // reads of its rows (hc_commit_paths)
+  HcRound& R = _hcr;
+  const HcRound::Moves& m = R.mv[(std::size_t)g];
+  const int D = _cfg.head_dim, pt = _ctx->page_tokens();
+  if (m.kv_n > 0) {
+    // every pool: the full layers' K / V and QSA's pseudo layers' keys
+    for (int L = 0;; ++L) {
+      const SharedBuffer* kp = _ctx->kpool(L);
+      if (kp == nullptr) { break; }
+      if (kp->empty()) { continue; }
+      for (const SharedBuffer* pool : {kp, _ctx->vpool(L)}) {
+        if (pool == nullptr || pool->empty()) { continue; }
+        enc.set_function(_fn_hc_kv_move);
+        enc.set_buffer(0, *pool);
+        enc.set_buffer(1, R.moves, (std::size_t)m.kv_off * 4);
+        enc.set_constant(2, m.kv_n);
+        enc.set_constant(3, D);
+        enc.set_constant(4, pt);
+        enc.dispatch({(unsigned)D, (unsigned)_cfg.n_kv_heads, 1},
+                     {(unsigned)std::min(D, 256), 1, 1});
+      }
+    }
+  }
+  auto rows = [&](const SharedBuffer& b, int cols, int off, int cnt) {
+    if (b.empty() || cnt <= 0 || cols <= 0) { return; }
+    enc.set_function(_fn_hc_row_move);
+    enc.set_buffer(0, b);
+    enc.set_buffer(1, R.moves, (std::size_t)off * 4);
+    enc.set_constant(2, cnt);
+    enc.set_constant(3, cols);
+    enc.dispatch({(unsigned)cols, 1, 1}, {256, 1, 1});
+  };
+  if (m.row_n > 0) {
+    // the verify's caches a replay of the kept rows reads
+    const HcVerify& v = R.verify[(std::size_t)g];
+    const GdnVerifyCache& gc = v.gdn;
+    const int Cd = _cfg.gdn_conv_dim, vald = _cfg.value_dim();
+    const int Hv = _cfg.gdn_v_heads;
+    const int W = gc.full ? Cd + vald + 2 * Hv : Cd;
+    for (std::size_t li = 0; li < gc.layers.size(); ++li) {
+      rows(gc.qkv[li], W / 2, m.row_off, m.row_n);
+      rows(gc.gbuf[li], Hv, m.row_off, m.row_n);
+      rows(gc.betabuf[li], Hv, m.row_off, m.row_n);
+    }
+    if (_ple != nullptr) {
+      rows(v.gvn, _cfg.hc_count * _cfg.hidden / 2, m.row_off, m.row_n);
+    }
+  }
+  if (m.tap_n > 0) {
+    rows(R.taps, _cfg.hidden / 2, m.tap_off, m.tap_n);
+  }
 }
 
 }  // namespace vpipe::genai

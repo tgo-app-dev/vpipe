@@ -146,6 +146,31 @@ struct SiluEpilogue {
   }
 };
 
+// The EXACT GELU, x Phi(x), on the fp32 accumulator -- erf by Abramowitz
+// and Stegun 7.1.26 (|error| < 1.5e-7) -- before the one rounding store:
+// a ViT's fc1 + nn.GELU() in one pass (SAM 3's), the hidden rows never
+// written unactivated.
+METAL_FUNC float gelu_erf_f32(float v)
+{
+  const float x = v * 0.70710678118654752f;
+  const float p = 0.3275911f;
+  const float a1 = 0.254829592f, a2 = -0.284496736f, a3 = 1.421413741f,
+              a4 = -1.453152027f, a5 = 1.061405429f;
+  const float sg = x < 0.0f ? -1.0f : 1.0f;
+  const float ax = metal::fabs(x);
+  const float t = 1.0f / (1.0f + p * ax);
+  const float e =
+      1.0f - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t *
+                 metal::exp(-ax * ax);
+  return 0.5f * v * (1.0f + sg * e);
+}
+struct GeluErfEpilogue {
+  template <typename AccumT>
+  METAL_FUNC AccumT apply(AccumT x) const {
+    return static_cast<AccumT>(gelu_erf_f32(static_cast<float>(x)));
+  }
+};
+
 // LeakyReLU(0.2) on the fp32 accumulator (RIFE's IFNet: every conv's
 // activation is nn.LeakyReLU(0.2)).
 struct LeakyRelu02Epilogue {
@@ -202,7 +227,9 @@ template <
     const bool BAND = false,
     // RELU applies max(., 0) to the accumulator after the bias, before
     // the one rounding store: a 1x1 conv followed by a ReLU in one pass.
-    const bool RELU = false>
+    const bool RELU = false,
+    // GELU (exact) after the bias, likewise.
+    const bool GELU = false>
 METAL_FUNC void dense_gemm_t_impl(
     const device T* x,
     const device T* W,
@@ -321,6 +348,7 @@ METAL_FUNC void dense_gemm_t_impl(
       mma_op.apply_epilogue_safe(y, N, 1, short2(num_outs, num_els), op);
     }
     if (RELU) { mma_op.apply_epilogue(ReluEpilogue()); }
+    if (GELU) { mma_op.apply_epilogue(GeluErfEpilogue()); }
     mma_op.store_result_safe(y, N, short2(num_outs, num_els));
   } else {
     if (has_bias) {
@@ -332,6 +360,7 @@ METAL_FUNC void dense_gemm_t_impl(
       mma_op.apply_epilogue(y, N, 1, op);
     }
     if (RELU) { mma_op.apply_epilogue(ReluEpilogue()); }
+    if (GELU) { mma_op.apply_epilogue(GeluErfEpilogue()); }
     mma_op.store_result(y, N);
   }
 }
@@ -1981,6 +2010,56 @@ kernel void dense_gemm_t_bm64bn64_relu_f16(
   threadgroup VPIPE_ELT Ws[BN * BK_padded];
   dense_gemm_t_impl<VPIPE_ELT, /*aligned_N=*/false, BM, BK, BN, /*CAUSAL=*/0,
                     float, /*ACC=*/false, /*BAND=*/false, /*RELU=*/true>(
+      x, W, bias, y, Xs, Ws, K, N, M, has_bias, /*q_offset=*/0, /*window=*/0,
+      tid, simd_gid, simd_lid);
+}
+
+// The fc1 + exact-GELU twins of dense_gemm_t_bm64_f16 / _bm64bn64_f16:
+// gelu(x @ W^T + bias), one rounding. Same buffers, grid and tile.
+kernel void dense_gemm_t_bm64_gelu_f16(
+    const device VPIPE_ELT*  x        [[buffer(0)]],
+    const device VPIPE_ELT*  W        [[buffer(1)]],
+    const device VPIPE_ELT*  bias     [[buffer(2)]],
+    device VPIPE_ELT*        y        [[buffer(3)]],
+    const constant int& K        [[buffer(4)]],
+    const constant int& N        [[buffer(5)]],
+    const constant int& M        [[buffer(6)]],
+    const constant int& has_bias [[buffer(7)]],
+    uint3 tid      [[threadgroup_position_in_grid]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  simd_lid [[thread_index_in_simdgroup]])
+{
+  constexpr int BM = 64, BK = 32, BN = 32;
+  constexpr int BK_padded = (BK + 16 / sizeof(VPIPE_ELT));
+  threadgroup VPIPE_ELT Xs[BM * BK_padded];
+  threadgroup VPIPE_ELT Ws[BN * BK_padded];
+  dense_gemm_t_impl<VPIPE_ELT, /*aligned_N=*/false, BM, BK, BN, /*CAUSAL=*/0,
+                    float, /*ACC=*/false, /*BAND=*/false, /*RELU=*/false,
+                    /*GELU=*/true>(
+      x, W, bias, y, Xs, Ws, K, N, M, has_bias, /*q_offset=*/0, /*window=*/0,
+      tid, simd_gid, simd_lid);
+}
+
+kernel void dense_gemm_t_bm64bn64_gelu_f16(
+    const device VPIPE_ELT*  x        [[buffer(0)]],
+    const device VPIPE_ELT*  W        [[buffer(1)]],
+    const device VPIPE_ELT*  bias     [[buffer(2)]],
+    device VPIPE_ELT*        y        [[buffer(3)]],
+    const constant int& K        [[buffer(4)]],
+    const constant int& N        [[buffer(5)]],
+    const constant int& M        [[buffer(6)]],
+    const constant int& has_bias [[buffer(7)]],
+    uint3 tid      [[threadgroup_position_in_grid]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  simd_lid [[thread_index_in_simdgroup]])
+{
+  constexpr int BM = 64, BK = 32, BN = 64;
+  constexpr int BK_padded = (BK + 16 / sizeof(VPIPE_ELT));
+  threadgroup VPIPE_ELT Xs[BM * BK_padded];
+  threadgroup VPIPE_ELT Ws[BN * BK_padded];
+  dense_gemm_t_impl<VPIPE_ELT, /*aligned_N=*/false, BM, BK, BN, /*CAUSAL=*/0,
+                    float, /*ACC=*/false, /*BAND=*/false, /*RELU=*/false,
+                    /*GELU=*/true>(
       x, W, bias, y, Xs, Ws, K, N, M, has_bias, /*q_offset=*/0, /*window=*/0,
       tid, simd_gid, simd_lid);
 }

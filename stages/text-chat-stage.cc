@@ -1,4 +1,5 @@
 #include "stages/text-chat-stage.h"
+#include "stages/lm-media-encode.h"
 
 #include "common/beat-payload-intf.h"
 #include "common/temp-root.h"
@@ -315,153 +316,9 @@ reply_words(const string& text, string_view open, string_view close)
 }  // namespace
 
 #ifdef VPIPE_BUILD_APPLE_SILICON
-namespace {
-
-// One encoded media attachment of a media-line turn, in chunk order.
-// Vision towers hand back native-f16 GPU rows (`embeddings`); the
-// gemma4_unified embedder and every audio tower hand back host-f32
-// rows (`embeddings_host`). TokenRef borrows whichever is set.
-struct MediaItem {
-  genai::MediaChunk::Kind     kind = genai::MediaChunk::Kind::Image;
-  metal_compute::SharedBuffer embeddings;        // native f16
-  std::vector<float>          embeddings_host;   // host f32
-  int n_tokens = 0;
-  int mh       = 0;   // post-merger grid (images; mROPE)
-  int mw       = 0;
-};
-
-// Encode one decoded RGB image through whichever vision tower the LM
-// carries. Tower priority mirrors visual-qa (gemma-4 e4b tower, then
-// the encoder-less 12B unified embedder, then the Qwen metal tower);
-// the Pixtral tower is its family's only one.
-optional<MediaItem>
-encode_image_item_(genai::MetalQwenVisionEncoder*    mvis,
-                   genai::MetalGemma4VisionEncoder*  mgvis,
-                   genai::Gemma4UnifiedEmbedder*     mguni,
-                   genai::MetalPixtralVisionEncoder* mpix,
-                   genai::MetalDeepseekV41Vision*    mds,
-                   genai::MetalLfm3VisionEncoder*    mlfm,
-                   genai::LmVisionTower*             tower,
-                   const uint8_t*                    rgb,
-                   int                               H,
-                   int                               W,
-                   int                               max_tokens)
-{
-  MediaItem m;
-  m.kind = genai::MediaChunk::Kind::Image;
-  // `max_tokens` (> 0) as pixels for the towers that take a pixel bound:
-  // a token covers a cell of `cell` pixels a side.
-  auto bound = [max_tokens](std::int64_t cell) -> std::int64_t {
-    return max_tokens > 0 ? (std::int64_t)max_tokens * cell * cell : 0;
-  };
-  if (tower) {
-    // A tower behind the generic interface: one f16 row a placeholder.
-    auto r = tower->encode(rgb, H, W, bound(tower->cell_pixels()));
-    m.embeddings = std::move(r.embeddings);
-    m.n_tokens   = r.n_tokens;
-    m.mh         = r.grid_h;
-    m.mw         = r.grid_w;
-  } else if (mlfm) {
-    // LFM3-VL: one row an <|image|> placeholder (f16), 1-D positions;
-    // the processor's own pixel bounds, under max_tokens' area.
-    auto r = mlfm->encode(
-        rgb, H, W,
-        bound((std::int64_t)mlfm->config().patch * mlfm->config().merge));
-    m.embeddings = std::move(r.embeddings);
-    m.n_tokens   = r.n_tokens;
-    m.mh         = r.grid_h;
-    m.mw         = r.grid_w;
-  } else if (mds) {
-    // DeepSeek-V4.1: the image's whole span (start, cells and row breaks,
-    // end) as host rows; 1-D positions.
-    auto r            = mds->encode(rgb, H, W);
-    m.embeddings_host = std::move(r.rows);
-    m.n_tokens        = r.n_tokens;
-    m.mh              = r.grid_h;
-    m.mw              = r.grid_w;
-  } else if (mpix) {
-    // Rows include the image's [IMG_BREAK] / [IMG_END] rows; the grid
-    // is informational (1-D RoPE family).
-    auto r = mpix->encode(rgb, H, W, max_tokens > 0 ? max_tokens : -1);
-    m.embeddings = std::move(r.embeddings);
-    m.n_tokens   = r.n_tokens;
-    m.mh         = r.grid_h;
-    m.mw         = r.grid_w;
-  } else if (mgvis) {
-    // Its budget is what a picture is scaled TO, up as well as down: held
-    // to the still budget, so the bound never grows a picture.
-    const int still = mgvis->config().out_length;
-    auto r = mgvis->encode(
-        rgb, H, W, max_tokens > 0 ? std::min(max_tokens, still) : -1);
-    m.embeddings = std::move(r.embeddings);
-    m.n_tokens   = r.n_tokens;
-    m.mh         = r.grid_h;
-    m.mw         = r.grid_w;
-  } else if (mguni && mguni->has_vision()) {
-    auto r = mguni->encode_image(rgb, H, W);
-    if (!r) {
-      return nullopt;
-    }
-    m.n_tokens        = r->n_tokens;
-    m.mh              = r->grid_h;
-    m.mw              = r->grid_w;
-    m.embeddings_host = std::move(r->rows);
-  } else if (mvis) {
-    // The Qwen metal tower reports the PRE-merger patch grid.
-    const int S  = std::max(1, mvis->config().spatial_merge);
-    auto      r  = mvis->encode(
-        rgb, H, W, bound((std::int64_t)mvis->config().patch_size * S));
-    m.embeddings = std::move(r.embeddings);
-    m.n_tokens   = r.n_tokens;
-    m.mh         = r.grid_h / S;
-    m.mw         = r.grid_w / S;
-  } else {
-    return nullopt;
-  }
-  if (m.n_tokens <= 0
-      || (m.embeddings.empty() && m.embeddings_host.empty())) {
-    return nullopt;
-  }
-  return m;
-}
-
-// Encode one decoded mono-f32 PCM clip through whichever audio tower
-// the LM carries. All towers expect 16 kHz.
-optional<MediaItem>
-encode_audio_item_(genai::MetalAudioEncoder*       ma,
-                   genai::MetalGemma4AudioEncoder* mga,
-                   genai::Gemma4UnifiedEmbedder*   mguni,
-                   const float*                    pcm,
-                   size_t                          n_samples,
-                   int                             sample_rate)
-{
-  MediaItem m;
-  m.kind = genai::MediaChunk::Kind::Audio;
-  if (mga) {
-    auto r            = mga->encode(pcm, n_samples, sample_rate);
-    m.embeddings_host = std::move(r.embeddings);
-    m.n_tokens        = r.n_tokens;
-  } else if (mguni && mguni->has_audio()) {
-    auto r = mguni->encode_audio(pcm, n_samples);
-    if (!r) {
-      return nullopt;
-    }
-    m.embeddings_host = std::move(r->rows);
-    m.n_tokens        = r->n_tokens;
-  } else if (ma) {
-    auto r            = ma->encode(pcm, n_samples, sample_rate);
-    m.embeddings_host = std::move(r.embeddings);
-    m.n_tokens        = r.n_tokens;
-  } else {
-    return nullopt;
-  }
-  if (m.n_tokens <= 0 || m.embeddings_host.empty()) {
-    return nullopt;
-  }
-  return m;
-}
-
-}  // namespace
+using lm_media::MediaItem;
+using lm_media::encode_image_item_;
+using lm_media::encode_audio_item_;
 #endif
 
 TextChatStage::TextChatStage(const SessionContextIntf* s,
@@ -2222,6 +2079,11 @@ TextChatStage::process(RuntimeContext& ctx)
     const std::string drafter = _lm->spec_drafter();
     const bool use_spec = next >= 0 && !is_stop(next) && !drafter.empty() &&
         (drafter != genai::spec_decode::kDrafterMtp || _mtp_enabled);
+    // Run by the drafter, unless it cannot run for this context (a
+    // DFlash drafter following another conversation of the warm model --
+    // Muse Glimmer's follows one): the plain decode below then, never a
+    // turn of nothing called a full budget.
+    bool spec_done = false;
     if (use_spec) {
       bool first_echo = true;
       bool stopped = false;
@@ -2236,9 +2098,20 @@ TextChatStage::process(RuntimeContext& ctx)
             return !ctx.stop_requested() && !interrupted();
           };
       genai::SpecDecodeResult sres;
-      _lm->spec_generate(_chat_ctx, next, _max_new_tokens, _sampler_params,
-                         is_stop, on_toks, &produced, &stopped, prompt_ids,
-                         _draft_block, &sres);
+      // A drafter that gives up after a forward (Qwen's DFlash, a verify
+      // failing in its first round) may have touched the context: only
+      // an untouched one is handed to the plain decode, else the turn
+      // failed.
+      const int len0 = _chat_ctx.seq_len();
+      const bool ran = _lm->spec_generate(
+          _chat_ctx, next, _max_new_tokens, _sampler_params, is_stop,
+          on_toks, &produced, &stopped, prompt_ids, _draft_block, &sres);
+      spec_done = ran || produced > 0 || _chat_ctx.seq_len() != len0;
+      if (!spec_done) {
+        session()->info(fmt(
+            "TextChatStage('{}'): the {} drafter cannot run for this "
+            "conversation now; decoding without it", this->id(), drafter));
+      }
       if (sres.rounds > 0) {
         spec_drafter = drafter;
         spec_rounds_total += sres.rounds;
@@ -2250,16 +2123,24 @@ TextChatStage::process(RuntimeContext& ctx)
             produced, sres.rounds, (double)produced / (double)sres.rounds,
             sres.accepted, sres.drafted));
       }
-      if (stopped) {
+      if (!spec_done) {
+        // nothing decoded: the plain decode takes the turn below
+      } else if (stopped) {
         reason = StopReason::StopToken;
       } else if (interrupted()) {
         reason = StopReason::UserInterrupted;
       } else if (ctx.stop_requested()) {
         reason = StopReason::PipelineStopped;
+      } else if (!ran || produced < _max_new_tokens) {
+        // ended short of its budget with no stop: a forward failed (the
+        // K/V pool full, a verify refused) -- not the budget. `produced`
+        // counts the echo of `next`: the budget is reached at equality.
+        reason = StopReason::DecodeError;
       } else {
         reason = StopReason::MaxNewTokens;
       }
-    } else {
+    }
+    if (!spec_done) {
     // Metal/no-MLX: GPU-resident pipelined decode -- the token chain stays
     // on the GPU (in-stream embed + on-device argmax/sampling, no host logit
     // pull), and committing the NEXT token's forward BEFORE detokenize+emit

@@ -9,6 +9,7 @@
 // metal Llama path plugs into LoadedLanguageModel like the MLX path.
 // Text-only for now; image/audio TokenRefs come with metal multimodal.
 
+#include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/compute-library.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
 
@@ -74,6 +75,15 @@ public:
   // f16 SharedBuffer. Empty buffer on failure / empty input.
   metal_compute::SharedBuffer
   fetch_text(std::span<const std::int32_t> ids) const;
+
+  // The same gather (and rotation) of `n` ids (int32 at byte `ids_off`)
+  // into `out` [n, hidden], encoded into the caller's encoder -- no
+  // command buffer or queue of its own. False, nothing encoded, when the
+  // muxer is not valid.
+  bool encode_text(metal_compute::ComputeEncoder& enc,
+                   const metal_compute::SharedBuffer& ids,
+                   std::size_t ids_off,
+                   const metal_compute::SharedBuffer& out, int n) const;
 
 private:
   metal_compute::MetalCompute*       _mc = nullptr;

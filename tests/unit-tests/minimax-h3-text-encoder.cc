@@ -1842,3 +1842,231 @@ TEST(minimax_h3_text_enc, a_request_allocates_what_it_books)
   EXPECT_TRUE(all_counted);
   EXPECT_TRUE(all_released);
 }
+
+// CODEC PRUNING through the reference encoder (ReferencePlan::codec),
+// with a stand-in signal source so it runs without libx264: which rows
+// leave, that the kept DiT rows are the unpruned ones bit for bit (the
+// condition noise drawn over every row before the cut), and that the
+// conditioning's rows before the first dropped vision row are the
+// unpruned presentation's (the language model is causal). Every token
+// kept is the unpruned encode, byte for byte.
+//
+// VPIPE_MINIMAX_H3_TEXT_ENC_PATH (the encoder at 2 layers, its tower) and
+// VPIPE_MINIMAX_H3_TEST_MODEL_PATH (a root with the video VAE).
+TEST(minimax_h3_text_enc, codec_pruning_leaves_the_dropped_rows_out)
+{
+  namespace h3 = minimax_h3;
+  namespace cp = codecopsd;
+  const char* root = std::getenv("VPIPE_MINIMAX_H3_TEXT_ENC_PATH");
+  const char* h3root = std::getenv("VPIPE_MINIMAX_H3_TEST_MODEL_PATH");
+  if (root == nullptr || *root == '\0' || h3root == nullptr ||
+      *h3root == '\0') {
+    std::printf("  SKIP: VPIPE_MINIMAX_H3_TEXT_ENC_PATH / "
+                "VPIPE_MINIMAX_H3_TEST_MODEL_PATH unset\n");
+    return;
+  }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  MiniMaxH3TextEncoder::Config cfg;
+  std::string err;
+  ASSERT_TRUE(MiniMaxH3TextEncoder::config_from_json(root, cfg, &err));
+  cfg.tap = 2;
+  cfg.lm.n_layers = 2;
+  cfg.lm.max_seq = 16384;
+  auto enc = MiniMaxH3TextEncoder::load(root, mc, &sess, cfg);
+  auto tower = MiniMaxH3TextEncoder::load_vision(root, mc, cfg, &err);
+  MetalMiniMaxH3VideoVae::Config vc;
+  const std::string vdir = MetalMiniMaxH3VideoVae::resolve_vae_dir(h3root);
+  ASSERT_TRUE(MetalMiniMaxH3VideoVae::config_from_json(vdir, vc, &err));
+  auto vae = MetalMiniMaxH3VideoVae::load(vdir, mc, vc);
+  ASSERT_TRUE(enc != nullptr && tower != nullptr && vae != nullptr);
+  if (enc == nullptr || tower == nullptr || vae == nullptr) { return; }
+
+  auto media = [](h3::MediaReference::Kind k, int F, int H, int W,
+                  int seed) {
+    h3::MediaReference m;
+    m.kind = k;
+    m.num_frames = F;
+    m.height = H;
+    m.width = W;
+    m.short_edge = 0;
+    m.rgb.resize((std::size_t)F * 3 * H * W);
+    for (int f = 0; f < F; ++f) {
+      for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < H; ++y) {
+          for (int x = 0; x < W; ++x) {
+            m.rgb[(((std::size_t)f * 3 + c) * H + y) * W + x] =
+                (std::uint8_t)(((x + 3 * f) * (c + seed) +
+                                y * (2 * seed + 1)) & 255);
+          }
+        }
+      }
+    }
+    return m;
+  };
+  const h3::MediaReference pic =
+      media(h3::MediaReference::Kind::kImage, 1, 96, 128, 1);
+  const h3::MediaReference pic2 =
+      media(h3::MediaReference::Kind::kImage, 1, 128, 96, 3);
+  const h3::MediaReference clip =
+      media(h3::MediaReference::Kind::kVideo, 22, 128, 160, 2);
+
+  h3::ReferenceEncoders models;
+  models.mc = mc;
+  models.vision = tower.get();
+  models.text = enc.get();
+  models.video_vae = vae.get();
+  auto run = [&](const std::vector<h3::MediaReference>& refs,
+                 const h3::ReferencePlan& plan, h3::EncodedReferences* out) {
+    std::string e;
+    const bool ok = h3::encode_references(refs, kPrompt, plan, models, out,
+                                          &e);
+    if (!ok) { std::printf("  encode: %s\n", e.c_str()); }
+    return ok;
+  };
+  h3::ReferencePlan plain;
+  plain.target_frames = 39;
+  // Every macroblock moving: every token kept (a picture's threshold
+  // decision alone; a clip would still be cut to its share).
+  h3::ReferencePlan all = plain;
+  all.codec.signals = [](const std::uint8_t*, int frames, int h, int w,
+                         cp::Kind, cp::MacroblockSignals* o,
+                         std::string*) {
+    o->frames = frames;
+    o->mb_h = h / 16;
+    o->mb_w = w / 16;
+    const std::size_t n = (std::size_t)frames * o->mb_h * o->mb_w;
+    o->motion.assign(n, 1 << 20);
+    o->residual.assign(n, 0);
+    o->skip.assign(n, 0);
+    return true;
+  };
+  // A pattern: a third of the macroblocks moving.
+  h3::ReferencePlan some = plain;
+  some.codec.video_drop = 0.5;
+  some.codec.signals = [](const std::uint8_t*, int frames, int h, int w,
+                          cp::Kind, cp::MacroblockSignals* o,
+                          std::string*) {
+    o->frames = frames;
+    o->mb_h = h / 16;
+    o->mb_w = w / 16;
+    const std::size_t n = (std::size_t)frames * o->mb_h * o->mb_w;
+    o->motion.assign(n, 0);
+    o->residual.assign(n, 0);
+    o->skip.assign(n, 0);
+    for (int f = 0; f < frames; ++f) {
+      for (int y = 0; y < o->mb_h; ++y) {
+        for (int x = 0; x < o->mb_w; ++x) {
+          const std::size_t k = ((std::size_t)f * o->mb_h + y) * o->mb_w + x;
+          if ((x + 2 * y + f) % 7 < 2) { o->motion[k] = 1 << 20; }
+          o->residual[k] = (std::int32_t)(((x * 13 + y * 7 + f * 3) % 97)
+                                          * 256);
+        }
+      }
+    }
+    return true;
+  };
+
+  // (1) Every token kept: the unpruned encode, byte for byte.
+  h3::EncodedReferences e_plain, e_all;
+  ASSERT_TRUE(run({pic, pic2}, plain, &e_plain));
+  ASSERT_TRUE(run({pic, pic2}, all, &e_all));
+  const std::size_t row = (std::size_t)cfg.text_dim * 2;
+  EXPECT_TRUE(e_all.video_rows == e_plain.video_rows);
+  EXPECT_TRUE(e_all.n_tokens == e_plain.n_tokens);
+  EXPECT_TRUE(e_all.n_tokens > 0 &&
+              std::memcmp(e_all.conditioning.contents(),
+                          e_plain.conditioning.contents(),
+                          (std::size_t)e_all.n_tokens * row) == 0);
+  bool ones = e_all.row_keep.size() == 2;
+  for (const auto& k : e_all.row_keep) {
+    ones = ones && !k.empty() &&
+           std::count(k.begin(), k.end(), (std::uint8_t)0) == 0;
+  }
+  EXPECT_TRUE(ones);
+
+  // (2) A cut: a picture and a clip.
+  h3::EncodedReferences p2, s2;
+  ASSERT_TRUE(run({pic, clip}, plain, &p2));
+  ASSERT_TRUE(run({pic, clip}, some, &s2));
+  if (s2.row_keep.size() != 2 || p2.layout.size() != 2) { return; }
+  const int PE = p2.video_row_elems;
+  // The kept DiT rows are the unpruned ones.
+  std::vector<float> want;
+  std::size_t at = 0, kept_rows = 0, all_rows = 0;
+  for (std::size_t i = 0; i < 2; ++i) {
+    const h3::Reference& L = p2.layout[i];
+    const std::size_t n = (std::size_t)L.num_latent_frames *
+                          (L.latent_height / 2) * (L.latent_width / 2);
+    const auto& k = s2.row_keep[i];
+    ASSERT_TRUE(k.size() == n);
+    if (k.size() != n) { return; }
+    for (std::size_t r = 0; r < n; ++r, ++at) {
+      ++all_rows;
+      if (k[r] == 0) { continue; }
+      ++kept_rows;
+      want.insert(want.end(), p2.video_rows.begin() + at * PE,
+                  p2.video_rows.begin() + (at + 1) * PE);
+    }
+  }
+  std::printf("  DiT rows kept %zu of %zu\n", kept_rows, all_rows);
+  EXPECT_TRUE(kept_rows > 0 && kept_rows < all_rows);
+  EXPECT_TRUE(s2.video_rows == want);
+  // The clip kept at most half its tokens (the drop), at least one.
+  const auto& ck = s2.row_keep[1];
+  const auto clip_kept = std::count(ck.begin(), ck.end(), (std::uint8_t)1);
+  EXPECT_TRUE(clip_kept >= 1 && clip_kept * 2 <= (long)ck.size() + 1);
+
+  // The conditioning: the full presentation's tags, its kept rows only,
+  // dropped rows vision rows alone.
+  ASSERT_TRUE(s2.token_tags == p2.token_tags);
+  ASSERT_TRUE(s2.text_row_keep.size() == p2.token_tags.size());
+  if (s2.text_row_keep.size() != p2.token_tags.size()) { return; }
+  const auto text_kept = std::count(s2.text_row_keep.begin(),
+                                    s2.text_row_keep.end(), (std::uint8_t)1);
+  EXPECT_TRUE(text_kept == s2.n_tokens);
+  EXPECT_TRUE(s2.n_tokens < p2.n_tokens);
+  bool vision_only = true;
+  std::size_t first_drop = s2.text_row_keep.size();
+  for (std::size_t i = 0; i < s2.text_row_keep.size(); ++i) {
+    if (s2.text_row_keep[i] != 0) { continue; }
+    vision_only = vision_only && p2.token_tags[i] == h3::kVideoTag;
+    first_drop = std::min(first_drop, i);
+  }
+  EXPECT_TRUE(vision_only);
+  std::printf("  conditioning rows kept %lld of %zu, first dropped %zu\n",
+              (long long)text_kept, p2.token_tags.size(), first_drop);
+  // Causal: the rows before the first dropped one see what they saw.
+  const auto* a = static_cast<const std::uint16_t*>(p2.conditioning.contents());
+  const auto* b = static_cast<const std::uint16_t*>(s2.conditioning.contents());
+  auto bf = [](std::uint16_t v) {
+    std::uint32_t u = (std::uint32_t)v << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  const std::size_t D = (std::size_t)cfg.text_dim;
+  double num = 0, den = 0, num2 = 0, den2 = 0;
+  for (std::size_t i = 0; i < first_drop * D; ++i) {
+    const double d = bf(a[i]) - bf(b[i]);
+    num += d * d;
+    den += (double)bf(a[i]) * bf(a[i]);
+  }
+  // The prompt's last rows: after every vision row, so they read fewer.
+  for (std::size_t r = 1; r <= 8; ++r) {
+    const std::size_t ia = ((std::size_t)p2.n_tokens - r) * D;
+    const std::size_t ib = ((std::size_t)s2.n_tokens - r) * D;
+    for (std::size_t j = 0; j < D; ++j) {
+      const double d = bf(a[ia + j]) - bf(b[ib + j]);
+      num2 += d * d;
+      den2 += (double)bf(a[ia + j]) * bf(a[ia + j]);
+    }
+  }
+  const double pre = std::sqrt(num / std::max(den, 1e-30));
+  const double post = std::sqrt(num2 / std::max(den2, 1e-30));
+  std::printf("  rows before the first drop %.3g from unpruned, the "
+              "prompt's last rows %.3g\n", pre, post);
+  EXPECT_TRUE(pre < 1e-3);
+  EXPECT_TRUE(post > 10 * pre && post > 1e-3);
+}

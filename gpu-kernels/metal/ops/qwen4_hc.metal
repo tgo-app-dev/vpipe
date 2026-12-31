@@ -1324,7 +1324,9 @@ kernel void hc_study_read(const device uint4* in  [[buffer(0)]],
 // rope_partial_f16 turns them (q into qt [Hq, n, D]); k and v go into the
 // paged pools at kv.rb[t] + head * page_tokens * D. D == 256. grid {256,
 // Hq + 2 Hkv, n}, tg {256, 1, 1}.
-struct HcKvRows { uint rb[8]; };
+// rb: a row's K / V offset in the pools; pos: its RoPE position (a
+// batched step's rows are each a context's own).
+struct HcKvRows { uint rb[8]; int pos[8]; };
 
 kernel void hc_attn_prework_f16(
     const device VPIPE_ELT* qf       [[buffer(0)]],   // [n, Nf]
@@ -1339,7 +1341,7 @@ kernel void hc_attn_prework_f16(
     constant int&           Hq       [[buffer(9)]],
     constant int&           Hkv      [[buffer(10)]],
     constant int&           rotary_dim [[buffer(11)]],
-    constant int&           offset   [[buffer(12)]],
+    constant int&           offset   [[buffer(12)]],   // unread: kv.pos
     constant int&           page_tokens [[buffer(13)]],
     constant float&         eps      [[buffer(14)]],
     constant HcKvRows&      kv       [[buffer(15)]],
@@ -1350,6 +1352,7 @@ kernel void hc_attn_prework_f16(
     uint  sid  [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
 {
+  (void)offset;   // the binding stays: kv.pos is read instead
   constexpr int D = 256;
   threadgroup float red[32];
   threadgroup VPIPE_ELT ys[D];
@@ -1375,7 +1378,7 @@ kernel void hc_attn_prework_f16(
   VPIPE_ELT o = y;
   if (d < rotary_dim) {
     const int i = d < half_r ? d : d - half_r;
-    const float angle = float(offset + t) * inv_freq[i];
+    const float angle = float(kv.pos[t]) * inv_freq[i];
     const float c = cos(angle);
     const float s = sin(angle);
     const float x1 = float(ys[i]);
@@ -1594,6 +1597,77 @@ kernel void ple_conv_f16(
   X[i] = (VPIPE_ELT)((float)X[i] + out);
 }
 
+// ple_conv_f16 for a DRAFT TREE's rows: row m's taps along its path --
+// the row at depth e = depth(m) - (K-1-j) * dil is its ancestor there
+// (at[m][1 + e]), before the tree the history `state`. at [M][12] int:
+// its depth, then its ancestor's row at each depth (its own last). The
+// same sums as ple_conv_f16's on that path. grid {C, M}.
+kernel void ple_conv_tree_f16(
+    device VPIPE_ELT*       X     [[buffer(0)]],   // [M, C]
+    const device VPIPE_ELT* gv    [[buffer(1)]],   // [M, C]
+    const device VPIPE_ELT* gvn   [[buffer(2)]],   // [M, C]
+    const device VPIPE_ELT* state [[buffer(3)]],   // [(K-1)*dil, C]
+    const device VPIPE_ELT* w     [[buffer(4)]],   // [C, K]
+    constant int&           C     [[buffer(5)]],
+    constant int&           M     [[buffer(6)]],
+    constant int&           K     [[buffer(7)]],
+    constant int&           dil   [[buffer(8)]],
+    const device int*       at    [[buffer(9)]],   // [M][12]
+    uint2 gid [[thread_position_in_grid]])
+{
+  const int c = (int)gid.x, m = (int)gid.y;
+  if (c >= C || m >= M) { return; }
+  const int hist = (K - 1) * dil;
+  const int dm = at[m * 12];
+  float acc = 0.0f;
+  for (int j = 0; j < K; ++j) {
+    const int e = dm - (K - 1 - j) * dil;
+    const float v = e >= 0 ? (float)gvn[(ulong)at[m * 12 + 1 + e] * C + c]
+                           : (float)state[(ulong)(hist + e) * C + c];
+    acc += (float)w[(ulong)c * K + j] * v;
+  }
+  const float conv = (float)(VPIPE_ELT)acc;
+  const float act = (float)(VPIPE_ELT)(conv * sigmoid_(conv));
+  const ulong i = (ulong)m * C + c;
+  const float out = (float)(VPIPE_ELT)((float)gv[i] + act);
+  X[i] = (VPIPE_ELT)((float)X[i] + out);
+}
+
+// A draft tree's commit: the kept path's rows moved into place, the moves
+// (dst, src) in order, each a thread's walk (a later move's source is
+// never an earlier one's destination: dst < src, both ascending).
+// hc_kv_move_f16: a paged pool's rows [page][kv head][page_tokens][D] --
+// (dst, src) element offsets at kv head 0; grid {D, Hkv}.
+kernel void hc_kv_move_f16(
+    device VPIPE_ELT*  pool        [[buffer(0)]],
+    const device int*  mv          [[buffer(1)]],   // [n][2]
+    constant int&      n           [[buffer(2)]],
+    constant int&      D           [[buffer(3)]],
+    constant int&      page_tokens [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  if ((int)gid.x >= D) { return; }
+  const ulong ho = (ulong)gid.y * page_tokens * D + gid.x;
+  for (int i = 0; i < n; ++i) {
+    pool[(ulong)mv[2 * i] + ho] = pool[(ulong)mv[2 * i + 1] + ho];
+  }
+}
+
+// hc_row_move_u32: rows of `cols` 32-bit words -- (dst, src) row indices;
+// grid {cols}.
+kernel void hc_row_move_u32(
+    device uint*       buf  [[buffer(0)]],
+    const device int*  mv   [[buffer(1)]],   // [n][2]
+    constant int&      n    [[buffer(2)]],
+    constant int&      cols [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+  if ((int)gid >= cols) { return; }
+  for (int i = 0; i < n; ++i) {
+    buf[(ulong)mv[2 * i] * cols + gid] = buf[(ulong)mv[2 * i + 1] * cols + gid];
+  }
+}
+
 // The conv history after the chunk: the last (K-1)*dil rows of
 // [state_in ; gvn], oldest first. state_out may BE state_in (each thread
 // walks its channel oldest first, reading a row no earlier than the one it
@@ -1653,11 +1727,72 @@ inline ulong pool_at_(const device int* pt, int n_pages, int pos,
   return (((ulong)l.page * hkv + head) * page_tokens + l.slot) * (ulong)D;
 }
 
+// A DRAFT TREE's row: positions from the tree's first row `p0` on are its
+// path's, read at its ancestors' slots -- `tr` its [17] entry (its depth,
+// then each ancestor's element offset in the pool at kv head 0, its own
+// last); earlier positions the page table's. tr null: pool_at_.
+inline ulong pool_at_tr_(const device int* pt, int n_pages, int pos,
+                         int page_tokens, int hkv, int D, int head,
+                         const device int* tr, int p0) {
+  if (tr != nullptr && pos >= p0) {
+    return (ulong)tr[1 + (pos - p0)] + (ulong)head * page_tokens * D;
+  }
+  return pool_at_(pt, n_pages, pos, page_tokens, hkv, D, head);
+}
+
 }  // namespace
 
 // Raw index keys into the pseudo K pool: row r of `ix` [n, W] (its key at
 // column kcol) is token q_offset + r; a block's first token's RoPE position
 // (qpos [n, 3]) into the V pool. grid {d, n}.
+template <bool TREE>
+METAL_FUNC void qsa_store_impl_(
+    const device VPIPE_ELT* ix, device VPIPE_ELT* pool, const device int* pt,
+    int n_pages, int page_tokens, int hkv, int D, int q_offset, int W,
+    int kcol, int head, int voff, int d, int n, device VPIPE_ELT* vpool,
+    const device int* qpos, int ratio, const device int* tree, uint2 gid)
+{
+  if ((int)gid.x >= d || (int)gid.y >= n) { return; }
+  const int t = q_offset + (int)gid.y;          // the row's slot
+  // (a tree's row: a block's first token by its LOGICAL position)
+  const int tl = TREE ? q_offset + tree[gid.y * 17] : t;
+  const ulong at = pool_at_(pt, n_pages, t, page_tokens, hkv, D, head);
+  pool[at + voff + gid.x] = ix[(ulong)gid.y * W + kcol + gid.x];
+  if (gid.x < 6 && ratio > 1 && tl % ratio == 0) {
+    const uint p = (uint)qpos[(ulong)gid.y * 3 + gid.x / 2];
+    device ushort* v16 = (device ushort*)(vpool + at + voff);
+    v16[gid.x] = (ushort)((gid.x & 1) ? (p >> 16) : (p & 0xffffu));
+  }
+}
+
+#define QSA_STORE_ARGS                                                      \
+    const device VPIPE_ELT* ix   [[buffer(0)]],                             \
+    device VPIPE_ELT*       pool [[buffer(1)]],                             \
+    const device int*       pt   [[buffer(2)]],                             \
+    constant int& n_pages        [[buffer(3)]],                             \
+    constant int& page_tokens    [[buffer(4)]],                             \
+    constant int& hkv            [[buffer(5)]],                             \
+    constant int& D              [[buffer(6)]],                             \
+    constant int& q_offset       [[buffer(7)]],                             \
+    constant int& W              [[buffer(8)]],                             \
+    constant int& kcol           [[buffer(9)]],                             \
+    constant int& head           [[buffer(10)]],                            \
+    constant int& voff           [[buffer(11)]],                            \
+    constant int& d              [[buffer(12)]],                            \
+    constant int& n              [[buffer(13)]],                            \
+    device VPIPE_ELT*       vpool [[buffer(14)]],                           \
+    const device int*       qpos  [[buffer(15)]],                           \
+    constant int& ratio          [[buffer(16)]]
+kernel void qsa_store_tree_f16(
+    QSA_STORE_ARGS,
+    const device int* tree [[buffer(17)]],          // [n][17]
+    uint2 gid [[thread_position_in_grid]])
+{
+  qsa_store_impl_<true>(ix, pool, pt, n_pages, page_tokens, hkv, D,
+                        q_offset, W, kcol, head, voff, d, n, vpool, qpos,
+                        ratio, tree, gid);
+}
+
 kernel void qsa_store_f16(
     const device VPIPE_ELT* ix   [[buffer(0)]],
     device VPIPE_ELT*       pool [[buffer(1)]],
@@ -1752,6 +1887,78 @@ kernel void qsa_pool_f16(
   }
   const ulong at = pool_at_(pt, n_pages, t0 + ratio - 1, page_tokens, hkv, D,
                             head);
+  vpool[at + voff + i] = (VPIPE_ELT)out;
+}
+
+// qsa_pool_f16 for a DRAFT TREE's rows: threadgroup r the block ending at
+// row r's logical position (p0 + its depth), where that is a block's end
+// (else nothing), its tokens and first token's position read along row
+// r's path (pool_at_tr_), the pooled key written at row r's own slot --
+// where every row below it reads it, and where the commit moves it with
+// its row. The same arithmetic as qsa_pool_f16's. grid {d * rows}, tg
+// {d}.
+kernel void qsa_pool_tree_f16(
+    const device VPIPE_ELT* kpool [[buffer(0)]],
+    device VPIPE_ELT*       vpool [[buffer(1)]],
+    const device int*       pt    [[buffer(2)]],
+    const device float*     w     [[buffer(3)]],   // [d] 1 + k_layernorm
+    const device float*     inv_freq [[buffer(4)]],  // [rot / 2]
+    constant int& n_pages        [[buffer(5)]],
+    constant int& page_tokens    [[buffer(6)]],
+    constant int& hkv            [[buffer(7)]],
+    constant int& D              [[buffer(8)]],
+    constant int& head           [[buffer(9)]],
+    constant int& voff           [[buffer(10)]],
+    constant int& d              [[buffer(11)]],
+    constant int& ratio          [[buffer(12)]],
+    constant int& p0             [[buffer(13)]],   // the tree's first row
+    constant int& rot            [[buffer(14)]],
+    const device int*       axis [[buffer(15)]],     // [rot / 2]
+    constant float& eps          [[buffer(16)]],
+    const device int*       tree [[buffer(17)]],     // [rows][17]
+    uint  tgb  [[threadgroup_position_in_grid]],
+    uint  i    [[thread_position_in_threadgroup]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float red[32];
+  threadgroup float val[256];
+  const device int* tr = tree + tgb * 17;
+  const int P = p0 + tr[0];
+  if ((P + 1) % ratio != 0) { return; }     // (the whole threadgroup)
+  const int t0 = (P / ratio) * ratio;
+  float acc = 0.0f;
+  for (int j = 0; j < ratio; ++j) {
+    const ulong at = pool_at_tr_(pt, n_pages, t0 + j, page_tokens, hkv, D,
+                                 head, tr, p0);
+    acc += (float)kpool[at + voff + i];
+  }
+  const float mean = (float)(VPIPE_ELT)(acc / (float)ratio);
+  const uint nsg = ((uint)d + 31) / 32;
+  float ss = simd_sum(mean * mean);
+  if (lane == 0) { red[sid] = ss; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = lane < nsg ? red[lane] : 0.0f;
+  tot = simd_sum(tot);
+  const float r = metal::rsqrt(tot / (float)d + eps);
+  val[i] = (float)(VPIPE_ELT)(mean * r * w[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float out = val[i];
+  const int half_r = rot / 2;
+  if ((int)i < rot) {
+    const int p = (int)i < half_r ? (int)i : (int)i - half_r;
+    const ulong a0 = pool_at_tr_(pt, n_pages, t0, page_tokens, hkv, D, head,
+                                 tr, p0);
+    const device ushort* v16 = (const device ushort*)(vpool + a0 + voff);
+    const int ax = axis[p];
+    const uint pos = (uint)v16[2 * ax] | ((uint)v16[2 * ax + 1] << 16);
+    const float ang = (float)(int)pos * inv_freq[p];
+    const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+    out = (int)i < half_r ? val[i] * cs - val[i + half_r] * sn
+                          : val[i] * cs + val[i - half_r] * sn;
+  }
+  const ulong at = pool_at_tr_(pt, n_pages, P, page_tokens, hkv, D, head, tr,
+                               p0);
   vpool[at + voff + i] = (VPIPE_ELT)out;
 }
 
@@ -1851,25 +2058,27 @@ kernel void qsa_score_f16(
 // step's 1800 blocks at 7k tokens filling seven threadgroups (M5 Ultra).
 // A row's sums are its own, so a verify's row is a decode step's. d <=
 // 128, d % 32 == 0. grid {32 nb_max, rows}, tg {256, 1}.
-kernel void qsa_score_simd_f16(
-    const device VPIPE_ELT* q     [[buffer(0)]],   // [n, heads, d]
-    const device VPIPE_ELT* vpool [[buffer(1)]],
-    const device int*       pt    [[buffer(2)]],
-    device float*           s     [[buffer(3)]],   // [rows, nb_max]
-    constant int& n_pages        [[buffer(4)]],
-    constant int& page_tokens    [[buffer(5)]],
-    constant int& hkv            [[buffer(6)]],
-    constant int& D              [[buffer(7)]],
-    constant int& head           [[buffer(8)]],
-    constant int& voff           [[buffer(9)]],
-    constant int& d              [[buffer(10)]],
-    constant int& heads          [[buffer(11)]],
-    constant int& ratio          [[buffer(12)]],
-    constant int& q_offset       [[buffer(13)]],
-    constant int& r0             [[buffer(14)]],
-    constant int& nb_max         [[buffer(15)]],
-    uint2 gid  [[thread_position_in_grid]],
-    uint  lane [[thread_index_in_simdgroup]])
+template <bool TREE>
+METAL_FUNC void qsa_score_simd_impl_(
+    const device VPIPE_ELT* q,
+    const device VPIPE_ELT* vpool,
+    const device int* pt,
+    device float* s,
+    int n_pages,
+    int page_tokens,
+    int hkv,
+    int D,
+    int head,
+    int voff,
+    int d,
+    int heads,
+    int ratio,
+    int q_offset,
+    int r0,
+    int nb_max,
+    uint2 gid,
+    uint lane,
+    const device int* tree)
 {
   const int b = (int)gid.x / 32, r = (int)gid.y;
   if (b >= nb_max) { return; }
@@ -1880,8 +2089,10 @@ kernel void qsa_score_simd_f16(
     if (lane == 0) { srow[b] = -1.0f; }
     return;
   }
-  const ulong at = pool_at_(pt, n_pages, b * ratio + ratio - 1, page_tokens,
-                            hkv, D, head) + voff;
+  const device int* tr = TREE ? tree + r * 17 : nullptr;
+  const ulong at = pool_at_tr_(pt, n_pages, b * ratio + ratio - 1,
+                               page_tokens, hkv, D, head, tr,
+                               TREE ? p - tr[0] : 0) + voff;
   const device VPIPE_ELT* qr = q + (ulong)(r0 + r) * heads * d;
   const int per = d / 32;                  // <= 4
   float kv[4];
@@ -1899,6 +2110,58 @@ kernel void qsa_score_simd_f16(
   }
   if (lane == 0) { srow[b] = tot / metal::sqrt((float)d); }
 }
+kernel void qsa_score_simd_f16(
+    const device VPIPE_ELT* q     [[buffer(0)]],
+    const device VPIPE_ELT* vpool [[buffer(1)]],
+    const device int*       pt    [[buffer(2)]],
+    device float*           s     [[buffer(3)]],
+    constant int& n_pages        [[buffer(4)]],
+    constant int& page_tokens    [[buffer(5)]],
+    constant int& hkv            [[buffer(6)]],
+    constant int& D              [[buffer(7)]],
+    constant int& head           [[buffer(8)]],
+    constant int& voff           [[buffer(9)]],
+    constant int& d              [[buffer(10)]],
+    constant int& heads          [[buffer(11)]],
+    constant int& ratio          [[buffer(12)]],
+    constant int& q_offset       [[buffer(13)]],
+    constant int& r0             [[buffer(14)]],
+    constant int& nb_max         [[buffer(15)]],
+    uint2 gid  [[thread_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  qsa_score_simd_impl_<false>(
+      q, vpool, pt, s, n_pages, page_tokens, hkv, D, head, voff, d, heads,
+      ratio, q_offset, r0, nb_max, gid, lane, nullptr);
+}
+
+kernel void qsa_score_simd_tree_f16(
+    const device VPIPE_ELT* q     [[buffer(0)]],
+    const device VPIPE_ELT* vpool [[buffer(1)]],
+    const device int*       pt    [[buffer(2)]],
+    device float*           s     [[buffer(3)]],
+    constant int& n_pages        [[buffer(4)]],
+    constant int& page_tokens    [[buffer(5)]],
+    constant int& hkv            [[buffer(6)]],
+    constant int& D              [[buffer(7)]],
+    constant int& head           [[buffer(8)]],
+    constant int& voff           [[buffer(9)]],
+    constant int& d              [[buffer(10)]],
+    constant int& heads          [[buffer(11)]],
+    constant int& ratio          [[buffer(12)]],
+    constant int& q_offset       [[buffer(13)]],
+    constant int& r0             [[buffer(14)]],
+    constant int& nb_max         [[buffer(15)]],
+    const device int* tree [[buffer(16)]],
+    uint2 gid  [[thread_position_in_grid]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  qsa_score_simd_impl_<true>(
+      q, vpool, pt, s, n_pages, page_tokens, hkv, D, head, voff, d, heads,
+      ratio, q_offset, r0, nb_max, gid, lane, tree);
+}
+
+
 
 // qsa_score_f16 for a PREFILL's sparse rows, as matrix tiles: a
 // threadgroup a tile of 32 rows x 32 blocks, the blocks' pooled keys
@@ -2415,33 +2678,32 @@ kernel void qsa_topk_merge_f16(
 constant constexpr int kQsaSg = 16;     // simdgroups a (head, row)
 constant constexpr int kQsaPvSg = 8;    // of them summing the values
 
-kernel void qsa_attn_split_f16(
-    const device VPIPE_ELT* qt    [[buffer(0)]],   // [Hq, n, D]
-    const device VPIPE_ELT* kp    [[buffer(1)]],
-    const device VPIPE_ELT* vp    [[buffer(2)]],
-    device VPIPE_ELT*       out   [[buffer(3)]],   // [Hq, n, D]
-    const device int*       pt    [[buffer(4)]],
-    const device int*       sel   [[buffer(5)]],
-    const device int*       nsel  [[buffer(6)]],
-    constant float& scale        [[buffer(7)]],
-    constant int& D              [[buffer(8)]],
-    constant int& Hq             [[buffer(9)]],
-    constant int& Hkv            [[buffer(10)]],
-    constant int& n              [[buffer(11)]],
-    constant int& page_tokens    [[buffer(12)]],
-    constant int& n_pages        [[buffer(13)]],
-    constant int& width          [[buffer(14)]],
-    constant int& r0             [[buffer(15)]],
-    uint3 tg   [[threadgroup_position_in_grid]],
-    uint3 tp   [[thread_position_in_threadgroup]],
-    uint  sid  [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]])
+template <bool TREE>
+METAL_FUNC void qsa_attn_split_impl_(
+    const device VPIPE_ELT* qt,
+    const device VPIPE_ELT* kp,
+    const device VPIPE_ELT* vp,
+    device VPIPE_ELT* out,
+    const device int* pt,
+    const device int* sel,
+    const device int* nsel,
+    float scale,
+    int D,
+    int Hq,
+    int Hkv,
+    int n,
+    int page_tokens,
+    int n_pages,
+    int width,
+    int r0,
+    uint3 tg,
+    uint3 /*tp*/,
+    uint sid,
+    uint lane,
+    const device int* tree, int p0,
+    threadgroup float* qv, threadgroup float* sc, threadgroup uint* koff,
+    threadgroup float* red, threadgroup float* rs)
 {
-  threadgroup float qv[256];
-  threadgroup float sc[2112];
-  threadgroup uint koff[2112];
-  threadgroup float red[kQsaPvSg * 256];
-  threadgroup float rs[kQsaSg];
   const int tid = (int)(sid * 32 + lane), nth = kQsaSg * 32;
   const int h = (int)tg.y, r = (int)tg.z;
   const int row = r0 + r;
@@ -2451,7 +2713,8 @@ kernel void qsa_attn_split_f16(
   const device int* srow = sel + (ulong)r * width;
   const int m = nsel[r];
   for (int j = tid; j < m; j += nth) {
-    koff[j] = (uint)pool_at_(pt, n_pages, srow[j], page_tokens, Hkv, D, kvh);
+    koff[j] = (uint)pool_at_tr_(pt, n_pages, srow[j], page_tokens, Hkv, D,
+                                kvh, TREE ? tree + r * 17 : nullptr, p0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Scores: a simdgroup a key, its lanes over D.
@@ -2513,6 +2776,73 @@ kernel void qsa_attn_split_f16(
     orow[i] = (VPIPE_ELT)(t * inv);
   }
 }
+kernel void qsa_attn_split_f16(
+    const device VPIPE_ELT* qt    [[buffer(0)]],
+    const device VPIPE_ELT* kp    [[buffer(1)]],
+    const device VPIPE_ELT* vp    [[buffer(2)]],
+    device VPIPE_ELT*       out   [[buffer(3)]],
+    const device int*       pt    [[buffer(4)]],
+    const device int*       sel   [[buffer(5)]],
+    const device int*       nsel  [[buffer(6)]],
+    constant float& scale        [[buffer(7)]],
+    constant int& D              [[buffer(8)]],
+    constant int& Hq             [[buffer(9)]],
+    constant int& Hkv            [[buffer(10)]],
+    constant int& n              [[buffer(11)]],
+    constant int& page_tokens    [[buffer(12)]],
+    constant int& n_pages        [[buffer(13)]],
+    constant int& width          [[buffer(14)]],
+    constant int& r0             [[buffer(15)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint3 tp   [[thread_position_in_threadgroup]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float qv[256];
+  threadgroup float sc[2112];
+  threadgroup uint koff[2112];
+  threadgroup float red[kQsaPvSg * 256];
+  threadgroup float rs[kQsaSg];
+  qsa_attn_split_impl_<false>(
+      qt, kp, vp, out, pt, sel, nsel, scale, D, Hq, Hkv, n, page_tokens,
+      n_pages, width, r0, tg, tp, sid, lane, nullptr, 0, qv, sc, koff, red, rs);
+}
+
+kernel void qsa_attn_split_tree_f16(
+    const device VPIPE_ELT* qt    [[buffer(0)]],
+    const device VPIPE_ELT* kp    [[buffer(1)]],
+    const device VPIPE_ELT* vp    [[buffer(2)]],
+    device VPIPE_ELT*       out   [[buffer(3)]],
+    const device int*       pt    [[buffer(4)]],
+    const device int*       sel   [[buffer(5)]],
+    const device int*       nsel  [[buffer(6)]],
+    constant float& scale        [[buffer(7)]],
+    constant int& D              [[buffer(8)]],
+    constant int& Hq             [[buffer(9)]],
+    constant int& Hkv            [[buffer(10)]],
+    constant int& n              [[buffer(11)]],
+    constant int& page_tokens    [[buffer(12)]],
+    constant int& n_pages        [[buffer(13)]],
+    constant int& width          [[buffer(14)]],
+    constant int& r0             [[buffer(15)]],
+    const device int* tree [[buffer(16)]],
+    constant int& p0 [[buffer(17)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint3 tp   [[thread_position_in_threadgroup]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float qv[256];
+  threadgroup float sc[2112];
+  threadgroup uint koff[2112];
+  threadgroup float red[kQsaPvSg * 256];
+  threadgroup float rs[kQsaSg];
+  qsa_attn_split_impl_<true>(
+      qt, kp, vp, out, pt, sel, nsel, scale, D, Hq, Hkv, n, page_tokens,
+      n_pages, width, r0, tg, tp, sid, lane, tree, p0, qv, sc, koff, red, rs);
+}
+
+
 
 // qsa_attn_f16 for a FEW rows in TWO launches, flash-decoding's: a row's
 // selected keys in chunks of kQsaChunk, a threadgroup a (head, chunk, row)
@@ -2528,32 +2858,32 @@ kernel void qsa_attn_split_f16(
 constant constexpr int kQsaChunk = 64;
 constant constexpr int kQsaPartSg = 4;
 
-kernel void qsa_attn_part_f16(
-    const device VPIPE_ELT* qt    [[buffer(0)]],   // [Hq, n, D]
-    const device VPIPE_ELT* kp    [[buffer(1)]],
-    const device VPIPE_ELT* vp    [[buffer(2)]],
-    device float*           part  [[buffer(3)]],
-    const device int*       pt    [[buffer(4)]],
-    const device int*       sel   [[buffer(5)]],
-    const device int*       nsel  [[buffer(6)]],
-    constant float& scale        [[buffer(7)]],
-    constant int& D              [[buffer(8)]],
-    constant int& Hq             [[buffer(9)]],
-    constant int& Hkv            [[buffer(10)]],
-    constant int& n              [[buffer(11)]],
-    constant int& page_tokens    [[buffer(12)]],
-    constant int& n_pages        [[buffer(13)]],
-    constant int& width          [[buffer(14)]],
-    constant int& r0             [[buffer(15)]],
-    constant int& nch            [[buffer(16)]],
-    uint3 tg   [[threadgroup_position_in_grid]],
-    uint  sid  [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]])
+template <bool TREE>
+METAL_FUNC void qsa_attn_part_impl_(
+    const device VPIPE_ELT* qt,
+    const device VPIPE_ELT* kp,
+    const device VPIPE_ELT* vp,
+    device float* part,
+    const device int* pt,
+    const device int* sel,
+    const device int* nsel,
+    float scale,
+    int D,
+    int Hq,
+    int Hkv,
+    int n,
+    int page_tokens,
+    int n_pages,
+    int width,
+    int r0,
+    int nch,
+    uint3 tg,
+    uint sid,
+    uint lane,
+    const device int* tree, int p0,
+    threadgroup float* qv, threadgroup float* sc, threadgroup uint* koff,
+    threadgroup float* red)
 {
-  threadgroup float qv[256];
-  threadgroup float sc[kQsaChunk];
-  threadgroup uint koff[kQsaChunk];
-  threadgroup float red[kQsaPartSg * 256];
   const int tid = (int)(sid * 32 + lane), nth = kQsaPartSg * 32;
   const int h = (int)tg.y;
   const int r = (int)tg.z / nch, c = (int)tg.z % nch;
@@ -2567,7 +2897,8 @@ kernel void qsa_attn_part_f16(
   for (int i = tid; i < D; i += nth) { qv[i] = (float)qrow[i]; }
   const device int* srow = sel + (ulong)r * width + j0;
   for (int j = tid; j < cnt; j += nth) {
-    koff[j] = (uint)pool_at_(pt, n_pages, srow[j], page_tokens, Hkv, D, kvh);
+    koff[j] = (uint)pool_at_tr_(pt, n_pages, srow[j], page_tokens, Hkv, D,
+                                kvh, TREE ? tree + r * 17 : nullptr, p0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Scores: a simdgroup a key, its lanes over D.
@@ -2623,6 +2954,71 @@ kernel void qsa_attn_part_f16(
     pr[2 + i] = t;
   }
 }
+kernel void qsa_attn_part_f16(
+    const device VPIPE_ELT* qt    [[buffer(0)]],
+    const device VPIPE_ELT* kp    [[buffer(1)]],
+    const device VPIPE_ELT* vp    [[buffer(2)]],
+    device float*           part  [[buffer(3)]],
+    const device int*       pt    [[buffer(4)]],
+    const device int*       sel   [[buffer(5)]],
+    const device int*       nsel  [[buffer(6)]],
+    constant float& scale        [[buffer(7)]],
+    constant int& D              [[buffer(8)]],
+    constant int& Hq             [[buffer(9)]],
+    constant int& Hkv            [[buffer(10)]],
+    constant int& n              [[buffer(11)]],
+    constant int& page_tokens    [[buffer(12)]],
+    constant int& n_pages        [[buffer(13)]],
+    constant int& width          [[buffer(14)]],
+    constant int& r0             [[buffer(15)]],
+    constant int& nch            [[buffer(16)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float qv[256];
+  threadgroup float sc[kQsaChunk];
+  threadgroup uint koff[kQsaChunk];
+  threadgroup float red[kQsaPartSg * 256];
+  qsa_attn_part_impl_<false>(
+      qt, kp, vp, part, pt, sel, nsel, scale, D, Hq, Hkv, n, page_tokens,
+      n_pages, width, r0, nch, tg, sid, lane, nullptr, 0, qv, sc, koff, red);
+}
+
+kernel void qsa_attn_part_tree_f16(
+    const device VPIPE_ELT* qt    [[buffer(0)]],
+    const device VPIPE_ELT* kp    [[buffer(1)]],
+    const device VPIPE_ELT* vp    [[buffer(2)]],
+    device float*           part  [[buffer(3)]],
+    const device int*       pt    [[buffer(4)]],
+    const device int*       sel   [[buffer(5)]],
+    const device int*       nsel  [[buffer(6)]],
+    constant float& scale        [[buffer(7)]],
+    constant int& D              [[buffer(8)]],
+    constant int& Hq             [[buffer(9)]],
+    constant int& Hkv            [[buffer(10)]],
+    constant int& n              [[buffer(11)]],
+    constant int& page_tokens    [[buffer(12)]],
+    constant int& n_pages        [[buffer(13)]],
+    constant int& width          [[buffer(14)]],
+    constant int& r0             [[buffer(15)]],
+    constant int& nch            [[buffer(16)]],
+    const device int* tree [[buffer(17)]],
+    constant int& p0 [[buffer(18)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float qv[256];
+  threadgroup float sc[kQsaChunk];
+  threadgroup uint koff[kQsaChunk];
+  threadgroup float red[kQsaPartSg * 256];
+  qsa_attn_part_impl_<true>(
+      qt, kp, vp, part, pt, sel, nsel, scale, D, Hq, Hkv, n, page_tokens,
+      n_pages, width, r0, nch, tg, sid, lane, tree, p0, qv, sc, koff, red);
+}
+
+
 
 // The chunks of a (head, row), in order: each one's sums and exps' sum
 // brought to the row's max, added, divided. grid {256, Hq, rows}, tg

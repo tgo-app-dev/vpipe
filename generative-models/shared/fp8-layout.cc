@@ -210,6 +210,42 @@ resolve_w4a8_(const MetalLlamaWeights& w, const std::string& name,
   return true;
 }
 
+// A ConvRot W4A4 layer (fp8-layout.h): signed nibble codes and a row
+// scale beside them, read as W4A8 with no codebook or relative scales.
+bool
+resolve_w4a4_(const MetalLlamaWeights& w, const std::string& name,
+              const MetalLlamaWeights::TensorInfo& ti,
+              const std::string& layer, const Declared& d, Weight* out,
+              std::string* err)
+{
+  if (ti.dtype != "I8" || ti.shape.size() != 2) {
+    return fail_(err, fmt("'{}' is recorded as 'convrot_w4a4' but stored "
+                          "as {} of {} dims", name, ti.dtype,
+                          ti.shape.size())());
+  }
+  const std::int64_t N = ti.shape[0], K = ti.shape[1] * 2;
+  const std::string sc = layer + ".weight_scale";
+  const auto* ci = w.info(sc);
+  if (ci == nullptr || numel_(*ci) != (std::size_t)N ||
+      (ci->dtype != "F32" && ci->dtype != "BF16" && ci->dtype != "F16")) {
+    return fail_(err, fmt("'{}': ConvRot W4A4 wants '{}', a float row "
+                          "scale of {}", name, sc, N)());
+  }
+  if (!d.convrot || !convrot_group_ok(d.group) || K % d.group != 0) {
+    return fail_(err, fmt("'{}': ConvRot W4A4 with group {} -- a power of "
+                          "four from 4 to 1024 dividing its {} columns is "
+                          "what this build reads", name, d.group, K)());
+  }
+  Weight x;
+  x.format = Format::kW4A8;
+  x.w4a4 = true;
+  x.scale = sc;
+  x.per_row = true;
+  x.rot_group = d.group;
+  *out = x;
+  return true;
+}
+
 // Whether the checkpoint's header carries ComfyUI's per-layer records --
 // which, for a layer a translation at open renamed away from its entry,
 // is what still says the file is ComfyUI's.
@@ -306,7 +342,7 @@ is_aux_name(const std::string& name) noexcept
 
 bool
 resolve(const MetalLlamaWeights& w, const std::string& name, Weight* out,
-        std::string* err, bool int8, bool nvfp4)
+        std::string* err, bool int8, bool nvfp4, bool w4a4)
 {
   if (err != nullptr) { err->clear(); }
   const auto* ti = w.info(name);
@@ -328,6 +364,14 @@ resolve(const MetalLlamaWeights& w, const std::string& name, Weight* out,
                             "which this build does not read; "
                             "asym_w4a8_int8 and int8_tensorwise are",
                             name)());
+    }
+    if (declared.format == "convrot_w4a4") {
+      if (!w4a4) {
+        return fail_(err, fmt("'{}' is stored as 'convrot_w4a4', which this "
+                              "build does not read for this model",
+                              name)());
+      }
+      return resolve_w4a4_(w, name, *ti, layer, declared, out, err);
     }
     if (df == Format::kW4A8 && int8) {
       return resolve_w4a8_(w, name, *ti, layer, declared, out, err);
@@ -465,7 +509,8 @@ logical_numel(const MetalLlamaWeights& w, const std::string& name)
   std::size_t n = numel_(*ti);
   if (ti->dtype == "U8" || ti->dtype == "I8") {
     Weight x;
-    if (resolve(w, name, &x, nullptr, /*int8=*/true, /*nvfp4=*/true) &&
+    if (resolve(w, name, &x, nullptr, /*int8=*/true, /*nvfp4=*/true,
+                /*w4a4=*/true) &&
         (x.format == Format::kW4A8 || x.format == Format::kNVFP4)) {
       n *= 2;
     }

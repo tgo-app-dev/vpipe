@@ -160,9 +160,9 @@ lm_run_bytes(const SessionContextIntf* session, const std::string& dir,
                                            : tier;
       }
       return MetalQwenModel::run_bytes(c, kv, ctxs, shape.one_pass, !affine,
-                                       cores, 0,
+                                       cores, shape.prompt_rows,
                                        !affine && dense_qwen_(dir, c), i8,
-                                       tier);
+                                       tier, shape.spec_contexts);
     }
     case LmFamily::kGemma: {
       // as LoadedLanguageModel loads it: the pool capped at 128 pages, the

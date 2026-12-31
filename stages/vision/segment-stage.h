@@ -88,6 +88,13 @@ private:
   bool _color_f32 = false;
   int _i8_tier = -1;
   bool _sage_attn = false, _sage_pv8 = false, _autotune = true;
+  bool _ane_ffn = false, _ane_qkv = false, _ane_int8 = false;
+  bool _ane_int8_plain = false;
+  float _ane_rows = 0.0f;
+  bool _ane_denied = false;   // asked, but not granted (or no tier)
+  bool _ane_booked = false;   // its claim revised to what it built
+  std::string ane_label_() const;
+  void book_ane_();
 
   const segment::Family* _family = nullptr;
   std::unique_ptr<segment::Runner> _runner;

@@ -2,6 +2,7 @@
 #define GENERATIVE_MODELS_MINIMAX_H3_MINIMAX_H3_REFERENCE_ENCODER_H
 
 #include "apple-silicon/metal-compute/shared-buffer.h"
+#include "generative-models/minimax-h3/codec-pruning.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-text-encoder.h"
@@ -233,6 +234,11 @@ struct ReferencePlan {
   // False: `reference_image_short_edge` is a ceiling, a smaller picture
   // kept at its size (ComfyUI's 'max'); true scales it up to the edge.
   bool         reference_image_upscale    = true;
+  // A FLOOR on the image short edge: > 0, a picture keeps its own short
+  // edge within [this, reference_image_short_edge] -- smaller enlarged
+  // to it, larger reduced to the edge (CodecOPSD's [1024, 2048]);
+  // `reference_image_upscale` is not read then.
+  int          reference_image_min_short_edge = 0;
 
   // The rate the CONDITIONER reads a video reference at -- every
   // `fps / video_sample_fps`-th of the normalized frames. Not the rate
@@ -291,6 +297,39 @@ struct ReferencePlan {
   // reference draws it -- where by default each picture takes a fresh
   // one. EncodedReferences::posterior_draws says how much each took.
   bool posterior_one_stream = false;
+
+  // ---- CODEC PRUNING (CodecOPSD; codec-pruning.h), on when `signals`
+  // is set; plain picture / video references of a Ref2VA request only
+  // (not the image models' rules above, not a carried latent). ---------
+  //
+  // Each reference's pixels -- the frames the video VAE encodes, a
+  // clip cut to them before the tower reads it too, as CodecOPSD cuts
+  // its references -- go to `signals`, which returns what an H.264
+  // encoder spent on every macroblock (the exact route: an x264
+  // re-encode read back, codec-x264.h; or an estimate). From those the
+  // masks: the reference's DiT rows not kept leave its video rows
+  // (after the condition noise, which is drawn over every row first, as
+  // ComfyUI's cut does), and with `vlm_drop` the text encoder reads only
+  // the kept vision tokens. EncodedReferences says which rows went.
+  struct CodecPruning {
+    std::function<bool(const std::uint8_t* rgb, int frames, int h, int w,
+                       codecopsd::Kind kind,
+                       codecopsd::MacroblockSignals* out,
+                       std::string* err)>
+        signals;
+    // What `signals` holds while it runs, for `frames` of h x w (whole
+    // tokens): the route's own working set (the GPU estimate's scratch,
+    // or x264 and the reader). Unset: 0.
+    std::function<std::size_t(int frames, int h, int w)> scratch_bytes;
+    // A video's priority drop: the share of its tokens dropped; < 0 the
+    // V1.5 default by the OUTPUT's area (out_h x out_w).
+    double video_drop = -1.0;
+    int    out_h = 0, out_w = 0;
+    bool   select_max = true;          // `select: max`
+    bool   vlm_drop = true;
+    double vlm_picture_scale = 0.25;
+  };
+  CodecPruning codec;
 };
 
 // The CONDITION NOISE AUGMENTATION on `n` packed values in place:
@@ -338,6 +377,16 @@ struct EncodedReferences {
   // mean. A caller continuing the request's generator after them
   // (ReferencePlan::posterior_one_stream) skips this many.
   std::vector<std::int64_t> posterior_draws;
+  // CODEC PRUNING (ReferencePlan::codec). One per reference, parallel
+  // to `layout`: a byte per DiT video row of the reference as its
+  // geometry gives them (frames x cells, row-major), 1 = in
+  // `video_rows`; empty where nothing was dropped. `text_row_keep`: a
+  // byte per row of the FULL presentation `token_tags` lists, 1 = in
+  // `conditioning` (`n_tokens` of them); empty: every row. The layout
+  // is built from the full geometry and tags, then cut by these
+  // (prune_packed_layout), so every kept row keeps its position.
+  std::vector<std::vector<std::uint8_t>> row_keep;
+  std::vector<std::uint8_t>              text_row_keep;
 };
 
 // The models. Each may be null when the corresponding work is not

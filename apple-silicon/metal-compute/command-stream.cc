@@ -24,6 +24,7 @@ CommandStream::CommandStream(CommandStream&& o) noexcept
   : _queue(std::exchange(o._queue, nullptr)),
     _cb(std::exchange(o._cb, nullptr))
 {
+  _reserved[kOpened] = o._reserved[kOpened];
 }
 
 CommandStream&
@@ -40,6 +41,7 @@ CommandStream::operator=(CommandStream&& o) noexcept
   }
   _queue = std::exchange(o._queue, nullptr);
   _cb    = std::exchange(o._cb, nullptr);
+  _reserved[kOpened] = o._reserved[kOpened];
   return *this;
 }
 
@@ -72,6 +74,7 @@ CommandStream::ensure_cb_()
   if (cb != nullptr) {
     cb->retain();
     _cb = cb;
+    ++_reserved[kOpened];
   }
   pool->release();
   return _cb;
@@ -300,6 +303,33 @@ CommandStream::on_completion(std::function<void()> handler)
   MTL::HandlerFunction wrapped =
       [h = std::move(handler)](MTL::CommandBuffer*) { h(); };
   cb->addCompletedHandler(wrapped);
+}
+
+void
+CommandStream::on_completion_timed(
+    std::function<void(double gpu_start_s, double gpu_end_s)> handler)
+{
+  MTL::CommandBuffer* cb = ensure_cb_();
+  if (cb == nullptr) {
+    return;
+  }
+  MTL::HandlerFunction wrapped =
+      [h = std::move(handler)](MTL::CommandBuffer* b) {
+        double s = 0.0, e = 0.0;
+        if (b != nullptr) {
+          s = b->GPUStartTime();
+          e = b->GPUEndTime();
+        }
+        if (!(e >= s && s > 0.0)) { s = e = 0.0; }
+        h(s, e);
+      };
+  cb->addCompletedHandler(wrapped);
+}
+
+std::uint64_t
+CommandStream::open_buffer()
+{
+  return ensure_cb_() != nullptr ? (std::uint64_t)_reserved[kOpened] : 0;
 }
 
 CommandStream::Fence

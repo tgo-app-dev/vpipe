@@ -39,6 +39,13 @@ struct Accel {
   bool sage_attn = false;
   bool sage_pv8 = false;
   bool tracker = false;
+  // The Neural Engine (a family that takes_ane()): the backbone's
+  // feed-forward split with the GPU, with ane_qkv its q / k / v too.
+  bool ane_ffn = false;
+  bool ane_qkv = false;
+  float ane_rows = 0.0f;
+  bool ane_int8 = false;
+  bool ane_int8_plain = false;
 };
 
 // What the stage asks of a picture. A PROMPTED family (SAM 3) finds every
@@ -111,6 +118,9 @@ struct Plan {
   // The most masks a picture can yield (the stage books its outputs by
   // it): 1 for a matte.
   int max_masks = 1;
+  // The Neural Engine's modules (CoreML's bytes, claimed as one unit);
+  // 0 where none would be built.
+  std::uint64_t coreml = 0;
 };
 
 // One object found: what it is, how sure, and its box in the picture's
@@ -157,6 +167,14 @@ public:
   // The tiers the load took (-1 / false where the GPU declined).
   virtual int i8_tier() const { return -1; }
   virtual bool sage() const { return false; }
+  // The Neural Engine: whether its modules were tried (after a first
+  // picture), what the built ones hold, the rows it took in the last
+  // picture (q / k / v, feed-forward) of how many.
+  virtual bool ane_attempted() const { return false; }
+  virtual std::uint64_t ane_held_bytes() const { return 0; }
+  virtual long ane_qkv_rows() const { return 0; }
+  virtual long ane_ffn_rows() const { return 0; }
+  virtual long ane_split_rows() const { return 0; }
 };
 
 class Family {
@@ -171,6 +189,7 @@ public:
   virtual bool takes_objects() const noexcept { return false; }
   // Whether it runs the int8 / SageAttention tiers at all.
   virtual bool takes_accel() const noexcept { return true; }
+  virtual bool takes_ane() const noexcept { return false; }
   virtual bool plan(const std::string& path, const Accel& accel,
                     const Query& q, Plan* out, std::string* err) const = 0;
   virtual std::unique_ptr<Runner>

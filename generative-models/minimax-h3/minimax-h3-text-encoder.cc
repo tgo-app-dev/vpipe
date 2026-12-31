@@ -1161,13 +1161,15 @@ SharedBuffer
 MiniMaxH3TextEncoder::encode_references(const std::vector<Reference>& refs,
                                         std::string_view prompt,
                                         std::vector<int>* token_tags,
-                                        int* n_tokens, std::string* err)
+                                        int* n_tokens, std::string* err,
+                                        std::vector<std::uint8_t>* row_keep)
 {
   auto fail = [&](std::string m) -> SharedBuffer {
     if (err != nullptr) { *err = std::move(m); }
     return {};
   };
   if (!_lm || _embed.empty()) { return fail("encoder is not loaded"); }
+  if (row_keep != nullptr) { row_keep->clear(); }
 
   Presentation P;
   if (!build_presentation(refs, prompt, &P, err)) { return {}; }
@@ -1301,6 +1303,115 @@ MiniMaxH3TextEncoder::encode_references(const std::vector<Reference>& refs,
     }
   }
 
+  // ---- 4b. codec pruning: the dropped vision rows leave -------------
+  //
+  // Right before the language model, as the released VLM drop hooks it:
+  // the embedding rows, their three rotary axes and the deepstack
+  // features are cut together, so every kept row keeps its position and
+  // feature. Text rows are never dropped.
+  std::vector<std::uint8_t> keep;
+  for (const Presentation::Run& r : runs) {
+    const Reference* owner = nullptr;
+    for (const Reference& ref : refs) {
+      if (ref.vision == r.vision) { owner = &ref; break; }
+    }
+    if (owner == nullptr || owner->vision_keep.empty()) { continue; }
+    if (keep.empty()) { keep.assign((std::size_t)n, 1); }
+    const std::size_t at = (std::size_t)r.cell * r.rows;
+    if (at + (std::size_t)r.rows > owner->vision_keep.size()) {
+      return fail("a reference's vision keep covers " +
+                  std::to_string(owner->vision_keep.size()) +
+                  " tokens, fewer than its vision blocks hold");
+    }
+    for (int j = 0; j < r.rows; ++j) {
+      keep[(std::size_t)r.start + j] = owner->vision_keep[at + j];
+    }
+  }
+  int n_run = n;
+  SharedBuffer x_cut;
+  const SharedBuffer* x_run = &x;
+  std::vector<std::int32_t> pos_kept;
+  MetalQwenModel::DeepstackInject ds_kept;
+  std::vector<SharedBuffer> ds_kept_feats;
+  const std::vector<std::int32_t>* pos_run = &pos;
+  const MetalQwenModel::DeepstackInject* ds_run =
+      ds.feats.empty() ? nullptr : &ds;
+  if (!keep.empty()) {
+    std::vector<int> rows;
+    rows.reserve((std::size_t)n);
+    for (int i = 0; i < n; ++i) {
+      if (keep[(std::size_t)i] != 0) { rows.push_back(i); }
+    }
+    n_run = (int)rows.size();
+    x_cut = _mc->make_shared_buffer((std::size_t)n_run * H * 2);
+    if (x_cut.empty()) { return fail("embedding allocation failed"); }
+    x_run = &x_cut;
+    {
+      const auto* src = static_cast<const std::uint8_t*>(x.contents());
+      auto* dst = static_cast<std::uint8_t*>(x_cut.contents());
+      for (int k = 0; k < n_run; ++k) {
+        std::memcpy(dst + (std::size_t)k * H * 2,
+                    src + (std::size_t)rows[(std::size_t)k] * H * 2,
+                    (std::size_t)H * 2);
+      }
+    }
+    pos_kept.resize((std::size_t)3 * n_run);
+    for (int a = 0; a < 3; ++a) {
+      for (int k = 0; k < n_run; ++k) {
+        pos_kept[(std::size_t)a * n_run + k] =
+            pos[(std::size_t)a * n + rows[(std::size_t)k]];
+      }
+    }
+    pos_run = &pos_kept;
+    if (!ds.feats.empty()) {
+      // The features of the kept vision rows, in order, and the kept
+      // rows' runs in the cut stream.
+      std::vector<int> new_of((std::size_t)n, -1);
+      for (int k = 0; k < n_run; ++k) { new_of[(std::size_t)rows[k]] = k; }
+      std::vector<int> feat_rows;   // old feature row of each kept one
+      int old_feat = 0;
+      for (const Presentation::Run& r : runs) {
+        for (int j = 0; j < r.rows; ++j, ++old_feat) {
+          const int nr = new_of[(std::size_t)r.start + j];
+          if (nr < 0) { continue; }
+          const int fr = (int)feat_rows.size();
+          if (!ds_kept.segs.empty() &&
+              ds_kept.segs.back().row0 + ds_kept.segs.back().rows == nr) {
+            ds_kept.segs.back().rows += 1;
+          } else {
+            ds_kept.segs.push_back({nr, 1, fr});
+          }
+          feat_rows.push_back(old_feat);
+        }
+      }
+      for (std::size_t d = 0; d < ds_feats.size(); ++d) {
+        SharedBuffer f = _mc->make_shared_buffer(
+            std::max<std::size_t>(feat_rows.size(), 1) * H * 2);
+        if (f.empty()) { return fail("deepstack allocation failed"); }
+        const auto* src =
+            static_cast<const std::uint8_t*>(ds_feats[d].contents());
+        auto* dst = static_cast<std::uint8_t*>(f.contents());
+        for (std::size_t k = 0; k < feat_rows.size(); ++k) {
+          std::memcpy(dst + k * H * 2,
+                      src + (std::size_t)feat_rows[k] * H * 2,
+                      (std::size_t)H * 2);
+        }
+        ds_kept_feats.push_back(std::move(f));
+      }
+      if (!feat_rows.empty()) {
+        ds_kept.row0 = ds_kept.segs.front().row0;
+        ds_kept.rows = (int)feat_rows.size();
+        for (std::size_t d = 0; d < ds_kept_feats.size(); ++d) {
+          ds_kept.feats.push_back(&ds_kept_feats[d]);
+          ds_kept.layers.push_back(ds.layers[d]);
+        }
+        ds_run = &ds_kept;
+      } else {
+        ds_run = nullptr;
+      }
+    }
+  }
+
   // ---- 5. the tap ------------------------------------------------------
   const std::vector<int> taps = tap_layers_();
   ContextManager* cm = _lm->context_manager();
@@ -1308,16 +1419,16 @@ MiniMaxH3TextEncoder::encode_references(const std::vector<Reference>& refs,
   const ContextId cid = cm->acquire_root();
   const std::uint64_t t0 = perf_flops::now_ns();
   SharedBuffer h = _lm->forward_embeddings_taps_mrope(
-      cid, x, n, pos, taps, /*key_valid_len=*/0,
-      ds.feats.empty() ? nullptr : &ds);
+      cid, *x_run, n_run, *pos_run, taps, /*key_valid_len=*/0, ds_run);
   cm->release(cid);
   if (h.empty()) { return fail("encoder forward failed"); }
-  credit_(n, t0);
-  h = finish_(std::move(h), n, err);
+  credit_(n_run, t0);
+  h = finish_(std::move(h), n_run, err);
   if (h.empty()) { return {}; }
 
   if (token_tags != nullptr) { *token_tags = std::move(P.tags); }
-  if (n_tokens != nullptr) { *n_tokens = n; }
+  if (n_tokens != nullptr) { *n_tokens = n_run; }
+  if (row_keep != nullptr && !keep.empty()) { *row_keep = std::move(keep); }
   return h;
 }
 

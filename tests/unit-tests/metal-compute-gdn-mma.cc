@@ -353,13 +353,22 @@ TEST(gdn_mma, recurrent_baseline) {
   auto* mc = get_mc_(sess);
   if (mc == nullptr) { return; }
   ComputeLibrary lib = mc->load_library("qwen3_5_gated_delta");
-  ComputeFunction fn = lib.function("qwen3_5_gated_delta_step_f16");
+  // VPIPE_GDN_NDV=2|4|8: the ndv twins the model tunes between (1 = the
+  // plain kernel); VPIPE_GDN_HV: value heads (Qwen3.8-27B 48).
+  const int ndv = std::getenv("VPIPE_GDN_NDV") != nullptr
+                      ? std::atoi(std::getenv("VPIPE_GDN_NDV")) : 1;
+  ComputeFunction fn = lib.function(
+      ndv <= 1 ? std::string("qwen3_5_gated_delta_step_f16")
+               : "qwen3_5_gated_delta_step_ndv" + std::to_string(ndv) +
+                     "_f16");
   if (!fn.valid()) {
     std::printf("[gdn_mma] recurrent kernel unavailable -- skipped.\n");
     return;
   }
 
-  const int Hk = 16, Hv = 32, Dk = 128, Dv = 128;
+  const int Hk = 16, Dk = 128, Dv = 128;
+  const int Hv = std::getenv("VPIPE_GDN_HV") != nullptr
+                     ? std::atoi(std::getenv("VPIPE_GDN_HV")) : 32;
   const int gdn_layers = 24;     // Qwen3.5-4B: ~24 GDN layers
   struct Cfg { int T; const char* tag; };
   std::vector<Cfg> cfgs = {{64, "T64"}, {256, "T256"}, {512, "T512"},
@@ -412,7 +421,8 @@ TEST(gdn_mma, recurrent_baseline) {
           enc.set_buffer(5, sib); enc.set_buffer(6, yb); enc.set_buffer(7, sob);
           enc.set_constant(8, T);
           enc.set_constant(9, Hk); enc.set_constant(10, Hv);
-          enc.dispatch({32, (unsigned)Dv, (unsigned)Hv}, {32, 4, 1});
+          enc.dispatch({32, (unsigned)(Dv / std::max(1, ndv)), (unsigned)Hv},
+                       {32, 4, 1});
         }
       }
       st.commit().wait();

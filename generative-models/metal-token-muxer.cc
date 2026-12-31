@@ -105,42 +105,52 @@ MetalTokenMuxer::fetch_text(std::span<const std::int32_t> ids) const
   metal_compute::CommandStream stream = _mc->make_command_stream();
   {
     ComputeEncoder enc = stream.begin_compute();
-    enc.set_function(_fn);
-    if (_q6k) {
-      // embed_gather_q6k_f16(ids, table, out, H); grid (H, n, 1).
-      enc.set_buffer(0, idbuf);
-      enc.set_buffer(1, *_q6k_table);
-      enc.set_buffer(2, out);
-      enc.set_constant(3, _hidden);
-    } else {
-      enc.set_buffer(0, idbuf);
-      enc.set_buffer(1, *_w);
-      enc.set_buffer(2, *_scales);
-      enc.set_buffer(3, *_biases);
-      enc.set_buffer(4, out);
-      enc.set_constant(5, _hidden);
-    }
-    enc.dispatch({(unsigned)_hidden, (unsigned)n, 1}, {256, 1, 1});
-    if (_rot_signs != nullptr) {
-      // prism_hadamard_rows_1024 in place, inverse, no permutation.
-      const int inv = 1, one = 1;
-      enc.set_function(_fn_rot);
-      enc.set_buffer(0, out);
-      enc.set_buffer(1, out);
-      enc.set_buffer(2, *_rot_signs);
-      enc.set_constant(3, _hidden);
-      enc.set_constant(4, inv);
-      enc.set_constant(5, _hidden);
-      enc.set_constant(6, _hidden);
-      enc.set_constant(7, one);
-      enc.set_constant(8, one);
-      enc.set_constant(9, one);
-      enc.dispatch({(unsigned)(_hidden / 1024 * 256), (unsigned)n, 1},
-                   {256, 1, 1});
-    }
+    encode_text(enc, idbuf, 0, out, n);
   }
   stream.commit().wait();
   return out;
+}
+
+bool
+MetalTokenMuxer::encode_text(ComputeEncoder& enc, const SharedBuffer& ids,
+                             std::size_t ids_off, const SharedBuffer& out,
+                             int n) const
+{
+  if (!valid() || n <= 0) { return false; }
+  enc.set_function(_fn);
+  if (_q6k) {
+    // embed_gather_q6k_f16(ids, table, out, H); grid (H, n, 1).
+    enc.set_buffer(0, ids, ids_off);
+    enc.set_buffer(1, *_q6k_table);
+    enc.set_buffer(2, out);
+    enc.set_constant(3, _hidden);
+  } else {
+    enc.set_buffer(0, ids, ids_off);
+    enc.set_buffer(1, *_w);
+    enc.set_buffer(2, *_scales);
+    enc.set_buffer(3, *_biases);
+    enc.set_buffer(4, out);
+    enc.set_constant(5, _hidden);
+  }
+  enc.dispatch({(unsigned)_hidden, (unsigned)n, 1}, {256, 1, 1});
+  if (_rot_signs != nullptr) {
+    // prism_hadamard_rows_1024 in place, inverse, no permutation.
+    const int inv = 1, one = 1;
+    enc.set_function(_fn_rot);
+    enc.set_buffer(0, out);
+    enc.set_buffer(1, out);
+    enc.set_buffer(2, *_rot_signs);
+    enc.set_constant(3, _hidden);
+    enc.set_constant(4, inv);
+    enc.set_constant(5, _hidden);
+    enc.set_constant(6, _hidden);
+    enc.set_constant(7, one);
+    enc.set_constant(8, one);
+    enc.set_constant(9, one);
+    enc.dispatch({(unsigned)(_hidden / 1024 * 256), (unsigned)n, 1},
+                 {256, 1, 1});
+  }
+  return true;
 }
 
 }  // namespace vpipe::genai

@@ -2586,7 +2586,7 @@ TEST(ggml_native, qwen_moe_native_fused_decode_is_the_cpus)
       return b;
     };
     auto bpg = up(pg), bpu = up(pu), bpd = up(pd);
-    for (const int M : {1, 3}) {
+    for (const int M : {1, 3, 12}) {
       const int np = M * TK;
       std::vector<float> x((std::size_t)M * H), pw(np);
       for (auto& v : x) { v = (float)(_Float16)(U(rng) * 0.25f); }
@@ -2623,6 +2623,8 @@ TEST(ggml_native, qwen_moe_native_fused_decode_is_the_cpus)
         enc.set_buffer(18, ggw); enc.set_buffer(19, ggs);
         enc.set_buffer(20, ggb); enc.set_buffer(21, bgate);
         enc.set_constant(22, M); enc.set_constant(23, G);
+        const int by_pair = 0;
+        enc.set_constant(24, by_pair);
         enc.dispatch({32u * (unsigned)(np + M + 1), 4u * (unsigned)Y, 1u},
                      {32, 4, 1});
         enc.set_function(f_dn);
@@ -2641,6 +2643,36 @@ TEST(ggml_native, qwen_moe_native_fused_decode_is_the_cpus)
                      {32, sgn, 1});
       }
       EXPECT_TRUE(stm.commit().wait_ok());
+      {
+        // by expert (an expert's first pair runs all of its pairs): the
+        // activations bit for bit those of a pair a threadgroup column
+        auto bact2 = mc->make_shared_buffer((std::size_t)np * I * 2);
+        auto enc = stm.begin_compute();
+        const int Y = std::max({(I + 7) / 8, (Sh + 7) / 8, M});
+        enc.set_function(f_up);
+        enc.set_buffer(0, bpg); enc.set_buffer(1, bpu);
+        enc.set_buffer(2, btab);
+        enc.set_buffer(3, bx); enc.set_buffer(4, bact2);
+        enc.set_buffer(5, beid);
+        enc.set_constant(6, H); enc.set_constant(7, I);
+        enc.set_constant(8, TK);
+        enc.set_constant(9, st.tg); enc.set_constant(10, st.tu);
+        enc.set_constant(11, cwg); enc.set_constant(12, cwu);
+        enc.set_buffer(13, sgw); enc.set_buffer(14, sgs);
+        enc.set_buffer(15, sgb); enc.set_buffer(16, bsy);
+        enc.set_constant(17, Sh);
+        enc.set_buffer(18, ggw); enc.set_buffer(19, ggs);
+        enc.set_buffer(20, ggb); enc.set_buffer(21, bgate);
+        enc.set_constant(22, M); enc.set_constant(23, G);
+        const int by_e = 1;
+        enc.set_constant(24, by_e);
+        enc.dispatch({32u * (unsigned)(np + M + 1), 4u * (unsigned)Y, 1u},
+                     {32, 4, 1});
+        enc.end();
+        EXPECT_TRUE(stm.commit().wait_ok());
+        EXPECT_TRUE(std::memcmp(bact.contents(), bact2.contents(),
+                                (std::size_t)np * I * 2) == 0);
+      }
       const auto* ga = static_cast<const _Float16*>(bact.contents());
       const auto* gy = static_cast<const _Float16*>(bsy.contents());
       const auto* gg = static_cast<const _Float16*>(bgate.contents());
@@ -2715,7 +2747,7 @@ TEST(ggml_native, qwen_moe_native_fused_decode_is_the_cpus)
       ++ran;
     }
   }
-  EXPECT_TRUE(ran == 12);
+  EXPECT_TRUE(ran == 18);
 }
 
 // VPIPE_DSV41_IQ_BENCH=1: a prefill's grouped GEMMs from a GGUF's own

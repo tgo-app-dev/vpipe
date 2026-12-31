@@ -100,6 +100,16 @@ TpShare::from_flex(const FlexData& fd, int n_heads, int ffn, TpShare* out,
     s.extra.as_object().insert_or_assign(tp_extra::kCheckpointId,
                                          FlexData::make_bool(v.as_bool()));
   }
+  // `codec_pruning`: a MiniMax H3 rank's first exchange its references'
+  // keep masks -- an exchange every rank must make; unsaid, none (and a
+  // pruned clip refused).
+  if (o.contains(tp_extra::kCodecPruning)) {
+    const FlexData& v = o.at(tp_extra::kCodecPruning);
+    if (!v.is_bool()) { return fail("codec_pruning is not true / false"); }
+    if (!s.extra.is_object()) { s.extra = FlexData::make_object(); }
+    s.extra.as_object().insert_or_assign(tp_extra::kCodecPruning,
+                                         FlexData::make_bool(v.as_bool()));
+  }
   // One rank holding everything is the unsplit model whatever `ranks`
   // says; the shares of the others are theirs to check.
   *out = s;

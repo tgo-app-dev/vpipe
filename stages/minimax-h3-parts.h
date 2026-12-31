@@ -33,13 +33,19 @@
 // counted; a path that holds no such part is refused by name at load,
 // never answered from the root's copy.
 //
-// WHOSE KEYS. Only MiniMax-H3's parts. A P-H3-Image root conditions
-// through its own Qwen3-VL-4B and decodes with its own one-frame VAE,
-// so it reads none of the three; a MiniMax-H3-Image root conditions on
-// MiniMax-H3's text encoder (text_encoder_dir names it, as its stage's
-// `encoder_dir` does) and keeps its own 2D VAE and no audio, so the two
-// VAE keys are passed over there. A root whose own VAE is another
-// family's (Krea-2, FLUX.2, Wan, a registered family) ignores them too.
+// WHOSE KEYS. MiniMax-H3's parts, and MAGI-2's base model's (feature
+// magi2-parts/1: text_encoder_dir its Qwen3.5-27B, video_vae_dir its
+// turbo decoder on vae-decode and its Wan2.2 VAE on vae-encode,
+// audio_vae_dir its EAR VAE -- read by its VAE family through
+// genai::claim_with_parts and by the conditioner, never by the H3 code
+// below, which passes a MAGI-2 root over in silence). A P-H3-Image root
+// conditions through its own Qwen3-VL-4B and decodes with its own
+// one-frame VAE, so it reads none of the three; a MiniMax-H3-Image root
+// conditions on MiniMax-H3's text encoder (text_encoder_dir names it, as
+// its stage's `encoder_dir` does) and keeps its own 2D VAE and no
+// audio, so the two VAE keys are passed over there. A root whose own VAE
+// is another family's (Krea-2, FLUX.2, Wan, a registered family) ignores
+// them too.
 // A key passed over is said at debug level, never acted on.
 //
 // Every answer here reads the filesystem (headers and configs, no
@@ -55,6 +61,7 @@
 
 namespace vpipe {
 
+class FlexData;
 class SessionContextIntf;
 
 namespace minimax_h3_parts {
@@ -67,8 +74,9 @@ inline constexpr std::string_view kAudioVaeDir    = "audio_vae_dir";
 // by with_part_keys() so every stage documents them in one wording.
 inline constexpr ConfigKey kConfigKeys[] = {
   {.key = kTextEncoderDir, .type = ConfigType::String, .required = false,
-   .doc = "MiniMax-H3 only: where its TEXT ENCODER is, when not in the "
-          "model root -- its folder (config.json + weights), a Comfy-Org "
+   .doc = "MiniMax-H3 (and MAGI-2's base, below): where its TEXT "
+          "ENCODER is, when not in the model root -- its folder "
+          "(config.json + weights), a Comfy-Org "
           "single file (text_encoders/qwen3vl_32b_minimax_h3_*.safetensors), "
           "a root holding one, or a registry key. Config and weights come "
           "from there (encoder_dir, when also set, still names the weights "
@@ -77,28 +85,37 @@ inline constexpr ConfigKey kConfigKeys[] = {
           "Unset: the model root's, as "
           "ever. A path holding no text encoder is refused by name. "
           "MiniMax-H3-Image: names its encoder as encoder_dir does. "
-          "P-H3-Image (its own Qwen3-VL-4B) ignores it",
+          "P-H3-Image (its own Qwen3-VL-4B) ignores it. MAGI-2 (the base "
+          "model): where Qwen3.5-27B is (its folder, with its weights' "
+          "index), when not beside the checkpoint",
    .suggest_db = kModelRegistryDb,
    .is_path = true, .path_filter = "*.safetensors"},
   {.key = kVideoVaeDir, .type = ConfigType::String, .required = false,
-   .doc = "MiniMax-H3 only: where its VIDEO VAE is, when not in the model "
-          "root -- video_vae/ (with source/), a Comfy-Org file "
+   .doc = "MiniMax-H3 (and MAGI-2's base, below): where its VIDEO VAE "
+          "is, when not in the model root -- video_vae/ (with source/), "
+          "a Comfy-Org file "
           "(vae/minimax_h3_video_vae_*.safetensors), a root holding "
           "video_vae/ (a partition), or a registry key. Config and weights "
           "from there. Unset: the model root's, as ever. A path holding no "
           "H3 video VAE is refused by name. MiniMax-H3-Image and "
           "P-H3-Image keep their own image VAE and ignore it, as does a "
-          "root whose VAE is another family's",
+          "root whose VAE is another family's. MAGI-2 (the base model): "
+          "on vae-decode its TURBO video decoder (its folder: "
+          "sand-ai/MAGI-2-TurboVAED), on vae-encode its Wan2.2 VAE "
+          "(Wan2.2_VAE.pth, or a folder holding it), when not beside the "
+          "checkpoint",
    .suggest_db = kModelRegistryDb,
    .is_path = true, .path_filter = "*.safetensors"},
   {.key = kAudioVaeDir, .type = ConfigType::String, .required = false,
-   .doc = "MiniMax-H3 only: where its AUDIO VAE is, when not in the model "
-          "root -- audio_vae/, a Comfy-Org file "
+   .doc = "MiniMax-H3 (and MAGI-2's base, below): where its AUDIO VAE "
+          "is, when not in the model root -- audio_vae/, a Comfy-Org file "
           "(vae/minimax_h3_audio_vae_*.safetensors), a root holding "
           "audio_vae/, or a registry key. Config and weights from there. "
           "Unset: the model root's, as ever. A path holding no H3 audio "
           "VAE is refused by name. MiniMax-H3-Image and P-H3-Image (no "
-          "audio) ignore it",
+          "audio) ignore it. MAGI-2 (the base model): its EAR audio VAE "
+          "(ear_vae_44k.pyt, or earlab/EAR_VAE), when not beside the "
+          "checkpoint",
    .suggest_db = kModelRegistryDb,
    .is_path = true, .path_filter = "*.safetensors"},
 };
@@ -212,6 +229,14 @@ std::string passed_over(const Parts& parts, const std::string& root);
 // answers).
 std::string root_tokenizer(const Parts& parts, const std::string& root,
                            const std::string& model_type = {});
+
+// The keys that are set, each resolved (a models-DB key to its path, a
+// path as it is), as one config object -- what a stage hands a
+// registered VAE family that reads its parts apart
+// (genai::claim_with_parts: MAGI-2's base model, feature magi2-parts/1,
+// names its turbo decoder, Wan2.2 VAE and EAR VAE with the same keys).
+// An empty object when none is set.
+FlexData resolved_bag(const SessionContextIntf* session, const Parts& parts);
 
 // What an idle-unload rule weighs as the TEXT ENCODER beside a VAE: the
 // encoder text_encoder_dir names when it speaks for `root`, else

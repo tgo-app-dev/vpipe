@@ -848,6 +848,56 @@ MetalMiniMaxH3VideoVae::linear_(WeightSet& ws, const std::string& nm)
   }
   l.b = weight_(ws, nm + ".bias");
   const MetalLlamaWeights& src = ws.src();
+  // ComfyUI's INT8 (Comfy-Org's int8 ConvRot VAE: the decoder's four
+  // transformer linears a block): the codes as stored and the f32 row
+  // scale, widened per GEMM (widen_int8_).
+  {
+    fp8::Weight fw;
+    std::string ferr;
+    const bool is_f8 = fp8::resolve(src, nm + ".weight", &fw, &ferr,
+                                    /*int8=*/true);
+    if (is_f8 && fw.format == fp8::Format::kI8) {
+      const auto* ci = src.info(nm + ".weight");
+      if (ci == nullptr || ci->shape.size() != 2) { return Linear{}; }
+      if (!_f8x_tried) {
+        _f8x_tried = true;
+        if (!_f8x.load(_mc) || !_f8x.int8_valid()) {
+          _f8x = fp8::Expander{};
+        }
+      }
+      if (!_f8x.int8_valid()) {
+        if (_mc->session() != nullptr) {
+          _mc->session()->warn(fmt(
+              "minimax-h3-vae: {} is ComfyUI int8, and this host has no "
+              "int8 widening kernels (i8_dequant_scaled / "
+              "i8_convrot_dequant); the decoder cannot load", nm));
+        }
+        return Linear{};
+      }
+      const std::size_t N = (std::size_t)ci->shape[0];
+      l.codes = ws.tensor(nm + ".weight", _mc, WeightSet::Residency::Copied,
+                          _part);
+      l.scales = ws.derived(std::string(kKey) + "i8s|" + nm,
+                            [&]() -> SharedBuffer {
+        bool ok = false;
+        SharedBuffer b = fp8::scale_buffer(src, fw, N, _mc, &ok);
+        if (!ok) { return SharedBuffer{}; }
+        return b;
+      }, _part);
+      if (l.codes.empty() || (!fw.scale.empty() && l.scales.empty())) {
+        return Linear{};
+      }
+      l.int8 = true;
+      l.rot = fw.rot_group;
+      return l;
+    }
+    if (!ferr.empty()) {
+      if (_mc->session() != nullptr) {
+        _mc->session()->error(fmt("minimax-h3-vae: {}", ferr));
+      }
+      return Linear{};
+    }
+  }
   const auto* si = src.info(nm + ".scales");
   const auto* ci = src.info(nm + ".weight");
   if (_quant_bits > 0 && si != nullptr && ci != nullptr &&
@@ -1103,13 +1153,43 @@ MetalMiniMaxH3VideoVae::held_bytes(const std::string& vae_dir, Half half)
     if (ti == nullptr) { continue; }
     std::size_t n = 1;
     for (auto d : ti->shape) { n *= (std::size_t)d; }
+    auto ends = [&](const char* x) {
+      const std::size_t k = std::strlen(x);
+      return nm.size() > k && nm.compare(nm.size() - k, k, x) == 0;
+    };
+    // ComfyUI int8: the record is read, not held; the row scale is held
+    // f32 (Linear::scales); the codes as stored, with the one widening
+    // scratch the widest of them needs (widen_int8_'s _w_deq).
+    if (ends(".comfy_quant")) { continue; }
+    if (ends(".weight_scale")) {
+      b += n * 4;
+      continue;
+    }
     // Held bf16 whatever the file stores, or as packed when packed.
     const std::size_t stored = (std::size_t)ti->nbytes;
     b += ti->dtype == "F32" || ti->dtype == "F16" || ti->dtype == "BF16"
              ? n * 2
              : stored;
   }
-  return b;
+  return b + (half == Half::kDecoder ? int8_widen_bytes(vae_dir) : 0);
+}
+
+std::size_t
+MetalMiniMaxH3VideoVae::int8_widen_bytes(const std::string& vae_dir)
+{
+  auto wts = MetalLlamaWeights::open_model(resolve_vae_dir(vae_dir));
+  if (!wts.has_value()) { return 0; }
+  std::size_t widest = 0;
+  for (const std::string& nm : wts->tensor_names()) {
+    const auto* ti = wts->info(nm);
+    if (ti == nullptr || ti->dtype != "I8" || ti->shape.size() != 2 ||
+        nm.rfind("decoder.", 0) != 0) {
+      continue;
+    }
+    widest = std::max(widest, (std::size_t)ti->shape[0] *
+                                  (std::size_t)ti->shape[1] * 2);
+  }
+  return widest;
 }
 
 std::size_t
@@ -1516,10 +1596,17 @@ MetalMiniMaxH3VideoVae::gemm_uncounted_(ComputeEncoder& enc,
     }
     return;
   }
+  const SharedBuffer* wd = &l.w;
+  if (l.int8) {
+    wd = widen_int8_(enc, l, N, K);
+    // The kernels were checked at load (linear_); only an allocation
+    // can fail here, and the decode's wait_ok reports the empty result.
+    if (wd == nullptr) { return; }
+  }
   enc.set_function(_fn_gemm);
   enc.set_buffer(0, x, x_off * 2);
-  enc.set_buffer(1, l.w);
-  enc.set_buffer(2, bias ? l.b : l.w);
+  enc.set_buffer(1, *wd);
+  enc.set_buffer(2, bias ? l.b : *wd);
   enc.set_buffer(3, y, y_off * 2);
   enc.set_constant(4, K);
   enc.set_constant(5, N);
@@ -1527,6 +1614,28 @@ MetalMiniMaxH3VideoVae::gemm_uncounted_(ComputeEncoder& enc,
   enc.set_constant(7, bias ? 1 : 0);
   enc.dispatch({(unsigned)(((N + 31) / 32) * 32),
                 (unsigned)(((M + 63) / 64) * 2), 2}, {32, 2, 2});
+}
+
+const SharedBuffer*
+MetalMiniMaxH3VideoVae::widen_int8_(ComputeEncoder& enc, const Linear& l,
+                                    int N, int K)
+{
+  if (!_f8x.int8_valid()) { return nullptr; }   // checked at load
+  const std::size_t need = (std::size_t)N * (std::size_t)K * 2;
+  if (_w_deq.empty() || _w_deq.byte_size() < need) {
+    _w_deq = _mc->make_shared_buffer(need);
+    if (_w_deq.empty()) { return nullptr; }
+  }
+  fp8::Codes c;
+  c.codes = &l.codes;
+  c.format = fp8::Format::kI8;
+  c.scale = &l.scales;
+  c.per_row = l.scales.byte_size() > 4;
+  c.rot_group = l.rot;
+  if (!_f8x.encode(enc, c, _w_deq, (std::size_t)N, (std::size_t)K)) {
+    return nullptr;
+  }
+  return &_w_deq;
 }
 
 // The DiT's gemm_mma_ without the route enum: this tower has one hot shape
@@ -1543,7 +1652,10 @@ MetalMiniMaxH3VideoVae::gemm_mma_(ComputeEncoder& enc, const SharedBuffer& x,
 {
   if (!_use_mma2 || M < _mma_min_m || N < 16) { return false; }
   const SharedBuffer* wdense = nullptr;
-  if (l.quantized) {
+  if (l.int8) {
+    wdense = widen_int8_(enc, l, N, K);
+    if (wdense == nullptr) { return false; }
+  } else if (l.quantized) {
     const metal_compute::ComputeFunction& dq =
         (l.bits == 8) ? _fn_dequant8 : _fn_dequant4;
     if (!dq.valid()) { return false; }
@@ -1757,6 +1869,7 @@ MetalMiniMaxH3VideoVae::ane_eligible_(int L, const Block& b)
   if (L >= cap) { return false; }
   auto stageable = [](const Linear& l) {
     if (l.empty()) { return false; }
+    if (l.int8) { return true; }
     if (!l.quantized) { return true; }
     return (l.bits == 4 || l.bits == 8) && !l.scales.empty() &&
            !l.qbias.empty();
@@ -1782,6 +1895,13 @@ MetalMiniMaxH3VideoVae::ane_stage_(int L, const Block& b)
     s.qbias     = &l.qbias;
     s.quantized = l.quantized;
     s.bits      = l.bits;
+    if (l.int8) {
+      s.w         = &l.codes;
+      s.quantized = false;
+      s.bits      = AneFfnSource::kInt8;
+      s.scales    = &l.scales;
+      s.rot       = l.rot;
+    }
     s.offset    = offset;
     s.bias      = l.b.empty() ? nullptr : &l.b;
     return s;

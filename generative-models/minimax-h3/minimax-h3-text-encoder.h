@@ -244,6 +244,14 @@ class MiniMaxH3TextEncoder {
     // carries one is labelled "<Audio j>: " BEFORE its "<Video k>: ",
     // mirroring the order its ROWS are packed in.
     bool has_audio = false;
+
+    // CODEC PRUNING (CodecOPSD's VLM drop): one byte per merged vision
+    // token of this reference, its blocks in order, 1 = read. Empty
+    // reads every one. The dropped tokens leave the stream right before
+    // the language model -- after the tower -- so every kept row keeps
+    // its rotary position and its deepstack feature, and with every
+    // token kept the encoding is the released one.
+    std::vector<std::uint8_t> vision_keep;
   };
 
   // The timestamp of every merged block of a video read at `sample_fps`.
@@ -280,11 +288,19 @@ class MiniMaxH3TextEncoder {
   // `text_token_tags`.
   //
   // Returns [n_tokens, text_dim] bf16, the same rows encode() returns.
+  //
+  // With a reference's `vision_keep` dropping tokens, the rows returned
+  // are the KEPT rows (`n_tokens` of them) while `token_tags` stays the
+  // FULL presentation's, and `row_keep` (when non-null) receives one
+  // byte per full row, 1 = in the output -- what the DiT's layout is
+  // built from, positions and all, before the dropped rows leave it.
+  // Nothing dropped: `row_keep` is left empty.
   metal_compute::SharedBuffer
   encode_references(const std::vector<Reference>& refs,
                     std::string_view prompt,
                     std::vector<int>* token_tags = nullptr,
-                    int* n_tokens = nullptr, std::string* err = nullptr);
+                    int* n_tokens = nullptr, std::string* err = nullptr,
+                    std::vector<std::uint8_t>* row_keep = nullptr);
 
   // The presentation, WITHOUT running the conditioner.
   //

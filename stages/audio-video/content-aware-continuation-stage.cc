@@ -786,5 +786,6 @@ ContentAwareContinuationStage::correct_(const TensorBeatPayload& t)
 }
 
 VPIPE_REGISTER_STAGE(ContentAwareContinuationStage)
+VPIPE_REGISTER_SPEC(ContentAwareContinuationStage, kSpec)
 
 }  // namespace vpipe

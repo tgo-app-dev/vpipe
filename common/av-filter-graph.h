@@ -1,6 +1,7 @@
 #ifndef VPIPE_COMMON_AV_FILTER_GRAPH_H
 #define VPIPE_COMMON_AV_FILTER_GRAPH_H
 
+#include <cstdint>
 #include <string>
 
 extern "C" {
@@ -44,11 +45,29 @@ public:
     // nothing. The time base is its reciprocal, so a frame's pts is its
     // INDEX and there is no rounding to accumulate.
     AVRational frame_rate{0, 1};
+    // The frames' time base, where a caller stamps them with their own
+    // timestamps (a decoder's, so a variable rate or a late first frame
+    // reaches `fps` as it is). {0, 1}: 1 / frame_rate, a pts an index.
+    AVRational time_base{0, 1};
+    // The SINK's pixel format, where it is not the input's (a decoder's
+    // YUV in, RGB out -- the conversion then libavfilter's, as ffmpeg's
+    // own `-pix_fmt` is). -1: the input's.
+    int out_pix_fmt = -1;
   };
   struct AudioIn {
     int sample_rate = 0;
-    int channels    = 0;                  // 1 or 2
+    int channels    = 0;                  // 1 or 2, or any with `mask`
     int sample_fmt  = 0;                  // an AVSampleFormat
+    // A NATIVE layout's channel mask (a decoder's own: 5.1 is 0x60f);
+    // 0 with more than two channels: an unordered layout of `channels`.
+    std::uint64_t mask = 0;
+    // The SINK's format, where it is not the input's -- ffmpeg's own
+    // `-ar` / `-ac` / a packed encoder's format, the conversion then
+    // libavfilter's (an `aresample` it inserts, or the chain's own).
+    // 0 / 0 / -1: the input's channels and format, the chain's rate.
+    int out_sample_rate = 0;
+    int out_channels    = 0;              // 1 or 2
+    int out_sample_fmt  = -1;
   };
 
   AvFilterGraph() = default;

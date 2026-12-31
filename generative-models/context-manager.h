@@ -252,6 +252,31 @@ public:
   // < 1.
   std::vector<ContextId> branch(ContextId parent, int n_branches);
 
+  // ---- A branch at a POINT of the parent (a context tree's split) ----
+  // A child that sees only the parent's first `n_tokens` (0 .. seq_len):
+  // the pages covering them shared by refcount, the last one with its
+  // valid count cut to what lies below the point, and the child's tail
+  // frozen (its next append takes a fresh page). Nothing is copied and
+  // the parent is untouched -- it keeps writing slots of that last page
+  // past the point, which the child never reads. A branch at seq_len is
+  // branch(parent) but for the parent's tail, left as it was.
+  //
+  // Only where every layer's state IS its pages: a recurrent layer's
+  // state (Gated DeltaNet) or a contiguous K/V layout (Gemma's rings)
+  // holds the context at its END, not at an earlier point, so there the
+  // call refuses (invalid id) unless n_tokens == seq_len, where it is
+  // branch(parent). can_branch_at() says which. Host-only (hidden): not
+  // a symbol a plugin can import.
+  __attribute__((visibility("hidden"))) ContextId
+  branch_at(ContextId parent, int n_tokens);
+  __attribute__((visibility("hidden"))) bool can_branch_at() const noexcept;
+
+  // Pages `id` alone holds (refcount 1, its reserve included): what
+  // release(id) gives back to the free list. 0 for an unknown id.
+  // Host-only (hidden).
+  __attribute__((visibility("hidden"))) int
+  exclusive_pages(ContextId id) const;
+
   // ---- Reusable branch pool (pre-allocate once, rebranch per scene) ---
   // A stage that re-branches the same N children off a fresh parent every
   // scene (e.g. realtime-vqa: one image prefix, N question branches) would
@@ -491,6 +516,13 @@ public:
   // conv_state, and hence the next prefill/sync forward, read) holds the
   // final state. Resets R to 1, cursor to 0. Shadow buffers are retained.
   void gdn_ring_end(ContextId id);
+  // Give the shadow slots back (the ring must be off): a context done
+  // speculating for a while -- a client's finished turn kept for its
+  // next -- holds only its state. They go to a pool the next
+  // gdn_ring_begin of any context takes from, so call it only once the
+  // GPU work that used them is done (or ordered before the next user's
+  // on one queue). Host-only (hidden).
+  __attribute__((visibility("hidden"))) void gdn_ring_free(ContextId id);
 
   // ---- Contiguous KV layout API (Spec::kv_layout == Contiguous) -----
   // Per-(context, owning layer) contiguous K/V buffers

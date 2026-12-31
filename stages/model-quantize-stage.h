@@ -261,6 +261,12 @@ private:
   bool quantize_magi2_pipeline_(const std::string&           root,
                                 const std::string&           out_dir,
                                 const std::function<bool()>& stop);
+  // MAGI-2's base model (the root of its shards) -> out_dir: its routed
+  // experts to an int8 ConvRot pack, shard for shard
+  // (magi2::quantize_base_int8_convrot), registered as `magi2`.
+  bool quantize_magi2_base_(const std::string&           root,
+                            const std::string&           out_dir,
+                            const std::function<bool()>& stop);
   // One MAGI-2 DiT (`which` "preview" or "refiner") -> out_dir: its block
   // projections and the preview's routed experts (quantized along their
   // last axis under their own names); norms, the mHC, the router, the
@@ -299,12 +305,14 @@ private:
   int         _bits{};
   int         _group_size{};
   std::string _run_dtype;   // "" (as before) | bf16 | f16
+  std::string _format;      // "" (the model's) | affine | int8_convrot
   bool        _skip_existing{};
   // AWQ + mixed precision.
   bool        _awq{};
   bool        _awq_clip{};
   std::string _calib_dir;
   bool        _mixed{};
+  bool        _quantize_trunk{};
   int         _high_bits{};
   float       _mixed_frac{};
   std::string _layer_prefix;

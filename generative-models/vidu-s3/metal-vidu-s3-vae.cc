@@ -53,16 +53,19 @@ bf16r_(float f)
   return relayvsr::from_bf16(relayvsr::to_bf16(f));
 }
 
+// `f32`: the statistics in f32, the inverse std 1 / std in f32 -- how
+// MAGI-2's release (vae2_2.py run in float32) whitens.
 double
-wan_mean_(int c)
+wan_mean_(int c, bool f32 = false)
 {
-  return (double)bf16r_(kWanMean[c]);
+  return f32 ? (double)kWanMean[c] : (double)bf16r_(kWanMean[c]);
 }
 
 double
-wan_inv_(int c)
+wan_inv_(int c, bool f32 = false)
 {
-  return (double)bf16r_(1.0f / bf16r_(kWanStd[c]));
+  return f32 ? (double)(1.0f / kWanStd[c])
+             : (double)bf16r_(1.0f / bf16r_(kWanStd[c]));
 }
 
 // ---- the kernels' parameter blocks (vidu_vae.metal) ----
@@ -371,7 +374,7 @@ struct Reader {
 };
 
 bool
-read_encoder_(Reader& R, Encoder* e)
+read_encoder_(Reader& R, Encoder* e, bool f32_stats)
 {
   if (!R.conv("encoder.conv1", &e->conv1)) { return false; }
   for (int i = 0; i < 4; ++i) {
@@ -408,7 +411,7 @@ read_encoder_(Reader& R, Encoder* e)
   }
   std::vector<double> w((std::size_t)Z * row, 0.0), b((std::size_t)Z);
   for (int o = 0; o < Z; ++o) {
-    const double inv = wan_inv_(o);
+    const double inv = wan_inv_(o, f32_stats);
     double bb = cb.at((std::size_t)o);
     double* wr = w.data() + (std::size_t)o * row;
     for (int j = 0; j < Z2; ++j) {
@@ -418,7 +421,7 @@ read_encoder_(Reader& R, Encoder* e)
       for (std::size_t q = 0; q < row; ++q) { wr[q] += c * hw.at(src + q); }
     }
     for (std::size_t q = 0; q < row; ++q) { wr[q] *= inv; }
-    b[(std::size_t)o] = (bb - wan_mean_(o)) * inv;
+    b[(std::size_t)o] = (bb - wan_mean_(o, f32_stats)) * inv;
   }
   return R.put(&e->head, w, b);
 }
@@ -1298,7 +1301,7 @@ MetalViduS3Vae::~MetalViduS3Vae() = default;
 std::unique_ptr<MetalViduS3Vae>
 MetalViduS3Vae::load(std::shared_ptr<WeightSet> enc,
                      std::shared_ptr<WeightSet> dec, MetalCompute* mc,
-                     std::string* err)
+                     std::string* err, bool f32_stats)
 {
   auto fail = [&](const std::string& m) {
     if (err != nullptr && err->empty()) { *err = m; }
@@ -1352,7 +1355,7 @@ MetalViduS3Vae::load(std::shared_ptr<WeightSet> enc,
     }
     P.enc = make_encoder_((int)i->shape[0]);
     Reader R{*enc, mc, [](const std::string& n) { return n; }, {}, 0};
-    if (!read_encoder_(R, &P.enc)) { return fail(R.err); }
+    if (!read_encoder_(R, &P.enc, f32_stats)) { return fail(R.err); }
     P.held += R.bytes;
     P.has_enc = true;
   }

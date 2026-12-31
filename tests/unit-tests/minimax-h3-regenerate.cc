@@ -433,13 +433,15 @@ TEST(minimax_h3_regenerate, pruned_adaln_kernel_is_its_linear)
   const int D = 1000, n_t = 3;
   std::mt19937 rng(11);
   std::normal_distribution<float> nd(0.0f, 1.0f);
-  std::vector<float> cc((std::size_t)n_t * 8);
+  // ComfyUI's 8-wide curve and EverWorld-Omni's 12.
+  for (const int R : {8, 12}) {
+  std::vector<float> cc((std::size_t)n_t * R);
   for (auto& v : cc) { v = nd(rng); }
   auto cb = mc->make_shared_buffer(cc.size() * 4);
   std::memcpy(cb.contents(), cc.data(), cc.size() * 4);
   for (int dt = 0; dt < 3; ++dt) {
     // The stored projection, and the f32 each element widens to.
-    std::vector<float> wf((std::size_t)D * 8), bf((std::size_t)D);
+    std::vector<float> wf((std::size_t)D * R), bf((std::size_t)D);
     const std::size_t es = dt == 0 ? 4 : 2;
     auto wb = mc->make_shared_buffer(wf.size() * es);
     auto bb = mc->make_shared_buffer(bf.size() * es);
@@ -476,6 +478,7 @@ TEST(minimax_h3_regenerate, pruned_adaln_kernel_is_its_linear)
         enc.set_constant(4, D);
         enc.set_constant(5, n_t);
         enc.set_constant(6, dt);
+        enc.set_constant(7, R);
         enc.dispatch({(unsigned)D, (unsigned)n_t, 1}, {256, 1, 1});
       }
       ASSERT_TRUE(st.commit().wait_ok());
@@ -485,18 +488,19 @@ TEST(minimax_h3_regenerate, pruned_adaln_kernel_is_its_linear)
     for (int t = 0; t < n_t; ++t) {
       for (int j = 0; j < D; ++j) {
         float acc = 0.0f;
-        for (int k = 0; k < 8; ++k) {
-          acc = std::fma(wf[(std::size_t)j * 8 + k],
-                         cc[(std::size_t)t * 8 + k], acc);
+        for (int k = 0; k < R; ++k) {
+          acc = std::fma(wf[(std::size_t)j * R + k],
+                         cc[(std::size_t)t * R + k], acc);
         }
         const std::uint16_t want = to_bf16_(acc + bf[(std::size_t)j]);
         off += d[(std::size_t)t * D + j] != want ? 1 : 0;
       }
     }
-    std::printf("[minimax_h3_regenerate] pruned AdaLN kernel, weights %s: "
-                "%d of %d off\n", dt == 0 ? "F32" : dt == 1 ? "F16" : "BF16",
-                off, n_t * D);
+    std::printf("[minimax_h3_regenerate] pruned AdaLN kernel, %d wide, "
+                "weights %s: %d of %d off\n", R,
+                dt == 0 ? "F32" : dt == 1 ? "F16" : "BF16", off, n_t * D);
     EXPECT_TRUE(off == 0);
+  }
   }
 }
 

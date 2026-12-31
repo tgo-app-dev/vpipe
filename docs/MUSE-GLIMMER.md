@@ -153,7 +153,8 @@ on its matrix cores):
 |---|---:|---:|
 | Prefill, 2048 tokens | 134 tokens/s | 1880–1910 tokens/s |
 | Prefill, 2048 tokens, `i8_prefill` (token tier) | (not offered) | 2720–2760 tokens/s |
-| Decode | 14.5 tokens/s | 45–46 tokens/s |
+| Decode | 14.5 tokens/s | 39.5 tokens/s (41.9 on the ALU tiles) |
+| Decode, 4 conversations batched | — | 131 tokens/s (115 on the ALU tiles) |
 | Decode with DFlash 2, a coding answer (block 8) | — | 106–125 tokens/s |
 
 The decode reads about 15 GB of weights a token, so it is bound by the
@@ -161,9 +162,15 @@ memory's bandwidth. With DFlash 2 a round drafts 8 tokens and the model
 checks them in one forward that costs about what one decode step does
 (rows 1 to 16 cost nearly the same on the M5's matrix units); how much
 the drafter gains follows how many drafts the model keeps -- 3.2 to 3.9
-a round on three coding prompts (Python, C++, TypeScript). With a drafter
-attached the decode itself runs the verify's kernels (a verify row must
-be a decode row), about 39 tokens/s without drafting.
+a round on three coding prompts (Python, C++, TypeScript).
+
+On a GPU with matrix cores every decode step runs the verify's kernels,
+drafter or not: a verify row must be a decode row, and one route means a
+reply does not change at a near tie with the drafter attached or with
+how many conversations share a step. One conversation decodes about 6%
+slower than it would on the ALU tiles; three or more batched
+conversations run 11-14% faster (M5 Ultra, 512-token coding answers).
+`VPIPE_MUSE_NAX_ROWS=0` runs everything on the ALU tiles instead.
 
 `i8_prefill` (text-chat, visual-qa, realtime-vqa; matrix-core GPUs, from
 1024 prompt rows) runs the prompt's projections in int8. It is LOSSY: on

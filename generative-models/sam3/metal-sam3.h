@@ -17,8 +17,10 @@ namespace vpipe {
 namespace genai {
 
 class WeightSet;   // generative-models/weight-set.h
+class AneFeedForward;   // generative-models/shared/ane-ffn.h
 namespace relayvsr {
 class Ops;
+class Profile;
 struct Proj;
 }
 namespace sam3 {
@@ -114,6 +116,19 @@ class MetalSam3 {
     {
       return sage_attn ? (sage_pv8 ? 2 : 1) : 0;
     }
+    // THE NEURAL ENGINE (shared/ane-ffn.h), for an M4-class Mac: the
+    // ViT's feed-forward (`ane_ffn`: one GELU module, the exact GELU, its
+    // biases staged with it) and its fused q / k / v (`ane_qkv`, with
+    // ane_ffn: one matmul module, the biases added on the GPU over the
+    // ANE's rows), split by rows with the GPU, the ANE taking the tail.
+    // `ane_rows` the ANE's share (<= 0 balanced from measured times);
+    // `ane_int8` the q / k / v module in int8 (`ane_int8_plain`
+    // unrotated). A projection an int8 GPU tier holds stays on the GPU.
+    bool  ane_ffn        = false;
+    bool  ane_qkv        = false;
+    float ane_rows       = 0.0f;
+    bool  ane_int8       = false;
+    bool  ane_int8_plain = false;
   };
   // The release's folder (or its model.safetensors): Config with both
   // paths, false (with *err) when either is missing or the file is not
@@ -126,6 +141,21 @@ class MetalSam3 {
   load(std::shared_ptr<WeightSet> ws, metal_compute::MetalCompute* mc,
        const Config& cfg, std::string* err);
   ~MetalSam3();
+
+  // ---- the Neural Engine ---------------------------------------------
+  //
+  // What the modules hold for `cfg` (0 with neither asked or both held by
+  // an int8 tier): CoreML's bytes, which no other ledger sees -- a
+  // family claims them as one CoreML unit. What the modules built hold
+  // (after the first forward), whether they were tried, the rows the ANE
+  // took in the last forward (q / k / v, feed-forward).
+  static std::uint64_t ane_runtime_bytes(const Config& cfg);
+  std::uint64_t ane_held_bytes() const;
+  bool ane_attempted() const noexcept { return _ane_tried; }
+  bool ane_armed() const noexcept { return _ane != nullptr; }
+  bool ane_qkv_armed() const noexcept { return _ane_qkv != nullptr; }
+  long ane_rows() const noexcept { return _ane_rows; }
+  long ane_qkv_rows() const noexcept { return _ane_qkv_rows; }
 
   // ---- memory ----------------------------------------------------------
   //
@@ -265,6 +295,9 @@ class MetalSam3 {
     int frames = 0;
     int next = 0;                      // the next frame's index
     int next_id = 0;                   // text tracking: the next id
+    // false: no later frame reads this track's memories (a picture
+    // segmented alone), so a frame encodes none -- its masks the same.
+    bool remember = true;
     std::vector<TrackObject> objects;
     std::uint64_t bytes() const;
   };
@@ -392,7 +425,8 @@ class MetalSam3 {
             const metal_compute::SharedBuffer& y, std::size_t y_off,
             std::size_t n);
   void act_(metal_compute::ComputeEncoder& enc,
-            const metal_compute::SharedBuffer& x, std::size_t n, int mode);
+            const metal_compute::SharedBuffer& x, std::size_t n, int mode,
+            std::size_t x_off = 0);
   // out f16 = a (f32 when a32) (+ b f16); offsets in bytes.
   void cvt_(metal_compute::ComputeEncoder& enc,
             const metal_compute::SharedBuffer& a, bool a32,
@@ -439,6 +473,19 @@ class MetalSam3 {
   std::shared_ptr<WeightSet> _ws;
   std::unique_ptr<relayvsr::Ops> _ops;     // dense: all but the ViT
   std::unique_ptr<relayvsr::Ops> _vops;    // the ViT (its int8 tier)
+  // VPIPE_SAM3_PROFILE: a forward's sections, each a commit + wait (its
+  // GPU time); null when off.
+  relayvsr::Profile* _prof = nullptr;
+  // The Neural Engine's modules (built at the first ViT pass).
+  std::unique_ptr<AneFeedForward> _ane, _ane_qkv;
+  bool _ane_tried = false;
+  long _ane_rows = 0, _ane_qkv_rows = 0;
+  bool ane_setup_();
+  bool ane_ffn_eligible_(int layer) const;
+  bool ane_qkv_eligible_(int layer) const;
+  void ane_ffn_stage_(int layer);
+  void ane_qkv_stage_(int layer);
+  void ane_join_();
   // Sage, one object a geometry (16 heads, the ViT; 8, the encoder).
   std::unique_ptr<MetalSageAttention> _sage_vit, _sage_enc;
   sage::Config _sage_cfg;
@@ -449,6 +496,7 @@ class MetalSam3 {
   bool _nax = false;
   metal_compute::ComputeFunction _fn_patch, _fn_pixels, _fn_embed, _fn_ln,
       _fn_rope, _fn_add, _fn_widen, _fn_copy32, _fn_cvt, _fn_act,
+      _fn_bias_rows, _fn_add_ln,
       _fn_raster, _fn_deconv, _fn_text_embed, _fn_attn32, _fn_attn64,
       _fn_box_sine, _fn_rpb, _fn_refine, _fn_small_lin, _fn_pool,
       _fn_score, _fn_up_add, _fn_gn_part, _fn_gn_stats, _fn_gn_apply,

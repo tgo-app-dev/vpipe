@@ -3069,7 +3069,15 @@ kernel void sdpa_paged_gqa_vec_f16(
 // covers head_dim 128, so kbl128 is the matching key-across-lanes form for the
 // dense / head_dim-128 Qwen (ASR decoder, classic dense). grid (32, Hq, split);
 // threadgroup (32, G, 1).
-template <int DK4, int LD>
+//
+// TREE (a draft tree's verify rows): row r reads its own keys as the
+// decode row at its DEPTH does -- total = q_offset + depth + 1, q_offset
+// the depth-0 row's logical position -- and a key at logical position
+// q_offset + j is read at tree[r * 17 + 1 + j] (an element offset into
+// the pool, the page's base included), its j-th ancestor's slot; keys
+// before q_offset are the table's. tree[r * 17] is the row's depth. The
+// same logical keys, blocks and splits as the decode row: the same sums.
+template <int DK4, int LD, bool TREE>
 static inline void sdpa_gqa_kbl_impl(
     const device VPIPE_ELT* q,
     const device VPIPE_ELT* kpool,
@@ -3088,7 +3096,8 @@ static inline void sdpa_gqa_kbl_impl(
     int      split,
     threadgroup float* sq_all,
     threadgroup float* ss_all,
-    uint3 tid, uint simd_gid, uint lane)
+    uint3 tid, uint simd_gid, uint lane,
+    const device int* tree)
 {
   constexpr int NW = 32, NL = 8, NE = 4, BC = 32;   // BC keys/block (= NW)
   constexpr int DV = DK4 * 4;                        // head_dim
@@ -3101,9 +3110,19 @@ static inline void sdpa_gqa_kbl_impl(
   const int g    = (int)simd_gid;
   const int kvix = (int)tid.y;                      // 0..Hkv-1
   const int qhead = row * Hq + kvix * G + g;
-  const int total = q_offset + row + 1;
+  const int total = q_offset + (TREE ? tree[row * 17] : row) + 1;
   const uint page_stride = (uint)Hkv * page_tokens * D;
   const uint head_off    = (uint)kvix * page_tokens * D;
+  // a key's row in the pool: the page's slot, or (TREE) its ancestor's
+  auto krow = [&](const device VPIPE_ELT* pool, const device elt4* base4,
+                  int gstart, int key) -> const device elt4* {
+    if (TREE && gstart + key >= q_offset) {
+      return (const device elt4*)(
+          pool + (uint)tree[row * 17 + 1 + (gstart + key - q_offset)] +
+          head_off);
+    }
+    return base4 + (uint)key * DK4;
+  };
 
   const int chunk = (total + split - 1) / split;
   const int lo = s * chunk;
@@ -3147,9 +3166,10 @@ static inline void sdpa_gqa_kbl_impl(
           const int key = bt + NE * cc + ty;
           float dd = 0.0f;
           if (key < thi) {
+            const device elt4* kr = krow(kpool, kbase4, gstart, key);
             for (int ii = 0; ii < LD; ++ii) {
               const int d4 = ii * NL + tx;          // coalesced across tx
-              const elt4 k4 = kbase4[(uint)key * DK4 + (uint)d4];
+              const elt4 k4 = kr[(uint)d4];
               const float4 qq = sq4[d4];
               dd += float(k4.x) * qq.x + float(k4.y) * qq.y
                   + float(k4.z) * qq.z + float(k4.w) * qq.w;
@@ -3181,9 +3201,10 @@ static inline void sdpa_gqa_kbl_impl(
           const int key = bt + NE * cc + ty;
           if (key < thi) {
             const float p = ss[NE * cc + ty];
+            const device elt4* vr = krow(vpool, vbase4, gstart, key);
             for (int ii = 0; ii < LD; ++ii) {
               const int d4 = ii * NL + tx;
-              const elt4 vv = vbase4[(uint)key * DK4 + (uint)d4];
+              const elt4 vv = vr[(uint)d4];
               oa[ii] += float4(float(vv.x), float(vv.y),
                                float(vv.z), float(vv.w)) * p;
             }
@@ -3244,17 +3265,75 @@ kernel void NAME(                                                             \
 {                                                                            \
   threadgroup float sq_all[(MAXGV) * (DVV)];                                  \
   threadgroup float ss_all[(MAXGV) * 32];                                     \
-  sdpa_gqa_kbl_impl<DK4V, LDV>(q, kpool, vpool, o_acc, m_out, l_out, scale,    \
-      D, Hq, Hkv, q_offset, page_tokens, n_pages, page_table, split,          \
-      sq_all, ss_all, tid, simd_gid, lane);                                   \
+  sdpa_gqa_kbl_impl<DK4V, LDV, false>(q, kpool, vpool, o_acc, m_out, l_out, \
+      scale, D, Hq, Hkv, q_offset, page_tokens, n_pages, page_table, split,   \
+      sq_all, ss_all, tid, simd_gid, lane, nullptr);                          \
 }
 #define VPIPE_SDPA_KBL(NAME, DK4V, LDV, DVV)                                   \
   VPIPE_SDPA_KBL_G(NAME, DK4V, LDV, DVV, SDPA_GQA_MAXG)
 VPIPE_SDPA_KBL(sdpa_paged_gqa_kbl_f16,    64, 8, 256)
+// ...and its draft-tree twin at head_dim 256 (TREE above; buffer 15 the
+// rows' depths and ancestor slots, [rows][17] int)
+kernel void sdpa_paged_gqa_kbl_tree_f16(
+    const device VPIPE_ELT* q          [[buffer(0)]],
+    const device VPIPE_ELT* kpool      [[buffer(1)]],
+    const device VPIPE_ELT* vpool      [[buffer(2)]],
+    device float*           o_acc      [[buffer(3)]],
+    device float*           m_out      [[buffer(4)]],
+    device float*           l_out      [[buffer(5)]],
+    constant float&    scale      [[buffer(6)]],
+    constant int&      D          [[buffer(7)]],
+    constant int&      Hq         [[buffer(8)]],
+    constant int&      Hkv        [[buffer(9)]],
+    constant int&      q_offset   [[buffer(10)]],
+    constant int&      page_tokens[[buffer(11)]],
+    constant int&      n_pages    [[buffer(12)]],
+    const device int*  page_table [[buffer(13)]],
+    constant int&      split      [[buffer(14)]],
+    const device int*  tree       [[buffer(15)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint  simd_gid  [[simdgroup_index_in_threadgroup]],
+    uint  lane      [[thread_index_in_simdgroup]])
+{
+  threadgroup float sq_all[SDPA_GQA_MAXG * 256];
+  threadgroup float ss_all[SDPA_GQA_MAXG * 32];
+  sdpa_gqa_kbl_impl<64, 8, true>(q, kpool, vpool, o_acc, m_out, l_out,
+      scale, D, Hq, Hkv, q_offset, page_tokens, n_pages, page_table, split,
+      sq_all, ss_all, tid, simd_gid, lane, tree);
+}
 VPIPE_SDPA_KBL(sdpa_paged_gqa_kbl128_f16, 32, 4, 128)
 // ...and head_dim 128 at up to 16 query heads a K/V head (Muse Glimmer's
 // GQA 32 / 2); the 8-head entries keep their threadgroup memory
 VPIPE_SDPA_KBL_G(sdpa_paged_gqa_kbl128_g16_f16, 32, 4, 128, 16)
+// ...and its draft-tree twin (TREE above): buffer 15 the rows' depths and
+// ancestor slots, [rows][17] int
+kernel void sdpa_paged_gqa_kbl128_g16_tree_f16(
+    const device VPIPE_ELT* q          [[buffer(0)]],
+    const device VPIPE_ELT* kpool      [[buffer(1)]],
+    const device VPIPE_ELT* vpool      [[buffer(2)]],
+    device float*           o_acc      [[buffer(3)]],
+    device float*           m_out      [[buffer(4)]],
+    device float*           l_out      [[buffer(5)]],
+    constant float&    scale      [[buffer(6)]],
+    constant int&      D          [[buffer(7)]],
+    constant int&      Hq         [[buffer(8)]],
+    constant int&      Hkv        [[buffer(9)]],
+    constant int&      q_offset   [[buffer(10)]],
+    constant int&      page_tokens[[buffer(11)]],
+    constant int&      n_pages    [[buffer(12)]],
+    const device int*  page_table [[buffer(13)]],
+    constant int&      split      [[buffer(14)]],
+    const device int*  tree       [[buffer(15)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint  simd_gid  [[simdgroup_index_in_threadgroup]],
+    uint  lane      [[thread_index_in_simdgroup]])
+{
+  threadgroup float sq_all[16 * 128];
+  threadgroup float ss_all[16 * 32];
+  sdpa_gqa_kbl_impl<32, 4, true>(q, kpool, vpool, o_acc, m_out, l_out,
+      scale, D, Hq, Hkv, q_offset, page_tokens, n_pages, page_table, split,
+      sq_all, ss_all, tid, simd_gid, lane, tree);
+}
 
 // sdpa_paged_gqa_vec1_impl -- PAGED-KV port of MLX's sdpa_vector decode kernel.
 // ONE threadgroup per QUERY head: BN=32 simdgroups STRIPE the keys, BD=32 lanes
@@ -3371,7 +3450,9 @@ kernel void sdpa_paged_gqa_vec1_f16(
 // per-block partial [Hq, blocks, D] for the COOPERATIVE merge sdpa_gqa_merge2.
 // PER (= D/32) compile-time (unroll into registers). grid (32, Hq, blocks);
 // threadgroup (32, G, 1).
-template <int PER>
+// TREE: as sdpa_gqa_kbl_impl's -- a row at its depth, keys from q_offset
+// on read at its ancestors' slots (tree [rows][17]).
+template <int PER, bool TREE = false>
 METAL_FUNC void sdpa_paged_gqa_vec2_impl(
     const device VPIPE_ELT* q, const device VPIPE_ELT* kpool,
     const device VPIPE_ELT* vpool, device float* o_acc, device float* m_out,
@@ -3380,7 +3461,8 @@ METAL_FUNC void sdpa_paged_gqa_vec2_impl(
     const constant int& q_offset, const constant int& page_tokens,
     const constant int& n_pages, const device int* page_table,
     const constant int& blocks,
-    uint3 tid, uint simd_gid, uint simd_lid)
+    uint3 tid, uint simd_gid, uint simd_lid,
+    const device int* tree = nullptr)
 {
   const int kvh   = (int)tid.y;            // threadgroups in y == Hkv
   // grid.z = blocks * rows: row r at q_offset + r (see sdpa_paged_gqa_vec).
@@ -3388,7 +3470,7 @@ METAL_FUNC void sdpa_paged_gqa_vec2_impl(
   const int block = (int)tid.z - row * blocks;
   const int G     = Hq / Hkv;
   const int qh    = row * Hq + kvh * G + (int)simd_gid;
-  const int N     = q_offset + row + 1;    // keys 0..its position
+  const int N     = q_offset + (TREE ? tree[row * 17] : row) + 1;
   const uint page_stride = (uint)Hkv * page_tokens * D;
   const uint head_off    = (uint)kvh * page_tokens * D;
 
@@ -3416,8 +3498,11 @@ METAL_FUNC void sdpa_paged_gqa_vec2_impl(
     const int pid   = page_table[pg * 3 + 0];
     const int local = i - page_table[pg * 3 + 2];
     if (local < 0 || local >= page_table[pg * 3 + 1]) { continue; }
-    const uint koff = (uint)pid * page_stride + head_off + (uint)local * D
-                      + (uint)simd_lid * PER;
+    const uint koff =
+        (TREE && i >= q_offset
+             ? (uint)tree[row * 17 + 1 + (i - q_offset)] + head_off
+             : (uint)pid * page_stride + head_off + (uint)local * D) +
+        (uint)simd_lid * PER;
     const device VPIPE_ELT* kp = kpool + koff;
     const device VPIPE_ELT* vp = vpool + koff;
     float s = 0.0f;
@@ -3460,7 +3545,32 @@ kernel void sdpa_paged_gqa_vec2_f16(
       Hq, Hkv, q_offset, page_tokens, n_pages, page_table, blocks,
       tid, simd_gid, simd_lid);
 }
-
+// ...and its draft-tree twin (buffer 15 the rows' tree table)
+kernel void sdpa_paged_gqa_vec2_tree_f16(
+    const device VPIPE_ELT* q          [[buffer(0)]],
+    const device VPIPE_ELT* kpool      [[buffer(1)]],
+    const device VPIPE_ELT* vpool      [[buffer(2)]],
+    device float*           o_acc      [[buffer(3)]],
+    device float*           m_out      [[buffer(4)]],
+    device float*           l_out      [[buffer(5)]],
+    constant float& scale       [[buffer(6)]],
+    constant int&   D           [[buffer(7)]],
+    constant int&   Hq          [[buffer(8)]],
+    constant int&   Hkv         [[buffer(9)]],
+    constant int&   q_offset    [[buffer(10)]],
+    constant int&   page_tokens [[buffer(11)]],
+    constant int&   n_pages     [[buffer(12)]],
+    const device int* page_table[[buffer(13)]],
+    constant int&   blocks      [[buffer(14)]],
+    const device int* tree      [[buffer(15)]],
+    uint3 tid      [[threadgroup_position_in_grid]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  simd_lid [[thread_index_in_simdgroup]])
+{
+  sdpa_paged_gqa_vec2_impl<8, true>(q, kpool, vpool, o_acc, m_out, l_out,
+      scale, D, Hq, Hkv, q_offset, page_tokens, n_pages, page_table, blocks,
+      tid, simd_gid, simd_lid, tree);
+}
 // sdpa_gqa_merge2_f16 -- COOPERATIVE merge (MLX sdpa_vector_2pass_2 port) for the
 // vec2 partials [Hq, blocks, D]. ONE threadgroup per query head, BN=32 simdgroups
 // each owning a block-stripe (block b, b+32, ...). maxs/sums read LANE-strided
@@ -3532,6 +3642,90 @@ kernel void sdpa_gqa_merge2_f16(
   sdpa_gqa_merge2_impl<8>(partials, sums, maxs, out, D, blocks,
       outputs, tid, simd_gid, simd_lid);
 }
+
+// sdpa_gqa_merge3_f16 -- the vec2 partials [Hq, blocks, D] merged WIDE: a
+// threadgroup per (query head, 32 of the head dim), NSG = 16 simdgroups
+// striping the blocks (b = sg, sg + NSG, ...), a lane one dim -- so each
+// block's row segment is one coalesced 128-byte read. merge2 runs a
+// threadgroup per query head (Hq threadgroups for the whole GPU).
+// MEASURED on the M5 Ultra (D 256, Hq 16 / Hkv 2, a call = vec2 + its
+// merge): 8k keys 54.7 -> 43.0 us at 512 blocks, 16k 77 -> 66, 32k 126 ->
+// 110 (vec2 alone 33 / 55.5 / 99); 8 simdgroups 1.1x slower, 32 a tie.
+// Tried with it and dropped, measured: half partials (block means, as
+// MLX keeps them) 2-6%; MLX's TK = 4 K / V prefetch in vec2, with the
+// page walk out of the key loop too, a tie. The max and the sum over every
+// block are reduced by all the threadgroup's threads first (each reads
+// m / l, a few KB, from cache). Any `blocks`; a block that saw no key has
+// m = -inf, l = 0, o = 0. grid (D, Hq * NSG, 1); threadgroup (32, NSG, 1).
+template <int NSG>
+METAL_FUNC void sdpa_gqa_merge3_impl(
+    const device float* partials, const device float* sums,
+    const device float* maxs, device VPIPE_ELT* out, const int D,
+    const int blocks, threadgroup float* red, uint3 tid, uint3 tpit,
+    uint simd_lid)
+{
+  const int qh = (int)tid.y;
+  const int d  = (int)tid.x * 32 + (int)simd_lid;
+  const int sg = (int)tpit.y;
+  const int t  = sg * 32 + (int)simd_lid;
+  const device float* mp = maxs + (uint)qh * blocks;
+  const device float* sp = sums + (uint)qh * blocks;
+
+  float mx = -INFINITY;
+  for (int b = t; b < blocks; b += NSG * 32) { mx = max(mx, mp[b]); }
+  mx = simd_max(mx);
+  if (simd_lid == 0) { red[sg] = mx; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mx = red[0];
+  for (int i = 1; i < NSG; ++i) { mx = max(mx, red[i]); }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float se = 0.0f;
+  if (mx > -INFINITY) {
+    for (int b = t; b < blocks; b += NSG * 32) {
+      se += fast::exp(mp[b] - mx) * sp[b];
+    }
+  }
+  se = simd_sum(se);
+  if (simd_lid == 0) { red[sg] = se; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  se = 0.0f;
+  for (int i = 0; i < NSG; ++i) { se += red[i]; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float o = 0.0f;
+  if (mx > -INFINITY) {
+    const device float* pp = partials + (uint)qh * blocks * D + (uint)d;
+    for (int b = sg; b < blocks; b += NSG) {
+      o += fast::exp(mp[b] - mx) * pp[(uint)b * D];
+    }
+  }
+  red[NSG + sg * 32 + (int)simd_lid] = o;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float acc = 0.0f;
+    for (int i = 0; i < NSG; ++i) { acc += red[NSG + i * 32 + (int)simd_lid]; }
+    out[(uint)qh * D + (uint)d] =
+        (VPIPE_ELT)(se == 0.0f ? acc : acc / se);
+  }
+}
+#define SDPA_MERGE3(NAME, NSG)                                              \
+  kernel void NAME(                                                         \
+      const device float* partials [[buffer(0)]],                          \
+      const device float* sums     [[buffer(1)]],                          \
+      const device float* maxs     [[buffer(2)]],                          \
+      device VPIPE_ELT*   out      [[buffer(3)]],                          \
+      constant int& D      [[buffer(4)]],                                  \
+      constant int& blocks [[buffer(5)]],                                  \
+      uint3 tid  [[threadgroup_position_in_grid]],                         \
+      uint3 tpit [[thread_position_in_threadgroup]],                       \
+      uint  simd_lid [[thread_index_in_simdgroup]])                        \
+  {                                                                         \
+    threadgroup float red[NSG + NSG * 32];                                 \
+    sdpa_gqa_merge3_impl<NSG>(partials, sums, maxs, out, D, blocks, red,   \
+                              tid, tpit, simd_lid);                         \
+  }
+SDPA_MERGE3(sdpa_gqa_merge3_f16, 16)
 
 // ============================================================================
 // MATERIALIZED paged DECODE for the Gemma global (head_dim 512) layers.

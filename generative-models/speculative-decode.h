@@ -50,6 +50,11 @@ inline constexpr std::string_view kExtensionId =
 inline constexpr std::string_view kDrafterMtp     = "mtp";
 inline constexpr std::string_view kDrafterDFlash  = "dflash";
 inline constexpr std::string_view kDrafterDFlash2 = "dflash2";
+// SpecDecodeResult::extra key: the verifier's pick after the last token
+// kept (integer) -- the anchor a decode resumed round by round starts
+// from, or the stop token that ended it. Absent where the backend does
+// not say.
+inline constexpr std::string_view kNextToken = "next_token";
 
 }  // namespace spec_decode
 

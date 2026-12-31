@@ -81,6 +81,15 @@ inline constexpr std::string_view kTokenTags = "token_tags";
 // 0 for the mean. A family drawing its own noise from the same generator
 // afterwards skips this many first (MiniMax-H3-Image).
 inline constexpr std::string_view kPosteriorDraws = "posterior_draws";
+// CODEC PRUNING (CodecOPSD). Per reference: a 0 / 1 per DiT video row
+// of the reference as its geometry gives them (frames x cells), 1 = in
+// the reference rows sent; absent, every row. Int array.
+inline constexpr std::string_view kRowKeep = "row_keep";
+// Top level: a 0 / 1 per row of `token_tags` (the full presentation),
+// 1 = in the conditioning rows sent; absent, every row. A family builds
+// its layout from the full tags and geometry and leaves the dropped rows
+// out, each kept row at its own position. Int array.
+inline constexpr std::string_view kTextRowKeep = "text_row_keep";
 
 }  // namespace cond_sideband
 
@@ -259,6 +268,39 @@ namespace create_args {
 inline constexpr std::string_view kCoreMLLabel = "coreml_label";
 
 }  // namespace create_args
+
+// ---- WHAT A STAGE STATES WITH A REQUEST -----------------------------
+//
+// Keys of ImageGenRequest / VideoGenRequest `borrowed_extra`.
+namespace gen_request {
+
+// Whether the graph SAID `steps` (a bool). The stage's `steps` key has a
+// default, which it hands over as `steps` whatever the graph says; a
+// family whose own default differs (a distilled model's step count) takes
+// `steps` only where this is true. Absent (an older host): `steps` as
+// ever.
+inline constexpr std::string_view kStepsSaid = "steps_said";
+
+}  // namespace gen_request
+
+// ---- WHAT A REFERENCE IS ------------------------------------------
+//
+// Keys of a reference entry's `extra` (VideoGenRequest::references), and
+// of the item's sideband on generate-video's `references` list port.
+namespace reference {
+
+// What the latent was encoded from (a string): kImage, kVideo, kAudio.
+// Absent: the family's own rule (most take only pictures).
+inline constexpr std::string_view kKind  = "reference_kind";
+inline constexpr std::string_view kImage = "image";
+inline constexpr std::string_view kVideo = "video";
+inline constexpr std::string_view kAudio = "audio";
+// An audio reference that is a VIDEO reference's own soundtrack: that
+// video's index among the list's videos (an integer). Absent or -1: a
+// soundtrack of its own.
+inline constexpr std::string_view kParent = "reference_parent";
+
+}  // namespace reference
 
 }  // namespace vpipe::genai
 

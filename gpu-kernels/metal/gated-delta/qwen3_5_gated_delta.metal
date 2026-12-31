@@ -604,31 +604,23 @@ kernel void qwen3_5_gdn_g_beta_f32(
 // read where they lie: qkv at 0, a at Cd + vald, b at Cd + vald + Hv.
 // Buffers 0-9 as qwen3_5_gdn_conv1d_silu_f16's (x_stride = Nf, keyd > 0).
 // grid {128 (2 Hk + Hv)}, tg {128}.
-kernel void qwen3_5_gdn_prework_f16(
-    device VPIPE_ELT*        conv_state [[buffer(0)]],
-    const device VPIPE_ELT*  x          [[buffer(1)]],
-    const device VPIPE_ELT*  w          [[buffer(2)]],
-    device VPIPE_ELT*        out        [[buffer(3)]],
-    constant int&       n          [[buffer(4)]],
-    constant int&       C          [[buffer(5)]],
-    constant int&       k          [[buffer(6)]],
-    constant int&       x_stride   [[buffer(7)]],
-    constant int&       keyd       [[buffer(8)]],
-    device VPIPE_ELT*        conv_state_out [[buffer(9)]],
-    const device VPIPE_ELT*  qscale     [[buffer(10)]],
-    const device VPIPE_ELT*  kscale     [[buffer(11)]],
-    const device float*      A_log      [[buffer(12)]],
-    const device float*      dt_bias    [[buffer(13)]],
-    device float*            g          [[buffer(14)]],
-    device float*            beta       [[buffer(15)]],
-    constant int&       Hv         [[buffer(16)]],
-    constant float&     eps        [[buffer(17)]],
-    uint tgi  [[threadgroup_position_in_grid]],
-    uint tid  [[thread_index_in_threadgroup]],
-    uint sid  [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+// The body of qwen3_5_gdn_prework_f16, shared with its batched twin and
+// its DRAFT-TREE twin (TREE: row t's conv taps along its path -- the row
+// at depth e its ancestor there, at[t][1 + e], before the tree the conv
+// state; at [n][12] int, at[t][0] its depth; the state out as the chain's,
+// which the commit's replay rewrites).
+template <bool TREE = false>
+METAL_FUNC void gdn_prework_impl_(
+    device VPIPE_ELT* conv_state, const device VPIPE_ELT* x,
+    const device VPIPE_ELT* w, device VPIPE_ELT* out, int n, int C, int k,
+    int x_stride, int keyd, device VPIPE_ELT* conv_state_out,
+    const device VPIPE_ELT* qscale, const device VPIPE_ELT* kscale,
+    const device float* A_log, const device float* dt_bias,
+    device float* g, device float* beta, int Hv, float eps,
+    threadgroup float (*partial)[4],
+    uint tgi, uint tid, uint sid, uint lane,
+    const device int* at = nullptr)
 {
-  threadgroup float partial[8][4];
   const int vald = C - 2 * keyd;
   const uint c = tgi * 128u + tid;
   const bool qk = (int)c < 2 * keyd;
@@ -654,10 +646,16 @@ kernel void qwen3_5_gdn_prework_f16(
   for (int t = 0; t < n; ++t) {
     float acc = 0.0f;
     for (int j = 0; j < k; ++j) {
-      const int r = t + j;
-      const float v = (r < k - 1) ? (float)conv_state[(uint)r * C + c]
-                                  : (float)x[(uint)(r - (k - 1)) * x_stride
-                                               + c];
+      float v;
+      if (TREE) {
+        const int e = at[t * 12] + j - (k - 1);
+        v = e < 0 ? (float)conv_state[(uint)(e + k - 1) * C + c]
+                  : (float)x[(uint)at[t * 12 + 1 + e] * x_stride + c];
+      } else {
+        const int r = t + j;
+        v = (r < k - 1) ? (float)conv_state[(uint)r * C + c]
+                        : (float)x[(uint)(r - (k - 1)) * x_stride + c];
+      }
       acc += v * (float)w[c * (uint)k + j];
     }
     const VPIPE_ELT o = (VPIPE_ELT)(acc / (1.0f + metal::exp(-acc)));
@@ -698,6 +696,110 @@ kernel void qwen3_5_gdn_prework_f16(
   }
 }
 
+kernel void qwen3_5_gdn_prework_f16(
+    device VPIPE_ELT*        conv_state [[buffer(0)]],
+    const device VPIPE_ELT*  x          [[buffer(1)]],
+    const device VPIPE_ELT*  w          [[buffer(2)]],
+    device VPIPE_ELT*        out        [[buffer(3)]],
+    constant int&       n          [[buffer(4)]],
+    constant int&       C          [[buffer(5)]],
+    constant int&       k          [[buffer(6)]],
+    constant int&       x_stride   [[buffer(7)]],
+    constant int&       keyd       [[buffer(8)]],
+    device VPIPE_ELT*        conv_state_out [[buffer(9)]],
+    const device VPIPE_ELT*  qscale     [[buffer(10)]],
+    const device VPIPE_ELT*  kscale     [[buffer(11)]],
+    const device float*      A_log      [[buffer(12)]],
+    const device float*      dt_bias    [[buffer(13)]],
+    device float*            g          [[buffer(14)]],
+    device float*            beta       [[buffer(15)]],
+    constant int&       Hv         [[buffer(16)]],
+    constant float&     eps        [[buffer(17)]],
+    uint tgi  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sid  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float partial[8][4];
+  gdn_prework_impl_(conv_state, x, w, out, n, C, k, x_stride, keyd,
+                    conv_state_out, qscale, kscale, A_log, dt_bias, g, beta,
+                    Hv, eps, partial, tgi, tid, sid, lane);
+}
+
+// ...its draft-tree twin (buffer 18 the rows' tree table, [n][12] int)
+kernel void qwen3_5_gdn_prework_tree_f16(
+    device VPIPE_ELT*        conv_state [[buffer(0)]],
+    const device VPIPE_ELT*  x          [[buffer(1)]],
+    const device VPIPE_ELT*  w          [[buffer(2)]],
+    device VPIPE_ELT*        out        [[buffer(3)]],
+    constant int&       n          [[buffer(4)]],
+    constant int&       C          [[buffer(5)]],
+    constant int&       k          [[buffer(6)]],
+    constant int&       x_stride   [[buffer(7)]],
+    constant int&       keyd       [[buffer(8)]],
+    device VPIPE_ELT*        conv_state_out [[buffer(9)]],
+    const device VPIPE_ELT*  qscale     [[buffer(10)]],
+    const device VPIPE_ELT*  kscale     [[buffer(11)]],
+    const device float*      A_log      [[buffer(12)]],
+    const device float*      dt_bias    [[buffer(13)]],
+    device float*            g          [[buffer(14)]],
+    device float*            beta       [[buffer(15)]],
+    constant int&       Hv         [[buffer(16)]],
+    constant float&     eps        [[buffer(17)]],
+    const device int*        at         [[buffer(18)]],
+    uint tgi  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sid  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float partial[8][4];
+  gdn_prework_impl_<true>(conv_state, x, w, out, n, C, k, x_stride, keyd,
+                          conv_state_out, qscale, kscale, A_log, dt_bias, g,
+                          beta, Hv, eps, partial, tgi, tid, sid, lane, at);
+}
+
+// qwen3_5_gdn_prework_ctx_f16: a BATCHED decode step's rows, each ONE row
+// of its own context -- row t's conv state in buffer 20 + t (read and
+// written in place), its in-projection row at t x_stride, its conv output
+// [q keyd | k keyd | v] at t C, its g / beta at t Hv; each row's values
+// qwen3_5_gdn_prework_f16's at n = 1. grid {128 (2 Hk + Hv), rows}, tg
+// {128}; rows <= 8.
+kernel void qwen3_5_gdn_prework_ctx_f16(
+    const device VPIPE_ELT*  x          [[buffer(1)]],
+    const device VPIPE_ELT*  w          [[buffer(2)]],
+    device VPIPE_ELT*        out        [[buffer(3)]],
+    constant int&       C          [[buffer(5)]],
+    constant int&       k          [[buffer(6)]],
+    constant int&       x_stride   [[buffer(7)]],
+    constant int&       keyd       [[buffer(8)]],
+    const device VPIPE_ELT*  qscale     [[buffer(10)]],
+    const device VPIPE_ELT*  kscale     [[buffer(11)]],
+    const device float*      A_log      [[buffer(12)]],
+    const device float*      dt_bias    [[buffer(13)]],
+    device float*            g          [[buffer(14)]],
+    device float*            beta       [[buffer(15)]],
+    constant int&       Hv         [[buffer(16)]],
+    constant float&     eps        [[buffer(17)]],
+    device VPIPE_ELT* cs0 [[buffer(20)]], device VPIPE_ELT* cs1 [[buffer(21)]],
+    device VPIPE_ELT* cs2 [[buffer(22)]], device VPIPE_ELT* cs3 [[buffer(23)]],
+    device VPIPE_ELT* cs4 [[buffer(24)]], device VPIPE_ELT* cs5 [[buffer(25)]],
+    device VPIPE_ELT* cs6 [[buffer(26)]], device VPIPE_ELT* cs7 [[buffer(27)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float partial[8][4];
+  const uint t = tg.y;
+  device VPIPE_ELT* cs = t == 0 ? cs0 : t == 1 ? cs1 : t == 2 ? cs2
+                       : t == 3 ? cs3 : t == 4 ? cs4 : t == 5 ? cs5
+                       : t == 6 ? cs6 : cs7;
+  gdn_prework_impl_(cs, x + t * (uint)x_stride, w, out + t * (uint)C, 1, C,
+                    k, x_stride, keyd, cs, qscale, kscale, A_log, dt_bias,
+                    g + t * (uint)Hv, beta + t * (uint)Hv, Hv, eps, partial,
+                    tg.x, tid, sid, lane);
+}
+
 // qwen3_5_gdn_step_norm_gate_f16: threadgroup hv (32 x 32 threads) -- the
 // ndv4 step of v head hv for the T rows (thread (x, y) the dk lane x of
 // dv y * 4 ..), its outputs kept in threadgroup memory, then row t's 128
@@ -705,32 +807,28 @@ kernel void qwen3_5_gdn_prework_f16(
 // (read where the in-projection left it: at Cd of each row's Nf).
 // Buffers 0-10 as the step's (y unused); T <= 8. grid {32, 32, Hv}, tg
 // {32, 32, 1}.
-kernel void qwen3_5_gdn_step_norm_gate_f16(
-    const device VPIPE_ELT* q [[buffer(0)]],
-    const device VPIPE_ELT* k [[buffer(1)]],
-    const device VPIPE_ELT* v [[buffer(2)]],
-    const device float* g [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
-    const device float* state_in [[buffer(5)]],
-    device float* state_out [[buffer(7)]],
-    constant int& T [[buffer(8)]], constant int& Hk [[buffer(9)]],
-    constant int& Hv [[buffer(10)]],
-    const device VPIPE_ELT* gnorm [[buffer(11)]],   // [Dv]
-    const device VPIPE_ELT* zx    [[buffer(12)]],   // the in-proj rows
-    constant int& Nf [[buffer(13)]],
-    constant int& Cd [[buffer(14)]],
-    constant float& eps [[buffer(15)]],
-    device VPIPE_ELT* out [[buffer(16)]],           // [T, Hv * Dv]
-    uint3 tpig [[thread_position_in_grid]],
-    uint3 tpit [[thread_position_in_threadgroup]],
-    uint silid [[thread_index_in_simdgroup]],
-    uint sid [[simdgroup_index_in_threadgroup]])
+// The body of qwen3_5_gdn_step_norm_gate_f16, shared with its batched
+// twin (`hv` the v head: tpig.z there) and its DRAFT-TREE twin (TREE: row
+// t starts from its parent's state -- reloaded from snapshot at[t][10]
+// where the parent is not the row before -- and the state after a row
+// with a later child elsewhere is kept in snapshot at[t][9]; each thread
+// keeps and reloads its own values, exactly; at [T][12] int, snap
+// [slots][Hv Dv Dk] f32; the state out as after the last row).
+template <bool TREE = false>
+METAL_FUNC void gdn_step_ng_impl_(
+    const device VPIPE_ELT* q, const device VPIPE_ELT* k,
+    const device VPIPE_ELT* v, const device float* g,
+    const device float* beta, const device float* state_in,
+    device float* state_out, int T, int Hk, int Hv,
+    const device VPIPE_ELT* gnorm, const device VPIPE_ELT* zx, int Nf,
+    int Cd, float eps, device VPIPE_ELT* out,
+    threadgroup VPIPE_ELT (*ty)[GDN_DV], threadgroup float (*partial)[4],
+    uint hv, uint3 tpit, uint silid, uint sid,
+    const device int* at = nullptr, device float* snap = nullptr)
 {
   constexpr int NDV = 4;
-  threadgroup VPIPE_ELT ty[8][GDN_DV];
-  threadgroup float partial[8][4];
   const uint Hku = (uint)(Hk < 0 ? -Hk : Hk), Hvu = (uint)Hv;
-  const uint hv_idx = tpig.z;
+  const uint hv_idx = hv;
   const uint hk_idx =
       (Hk < 0) ? (hv_idx % Hku) : (hv_idx / (Hvu / Hku));
   const uint Tu = (uint)T;
@@ -758,7 +856,18 @@ kernel void qwen3_5_gdn_step_norm_gate_f16(
   }
   const device float* g_ = g;
   const device float* beta_ = beta;
+  const uint snap_n = Hvu * GDN_DV * GDN_DK;
   for (uint t = 0; t < Tu; ++t) {
+    if (TREE && at[t * 12 + 10] >= 0) {
+      const device float* sp = snap + (uint)at[t * 12 + 10] * snap_n;
+      for (int d = 0; d < NDV; ++d) {
+        const device float* is =
+            sp + (hv_idx * GDN_DV + dv_base + d) * GDN_DK;
+        for (int i = 0; i < GDN_NPT; ++i) {
+          state[d][i] = is[GDN_NPT * dk_idx + i];
+        }
+      }
+    }
     const float g_t = g_[hv_idx];
     const float beta_t = beta_[hv_idx];
     float kreg[GDN_NPT], qreg[GDN_NPT];
@@ -781,6 +890,15 @@ kernel void qwen3_5_gdn_step_norm_gate_f16(
       }
       o = simd_sum(o);
       if (silid == 0) { ty[t][dv_base + d] = (VPIPE_ELT)o; }
+    }
+    if (TREE && at[t * 12 + 9] >= 0) {
+      device float* sp = snap + (uint)at[t * 12 + 9] * snap_n;
+      for (int d = 0; d < NDV; ++d) {
+        device float* os = sp + (hv_idx * GDN_DV + dv_base + d) * GDN_DK;
+        for (int i = 0; i < GDN_NPT; ++i) {
+          os[GDN_NPT * dk_idx + i] = state[d][i];
+        }
+      }
     }
     q_ += Hku * GDN_DK; k_ += Hku * GDN_DK;
     v_ += Hvu * GDN_DV;
@@ -805,3 +923,303 @@ kernel void qwen3_5_gdn_step_norm_gate_f16(
   out[(uint)row * Hvu * GDN_DV + hv_idx * GDN_DV + (uint)dv] =
       (VPIPE_ELT)((float)nv * (1.0f / (1.0f + metal::exp(-zv))));
 }
+
+kernel void qwen3_5_gdn_step_norm_gate_f16(
+    const device VPIPE_ELT* q [[buffer(0)]],
+    const device VPIPE_ELT* k [[buffer(1)]],
+    const device VPIPE_ELT* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device float* state_out [[buffer(7)]],
+    constant int& T [[buffer(8)]], constant int& Hk [[buffer(9)]],
+    constant int& Hv [[buffer(10)]],
+    const device VPIPE_ELT* gnorm [[buffer(11)]],   // [Dv]
+    const device VPIPE_ELT* zx    [[buffer(12)]],   // the in-proj rows
+    constant int& Nf [[buffer(13)]],
+    constant int& Cd [[buffer(14)]],
+    constant float& eps [[buffer(15)]],
+    device VPIPE_ELT* out [[buffer(16)]],           // [T, Hv * Dv]
+    uint3 tpig [[thread_position_in_grid]],
+    uint3 tpit [[thread_position_in_threadgroup]],
+    uint silid [[thread_index_in_simdgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup VPIPE_ELT ty[8][GDN_DV];
+  threadgroup float partial[8][4];
+  gdn_step_ng_impl_(q, k, v, g, beta, state_in, state_out, T, Hk, Hv, gnorm,
+                    zx, Nf, Cd, eps, out, ty, partial, tpig.z, tpit, silid,
+                    sid);
+}
+
+// ...its draft-tree twin (buffer 17 the rows' tree table [T][12] int,
+// buffer 18 its state snapshots [slots][Hv Dv Dk] f32)
+kernel void qwen3_5_gdn_step_norm_gate_tree_f16(
+    const device VPIPE_ELT* q [[buffer(0)]],
+    const device VPIPE_ELT* k [[buffer(1)]],
+    const device VPIPE_ELT* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device float* state_out [[buffer(7)]],
+    constant int& T [[buffer(8)]], constant int& Hk [[buffer(9)]],
+    constant int& Hv [[buffer(10)]],
+    const device VPIPE_ELT* gnorm [[buffer(11)]],   // [Dv]
+    const device VPIPE_ELT* zx    [[buffer(12)]],   // the in-proj rows
+    constant int& Nf [[buffer(13)]],
+    constant int& Cd [[buffer(14)]],
+    constant float& eps [[buffer(15)]],
+    device VPIPE_ELT* out [[buffer(16)]],           // [T, Hv * Dv]
+    const device int* at [[buffer(17)]],
+    device float* snap [[buffer(18)]],
+    uint3 tpig [[thread_position_in_grid]],
+    uint3 tpit [[thread_position_in_threadgroup]],
+    uint silid [[thread_index_in_simdgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup VPIPE_ELT ty[8][GDN_DV];
+  threadgroup float partial[8][4];
+  gdn_step_ng_impl_<true>(q, k, v, g, beta, state_in, state_out, T, Hk, Hv,
+                          gnorm, zx, Nf, Cd, eps, out, ty, partial, tpig.z,
+                          tpit, silid, sid, at, snap);
+}
+
+// qwen3_5_gdn_step_norm_gate_ctx_f16: a BATCHED decode step's rows, each
+// one row of its own context -- row t's state in buffer 20 + t (read and
+// written in place), its conv output [q | k | v] at t Cd (as the prework
+// twin wrote it), its g / beta at t Hv, its z at t Nf, its output at t
+// Hv Dv; each row's values the step's at T = 1. grid {32, 32, Hv rows},
+// tg {32, 32, 1}; rows <= 8.
+kernel void qwen3_5_gdn_step_norm_gate_ctx_f16(
+    const device VPIPE_ELT* qkv [[buffer(0)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    constant int& Hk [[buffer(9)]],
+    constant int& Hv [[buffer(10)]],
+    const device VPIPE_ELT* gnorm [[buffer(11)]],
+    const device VPIPE_ELT* zx    [[buffer(12)]],
+    constant int& Nf [[buffer(13)]],
+    constant int& Cd [[buffer(14)]],
+    constant float& eps [[buffer(15)]],
+    device VPIPE_ELT* out [[buffer(16)]],
+    constant int& keyd [[buffer(17)]],
+    device float* s0 [[buffer(20)]], device float* s1 [[buffer(21)]],
+    device float* s2 [[buffer(22)]], device float* s3 [[buffer(23)]],
+    device float* s4 [[buffer(24)]], device float* s5 [[buffer(25)]],
+    device float* s6 [[buffer(26)]], device float* s7 [[buffer(27)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint3 tpit [[thread_position_in_threadgroup]],
+    uint silid [[thread_index_in_simdgroup]],
+    uint sid [[simdgroup_index_in_threadgroup]])
+{
+  threadgroup VPIPE_ELT ty[8][GDN_DV];
+  threadgroup float partial[8][4];
+  const uint t = tgp.z / (uint)Hv, hv = tgp.z - t * (uint)Hv;
+  device float* st = t == 0 ? s0 : t == 1 ? s1 : t == 2 ? s2 : t == 3 ? s3
+                   : t == 4 ? s4 : t == 5 ? s5 : t == 6 ? s6 : s7;
+  const device VPIPE_ELT* row = qkv + t * (uint)Cd;
+  gdn_step_ng_impl_(row, row + keyd, row + 2 * keyd, g + t * (uint)Hv,
+                    beta + t * (uint)Hv, st, st, 1, Hk, Hv, gnorm,
+                    zx + t * (uint)Nf, Nf, Cd, eps,
+                    out + t * (uint)Hv * GDN_DV, ty, partial, hv, tpit,
+                    silid, sid);
+}
+
+// ---------------------------------------------------------------------------
+// THE PREFILL'S RECURRENCE IN CHUNKS OF 8 ROWS on simdgroup matrices (every
+// GPU). A port of MLX's gated_delta_fused_chunk
+// (mlx/backend/metal/kernels/gated_delta_update.h, Copyright (c) 2026 Apple
+// Inc., MIT). A simdgroup holds 8 dv rows of the state as 16 8x8 f32 tiles;
+// per chunk gamma = cumsum(log g), T = (I + diag(beta) tril(K K^T, -1))^-1
+// by (I - A)(I + A^2)(I + A^4) (A is nilpotent of degree 8), then
+//   delta = T diag(beta) V - diag(e^gamma) T diag(beta) K S^T
+//   y     = diag(e^gamma) Q S^T + (tril(Q K^T) e^(gamma_i - gamma_j)) delta
+//   S     = e^gamma_C S + (delta e^(gamma_C - gamma_i))^T K.
+// Not the recurrent step's rounding, so a prefill takes it and a verify's
+// rows never do (see gdn_chunk_nax.metal). Buffers and the Hk < 0 rule as
+// qwen3_5_gated_delta_step_*. Dispatch {32, 128 / 8, Hv}, tg {32, 4, 1}.
+// ---------------------------------------------------------------------------
+
+#define GDNC_AT(TILE, IDX) TILE.thread_elements()[IDX]
+#define GDNC_SUB(T0, T1, T2)                     \
+  { GDNC_AT(T0, 0) = GDNC_AT(T1, 0) - GDNC_AT(T2, 0); \
+    GDNC_AT(T0, 1) = GDNC_AT(T1, 1) - GDNC_AT(T2, 1); }
+#define GDNC_FMA(T0, S, T1, T2)                        \
+  { GDNC_AT(T0, 0) = S * GDNC_AT(T1, 0) + GDNC_AT(T2, 0); \
+    GDNC_AT(T0, 1) = S * GDNC_AT(T1, 1) + GDNC_AT(T2, 1); }
+#define GDNC_SCALE(T0, S) { GDNC_AT(T0, 0) *= S; GDNC_AT(T0, 1) *= S; }
+#define GDNC_SCALE2(T0, S0, S1) { GDNC_AT(T0, 0) *= S0; GDNC_AT(T0, 1) *= S1; }
+#define GDNC_SCALE_TRI(T0, S0, S1)                    \
+  { GDNC_AT(T0, 0) *= fn > fm ? 0.f : S0;             \
+    GDNC_AT(T0, 1) *= fn + 1 > fm ? 0.f : S1; }
+#define GDNC_SCALE_TRIEQ(T0, S0, S1)                  \
+  { GDNC_AT(T0, 0) *= fn >= fm ? 0.f : S0;            \
+    GDNC_AT(T0, 1) *= fn + 1 >= fm ? 0.f : S1; }
+
+// rows of the sequence are the tile's rows (fm)
+#define GDNC_LOAD_M(M, SRC, LD, B)                                          \
+  if (B) {                                                                  \
+    GDNC_AT(M, 0) = (fm < valid_rows) ? (float)(SRC)[fm * (LD) + fn] : 0.f; \
+    GDNC_AT(M, 1) =                                                         \
+        (fm < valid_rows) ? (float)(SRC)[fm * (LD) + fn + 1] : 0.f;         \
+  } else {                                                                  \
+    GDNC_AT(M, 0) = (float)(SRC)[fm * (LD) + fn];                           \
+    GDNC_AT(M, 1) = (float)(SRC)[fm * (LD) + fn + 1];                       \
+  }
+// transposed: the sequence is the column (fn, fn + 1)
+#define GDNC_LOAD_MT(M, SRC, LD, B)                                         \
+  if (B) {                                                                  \
+    GDNC_AT(M, 0) = (fn < valid_rows) ? (float)(SRC)[fn * (LD) + fm] : 0.f; \
+    GDNC_AT(M, 1) =                                                         \
+        (fn + 1 < valid_rows) ? (float)(SRC)[(fn + 1) * (LD) + fm] : 0.f;   \
+  } else {                                                                  \
+    GDNC_AT(M, 0) = (float)(SRC)[fn * (LD) + fm];                           \
+    GDNC_AT(M, 1) = (float)(SRC)[(fn + 1) * (LD) + fm];                     \
+  }
+
+#define GDNC_CHUNK(B, VALID)                                                 \
+  {                                                                          \
+    const short valid_rows = (VALID);                                        \
+    const float g_val = (silid < (uint)valid_rows)                           \
+        ? metal::fast::log(metal::max(g_[silid * Hvu + hv_idx], 1e-6f))      \
+        : 0.0f;                                                              \
+    const float gamma_val = simd_prefix_inclusive_sum(g_val);                \
+    if (silid < (uint)GDNC_C) { gamma[silid] = gamma_val; }                  \
+    simdgroup_barrier(mem_flags::mem_threadgroup);                           \
+    const float gamma_fm = metal::fast::exp(gamma[fm]);                      \
+    const float gamma_fmdfn = metal::fast::exp(gamma[fm] - gamma[fn]);       \
+    const float gamma_fmdfn1 = metal::fast::exp(gamma[fm] - gamma[fn + 1]);  \
+    const float gamma_Cdfn =                                                 \
+        metal::fast::exp(gamma[GDNC_C - 1] - gamma[fn]);                     \
+    const float gamma_Cdfn1 =                                                \
+        metal::fast::exp(gamma[GDNC_C - 1] - gamma[fn + 1]);                 \
+    const float gamma_C = metal::fast::exp(gamma[GDNC_C - 1]);               \
+    const float beta_fm = (fm < valid_rows) ? beta_[fm * Hvu + hv_idx] : 0.f;\
+                                                                             \
+    KKt_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                  \
+    for (int kk = 0; kk < GDN_DK; kk += 8) {                                 \
+      GDNC_LOAD_M(K_tile, k_ + kk, ldk, B)                                   \
+      GDNC_LOAD_MT(KT_tile, k_ + kk, ldk, B)                                 \
+      simdgroup_multiply_accumulate(KKt_tile, K_tile, KT_tile, KKt_tile);    \
+    }                                                                        \
+    KKtK_tile = KKt_tile;                                                    \
+    GDNC_SCALE_TRIEQ(KKtK_tile, beta_fm, beta_fm)                            \
+                                                                             \
+    simdgroup_float8x8 Tinv, P;                                              \
+    GDNC_AT(P, 0) = GDNC_AT(KKtK_tile, 0);                                   \
+    GDNC_AT(P, 1) = GDNC_AT(KKtK_tile, 1);                                   \
+    GDNC_SUB(Tinv, I_tile, KKtK_tile)                                        \
+    for (int step = 1; (1 << step) < GDNC_C; step++) {                       \
+      simdgroup_multiply(P, P, P);                                           \
+      simdgroup_multiply_accumulate(Tinv, Tinv, P, Tinv);                    \
+    }                                                                        \
+                                                                             \
+    WS_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                   \
+    for (int kk = 0; kk < GDN_DK; kk += 8) {                                 \
+      GDNC_LOAD_M(K_tile, k_ + kk, ldk, B)                                   \
+      GDNC_SCALE(K_tile, beta_fm)                                            \
+      simdgroup_multiply(W_tile, Tinv, K_tile);                              \
+      GDNC_SCALE(W_tile, gamma_fm)                                           \
+      simdgroup_multiply_accumulate(WS_tile, W_tile, S_tile[kk / 8],         \
+                                    WS_tile);                                \
+    }                                                                        \
+    GDNC_SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                          \
+    GDNC_LOAD_M(V_tile, v_ + dv_idx, ldv, B)                                 \
+    GDNC_SCALE(V_tile, beta_fm)                                              \
+    simdgroup_multiply(U_tile, Tinv, V_tile);                                \
+    GDNC_SUB(delta_tile, U_tile, WS_tile)                                    \
+                                                                             \
+    tmp_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                  \
+    QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.f);                  \
+    for (int kk = 0; kk < GDN_DK; kk += 8) {                                 \
+      GDNC_LOAD_M(Q_tile, q_ + kk, ldk, B)                                   \
+      GDNC_LOAD_MT(K_tile, k_ + kk, ldk, B)                                  \
+      simdgroup_multiply_accumulate(QKt_tile, Q_tile, K_tile, QKt_tile);     \
+      GDNC_SCALE(Q_tile, gamma_fm)                                           \
+      simdgroup_multiply_accumulate(tmp_tile, Q_tile, S_tile[kk / 8],        \
+                                    tmp_tile);                               \
+    }                                                                        \
+    GDNC_SCALE_TRI(QKt_tile, gamma_fmdfn, gamma_fmdfn1)                      \
+    simdgroup_multiply_accumulate(out_tile, QKt_tile, delta_tile, tmp_tile); \
+    if (fm < valid_rows) {                                                   \
+      y_[fm * ldv + dv_idx + fn] = (VPIPE_ELT)GDNC_AT(out_tile, 0);          \
+      y_[fm * ldv + dv_idx + fn + 1] = (VPIPE_ELT)GDNC_AT(out_tile, 1);      \
+    }                                                                        \
+    for (int kk = 0; kk < GDN_DK; kk += 8) {                                 \
+      GDNC_LOAD_MT(K_tile, k_ + kk, ldk, B)                                  \
+      GDNC_SCALE2(K_tile, gamma_Cdfn, gamma_Cdfn1)                           \
+      simdgroup_multiply(KD_tile, K_tile, delta_tile);                       \
+      GDNC_FMA(S_tile[kk / 8], gamma_C, S_tile[kk / 8], KD_tile)             \
+    }                                                                        \
+  }
+
+#define GDNC_C 8
+kernel void qwen3_5_gated_delta_chunk8_f16(
+    const device VPIPE_ELT* q [[buffer(0)]],
+    const device VPIPE_ELT* k [[buffer(1)]],
+    const device VPIPE_ELT* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device VPIPE_ELT* y [[buffer(6)]],
+    device float* state_out [[buffer(7)]],
+    constant int& T [[buffer(8)]], constant int& Hk [[buffer(9)]],
+    constant int& Hv [[buffer(10)]],
+    uint3 tpig [[thread_position_in_grid]],
+    uint3 tpit [[thread_position_in_threadgroup]],
+    uint silid [[thread_index_in_simdgroup]])
+{
+  const uint Hku = (uint)(Hk < 0 ? -Hk : Hk), Hvu = (uint)Hv;
+  const uint n = tpig.z;
+  const uint hv_idx = n;
+  const uint hk_idx = (Hk < 0) ? (hv_idx % Hku) : (hv_idx / (Hvu / Hku));
+  const int ldk = (int)(Hku * GDN_DK), ldv = (int)(Hvu * GDN_DV);
+
+  const short qid = (short)(silid / 4);
+  const short fm = (qid & 4) + ((silid / 2) % 4);
+  const short fn = (qid & 2) * 2 + (silid % 2) * 2;
+  const int dv_idx = (int)tpig.y * 8;
+  const short sg_id = (short)tpit.y;
+
+  const device float* g_ = g;
+  const device float* beta_ = beta;
+  const device VPIPE_ELT* q_ = q + hk_idx * GDN_DK;
+  const device VPIPE_ELT* k_ = k + hk_idx * GDN_DK;
+  const device VPIPE_ELT* v_ = v + hv_idx * GDN_DV;
+  device VPIPE_ELT* y_ = y + hv_idx * GDN_DV;
+
+  const device float* i_state = state_in + (n * GDN_DV + dv_idx) * GDN_DK;
+  device float* o_state = state_out + (n * GDN_DV + dv_idx) * GDN_DK;
+
+  simdgroup_float8x8 S_tile[GDN_DK / 8];
+  simdgroup_float8x8 V_tile, K_tile, KT_tile, Q_tile, W_tile, U_tile;
+  simdgroup_float8x8 WS_tile, delta_tile, tmp_tile, QKt_tile, out_tile;
+  simdgroup_float8x8 KD_tile, KKtK_tile, KKt_tile;
+
+  threadgroup float gamma_all[GDNC_C * 4];
+  threadgroup float* gamma = gamma_all + sg_id * GDNC_C;
+
+  simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.f);
+  GDNC_AT(I_tile, 0) = (fm == fn) ? 1.0f : 0.0f;
+  GDNC_AT(I_tile, 1) = (fm == fn + 1) ? 1.0f : 0.0f;
+
+  for (int kk = 0; kk < GDN_DK; kk += 8) {
+    simdgroup_load(S_tile[kk / 8], i_state + kk, GDN_DK, ulong2(0, 0), true);
+  }
+
+  int t = 0;
+  for (; t + GDNC_C <= T; t += GDNC_C) {
+    GDNC_CHUNK(false, GDNC_C);
+    q_ += GDNC_C * ldk; k_ += GDNC_C * ldk;
+    v_ += GDNC_C * ldv; y_ += GDNC_C * ldv;
+    beta_ += GDNC_C * Hvu; g_ += GDNC_C * Hvu;
+  }
+  if (t < T) {
+    GDNC_CHUNK(true, (short)(T - t));
+  }
+
+  for (int kk = 0; kk < GDN_DK; kk += 8) {
+    simdgroup_store(S_tile[kk / 8], o_state + kk, GDN_DK, ulong2(0, 0), true);
+  }
+}
+#undef GDNC_C

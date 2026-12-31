@@ -9,9 +9,11 @@
 
 namespace vpipe {
 
-// MAGI-2-preview's sampling knobs (see generative-models/magi2/): the
-// step count, the flow shift and the two guidance scales; the refine; the
-// live preview's tiny autoencoder and its knobs.
+// MAGI-2's sampling knobs (see generative-models/magi2/), for either
+// model by `model`: MAGI-2-preview's (family magi2: the step count, the
+// flow shift, the two guidance scales, the refine) or the base model's
+// (family magi2-base: the step count and the two shifts); and either's
+// live preview -- its tiny autoencoder and knobs.
 class Magi2ModelConfigStage final
   : public ModelConfigSourceStage<Magi2ModelConfigStage> {
 public:
@@ -26,6 +28,7 @@ public:
 
 private:
   LatentPreviewSpec _preview;
+  bool _base = false;   // model: base (family magi2-base)
 };
 
 }  // namespace vpipe

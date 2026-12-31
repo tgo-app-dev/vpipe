@@ -167,5 +167,6 @@ ImageLevelsStage::process(RuntimeContext& ctx)
 }
 
 VPIPE_REGISTER_STAGE(ImageLevelsStage)
+VPIPE_REGISTER_SPEC(ImageLevelsStage, kSpec)
 
 }  // namespace vpipe

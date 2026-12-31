@@ -193,10 +193,15 @@ set(LOCAL_SOURCES
   magi2/metal-magi2-refiner.cc
   magi2/magi2-accel.cc
   magi2/magi2-audio.cc
+  magi2/magi2-base.cc
+  magi2/magi2-base-family.cc
+  magi2/magi2-ear.cc
+  magi2/magi2-references.cc
   magi2/magi2-family.cc
   magi2/magi2-image-encoder.cc
   magi2/magi2-layout.cc
   magi2/magi2-preview.cc
+  magi2/magi2-quantize.cc
   magi2/magi2-refine.cc
   magi2/magi2-schedule.cc
   magi2/magi2-text.cc
@@ -236,6 +241,10 @@ set(LOCAL_SOURCES
   wan/metal-wan-vae.cc
   wan/metal-umt5-encoder.cc
   wan/metal-wan-transformer.cc
+  minimax-h3/codec-h264-reader.cc
+  minimax-h3/codec-pruning.cc
+  minimax-h3/codec-estimate.cc
+  minimax-h3/codec-x264.cc
   minimax-h3/minimax-h3-layout.cc
   minimax-h3/minimax-h3-control-rows.cc
   minimax-h3/minimax-h3-diffusers-layout.cc

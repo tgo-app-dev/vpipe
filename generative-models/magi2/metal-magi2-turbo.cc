@@ -49,8 +49,16 @@ to_bf16(float v)
 // The GEMM's im2col staging is cut to stay under this (bytes).
 constexpr std::size_t kColBudget = 256u << 20;
 
-// The release's config, beside checkpoint.ckpt in turbo_vae/.
+// The preview's config, beside checkpoint.ckpt in turbo_vae/; MAGI-2's
+// sand-ai/MAGI-2-TurboVAED has config.json beside model.safetensors.
 constexpr const char* kTurboConfig = "TurboV3-Wan22-TinyShallow_7_7.json";
+
+bool
+plain_layout(const std::string& dir)
+{
+  std::error_code ec;
+  return fs::is_regular_file(fs::path(dir) / "model.safetensors", ec);
+}
 
 }  // namespace
 
@@ -63,6 +71,14 @@ struct MetalMagi2Turbo::Kernels {
 };
 
 MetalMagi2Turbo::~MetalMagi2Turbo() = default;
+
+std::string
+MetalMagi2Turbo::weights_file(const std::string& dir)
+{
+  return (fs::path(dir) / (plain_layout(dir) ? "model.safetensors"
+                                             : "checkpoint.ckpt"))
+      .string();
+}
 
 std::unique_ptr<MetalMagi2Turbo>
 MetalMagi2Turbo::load(std::shared_ptr<WeightSet> ckpt, const std::string& dir,
@@ -118,7 +134,7 @@ MetalMagi2Turbo::conv_(const std::string& name, Conv* c, std::string* err)
   // generator (gen_model.) and discriminator, `ema_state_dict` the EMA
   // model the release decodes with, under its DDP prefix (module.) --
   // "ema_state_dict.module.decoder.*" as the archive reader names it.
-  const std::string p = "ema_state_dict.module.decoder." + name;
+  const std::string p = _prefix + name;
   const auto* wi = _ws->src().info(p + ".weight");
   const auto* bi = _ws->src().info(p + ".bias");
   if (wi == nullptr || bi == nullptr || wi->dtype != "F32" ||
@@ -229,7 +245,10 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
   // ckpt in name order -- never an AppleDouble "._*.json", which a volume
   // without extended attributes (exFAT) writes beside every file, and
   // which a scan in the volume's own order can meet first.
-  fs::path cfgp = fs::path(dir) / kTurboConfig;
+  _prefix = plain_layout(dir) ? "decoder."
+                               : "ema_state_dict.module.decoder.";
+  fs::path cfgp = fs::path(dir) / (plain_layout(dir) ? "config.json"
+                                                      : kTurboConfig);
   std::error_code ec;
   if (!fs::is_regular_file(cfgp, ec)) {
     const std::vector<fs::path> js = files_with_extension(dir, ".json");
@@ -287,10 +306,9 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
   std::reverse(sonly.begin(), sonly.end());
 
   if (!_ws) {
-    _ws = WeightSet::open((fs::path(dir) / "checkpoint.ckpt").string(),
-                          nullptr);
+    _ws = WeightSet::open(weights_file(dir), nullptr);
   }
-  if (!_ws) { return fail("checkpoint.ckpt did not open"); }
+  if (!_ws) { return fail(weights_file(dir) + " did not open"); }
 
   if (!conv_("conv_in.conv", &_conv_in, err)) { return fail(""); }
   auto resnet = [&](const std::string& k, bool relu_first, Resnet* r) {
@@ -299,7 +317,7 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
         !conv_(k + ".conv2.conv", &r->c2, err)) {
       return false;
     }
-    r->shortcut = _ws->src().info("ema_state_dict.module.decoder." + k +
+    r->shortcut = _ws->src().info(_prefix + k +
                                   ".conv_shortcut.conv.weight") != nullptr;
     return !r->shortcut || conv_(k + ".conv_shortcut.conv", &r->sc, err);
   };
@@ -313,7 +331,7 @@ MetalMagi2Turbo::load_(const std::string& dir, std::string* err)
   for (int i = 0; i < 4; ++i) {
     Up u;
     const std::string k = fmt("up_blocks.{}", i)();
-    u.has_in = _ws->src().info("ema_state_dict.module.decoder." + k +
+    u.has_in = _ws->src().info(_prefix + k +
                                ".conv_in.conv1.conv.weight") != nullptr;
     if (u.has_in && !resnet(k + ".conv_in", false, &u.in)) {
       return fail("");

@@ -582,7 +582,7 @@ private:
   GenerationInput _ref0_in, _ref1_in, _ref_video_in, _ref_audio_in,
                   _audio_cond_in, _init_in, _guide_in, _guide_audio_in,
                   _init_audio_in, _control_in, _inpaint_in, _controls_in,
-                  _pins_in, _soundtrack_in;
+                  _pins_in, _soundtrack_in, _refs_in, _strength_in;
   std::unique_ptr<BeatPayloadIntf> _cond_beat, _neg_beat;
   std::unique_ptr<BeatPayloadIntf> _ref0_beat, _ref1_beat, _ref_video_beat,
                                    _ref_audio_beat, _audio_cond_beat,
@@ -590,7 +590,8 @@ private:
                                    _guide_audio_beat, _init_audio_beat,
                                    _control_beat, _inpaint_beat,
                                    _controls_beat, _pins_beat,
-                                   _soundtrack_beat;
+                                   _soundtrack_beat, _refs_beat,
+                                   _strength_beat;
   // FURTHER CONTROLS (iport 17's list): this clip's, copied out of the
   // list's items, and the ones run_h3_ lays beside the first.
   std::vector<TensorBeatPayload> _ctl_more_items;
@@ -605,6 +606,11 @@ private:
   // reads it is not known until the checkpoint resolves, and a config
   // beat can arrive before the model does.
   FlexData _model_cfg;
+  // The model config a REGISTERED family is handed (family_cfg_): the
+  // above with its `dit_dir` -- or this stage's own, where it names none
+  // -- resolved through the models DB. Rebuilt at each call.
+  mutable FlexData _fam_cfg;
+  const FlexData* family_cfg_() const;
   // `tensor_parallel` as configured (null: not split).
   FlexData _tp_cfg;
   // The same beat as delivered BEFORE launch (apply_constant), held until
@@ -745,6 +751,14 @@ private:
   double      _keep_loaded = 0.0;
   // `keyframes_with_references`: anchors and a guide beside references.
   bool        _kf_with_refs = false;
+  // A DiT trained on every mode in one checkpoint (EverWorld-Omni;
+  // the model config's `all_modes_trained`, else its file's name):
+  // references are its own task and keyframes beside them its trained
+  // Compose2VA layout. h3_kf_with_refs_() is `keyframes_with_references`
+  // as said, else this.
+  bool h3_all_modes_() const;
+  bool h3_kf_with_refs_() const;
+  bool _all_modes_said = false;
   // `pin_frames` / `pin_steps`: one a picture of iport 18's list.
   std::vector<int> _pin_frames, _pin_steps;
   // `dwd_output`: the pixel head's features or the latent on oport0 (auto:
@@ -839,7 +853,8 @@ private:
                           const class TensorBeatPayload* ref_video_rows,
                           const class TensorBeatPayload* ref_audio_rows,
                           const class TensorBeatPayload* audio_cond,
-                          genai::VideoGenResult* out);
+                          genai::VideoGenResult* out,
+                          const class TensorListPayload* refs = nullptr);
   // What the models DB said about `_hf_dir`. Held because the DIRECTORY
   // cannot always answer which model a reference meant -- see
   // ResolvedModel.
@@ -932,6 +947,19 @@ private:
     // Per reference, the posterior's draws off the request's generator
     // (cond_sideband::kPosteriorDraws), 0 where none was said.
     std::vector<std::int64_t> posterior_draws;
+    // CODEC PRUNING (cond_sideband::kRowKeep / kTextRowKeep): per
+    // reference a byte per DiT video row of its geometry, and a byte per
+    // row of `text_tags`; empty, every row. The rows were cut upstream;
+    // the layout is built full and cut the same way.
+    std::vector<std::vector<std::uint8_t>> row_keep;
+    std::vector<std::uint8_t>              text_keep;
+    bool pruned() const {
+      if (!text_keep.empty()) { return true; }
+      for (const auto& k : row_keep) {
+        if (!k.empty()) { return true; }
+      }
+      return false;
+    }
   };
   // The minimax-h3 branch of process(): builds the packed layout, runs
   // genai::denoise, and unpatchifies both modalities back to latents.
@@ -1006,6 +1034,9 @@ private:
     // steps before it, and both stages'. 0: a refine of its own.
     int step0 = 0;
     int schedule_steps = 0;
+    // A per-frame DENOISE STRENGTH (iport 21), one a latent frame of the
+    // refine's (DenoiseRequest::frame_strength); empty: none.
+    std::vector<float> frame_strength;
   };
   // A GUIDE (iport12 / iport13): latent frames and their soundtrack,
   // pinned from pixel frame `frame` of the clip (minimax_h3::Guide).
@@ -1032,6 +1063,7 @@ private:
   std::vector<H3Pin> _h3_pins_now;
   std::vector<TensorBeatPayload> _h3_pin_items;
   std::vector<float> _h3_soundtrack;   // DiT rows; empty: generated
+  bool _silent_said = false;           // `audio: silent` said once
   bool _pins_ignored_said = false;
   bool _soundtrack_ignored_said = false;
   bool _pins_absent_said = false;       // wired, its source brought none

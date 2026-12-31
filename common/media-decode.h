@@ -176,6 +176,41 @@ decode_video_frames(const FFmpegLibraries* libs, const std::string& path,
                     const std::function<bool(int, double)>& keep,
                     std::string* error = nullptr);
 
+// A video file's frames through a libavfilter CHAIN, as `ffmpeg -t
+// max_seconds -i path -map 0:V:0 -vf <chain> -pix_fmt rgb24` gives them:
+// the decoder's own frames (its pixel format, its timestamps, the first
+// frame's at 0) into the chain, turned upright first by their display
+// matrix as ffmpeg's autorotation does, -t a `trim` from the first frame,
+// RGB out -- the chain's scale filters
+// working on the decoded samples, not on an RGB copy. `max_frames` > 0
+// stops at that many (ffmpeg's -frames:v). Frames planar [3, H, W] u8 in
+// `rgb`, `fps` the container's, no soundtrack.
+// A file's first audio stream through a libavfilter CHAIN, as `ffmpeg -t
+// max_seconds -i path -map 0:a:0 -af <chain> -ac <out_channels> -ar
+// <out_rate> -acodec pcm_f32le` gives it: the decoder's own samples and
+// timestamps (ffmpeg's bookkeeping: the file's start at 0, a frame kept
+// contiguous with the last where rounding allows -- what `aresample`'s
+// async mode reads), the -t cut an `atrim` from the first sample, the
+// conversion libavfilter's. PLANAR f32 [out_channels, S].
+std::optional<DecodedAudio>
+decode_audio_filtered(const FFmpegLibraries* libs, const std::string& path,
+                      double max_seconds, const std::string& chain,
+                      int out_rate, int out_channels,
+                      std::string* error = nullptr);
+
+// The displayed size of the first video stream that is not cover art, as
+// `ffmpeg -i` reports it: the coded size, the width scaled by the sample
+// aspect ratio, swapped under a 90 / 270 degree display matrix (the
+// stream decodes upright through decode_video_filtered).
+bool video_display_size(const FFmpegLibraries* libs, const std::string& path,
+                        int* width, int* height,
+                        std::string* error = nullptr);
+
+std::optional<DecodedVideo>
+decode_video_filtered(const FFmpegLibraries* libs, const std::string& path,
+                      double max_seconds, const std::string& chain,
+                      int max_frames = 0, std::string* error = nullptr);
+
 std::optional<DecodedAudio>
 decode_audio_bytes(const FFmpegLibraries*         libs,
                    std::span<const std::uint8_t>  bytes,

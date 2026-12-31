@@ -252,6 +252,23 @@ vae_frames_(bool video, int nf, const MetalMiniMaxH3VideoVae::Config& vc)
   return use;
 }
 
+// The short edge a picture is resized to and whether it may grow: the
+// reference's own, else the plan's -- within [min, edge] when the plan
+// sets a floor.
+void
+image_edge_(const MediaReference& m, const ReferencePlan& plan, int* edge,
+            bool* up)
+{
+  *edge = m.short_edge >= 0 ? m.short_edge : plan.reference_image_short_edge;
+  *up = plan.reference_image_upscale;
+  if (m.short_edge < 0 && plan.reference_image_min_short_edge > 0) {
+    *edge = std::clamp(std::min(m.height, m.width),
+                       plan.reference_image_min_short_edge,
+                       std::max(*edge, plan.reference_image_min_short_edge));
+    *up = true;
+  }
+}
+
 // The frames a video reference is truncated to: the generated count, or
 // -- kept whole -- all it has.
 int
@@ -290,12 +307,13 @@ reference_work_(const MediaReference& m, const ReferencePlan& plan,
                             &th);
     nf = 1;
   } else if (m.kind == MediaReference::Kind::kImage) {
-    const int edge = m.short_edge >= 0 ? m.short_edge
-                                       : plan.reference_image_short_edge;
+    int edge = 0;
+    bool up = true;
+    image_edge_(m, plan, &edge, &up);
     if (!resolve_reference_image_size(m.height, m.width, edge,
                                       plan.canvas_multiple,
                                       plan.reference_image_max_pixels, &th,
-                                      &tw, plan.reference_image_upscale)) {
+                                      &tw, up)) {
       return 1;
     }
     nf = 1;
@@ -518,13 +536,13 @@ reference_geometry_(const MediaReference& m, std::size_t i,
                             plan.canvas_multiple, &g->tw, &g->th);
     g->nf = 1;
   } else if (m.kind == MediaReference::Kind::kImage) {
-    const int edge = m.short_edge >= 0 ? m.short_edge
-                                       : plan.reference_image_short_edge;
+    int edge = 0;
+    bool up = true;
+    image_edge_(m, plan, &edge, &up);
     if (!resolve_reference_image_size(m.height, m.width, edge,
                                       plan.canvas_multiple,
                                       plan.reference_image_max_pixels,
-                                      &g->th, &g->tw,
-                                      plan.reference_image_upscale)) {
+                                      &g->th, &g->tw, up)) {
       return false;
     }
     g->nf = 1;
@@ -571,6 +589,16 @@ reference_geometry_(const MediaReference& m, std::size_t i,
 
 // reference_encode_bytes' arithmetic, with a hook for the presentation's
 // length once the tower's grids are known.
+// Whether codec pruning runs under this plan: asked, and the plain
+// Ref2VA rules (not MiniMax-H3-Image's or P-H3-Image's).
+bool
+codec_runs_(const ReferencePlan& plan)
+{
+  return (bool)plan.codec.signals && plan.edge_min <= 0 &&
+         plan.area_min_pixels <= 0 && plan.vision_edge <= 0 &&
+         plan.vision_pixels <= 0;
+}
+
 std::size_t
 reference_encode_bytes_(
     const std::vector<MediaReference>& refs, const ReferencePlan& plan,
@@ -643,7 +671,22 @@ reference_encode_bytes_(
       rows += (std::size_t)m.latent_z * m.latent_frames * m.latent_height *
               m.latent_width * sizeof(float);
     }
-    widest = std::max(widest, px + g.resize_tmp + std::max(tower, vae));
+    // Codec pruning's: the padded interleaved copy, the route's working
+    // set and the per-macroblock signals, between the resize and the
+    // tower (its masks, a byte a token, are held to the end).
+    std::size_t codec = 0;
+    if (vc != nullptr && !m.has_video_latent() && codec_runs_(plan)) {
+      const int use =
+          vae_frames_(m.kind == MediaReference::Kind::kVideo, g.nf, *vc);
+      const int H = (g.th + 31) / 32 * 32, W = (g.tw + 31) / 32 * 32;
+      const std::size_t mbs = (std::size_t)use * (H / 16) * (W / 16);
+      codec = (std::size_t)use * H * W * 3 + mbs * 9 +
+              (plan.codec.scratch_bytes
+                   ? plan.codec.scratch_bytes(use, H, W) : 0);
+      results += mbs / 4;
+    }
+    widest = std::max(widest, px + g.resize_tmp +
+                                  std::max({tower, vae, codec}));
   }
   // The presentation.
   if (sh.text != nullptr) {
@@ -767,6 +810,9 @@ encode_references(const std::vector<MediaReference>& refs,
   std::vector<MetalQwenVisionEncoder::Result> vision;
   std::vector<std::vector<float>> block_seconds;
   std::vector<int> vision_of;    // reference -> index into `vision`, or -1
+  // Codec pruning (ReferencePlan::codec): the plain Ref2VA rules only.
+  const bool codec_on = codec_runs_(plan);
+  std::vector<std::vector<std::uint8_t>> vision_keeps;
   vision.reserve(refs.size());
   block_seconds.reserve(refs.size());
 
@@ -857,6 +903,11 @@ encode_references(const std::vector<MediaReference>& refs,
     Reference L;
     ReferenceFit fit;
     long long ms_audio = 0, ms_norm = 0, ms_vision = 0, ms_vae = 0;
+    long long ms_codec = 0;
+    // Codec pruning's masks of this reference, when it is pruned.
+    codecopsd::Masks masks;
+    bool pruned = false;
+    std::vector<std::uint8_t> vision_keep, row_keep;
     int vision_frames = 0;
     // perf-flops: each model's count before this reference, for the
     // timing line's TFLOP/s.
@@ -1078,13 +1129,13 @@ encode_references(const std::vector<MediaReference>& refs,
         nf = 1;
         fit.rate_frames = 1;
       } else if (m.kind == MediaReference::Kind::kImage) {
-        const int edge = m.short_edge >= 0 ? m.short_edge
-                                           : plan.reference_image_short_edge;
+        int edge = 0;
+        bool up = true;
+        image_edge_(m, plan, &edge, &up);
         if (!normalize_image_reference(m.rgb.data(), m.height, m.width, edge,
                                        plan.canvas_multiple,
                                        plan.reference_image_max_pixels, &px,
-                                       &th, &tw, &nerr,
-                                       plan.reference_image_upscale)) {
+                                       &th, &tw, &nerr, up)) {
           return fail(where + ": " + nerr);
         }
         nf = 1;
@@ -1110,6 +1161,56 @@ encode_references(const std::vector<MediaReference>& refs,
         fit.rate_frames = total;
       }
       if (timing) { ms_norm = tick(); }
+
+      // ---- codec pruning (ReferencePlan::codec) ---------------------
+      // On the frames the video VAE will encode: a clip is cut to them
+      // first, so the tower reads the same ones (CodecOPSD cuts its
+      // references to 17n + 5 frames before either model reads them).
+      if (codec_on && models.video_vae != nullptr &&
+          !m.has_video_latent()) {
+        const bool video = m.kind == MediaReference::Kind::kVideo;
+        const int use =
+            vae_frames_(video, nf, models.video_vae->config());
+        if (use < nf) {
+          px.resize((std::size_t)use * 3 * th * tw);
+          nf = use;
+        }
+        report(done_work, label + ": codec pruning");
+        if (timing) { (void)tick(); }
+        std::vector<std::uint8_t> inter;
+        int ph = 0, pw = 0;
+        codecopsd::pad_to_tokens(px.data(), nf, th, tw, &inter, &ph, &pw);
+        if (ph != th || pw != tw) {
+          return fail(where + ": codec pruning needs a canvas of whole "
+                      "32-pixel tokens, and this one is " +
+                      std::to_string(tw) + "x" + std::to_string(th));
+        }
+        const codecopsd::Kind ck =
+            video ? codecopsd::Kind::kVideo : codecopsd::Kind::kImage;
+        codecopsd::MacroblockSignals mb;
+        codecopsd::TokenSignals ts;
+        std::string cerr2;
+        if (!plan.codec.signals(inter.data(), nf, th, tw, ck, &mb,
+                                &cerr2) ||
+            !codecopsd::token_signals(mb, &ts, &cerr2)) {
+          if (stopped()) { return bail_stop(); }
+          return fail(where + ": codec pruning failed (" +
+                      (cerr2.empty() ? "unknown error" : cerr2) + ")");
+        }
+        const double drop =
+            !video ? 0.0
+            : plan.codec.video_drop >= 0.0
+                ? plan.codec.video_drop
+                : codecopsd::v15_video_drop(plan.codec.out_h,
+                                            plan.codec.out_w);
+        if (!codecopsd::masks_from_signals(
+                ts, ck, th, tw, drop, plan.codec.select_max,
+                plan.codec.vlm_picture_scale, &masks, &cerr2)) {
+          return fail(where + ": " + cerr2);
+        }
+        pruned = true;
+        if (timing) { ms_codec = tick(); }
+      }
       fit.canvas_h    = th;
       fit.canvas_w    = tw;
       fit.used_frames = nf;
@@ -1187,6 +1288,21 @@ encode_references(const std::vector<MediaReference>& refs,
         if (timing) { ms_vision = tick(); }
         if (res.embeddings.empty()) {
           return fail(where + ": the vision tower produced nothing");
+        }
+        if (pruned && plan.codec.vlm_drop) {
+          // The tower's grid is in 16-pixel patches, its merged tokens
+          // 2 x 2 of them: one merged token is one H3 token's 32 x 32.
+          std::string verr;
+          const bool vk =
+              m.kind == MediaReference::Kind::kImage
+                  ? codecopsd::vision_keep_picture(masks, res.grid_h / 2,
+                                                   res.grid_w / 2,
+                                                   &vision_keep, &verr)
+                  : codecopsd::vision_keep_video(
+                        masks, nf, kFps, plan.video_sample_fps,
+                        plan.temporal_patch, res.grid_t, res.grid_h / 2,
+                        res.grid_w / 2, &vision_keep, &verr);
+          if (!vk) { return fail(where + ": " + verr); }
         }
         vision_of.back() = (int)vision.size();
         vision.push_back(std::move(res));
@@ -1323,6 +1439,34 @@ encode_references(const std::vector<MediaReference>& refs,
         augment_condition_rows_(&r.video_rows, before,
                                 plan.condition_noise_aug,
                                 plan.condition_noise_seed);
+        if (pruned) {
+          // The rows this reference keeps, the noise drawn over all of
+          // them first (ComfyUI cuts the noised rows).
+          const int PE = r.video_row_elems;
+          const std::size_t nrows =
+              (r.video_rows.size() - before) / (std::size_t)PE;
+          if (nrows != masks.keep.size() || lf != masks.t ||
+              lh / plan.patch_h != masks.h || lw / plan.patch_w != masks.w) {
+            return fail(where + ": codec pruning's mask is " +
+                        std::to_string(masks.t) + "x" +
+                        std::to_string(masks.h) + "x" +
+                        std::to_string(masks.w) + " tokens where the "
+                        "latent packs " + std::to_string(nrows) + " rows");
+          }
+          std::size_t w = before;
+          for (std::size_t k = 0; k < nrows; ++k) {
+            if (masks.keep[k] == 0) { continue; }
+            const std::size_t from = before + k * (std::size_t)PE;
+            if (w != from) {
+              std::memmove(r.video_rows.data() + w,
+                           r.video_rows.data() + from,
+                           (std::size_t)PE * sizeof(float));
+            }
+            w += (std::size_t)PE;
+          }
+          r.video_rows.resize(w);
+          row_keep = masks.keep;
+        }
         L.num_latent_frames = lf;
         L.latent_height     = lh;
         L.latent_width      = lw;
@@ -1356,7 +1500,12 @@ encode_references(const std::vector<MediaReference>& refs,
           std::to_string(m.height) + " -> " + std::to_string(fit.used_frames) +
           "f " + std::to_string(fit.canvas_w) + "x" +
           std::to_string(fit.canvas_h) + "): resize " +
-          std::to_string(ms_norm) + " ms, vision tower " +
+          std::to_string(ms_norm) + " ms, " +
+          (pruned ? "codec pruning " + std::to_string(ms_codec) +
+                        " ms (" + std::to_string(masks.kept()) + " of " +
+                        std::to_string(masks.keep.size()) + " tokens), "
+                  : std::string()) +
+          "vision tower " +
           std::to_string(vision_frames) + " frames " +
           rate(ms_vision, fl_vis) + ", video VAE " +
           std::to_string(fit.vae_frames) + "f -> " +
@@ -1373,6 +1522,8 @@ encode_references(const std::vector<MediaReference>& refs,
     r.layout.push_back(L);
     r.fits.push_back(fit);
     r.posterior_draws.push_back(post_draws);
+    r.row_keep.push_back(std::move(row_keep));
+    vision_keeps.push_back(std::move(vision_keep));
     done_work += work[i];
     report(done_work, label + ": done");
   }
@@ -1410,6 +1561,7 @@ encode_references(const std::vector<MediaReference>& refs,
       if (vi >= 0) {
         p.vision = &vision[(std::size_t)vi];
         p.block_seconds = block_seconds[(std::size_t)vi];
+        p.vision_keep = vision_keeps[i];
       }
       pres.push_back(std::move(p));
     }
@@ -1426,7 +1578,8 @@ encode_references(const std::vector<MediaReference>& refs,
     const std::uint64_t fl_txt0 = models.text->flops_counted();
     r.conditioning = models.text->encode_references(pres, prompt,
                                                     &r.token_tags,
-                                                    &r.n_tokens, &cerr);
+                                                    &r.n_tokens, &cerr,
+                                                    &r.text_row_keep);
     if (r.conditioning.empty()) {
       return fail("the conditioner failed (" +
                   (cerr.empty() ? "unknown error" : cerr) + ")");

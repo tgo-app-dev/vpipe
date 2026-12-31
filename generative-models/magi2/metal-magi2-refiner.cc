@@ -1283,6 +1283,7 @@ MetalMagi2Refiner::forward(const Sample& smp, std::vector<float>* vel,
       enc.set_buffer(0, s.U);
       enc.set_buffer(1, s.act);
       enc.set_constant(2, I);
+      enc.set_constant(3, 0);   // gate | up interleaved
       enc.dispatch({(unsigned)I, (unsigned)bd.cn, 1}, {64, 1, 1});
       g.proj(enc, s.act, 0, ly.down[(std::size_t)bd.w], _tp_part[2 + (b & 1)],
              0, bd.cn);
@@ -1338,6 +1339,7 @@ MetalMagi2Refiner::forward(const Sample& smp, std::vector<float>* vel,
       enc.set_constant(8, R);
       enc.set_constant(9, c.eps);
       enc.set_constant(10, r0);
+      enc.set_constant(11, 1.0f);   // the norm's (w + 1)
       enc.dispatch({(unsigned)(32 * (nq + nkv)), (unsigned)rn, 1},
                    {32, 1, 1});
     });
@@ -1425,6 +1427,7 @@ MetalMagi2Refiner::forward(const Sample& smp, std::vector<float>* vel,
         enc.set_buffer(0, s.U);
         enc.set_buffer(1, s.act);
         enc.set_constant(2, I);
+        enc.set_constant(3, 0);   // gate | up interleaved
         enc.dispatch({(unsigned)I, (unsigned)cn, 1}, {64, 1, 1});
         g.proj(enc, s.act, 0, ly.down[wsel], s.D, 0, cn);
         resid(s.D, 0, H, c0, cn, false);

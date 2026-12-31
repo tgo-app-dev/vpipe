@@ -54,6 +54,12 @@
 // code. A `weight_correction` (the asymmetric form) and the 6-bit
 // `w6a8_int8` are refused by name.
 //
+// ConvRot W4A4, under an opt-in of its own (`w4a4` on resolve): a record
+// {"format": "convrot_w4a4", "convrot": true, "convrot_groupsize": 256}
+// over I8 nibble codes [N, K / 2] -- signed int4, the even column low --
+// and `<layer>.weight_scale`, a float row scale ([N] or [N, 1]): value =
+// (code * scale) * H, group by group. Read as W4A8 with Weight::w4a4 set.
+//
 // NVFP4 (fp8.h), under an opt-in of its own (`nvfp4` on scan / resolve):
 // U8 nibble codes [N, K / 2], `<layer>.weight_scale` E4M3 block scales,
 // `<layer>.weight_scale_2` the tensor's f32 scale and, from an AWQ
@@ -108,6 +114,9 @@ struct Weight {
   bool        nibble_hi = false;
   bool        swizzled  = false;
   std::string pre_quant;
+  // ConvRot W4A4 (format kW4A8): signed int4 codes, no codebook and no
+  // relative scales (s_rel and codebook ""); `scale` the row scale.
+  bool        w4a4 = false;
 };
 
 // A whole checkpoint's FP8 tensors, and the tensors that belong to the
@@ -138,10 +147,10 @@ bool scan(const MetalLlamaWeights& w, Layout* out, std::string* err,
 
 // One tensor. False with *out untouched (format kNone) when `name` is not
 // FP8; false + *err when it is FP8 in a form this build cannot read --
-// or int8 where `int8` is false.
+// or int8 where `int8` is false. `w4a4`: ConvRot W4A4 read too.
 bool resolve(const MetalLlamaWeights& w, const std::string& name,
              Weight* out, std::string* err, bool int8 = false,
-             bool nvfp4 = false);
+             bool nvfp4 = false, bool w4a4 = false);
 
 // A tensor's LOGICAL element count: its stored count, doubled for a
 // nibble format (W4A8, NVFP4) -- what a decode of it writes. 0 when

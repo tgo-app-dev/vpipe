@@ -1143,6 +1143,47 @@ GenerativeModelManager::clear_declarations()
   // stale flag would keep every conditioner unloading for the rest of
   // the process.
   _streaming.clear();
+  // A graph still running holds what it held: declared again, unphased
+  // (hold_standing).
+  for (const auto& [owner, h] : _standing) {
+    (void)owner;
+    for (const auto& w : h.weights) {
+      const string key = canonicalize_(session(), w.name);
+      std::size_t& e = _declared[key];
+      if (w.bytes > e) { e = w.bytes; }
+      _phase[key].clear();
+    }
+  }
+}
+
+void
+GenerativeModelManager::hold_standing(const string& owner,
+                                      std::vector<StandingHolding> weights,
+                                      std::vector<StandingHolding> arenas)
+{
+  if (owner.empty()) { return; }
+  lock_guard<mutex> lk(_ws_mu);
+  _standing[owner] = Standing{std::move(weights), std::move(arenas)};
+}
+
+void
+GenerativeModelManager::drop_standing(const string& owner)
+{
+  lock_guard<mutex> lk(_ws_mu);
+  _standing.erase(owner);
+}
+
+std::size_t
+GenerativeModelManager::standing_bytes() const
+{
+  lock_guard<mutex> lk(_ws_mu);
+  std::size_t n = 0;
+  for (const auto& [owner, h] : _standing) {
+    (void)owner;
+    for (const auto& w : h.weights) { n += w.bytes; }
+    for (const auto& a : h.arenas) { n += a.bytes; }
+  }
+  return n;
 }
 
 void
@@ -1292,6 +1333,16 @@ GenerativeModelManager::clear_scratch()
 {
   lock_guard<mutex> lk(_ws_mu);
   _scratch.clear();
+  // a graph still running holds its arenas (hold_standing): unphased
+  for (const auto& [owner, h] : _standing) {
+    (void)owner;
+    for (const auto& a : h.arenas) {
+      if (a.name.empty() || a.bytes == 0) { continue; }
+      ScratchClaim& c = _scratch[a.name];
+      if (a.bytes > c.bytes) { c.bytes = a.bytes; }
+      c.phase.clear();
+    }
+  }
 }
 
 void

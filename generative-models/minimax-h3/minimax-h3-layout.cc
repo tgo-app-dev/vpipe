@@ -1,6 +1,7 @@
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 
 #include <algorithm>
+#include <string>
 #include <utility>
 #include <cmath>
 
@@ -898,6 +899,218 @@ split_tiles(int length, int tile_size, int min_overlap, int ratio)
     out.length.push_back(tile_size);
   }
   return out;
+}
+
+namespace {
+
+bool
+prune_fail_(std::string* err, std::string m)
+{
+  if (err != nullptr) { *err = std::move(m); }
+  return false;
+}
+
+}  // namespace
+
+bool
+prune_packed_layout(const PackedLayout& full,
+                    const std::vector<std::uint8_t>& keep, PackedLayout* out,
+                    std::string* err)
+{
+  if (out == nullptr) { return prune_fail_(err, "null argument"); }
+  const int n = full.seq_len;
+  if ((int)keep.size() != n || (int)full.token_tags.size() != n ||
+      (int)full.position_ids.size() != 3 * n) {
+    return prune_fail_(err, "codec pruning: a keep of " +
+                                std::to_string(keep.size()) +
+                                " rows for a layout of " + std::to_string(n));
+  }
+  std::vector<int> new_of((std::size_t)n, -1);
+  int m = 0;
+  for (int i = 0; i < n; ++i) {
+    if (keep[(std::size_t)i] != 0) { new_of[(std::size_t)i] = m++; }
+  }
+  // Kept rows in [a, a + count): the count, and where the first kept
+  // row lands (the end of the kept rows before `a` when none is kept).
+  auto kept_in = [&](int a, int count, int* start) {
+    int c = 0, s = -1;
+    for (int i = a; i < a + count && i < n; ++i) {
+      if (new_of[(std::size_t)i] >= 0) {
+        if (s < 0) { s = new_of[(std::size_t)i]; }
+        ++c;
+      }
+    }
+    if (s < 0) {
+      s = 0;
+      for (int i = 0; i < a && i < n; ++i) {
+        s += new_of[(std::size_t)i] >= 0 ? 1 : 0;
+      }
+    }
+    if (start != nullptr) { *start = s; }
+    return c;
+  };
+  auto remap = [&](const std::vector<int>& idx, int lead, int* new_lead) {
+    std::vector<int> o;
+    o.reserve(idx.size());
+    int nl = 0;
+    for (std::size_t k = 0; k < idx.size(); ++k) {
+      const int r = idx[k];
+      if (r < 0 || r >= n) { continue; }
+      const int j = new_of[(std::size_t)r];
+      if (j < 0) { continue; }
+      o.push_back(j);
+      if ((int)k < lead) { ++nl; }
+    }
+    *new_lead = nl;
+    return o;
+  };
+
+  PackedLayout p;
+  p.ref2va = full.ref2va;
+  p.seq_len = m;
+  p.position_ids.resize((std::size_t)3 * m);
+  p.token_tags.resize((std::size_t)m);
+  for (int i = 0; i < n; ++i) {
+    const int j = new_of[(std::size_t)i];
+    if (j < 0) { continue; }
+    p.token_tags[(std::size_t)j] = full.token_tags[(std::size_t)i];
+    for (int a = 0; a < 3; ++a) {
+      p.position_ids[(std::size_t)3 * j + a] =
+          full.position_ids[(std::size_t)3 * i + a];
+    }
+  }
+  p.num_text_rows = kept_in(0, full.num_text_rows, nullptr);
+  // Where the conditioning rows start; their COUNT is the index vector's
+  // kept lead, below. A `ref2va` layout's conditioning video rows are
+  // not one run of the sequence -- a video reference's soundtrack rows
+  // sit just ahead of its video rows, a soundtrack alone between two
+  // references -- so the kept rows of [condition_start, +count) took in
+  // those audio rows and stopped short of the last video ones.
+  (void)kept_in(full.condition_start, full.num_condition_rows,
+                &p.condition_start);
+  p.num_audio_rows =
+      kept_in(full.audio_start, full.num_audio_rows, &p.audio_start);
+  p.num_video_rows =
+      kept_in(full.video_start, full.num_video_rows, &p.video_start);
+  p.video_indices = remap(full.video_indices, full.num_condition_video_rows,
+                          &p.num_condition_video_rows);
+  p.audio_indices = remap(full.audio_indices, full.num_condition_audio_rows,
+                          &p.num_condition_audio_rows);
+  p.num_condition_rows = p.num_condition_video_rows;
+  // Each run's kept rows: renumbered, a contiguous run's kept rows stay
+  // contiguous, so every run maps to one run (or none, all dropped).
+  auto cut_runs = [&](const std::vector<RowRun>& runs) {
+    std::vector<RowRun> o;
+    for (const RowRun& r : runs) {
+      int start = 0;
+      const int c = kept_in(r.start, r.count, &start);
+      if (c > 0) { o.push_back({start, c}); }
+    }
+    return o;
+  };
+  p.video_runs = cut_runs(full.video_runs);
+  p.audio_runs = cut_runs(full.audio_runs);
+  *out = std::move(p);
+  return true;
+}
+
+std::vector<float>
+codec_pruning_record(const std::vector<std::vector<std::uint8_t>>& ref_keeps,
+                     const std::vector<std::uint8_t>& text_keep)
+{
+  // FNV-1a over each mask's length and bytes, the text's first.
+  std::uint64_t h = 1469598103934665603ull;
+  auto mix = [&](std::uint64_t v) {
+    for (int b = 0; b < 8; ++b) {
+      h ^= (v >> (8 * b)) & 0xffu;
+      h *= 1099511628211ull;
+    }
+  };
+  std::uint64_t kept = 0;
+  bool dropped = false;
+  auto take = [&](const std::vector<std::uint8_t>& k) {
+    mix(k.size());
+    for (std::uint8_t v : k) {
+      const std::uint8_t b = v != 0 ? 1 : 0;
+      h ^= b;
+      h *= 1099511628211ull;
+      kept += b;
+      dropped |= b == 0;
+    }
+  };
+  take(text_keep);
+  mix(ref_keeps.size());
+  for (const auto& k : ref_keeps) { take(k); }
+  std::vector<float> r(8, 0.0f);
+  for (int i = 0; i < 4; ++i) {
+    r[(std::size_t)i] = (float)((h >> (16 * i)) & 0xffffu);
+  }
+  r[4] = (float)(kept & 0xffffu);
+  r[5] = (float)((kept >> 16) & 0xffffu);
+  r[6] = (float)(std::min<std::size_t>(ref_keeps.size(), 0xffffu));
+  r[7] = dropped ? 1.0f : 0.0f;
+  return r;
+}
+
+bool
+codec_pruning_records_agree(const std::vector<float>& mine,
+                            const std::vector<float>& theirs, int ranks)
+{
+  if (mine.size() != theirs.size()) { return false; }
+  const float k = (float)std::max(1, ranks - 1);
+  for (std::size_t i = 0; i < mine.size(); ++i) {
+    if (theirs[i] != mine[i] * k) { return false; }
+  }
+  return true;
+}
+
+bool
+ref2va_row_keep(const PackedLayout& full,
+                const std::vector<Reference>& references,
+                const std::vector<std::uint8_t>& text_keep,
+                const std::vector<std::vector<std::uint8_t>>& ref_keeps,
+                std::vector<std::uint8_t>* keep, std::string* err)
+{
+  if (keep == nullptr) { return prune_fail_(err, "null argument"); }
+  keep->assign((std::size_t)full.seq_len, 1);
+  if (!text_keep.empty()) {
+    if ((int)text_keep.size() != full.num_text_rows) {
+      return prune_fail_(err, "codec pruning: a text keep of " +
+                                  std::to_string(text_keep.size()) +
+                                  " rows for " +
+                                  std::to_string(full.num_text_rows) +
+                                  " text rows");
+    }
+    std::copy(text_keep.begin(), text_keep.end(), keep->begin());
+  }
+  if (!ref_keeps.empty() && ref_keeps.size() != references.size()) {
+    return prune_fail_(err, "codec pruning: " +
+                                std::to_string(ref_keeps.size()) +
+                                " reference keeps for " +
+                                std::to_string(references.size()) +
+                                " references");
+  }
+  // The references' video runs lead `video_runs`, one per reference
+  // with pixels, in their order.
+  std::size_t run = 0;
+  for (std::size_t i = 0; i < references.size(); ++i) {
+    if (references[i].kind == Reference::Kind::kAudio) { continue; }
+    if (run >= full.video_runs.size()) {
+      return prune_fail_(err, "codec pruning: the layout has fewer video "
+                              "runs than references");
+    }
+    const RowRun& rr = full.video_runs[run++];
+    if (ref_keeps.empty() || ref_keeps[i].empty()) { continue; }
+    const std::vector<std::uint8_t>& k = ref_keeps[i];
+    if ((int)k.size() != rr.count) {
+      return prune_fail_(err, "codec pruning: reference " +
+                                  std::to_string(i + 1) + " keeps over " +
+                                  std::to_string(k.size()) + " rows of a " +
+                                  std::to_string(rr.count) + "-row run");
+    }
+    std::copy(k.begin(), k.end(), keep->begin() + rr.start);
+  }
+  return true;
 }
 
 }  // namespace minimax_h3

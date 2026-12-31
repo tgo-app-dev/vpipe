@@ -93,6 +93,10 @@ inline constexpr std::string_view kUnipc    = "unipc";
 // step's x0, one forward a step. MiniMax-H3 runs it; the built-in
 // samplers of the other families do not, and run euler.
 inline constexpr std::string_view kResMultistep = "res_multistep";
+// ComfyUI's er_sde (VP ER-SDE-Solver-3): up to third order off the last
+// steps' x0, then fresh noise, one forward a step. FlowSampler (every
+// in-tree family stepping through it) and MiniMax-H3 run it.
+inline constexpr std::string_view kErSde = "er_sde";
 
 inline constexpr std::string_view kEta    = "eta";      // real
 inline constexpr std::string_view kSNoise = "s_noise";  // real

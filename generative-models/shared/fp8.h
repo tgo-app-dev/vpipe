@@ -40,6 +40,12 @@
 // Not elementwise: the code tables below do not apply to it
 // (fp8-layout.h's decode_w4a8_bf16 does).
 //
+// ConvRot W4A4 (ComfyUI's `convrot_w4a4`) is the same family with no
+// codebook and no relative scales: the nibble IS a signed int4 code
+// (two's complement, the even column low) -- read as kW4A8 with the
+// two's-complement table for codebook and every relative scale 1, which
+// is exactly that code (fp8-layout.h's Weight::w4a4).
+//
 // NVFP4 (kNVFP4) is NVIDIA's four-bit float: a row's codes are nibbles,
 // two a byte, each an E2M1 value {0, .5, 1, 1.5, 2, 3, 4, 6} with bit 3
 // its sign; a block of 16 columns carries an E4M3 scale, the tensor one

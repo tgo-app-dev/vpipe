@@ -5,11 +5,13 @@
 #include "generative-models/shared/gguf-dflash.h"
 #include "generative-models/shared/gguf-qwen4exp.h"
 #include "generative-models/weight-set.h"
+#include "generative-models/sampler.h"
 #include "common/flex-bag.h"
 #include "common/vpipe-format.h"
 #include "interfaces/session-context-intf.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <limits>
 
@@ -145,6 +147,7 @@ MetalQwenModelExec::metal_cid_(ContextId ctx) const
 std::int32_t
 MetalQwenModelExec::prefill(ContextId ctx, std::span<const std::int32_t> tokens)
 {
+  flush_();
   if (tokens.empty()) {
     return -1;
   }
@@ -163,6 +166,7 @@ MetalQwenModelExec::prefill(ContextId ctx, std::span<const std::int32_t> tokens)
 std::int32_t
 MetalQwenModelExec::decode_one(ContextId ctx, std::int32_t id)
 {
+  flush_();
   CtxState* st = state_for_(ctx);
   if (st == nullptr) {
     return -1;
@@ -178,6 +182,7 @@ std::int32_t
 MetalQwenModelExec::prefill_embeddings(ContextId ctx,
                                        const std::vector<float>& rows, int n)
 {
+  flush_();
   if (n <= 0 || rows.empty()) {
     return -1;
   }
@@ -197,6 +202,7 @@ MetalQwenModelExec::prefill_embeddings_mrope(
     ContextId ctx, const std::vector<float>& rows,
     const std::vector<std::int32_t>& position_ids, int n)
 {
+  flush_();
   if (n <= 0 || rows.empty()) {
     return -1;
   }
@@ -214,6 +220,7 @@ MetalQwenModelExec::prefill_embeddings_mrope(
 std::int32_t
 MetalQwenModelExec::decode_one_at(ContextId ctx, std::int32_t id, int rope_pos)
 {
+  flush_();
   CtxState* st = state_for_(ctx);
   if (st == nullptr) {
     return -1;
@@ -228,6 +235,7 @@ MetalQwenModelExec::decode_one_at(ContextId ctx, std::int32_t id, int rope_pos)
 std::int32_t
 MetalQwenModelExec::decode_one_greedy(ContextId ctx, std::int32_t id)
 {
+  flush_();
   return decode_one_greedy_at(ctx, id, -1);
 }
 
@@ -235,6 +243,7 @@ std::int32_t
 MetalQwenModelExec::decode_one_greedy_at(ContextId ctx, std::int32_t id,
                                          int rope_pos)
 {
+  flush_();
   CtxState* st = state_for_(ctx);
   if (st == nullptr) {
     return -1;
@@ -259,6 +268,7 @@ MetalQwenModelExec::pdecode_begin(ContextId ctx, std::int32_t first_token,
                                   const GpuSamplerParams& sp, int max_tokens,
                                   int rope_first)
 {
+  flush_();
   CtxState* st = state_for_(ctx);
   if (st == nullptr) { return false; }
   return _model->pdecode_begin(st->metal_cid, first_token, prompt, sp,
@@ -272,6 +282,7 @@ MetalQwenModelExec::batched_decode_logits(
     std::span<const std::int32_t> rope_pos,
     std::vector<float>&           out_logits)
 {
+  flush_();
   if (_model == nullptr || cids.empty()) { return false; }
   std::vector<ContextId> mcids(cids.size());
   for (std::size_t i = 0; i < cids.size(); ++i) {
@@ -291,6 +302,7 @@ MetalQwenModelExec::bdecode_begin(
     const GpuSamplerParams& sp, int max_tokens,
     std::span<const std::int32_t> rope_pos)
 {
+  flush_();
   if (_model == nullptr || cids.empty()) { return false; }
   std::vector<ContextId> mcids(cids.size());
   for (std::size_t i = 0; i < cids.size(); ++i) {
@@ -323,6 +335,7 @@ MetalQwenModelExec::mtp_generate(
     const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
     int* produced, bool* hit_stop)
 {
+  flush_();
   if (produced) { *produced = 0; }
   if (hit_stop) { *hit_stop = false; }
   if (_model == nullptr || !_model->has_mtp()) { return false; }
@@ -404,6 +417,7 @@ std::int32_t
 MetalQwenModelExec::prefill_embeddings_buf(
     ContextId ctx, metal_compute::SharedBuffer&& rows, int n)
 {
+  flush_();
   if (_model == nullptr || n <= 0 || rows.empty()) { return -1; }
   CtxState* st = state_for_(ctx);
   if (st == nullptr) { return -1; }
@@ -417,6 +431,7 @@ MetalQwenModelExec::prefill_embeddings_mrope_buf(
     ContextId ctx, metal_compute::SharedBuffer&& rows,
     const std::vector<std::int32_t>& position_ids, int n)
 {
+  flush_();
   if (_model == nullptr || n <= 0 || rows.empty()) { return -1; }
   CtxState* st = state_for_(ctx);
   if (st == nullptr) { return -1; }
@@ -433,6 +448,7 @@ MetalQwenModelExec::prefill_hc_spliced(ContextId ctx,
                                        const std::vector<std::int32_t>& pos,
                                        int n)
 {
+  flush_();
   if (_model == nullptr || n <= 0) { return -1; }
   CtxState* st = state_for_(ctx);
   if (st == nullptr) { return -1; }
@@ -452,6 +468,7 @@ MetalQwenModelExec::embed_text_buf(std::span<const std::int32_t> ids)
 bool
 MetalQwenModelExec::branch_context(ContextId parent, ContextId child)
 {
+  flush_();
   if (_model == nullptr) {
     return false;
   }
@@ -473,6 +490,7 @@ MetalQwenModelExec::branch_context(ContextId parent, ContextId child)
 void
 MetalQwenModelExec::release_context(ContextId ctx)
 {
+  flush_();
   if (_model == nullptr) { return; }
   ContextId cid;
   {
@@ -492,6 +510,7 @@ MetalQwenModelExec::release_context(ContextId ctx)
 bool
 MetalQwenModelExec::reserve_branch_context(ContextId child, int max_tokens)
 {
+  flush_();
   if (_model == nullptr) { return false; }
   (void)max_tokens;
   auto* cm = _model->context_manager();
@@ -516,6 +535,7 @@ MetalQwenModelExec::reserve_branch_context(ContextId child, int max_tokens)
 bool
 MetalQwenModelExec::rebranch_context(ContextId parent, ContextId child)
 {
+  flush_();
   if (_model == nullptr) { return false; }
   const ContextId p = metal_cid_(parent);
   const ContextId c = metal_cid_(child);
@@ -526,6 +546,7 @@ MetalQwenModelExec::rebranch_context(ContextId parent, ContextId child)
 bool
 MetalQwenModelExec::detach_branch_context(ContextId child)
 {
+  flush_();
   if (_model == nullptr) { return false; }
   const ContextId c = metal_cid_(child);
   if (!c.valid()) { return false; }
@@ -533,9 +554,53 @@ MetalQwenModelExec::detach_branch_context(ContextId child)
   return true;
 }
 
+bool
+MetalQwenModelExec::pool(context_tree::Pool* out) const
+{
+  if (_model == nullptr || out == nullptr) { return false; }
+  const auto* cm = _model->context_manager();
+  out->page_tokens = cm->page_tokens();
+  out->max_pages   = (std::uint32_t)cm->max_pages();
+  out->free_pages  = cm->free_page_count();
+  out->in_use      = cm->pages_in_use();
+  return true;
+}
+
+bool
+MetalQwenModelExec::branch_context_at(ContextId parent, ContextId child,
+                                      int n_tokens)
+{
+  flush_();
+  if (_model == nullptr) { return false; }
+  const ContextId p = metal_cid_(parent);
+  if (!p.valid()) { return false; }
+  const ContextId c = _model->context_manager()->branch_at(p, n_tokens);
+  if (!c.valid()) { return false; }
+  CtxState st;
+  st.metal_cid = c;
+  std::lock_guard<std::mutex> lk(_ctx_mu);
+  _ctxmap[child.v] = st;
+  return true;
+}
+
+bool
+MetalQwenModelExec::can_branch_at() const
+{
+  return _model != nullptr && _model->context_manager()->can_branch_at();
+}
+
+int
+MetalQwenModelExec::exclusive_pages(ContextId ctx) const
+{
+  if (_model == nullptr) { return 0; }
+  const ContextId c = metal_cid_(ctx);
+  return c.valid() ? _model->context_manager()->exclusive_pages(c) : 0;
+}
+
 void
 MetalQwenModelExec::set_i8_gemm(bool on)
 {
+  flush_();
   if (_model != nullptr) { _model->set_i8_gemm(on); }
 }
 
@@ -555,6 +620,20 @@ MetalQwenModelExec::query_extension(std::string_view id) noexcept
   if (id == i8_prefill_tier::kExtensionId) {
     return static_cast<I8PrefillTierExt*>(this);
   }
+  if (id == spec_batch::kExtensionId && _model != nullptr &&
+      _model->config().hc() && _model->has_dflash()) {
+    return static_cast<SpecBatchExt*>(this);
+  }
+  if (id == spec_batch::kContextsExtensionId) {
+    return static_cast<DrafterContextsExt*>(this);
+  }
+  // Only where the K/V is the ContextManager's pages: a hyper-
+  // connection model's QSA keys sit on pseudo layers past its own, and
+  // its branches are not taken by the stages that would ask.
+  if (id == context_tree::kExtensionId && _model != nullptr
+      && !_model->config().hc()) {
+    return static_cast<ContextTreeExt*>(this);
+  }
   return ModelExec::query_extension(id);
 }
 
@@ -562,6 +641,7 @@ bool
 MetalQwenModelExec::export_context(ContextId ctx,
                                    const ContextManager::ByteSink& out)
 {
+  flush_();
   if (_model == nullptr) { return false; }
   const ContextId cid = metal_cid_(ctx);
   if (!cid.valid()) { return false; }
@@ -572,6 +652,7 @@ bool
 MetalQwenModelExec::import_context(ContextId ctx,
                                    const ContextManager::ByteSource& in)
 {
+  flush_();
   if (_model == nullptr || metal_cid_(ctx).valid()) { return false; }
   const ContextId cid = _model->context_manager()->import_context(in);
   if (!cid.valid()) { return false; }
@@ -595,6 +676,7 @@ bool
 MetalQwenModelExec::attach_drafter(const std::string& dir, int bits,
                                    std::string* err)
 {
+  flush_();
   if (_model == nullptr) {
     if (err) { *err = "no model"; }
     return false;
@@ -630,6 +712,7 @@ bool
 MetalQwenModelExec::generate(const SpecDecodeRequest& rq,
                              SpecDecodeResult* out)
 {
+  flush_();
   SpecDecodeResult r;
   if (_model == nullptr || rq.max_tokens <= 0) {
     if (out) { *out = std::move(r); }
@@ -648,6 +731,8 @@ MetalQwenModelExec::generate(const SpecDecodeRequest& rq,
   c.drafted = &r.drafted;
   c.sampler = rq.sampler;
   c.prime = rq.prime;
+  std::int32_t next = -1;
+  c.next_token = &next;
   std::vector<std::int32_t> ids;
   bool ok = false;
   if (_model->has_dflash()) {
@@ -666,8 +751,362 @@ MetalQwenModelExec::generate(const SpecDecodeRequest& rq,
     r.accepted = acc;
   }
   r.produced = static_cast<int>(ids.size());
+  if (next >= 0) {
+    bag::set_integer(r.extra, spec_decode::kNextToken, next);
+  }
   if (out) { *out = std::move(r); }
   return ok;
+}
+
+void
+MetalQwenModelExec::trim_context(ContextId ctx)
+{
+  flush_();
+  if (_model == nullptr) { return; }
+  const ContextId m = metal_cid_(ctx);
+  if (m.valid()) {
+    _model->trim_context(m);
+    _hshare.forget(m);
+    _copy.erase((std::int64_t)m.v);
+  }
+}
+
+void
+MetalQwenModelExec::set_drafter_contexts(int n)
+{
+  flush_();
+  if (_model != nullptr) { _model->set_dflash_contexts(n); }
+}
+
+std::size_t
+MetalQwenModelExec::drafter_context_bytes() const
+{
+  return _model != nullptr ? _model->dflash_context_bytes() : 0;
+}
+
+std::size_t
+MetalQwenModelExec::drafter_held_bytes() const
+{
+  const MetalDFlashDrafter* d =
+      _model != nullptr ? _model->dflash() : nullptr;
+  return d != nullptr ? d->resident_bytes() - d->kept_context_bytes() : 0;
+}
+
+void
+MetalQwenModelExec::flush_()
+{
+  // a batched round's deferred commit (spec_round_batch) before anything
+  // else reads or moves a context
+  if (_model != nullptr && _model->hc_settle_pending()) {
+    (void)_model->hc_settle();
+  }
+}
+
+int
+MetalQwenModelExec::max_rows() const
+{
+  return MetalQwenModel::kHcBatchRows;
+}
+
+bool
+MetalQwenModelExec::spec_round_batch(
+    LmSpecTurn* t, int n, const std::function<bool(std::int32_t)>& is_stop,
+    int block)
+{
+  using Model = MetalQwenModel;
+  // the rows a round verifies (VPIPE_QWEN_HC_SPEC_ROWS caps them: an A/B)
+  static const int B = [] {
+    const char* e = std::getenv("VPIPE_QWEN_HC_SPEC_ROWS");
+    return e == nullptr ? Model::kHcBatchRows
+                        : std::clamp(std::atoi(e), 1, Model::kHcBatchRows);
+  }();
+  if (_model == nullptr || !_model->config().hc() || !_model->has_dflash() ||
+      t == nullptr || n <= 0 || n > B || n > 8) {
+    return false;
+  }
+  std::vector<ContextId> cids((std::size_t)n);
+  for (int i = 0; i < n; ++i) {
+    cids[(std::size_t)i] = metal_cid_(t[i].ctx);
+    if (!cids[(std::size_t)i].valid() || t[i].anchor < 0 ||
+        t[i].max_tokens <= 0) {
+      return false;
+    }
+  }
+  // The drafts a turn: pinned (`block`, every turn alike within the
+  // verify's rows shared out), else by what each turn's drafts are worth
+  // (MetalQwenModel::HcDraftShare: a row where the chance it is kept is
+  // highest, while that chance is VPIPE_QWEN_HC_SPEC_REACH, 0.3, or more).
+  const int bmax = std::min(_model->dflash()->config().block_size - 1,
+                            Model::HcDraftShare::kPos);
+  const bool pinned = block > 0;
+  std::vector<int> nd((std::size_t)n, 0);
+  // CONTEXT COPY: a turn whose tail occurred earlier in its context (the
+  // history the caller hands over, then the anchor) verifies the tokens
+  // that followed it there in place of a draft -- up to 3 rows until a
+  // copy has paid, then 7 (VPIPE_QWEN_HC_COPY_MAX) -- and is not
+  // drafted this round; a copy that keeps nothing sits out 16 rounds.
+  // VPIPE_QWEN_HC_COPY=0 turns it off.
+  static const bool kCopy = [] {
+    const char* e = std::getenv("VPIPE_QWEN_HC_COPY");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  std::vector<std::vector<std::int32_t>> copies((std::size_t)n);
+  int copy_rows = 0;
+  if (kCopy) {
+    for (int i = 0; i < n; ++i) {
+      if (t[i].history.empty() || t[i].max_tokens < 2) { continue; }
+      CopyLane& cl = _copy[(std::int64_t)cids[(std::size_t)i].v];
+      auto& h = cl.ci.h;
+      const auto& hist = t[i].history;
+      // h was the last round's history + anchor, whose anchor leads what
+      // that round kept: a prefix of this round's history (else rebuilt)
+      if (h.size() > hist.size() ||
+          (!h.empty() && (h.back() != hist[h.size() - 1] ||
+                          h.front() != hist[0]))) {
+        cl.ci.clear();
+      }
+      h.insert(h.end(), hist.begin() + (std::ptrdiff_t)h.size(),
+               hist.end());
+      h.push_back(t[i].anchor);
+      if (cl.off > 0) {
+        --cl.off;
+        continue;
+      }
+      cl.ci.sync();
+      int ext = 0;
+      const int at = cl.ci.find(&ext);
+      if (at < 0) { continue; }
+      static const int kCopyMax = [] {
+        const char* e = std::getenv("VPIPE_QWEN_HC_COPY_MAX");
+        return e != nullptr ? std::max(1, std::atoi(e)) : 7;
+      }();
+      const int want = std::min(!cl.paid ? 3 : kCopyMax, 7);   // <= 8 rows
+      const int room = B - n - copy_rows;
+      const int len = std::min({want, room, t[i].max_tokens - 1,
+                                Model::HcDraftShare::kPos,
+                                (int)h.size() - at});
+      int ok = 0;   // (a media row's negative id is no token)
+      while (ok < len && h[(std::size_t)(at + ok)] >= 0) { ++ok; }
+      if (ok <= 0) { continue; }
+      copies[(std::size_t)i].assign(h.begin() + at, h.begin() + at + ok);
+      copy_rows += ok;
+    }
+  }
+  if (pinned) {
+    int left = B - n - copy_rows;
+    int rest = 0;
+    for (int i = 0; i < n; ++i) { rest += copies[(std::size_t)i].empty(); }
+    for (int i = 0; i < n; ++i) {
+      if (!copies[(std::size_t)i].empty()) {
+        nd[(std::size_t)i] = (int)copies[(std::size_t)i].size();
+        continue;
+      }
+      const int share = left / rest + ((left % rest) > 0 ? 1 : 0);
+      nd[(std::size_t)i] = std::max(
+          0, std::min({block - 1, bmax, share, t[i].max_tokens - 1}));
+      left -= nd[(std::size_t)i];
+      --rest;
+    }
+  } else {
+    static const double kReach = [] {
+      const char* e = std::getenv("VPIPE_QWEN_HC_SPEC_REACH");
+      return e != nullptr ? std::atof(e) : 0.3;
+    }();
+    std::vector<int> maxd((std::size_t)n);
+    for (int i = 0; i < n; ++i) {
+      maxd[(std::size_t)i] = copies[(std::size_t)i].empty()
+          ? std::max(0, std::min(bmax, t[i].max_tokens - 1))
+          : 0;
+    }
+    _hshare.plan(cids, maxd, B - copy_rows, kReach, nd);
+    for (int i = 0; i < n; ++i) {
+      if (!copies[(std::size_t)i].empty()) {
+        nd[(std::size_t)i] = (int)copies[(std::size_t)i].size();
+      }
+    }
+  }
+  using clk = std::chrono::steady_clock;
+  const auto t0 = clk::now();
+  std::vector<std::vector<std::int32_t>> drafts((std::size_t)n);
+  std::vector<Model::HcDraftReq> reqs;
+  for (int i = 0; i < n; ++i) {
+    if (!copies[(std::size_t)i].empty()) {
+      drafts[(std::size_t)i] = copies[(std::size_t)i];
+      continue;
+    }
+    if (nd[(std::size_t)i] > 0) {
+      reqs.push_back(Model::HcDraftReq{cids[(std::size_t)i], t[i].anchor,
+                                       nd[(std::size_t)i] + 1,
+                                       &drafts[(std::size_t)i]});
+    }
+  }
+  // DRAFT TREES (DFlash 2, unpinned, the model's tree kernels loaded):
+  // a lone turn drafts a block of _tree_rows and grows a tree of that many
+  // rows off its candidates; several turns grow a tree of the rows each
+  // one's share gives it. Each row is verified as the decode row at its
+  // depth (hc_verify_many's parents) and the kept path moved into place.
+  const bool trees = !pinned && _tree_rows >= 2 &&
+                     _model->dflash()->config().v2() &&
+                     _model->hc_tree_ready();
+  std::vector<int> req_of((std::size_t)n, -1);
+  if (trees && n == 1 && copies[0].empty()) {
+    nd[0] = std::max(0, std::min({_tree_rows - 1, bmax,
+                                  t[0].max_tokens - 1}));
+  }
+  reqs.clear();
+  for (int i = 0; i < n; ++i) {
+    if (copies[(std::size_t)i].empty() && nd[(std::size_t)i] > 0) {
+      req_of[(std::size_t)i] = (int)reqs.size();
+      reqs.push_back(Model::HcDraftReq{cids[(std::size_t)i], t[i].anchor,
+                                       nd[(std::size_t)i] + 1,
+                                       &drafts[(std::size_t)i]});
+    }
+  }
+  if (!reqs.empty() && !_model->hc_draft_many(reqs)) {
+    for (int i = 0; i < n; ++i) {       // verify the anchors alone
+      if (copies[(std::size_t)i].empty()) { nd[(std::size_t)i] = 0; }
+    }
+  }
+  std::vector<std::vector<int>> par((std::size_t)n);
+  std::vector<char> treed((std::size_t)n, 0);
+  bool any_tree = false;
+  for (int i = 0; i < n; ++i) {
+    auto& pr = par[(std::size_t)i];
+    const int k = nd[(std::size_t)i];
+    if (trees && k >= 2 && req_of[(std::size_t)i] >= 0) {
+      std::vector<std::int32_t> tk;
+      const int cr = _model->hc_draft_cand_row(
+          (std::size_t)req_of[(std::size_t)i]);
+      if (_model->dflash()->build_tree(t[i].anchor, k + 1, cr, k, &tk,
+                                       &pr)) {
+        drafts[(std::size_t)i] = std::move(tk);
+        nd[(std::size_t)i] = (int)drafts[(std::size_t)i].size();
+        treed[(std::size_t)i] = 1;
+        any_tree = true;
+        continue;
+      }
+    }
+    drafts[(std::size_t)i].resize((std::size_t)k);
+    pr.assign(1, -1);       // a chain
+    for (int r = 1; r <= k; ++r) { pr.push_back(r - 1); }
+  }
+  std::vector<int> rows((std::size_t)n);
+  std::vector<int> row0((std::size_t)n);
+  std::vector<std::int32_t> ids;
+  std::vector<int> parents;
+  for (int i = 0; i < n; ++i) {
+    row0[(std::size_t)i] = (int)ids.size();
+    rows[(std::size_t)i] = 1 + nd[(std::size_t)i];
+    ids.push_back(t[i].anchor);
+    ids.insert(ids.end(), drafts[(std::size_t)i].begin(),
+               drafts[(std::size_t)i].end());
+    parents.insert(parents.end(), par[(std::size_t)i].begin(),
+                   par[(std::size_t)i].end());
+  }
+  bool greedy = true;
+  for (int i = 0; i < n; ++i) {
+    greedy = greedy && (t[i].sampler == nullptr || t[i].sampler->is_argmax());
+  }
+  std::vector<std::int32_t> picks;
+  if (!_model->hc_verify_many(cids, rows, ids, greedy ? &picks : nullptr,
+                              greedy ? nullptr : &_blogits,
+                              any_tree ? std::span<const int>(parents)
+                                       : std::span<const int>{})) {
+    return false;
+  }
+  const int V = _model->config().vocab;
+  auto stop = [&](std::int32_t x) { return is_stop && is_stop(x); };
+  std::vector<int> keep((std::size_t)n, 0);
+  std::vector<std::vector<int>> paths((std::size_t)n);
+  std::vector<std::int32_t> nexts((std::size_t)n, -1);
+  for (int i = 0; i < n; ++i) {
+    LmSpecTurn& u = t[i];
+    Sampler* sm = u.sampler;
+    const int r0 = row0[(std::size_t)i];
+    const int k = nd[(std::size_t)i];
+    const auto& d = drafts[(std::size_t)i];
+    const auto& pr = par[(std::size_t)i];
+    if (sm != nullptr) {
+      sm->prime(std::span<const std::int32_t>(&u.anchor, 1));
+    }
+    // along the rows: each draw goes to the child holding it (a chain's
+    // one child, the next row) -- the plain decode's draws in order
+    auto& path = paths[(std::size_t)i];
+    path.assign(1, 0);
+    std::int32_t next = -1;
+    for (int cur = 0;;) {
+      if (greedy) {
+        next = picks[(std::size_t)(r0 + cur)];
+      } else {
+        const float* row = _blogits.data() + (std::size_t)(r0 + cur) * V;
+        next = sm->sample(std::span<const float>(row, (std::size_t)V));
+      }
+      int child = -1;
+      for (int c = cur + 1; c <= k; ++c) {
+        if (pr[(std::size_t)c] == cur && d[(std::size_t)(c - 1)] == next) {
+          child = c;
+          break;
+        }
+      }
+      if (child < 0) { break; }
+      if (sm != nullptr) {
+        sm->prime(std::span<const std::int32_t>(&next, 1));
+      }
+      path.push_back(child);
+      cur = child;
+    }
+    // a stop among the kept ends the path there (the stop not kept: the
+    // turn's next token, as a chain's)
+    for (std::size_t q = 1; q < path.size(); ++q) {
+      const std::int32_t x = d[(std::size_t)(path[q] - 1)];
+      if (stop(x)) {
+        path.resize(q);
+        next = x;
+        break;
+      }
+    }
+    keep[(std::size_t)i] = (int)path.size();
+    nexts[(std::size_t)i] = next;
+  }
+  if (!_model->hc_commit_paths(paths, /*defer=*/true)) { return false; }
+  for (int i = 0; i < n; ++i) {
+    LmSpecTurn& u = t[i];
+    const int kept = keep[(std::size_t)i] - 1;
+    const auto& d = drafts[(std::size_t)i];
+    u.kept.assign(1, u.anchor);
+    for (int q = 1; q <= kept; ++q) {
+      u.kept.push_back(
+          d[(std::size_t)(paths[(std::size_t)i][(std::size_t)q] - 1)]);
+    }
+    u.next = nexts[(std::size_t)i];
+    u.hit_stop = stop(u.next);
+    u.drafted = nd[(std::size_t)i];
+    u.ran = true;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (!copies[(std::size_t)i].empty()) {
+      CopyLane& cl = _copy[(std::int64_t)cids[(std::size_t)i].v];
+      cl.paid = keep[(std::size_t)i] > 1;
+      if (!cl.paid) { cl.off = 16; }
+      continue;
+    }
+    _hshare.note(cids[(std::size_t)i], nd[(std::size_t)i],
+                 keep[(std::size_t)i] - 1);
+  }
+  if (const char* e = std::getenv("VPIPE_QWEN_HC_BATCH_SPEC_TRACE")) {
+    (void)e;
+    if (_session != nullptr) {
+      std::string ks;
+      for (int i = 0; i < n; ++i) {
+        ks += fmt(" {}/{}", keep[(std::size_t)i] - 1, nd[(std::size_t)i])();
+      }
+      _session->info(fmt("[qwen] batched round: {} turns, kept/drafted"
+                         "{} in {:.2f} ms", n, ks,
+                         std::chrono::duration<double, std::milli>(
+                             clk::now() - t0).count()));
+    }
+  }
+  return true;
 }
 
 }  // namespace vpipe::genai

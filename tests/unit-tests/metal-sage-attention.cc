@@ -13,6 +13,8 @@
 // instead of carrying would still read inside the buffer, still quantize,
 // still produce a picture -- of the wrong head.
 
+#include "common/vpipe-format.h"
+#include <chrono>
 #include "minitest.h"
 
 #include "apple-silicon/metal-compute/metal-compute.h"
@@ -1990,4 +1992,111 @@ TEST(metal_sage_attention, head_dim_256_runs_the_int8_qk_and_pv)
   std::printf("[sage-d256] without the 256 quantizers: \"%s\"\n",
               err.c_str());
   EXPECT_TRUE(err.find("predates") != std::string::npos);
+}
+
+// A BENCH (VPIPE_SAGE_SHAPE_BENCH=1): the matrix-core flash attention,
+// bf16, dense / Sage int8 QK / + int8 P*V, at MiniMax-H3's and MAGI-2's
+// head layouts and sequence lengths (head dim 128; no sinks, no mask):
+// ms and TOP/s (4 T^2 D H) for each, best of 3 after a warm run.
+TEST(metal_sage_attention, bench_shapes)
+{
+  if (std::getenv("VPIPE_SAGE_SHAPE_BENCH") == nullptr) { return; }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  if (!MetalSageAttention::available(mc)) { return; }
+  std::string err;
+  std::unique_ptr<MetalSageAttention> sage =
+      MetalSageAttention::load(mc, /*bf16=*/true, &err);
+  ASSERT_TRUE(sage != nullptr);
+  if (!sage) { return; }
+  struct Shape {
+    const char* name;
+    int H, KVH, T;
+  };
+  const int bq = MetalSageAttention::nax_query_block();
+  const int bk = MetalSageAttention::nax_key_block();
+  for (const Shape& sh :
+       {Shape{"H3 768P draft   56/56", 56, 56, 38615},
+        Shape{"MAGI-2          64/8 ", 64, 8, 38615},
+        Shape{"H3 1080p refine 56/56", 56, 56, 75911},
+        Shape{"MAGI-2          64/8 ", 64, 8, 75911},
+        Shape{"H3              56/56", 56, 56, 113696},
+        Shape{"MAGI-2 540p     64/8 ", 64, 8, 113696}}) {
+    const int H = sh.H, KVH = sh.KVH, T = sh.T;
+    Rig r;
+    if (!r.init(mc, H, T)) { return; }
+    static_cast<AttnP*>(r.pb.contents())->gqa = H / KVH;
+    r.set_strides((std::int64_t)H * T * kD, (std::int64_t)T * kD, kD);
+    auto build = [&](int mode) {
+      FunctionConstants fc;
+      fc.set_bool(200, (T % bq) == 0).set_bool(201, (T % bk) == 0)
+          .set_bool(300, false).set_bool(301, false).set_bool(302, false)
+          .set_bool(303, false).set_bool(304, false).set_bool(305, false)
+          .set_bool(sage::kQkInt8Constant, mode > 0);
+      if (mode > 0) { MetalSageAttention::pv8_constants(fc, mode == 2); }
+      return r.lib.function("attn_steel_nax_h_bd128_bf16", fc);
+    };
+    const std::size_t nq = (std::size_t)H * T * kD;
+    const std::size_t nk = (std::size_t)KVH * T * kD;
+    SharedBuffer qb = mc->make_shared_buffer(nq * 2);
+    SharedBuffer kb = mc->make_shared_buffer(nk * 2);
+    SharedBuffer vb = mc->make_shared_buffer(nk * 2);
+    SharedBuffer ob = mc->make_shared_buffer(nq * 2);
+    ASSERT_TRUE(!qb.empty() && !kb.empty() && !vb.empty() && !ob.empty());
+    if (ob.empty()) { return; }
+    std::uint32_t st = 0x2545f491u;
+    auto rnd = [&]() {
+      st = st * 1664525u + 1013904223u;
+      return ((float)(st >> 8) / 16777216.0f - 0.5f) * 2.0f;
+    };
+    for (SharedBuffer* b : {&qb, &kb, &vb}) {
+      auto* p = static_cast<std::uint16_t*>(b->contents());
+      const std::size_t n = b->byte_size() / 2;
+      for (std::size_t i = 0; i < n; ++i) { p[i] = f2bf_(rnd()); }
+    }
+    const double flops = 4.0 * (double)T * T * kD * H;
+    std::string line = fmt("[sage-bench] {} T={:6d}:", sh.name, T)();
+    for (int mode = 0; mode < 3; ++mode) {
+      ComputeFunction f = build(mode);
+      ASSERT_TRUE(f.valid());
+      if (!f.valid()) { return; }
+      sage::Config cfg;
+      cfg.enabled = true;
+      cfg.pv8 = mode == 2;
+      double best = 1e30;
+      for (int rep = 0; rep < 4; ++rep) {
+        CommandStream cs = mc->make_command_stream();
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+          ComputeEncoder e = cs.begin_compute();
+          if (mode > 0) {
+            MetalSageAttention::Operand qo{&qb, 0, kD, T * kD};
+            MetalSageAttention::Operand ko{&kb, 0, kD, T * kD};
+            MetalSageAttention::Operand vo{&vb, 0, kD, T * kD};
+            ASSERT_TRUE(sage->prepare(e, qo, ko, H, KVH, T, T, kD, bq, bk,
+                                      cfg, &err, &vo));
+          }
+          e.set_function(f);
+          e.set_buffer(0, qb);
+          e.set_buffer(1, kb);
+          e.set_buffer(2, vb);
+          e.set_buffer(3, ob);
+          e.set_buffer(4, r.pb);
+          if (mode > 0) { sage->bind(e); }
+          e.dispatch({32u * (unsigned)r.fn_blocks(), 4u * (unsigned)H, 1},
+                     {32, 4, 1});
+        }
+        ASSERT_TRUE(cs.commit().wait_ok(&err));
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        if (rep > 0) { best = std::min(best, ms); }
+      }
+      line += fmt("  {} {:.0f} ms {:.0f} TOP/s",
+                  mode == 0 ? "dense" : mode == 1 ? "qk8" : "qk8+pv8", best,
+                  flops / best / 1e9)();
+    }
+    std::printf("%s\n", line.c_str());
+  }
 }

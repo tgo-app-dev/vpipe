@@ -165,6 +165,10 @@ kernel void magi2_embed_finish(
 //   0:S [rows, n C] 1:D [rows, ldd] 2:coef [rows, n + n n] 3:Y [rows, C]
 //   4:ab (f32: a_pre a_post a_res, b_pre[n], b_post[n], b_res[n n])
 //   5:C 6:n 7:ldd 8:eps 9:iters 10:sk_eps
+//   11:mode -- 0 the preview's (above); 1 MAGI-2's: res starts as its
+//   ROW softmax + sk_eps (not exp of the whole matrix's max), and pre,
+//   post and res are rounded to the element type, as its module does
+//   (h.to(s.dtype)) -- a = 1 / s there, so a * s = 1.
 //   grid (256 * rows), threadgroup 256
 kernel void magi2_mhc_pre(
     const device elt*   S     [[buffer(0)]],
@@ -178,6 +182,7 @@ kernel void magi2_mhc_pre(
     constant float&     eps   [[buffer(8)]],
     constant int&       iters [[buffer(9)]],
     constant float&     skeps [[buffer(10)]],
+    constant int&       mode  [[buffer(11)]],
     uint row [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint sl  [[thread_index_in_simdgroup]],
@@ -185,6 +190,8 @@ kernel void magi2_mhc_pre(
 {
   threadgroup float part[8];
   threadgroup float pre[4];
+  // MAGI-2 rounds the coefficients to the stream's type.
+  const bool rnd = mode == 1;
   const int W = n * C;
   const device elt* x = S + (long)row * W;
   float ss = 0.0f;
@@ -204,7 +211,7 @@ kernel void magi2_mhc_pre(
     float t = 0.0f;
     for (int i = 0; i < 8; ++i) { t += part[i]; }
     const float r = 1.0f / sqrt(t / (float)W + eps);
-    const float sc = 1.0f / sqrt((float)W);
+    const float sc = rnd ? 1.0f : 1.0f / sqrt((float)W);
     const device float* d = D + (long)row * ldd;
     const float a_pre = ab[0], a_post = ab[1], a_res = ab[2];
     const device float* b_pre = ab + 3;
@@ -212,15 +219,32 @@ kernel void magi2_mhc_pre(
     const device float* b_res = ab + 3 + 2 * n;
     device float* cf = coef + (long)row * (n + n * n);
     if (sl < 4) {
-      pre[sl] = 1.0f / (1.0f + exp(-(a_pre * sc * (r * d[sl]) + b_pre[sl])));
-      cf[sl] = 2.0f /
-               (1.0f + exp(-(a_post * sc * (r * d[n + sl]) + b_post[sl])));
+      const float pv =
+          1.0f / (1.0f + exp(-(a_pre * sc * (r * d[sl]) + b_pre[sl])));
+      const float qv = 2.0f / (1.0f + exp(-(a_post * sc * (r * d[n + sl]) +
+                                            b_post[sl])));
+      pre[sl] = rnd ? (float)(elt)pv : pv;
+      cf[sl] = rnd ? (float)(elt)qv : qv;
     }
     const bool in = sl < 16;
     float m = in ? a_res * sc * (r * d[2 * n + sl]) + b_res[sl] : -INFINITY;
-    const float mx = simd_max(m);
-    m = in ? exp(m - mx) : 0.0f;
     const ushort ci = (ushort)(sl & 3), ri = (ushort)(sl & ~3u);
+    if (rnd) {
+      // A row's softmax: its max and sum over its four lanes, in order.
+      float rm = simd_shuffle(m, ri);
+      rm = max(rm, simd_shuffle(m, (ushort)(ri + 1)));
+      rm = max(rm, simd_shuffle(m, (ushort)(ri + 2)));
+      rm = max(rm, simd_shuffle(m, (ushort)(ri + 3)));
+      m = in ? exp(m - rm) : 0.0f;
+      float rs0 = simd_shuffle(m, ri);
+      rs0 += simd_shuffle(m, (ushort)(ri + 1));
+      rs0 += simd_shuffle(m, (ushort)(ri + 2));
+      rs0 += simd_shuffle(m, (ushort)(ri + 3));
+      m = in ? m / rs0 + skeps : 0.0f;
+    } else {
+      const float mx = simd_max(m);
+      m = in ? exp(m - mx) : 0.0f;
+    }
     for (int it = 0; it < iters; ++it) {
       // columns: the sum over i of res[i, j], i in order
       float cs = simd_shuffle(m, ci);
@@ -235,12 +259,12 @@ kernel void magi2_mhc_pre(
       rs += simd_shuffle(m, (ushort)(ri + 3));
       m /= rs + skeps;
     }
-    if (in) { cf[n + sl] = m; }
+    if (in) { cf[n + sl] = rnd ? (float)(elt)m : m; }
   } else if (n != 4 && lid == 0) {
     float t = 0.0f;
     for (int i = 0; i < 8; ++i) { t += part[i]; }
     const float r = 1.0f / sqrt(t / (float)W + eps);
-    const float sc = 1.0f / sqrt((float)W);
+    const float sc = rnd ? 1.0f : 1.0f / sqrt((float)W);
     const device float* d = D + (long)row * ldd;
     const float a_pre = ab[0], a_post = ab[1], a_res = ab[2];
     const device float* b_pre = ab + 3;
@@ -248,9 +272,12 @@ kernel void magi2_mhc_pre(
     const device float* b_res = ab + 3 + 2 * n;
     device float* cf = coef + (long)row * (n + n * n);
     for (int i = 0; i < n; ++i) {
-      pre[i] = 1.0f / (1.0f + exp(-(a_pre * sc * (r * d[i]) + b_pre[i])));
-      cf[i] = 2.0f /
-              (1.0f + exp(-(a_post * sc * (r * d[n + i]) + b_post[i])));
+      const float pv =
+          1.0f / (1.0f + exp(-(a_pre * sc * (r * d[i]) + b_pre[i])));
+      const float qv = 2.0f / (1.0f + exp(-(a_post * sc * (r * d[n + i]) +
+                                            b_post[i])));
+      pre[i] = rnd ? (float)(elt)pv : pv;
+      cf[i] = rnd ? (float)(elt)qv : qv;
     }
     float m[16];
     float mx = -INFINITY;
@@ -258,7 +285,21 @@ kernel void magi2_mhc_pre(
       m[i] = a_res * sc * (r * d[2 * n + i]) + b_res[i];
       mx = max(mx, m[i]);
     }
-    for (int i = 0; i < n * n; ++i) { m[i] = exp(m[i] - mx); }
+    if (rnd) {
+      for (int i = 0; i < n; ++i) {
+        float rm = -INFINITY, rs0 = 0.0f;
+        for (int j = 0; j < n; ++j) { rm = max(rm, m[i * n + j]); }
+        for (int j = 0; j < n; ++j) {
+          m[i * n + j] = exp(m[i * n + j] - rm);
+          rs0 += m[i * n + j];
+        }
+        for (int j = 0; j < n; ++j) {
+          m[i * n + j] = m[i * n + j] / rs0 + skeps;
+        }
+      }
+    } else {
+      for (int i = 0; i < n * n; ++i) { m[i] = exp(m[i] - mx); }
+    }
     for (int it = 0; it < iters; ++it) {
       for (int j = 0; j < n; ++j) {          // columns: sum over i
         float s = 0.0f;
@@ -273,7 +314,9 @@ kernel void magi2_mhc_pre(
         for (int j = 0; j < n; ++j) { m[i * n + j] /= s; }
       }
     }
-    for (int i = 0; i < n * n; ++i) { cf[n + i] = m[i]; }
+    for (int i = 0; i < n * n; ++i) {
+      cf[n + i] = rnd ? (float)(elt)m[i] : m[i];
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device elt* y = Y + (long)row * C;
@@ -312,9 +355,10 @@ kernel void magi2_mhc_post(
 
 // ---- RMSNorm, weight + 1 -------------------------------------------------
 //
-// A span of rows normalized over D in f32 and scaled by (w + 1), w the
-// span's modality's f32 weight. Out in the element type.
-//   0:X 1:Y 2:w 3:D 4:eps
+// A span of rows normalized over D in f32 and scaled by (w + woff), w the
+// span's modality's f32 weight -- woff 1 the preview's (w + 1), 0
+// MAGI-2's (the weight as stored). Out in the element type.
+//   0:X 1:Y 2:w 3:D 4:eps 5:woff
 //   grid (256 * rows), threadgroup 256
 kernel void magi2_rms1(
     const device elt*   X   [[buffer(0)]],
@@ -322,6 +366,7 @@ kernel void magi2_rms1(
     const device float* w   [[buffer(2)]],
     constant int&       D   [[buffer(3)]],
     constant float&     eps [[buffer(4)]],
+    constant float&     woff [[buffer(5)]],
     uint row [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint sl  [[thread_index_in_simdgroup]],
@@ -346,7 +391,7 @@ kernel void magi2_rms1(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   device elt* y = Y + (long)row * D;
   for (int i = (int)lid; i < D; i += 256) {
-    y[i] = (elt)((float)x[i] * rr * (w[i] + 1.0f));
+    y[i] = (elt)((float)x[i] * rr * (w[i] + woff));
   }
 }
 
@@ -387,6 +432,7 @@ kernel void magi2_inv_rms(
 // rotated in halves by the row's f32 sin / cos [R] (R = 48), the rest
 // passed; rounded once to the element type. A simdgroup a (row, head).
 //   0:QKV 1:sin 2:cos 3:wq 4:wk 5:ld 6:nq 7:nkv 8:R 9:eps 10:row0
+//   11:woff (the norm's w + woff: 1 the preview's, 0 MAGI-2's)
 //   grid (32 * (nq + nkv), rows), threadgroup (32, 1)
 kernel void magi2_qk_rope(
     device elt*         QKV [[buffer(0)]],
@@ -400,6 +446,7 @@ kernel void magi2_qk_rope(
     constant int&       R   [[buffer(8)]],
     constant float&     eps [[buffer(9)]],
     constant int&       row0 [[buffer(10)]],
+    constant float&     woff [[buffer(11)]],
     uint2 gid [[thread_position_in_grid]],
     uint  sl  [[thread_index_in_simdgroup]])
 {
@@ -420,7 +467,7 @@ kernel void magi2_qk_rope(
   const float r = 1.0f / sqrt(ss / 128.0f + eps);
   for (int i = 0; i < 4; ++i) {
     const int d = (int)sl + 32 * i;
-    v[i] = v[i] * r * (w[d] + 1.0f);
+    v[i] = v[i] * r * (w[d] + woff);
   }
   // Pairs (d, d + R) for d < R: lanes hold d = sl + 32 i; exchange through
   // threadgroup-free shuffles is awkward across i, so go through memory
@@ -465,23 +512,45 @@ kernel void magi2_gate(
   O[i] = (elt)((float)O[i] / (1.0f + exp(-g)));
 }
 
+// ...the gate read f32 (MAGI-2's: a f32 projection, never rounded).
+//   0:O 1:G 2:heads 3:D 4:ldg 5:goff
+kernel void magi2_gate_f32(
+    device elt*         O    [[buffer(0)]],
+    const device float* G    [[buffer(1)]],
+    constant int&       heads [[buffer(2)]],
+    constant int&       D    [[buffer(3)]],
+    constant int&       ldg  [[buffer(4)]],
+    constant int&       goff [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  const int c = (int)gid.x, r = (int)gid.y;
+  if (c >= heads * D) { return; }
+  const float g = G[(long)r * ldg + goff + c / D];
+  const long i = (long)r * heads * D + c;
+  O[i] = (elt)((float)O[i] * (1.0f / (1.0f + exp(-g))));
+}
+
 // ---- swiglu7 ---------------------------------------------------------------
 //
 // [rows, 2 I] -> [rows, I]: gate = x[2 j] clamped above at 7, up =
 // x[2 j + 1] clamped to [-7, 7]; gate sigmoid(1.702 gate) (up + 1).
-//   0:X 1:Y 2:I   grid (I, rows)
+// halves 1: gate = x[j], up = x[I + j] (MAGI-2's [gate | up]).
+//   0:X 1:Y 2:I 3:halves   grid (I, rows)
 #include "ops/magi2_experts.h"
 
 kernel void magi2_swiglu7(
     const device elt* X [[buffer(0)]],
     device elt*       Y [[buffer(1)]],
     constant int&     I [[buffer(2)]],
+    constant int&     halves [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
   const int j = (int)gid.x, r = (int)gid.y;
   if (j >= I) { return; }
   const device elt* x = X + (long)r * 2 * I;
-  Y[(long)r * I + j] = (elt)magi2_swiglu7((float)x[2 * j], (float)x[2 * j + 1]);
+  const float g = (float)x[halves != 0 ? j : 2 * j];
+  const float u = (float)x[halves != 0 ? I + j : 2 * j + 1];
+  Y[(long)r * I + j] = (elt)magi2_swiglu7(g, u);
 }
 
 // ---- the multi-head MoE ----------------------------------------------------
@@ -511,14 +580,13 @@ kernel void magi2_moe_topk(
     // probs still from this row's scores); has_forced 0 ignores it.
     const device int*   forced [[buffer(9)]],
     constant int&       has_forced [[buffer(10)]],
-    // A RANK's experts (tensor parallel): [e0, e1) of each head's E. A pick
-    // in it is written as this rank's expert, head * (e1 - e0) + e - e0; one
-    // outside, as the dropped bin heads * (e1 - e0), which the rank does
-    // not compute (magi2_moe_drop_bin, magi2_moe_combine). [0, E): the
-    // whole model, every pick head * E + e as before.
-    constant int&       e0    [[buffer(11)]],
-    constant int&       e1    [[buffer(12)]],
+    // (11-12 unused: a rank holds whole MoE heads, every pick its own.)
     constant int&       ntok  [[buffer(13)]],
+    // A GROUP of heads (MAGI-2 streams a layer's experts a few heads at a
+    // time): the forced picks are [tokens, fheads, topk] and this
+    // dispatch's head 0 is their head fh0. fheads 0: `heads`, fh0 0.
+    constant int&       fheads [[buffer(14)]],
+    constant int&       fh0   [[buffer(15)]],
     uint2 gid [[thread_position_in_grid]],
     uint  sl  [[thread_index_in_simdgroup]])
 {
@@ -556,7 +624,8 @@ kernel void magi2_moe_topk(
     const int cand = (best == mx && bi >= 0) ? (int)sl * ept + bi : 1 << 30;
     int win = simd_min(cand);
     if (has_forced != 0) {
-      win = forced[((long)tok * heads + head) * topk + j];
+      const int fh = fheads > 0 ? fheads : heads;
+      win = forced[((long)tok * fh + fh0 + head) * topk + j];
     }
     const int lane = win / ept;
     float wsc = 0.0f;
@@ -577,26 +646,11 @@ kernel void magi2_moe_topk(
   if (sl == 0) {
     const float den = max(sum, 1e-12f);
     const long p0 = ((long)tok * heads + head) * topk;
-    const int el = e1 - e0;
     for (int j = 0; j < topk; ++j) {
-      const int e = chosen_e[j];
-      eid[p0 + j] = e >= e0 && e < e1 ? head * el + (e - e0) : heads * el;
+      eid[p0 + j] = head * E + chosen_e[j];
       prob[p0 + j] = chosen_sc[j] / den * scale;
     }
   }
-}
-
-// A RANK's dropped bin (magi2_moe_topk): its tiles taken off the expert
-// kernels' grid -- a tile of -1 is skipped -- so the picks of the other
-// ranks' experts are sorted but never computed.
-kernel void magi2_moe_drop_bin(
-    device int*   tile2e   [[buffer(0)]],
-    constant int& maxtiles [[buffer(1)]],
-    constant int& bin      [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
-{
-  if (gid >= (uint)maxtiles) { return; }
-  if (tile2e[gid] == bin) { tile2e[gid] = -1; }
 }
 
 // pos[sdst[slot]] = slot -- each pair's slot in the sorted order.
@@ -790,29 +844,72 @@ kernel void magi2_moe_expert_tg(
 }
 
 
+// MAGI-2's routed experts (magi2_experts_om.h): output-major W_gate_up
+// [E, 2I, DH] and W_down [E, DH, I], a head DH wide -- the staged body,
+// DH / 32 simdgroups. Requires I % 64 == 0.
+//   0:X 1:srow 2:sdst 3:prob 4:tile2e 5:Wgu 6:(unused) 7:Wd 8:Y 9:I
+//   10:gh 11:oh -- a group of heads: rows (token, gh) read from X's
+//   (token, oh) (oh 0: as they are)
+//   grid (32 * (DH / 32) * tiles), threadgroup 32 * (DH / 32)
+#include "ops/magi2_experts_om.h"
+
+#define MAGI2_EXPERT_OM(DH)                                                 \
+  kernel void magi2_moe_expert_om##DH(                                      \
+      const device elt* X [[buffer(0)]],                                    \
+      const device int* srow [[buffer(1)]],                                 \
+      const device int* sdst [[buffer(2)]],                                 \
+      const device float* prob [[buffer(3)]],                               \
+      const device int* tile2e [[buffer(4)]],                               \
+      const device elt* Wgu [[buffer(5)]],                                  \
+      const device elt* Wd [[buffer(7)]],                                   \
+      device float* Y [[buffer(8)]],                                        \
+      constant int& I [[buffer(9)]],                                        \
+      constant int& gh [[buffer(10)]],                                      \
+      constant int& oh [[buffer(11)]],                                      \
+      uint tile [[threadgroup_position_in_grid]],                           \
+      uint lid [[thread_position_in_threadgroup]],                          \
+      uint sg [[simdgroup_index_in_threadgroup]],                           \
+      uint sl [[thread_index_in_simdgroup]])                                \
+  {                                                                         \
+    constexpr int ALD = kMagi2Ska + 8, HLD = kMagi2Se + 8;                  \
+    constexpr int BA = 2 * kMagi2Ska * (kMagi2Se + 8);                      \
+    constexpr int BD = kMagi2OmSkd * (DH + 8);                              \
+    threadgroup elt As[kMagi2Tm * ALD];                                     \
+    threadgroup elt Hs[kMagi2Tm * HLD];                                     \
+    threadgroup elt Bs[BA > BD ? BA : BD];                                  \
+    magi2_expert_om_body<DH>(X, srow, sdst, prob, tile2e, Wgu, Wd, Y, I,    \
+                             gh, oh, tile, lid, sg, sl, As, Hs, Bs);        \
+  }
+
+MAGI2_EXPERT_OM(256)
+MAGI2_EXPERT_OM(512)
+
 // COMBINE: out[row, d] = sum_j Y[pos[row * k + j], d] in pick order, f32,
-// rounded once. Rows are (token, head) of 256.
-//   0:Y 1:pos 2:out 3:topk   grid (256, rows)
+// rounded once. Rows are (token, head) of dh.
+//   0:Y 1:pos 2:out 3:topk 6:dh   grid (dh, rows)
 kernel void magi2_moe_combine(
     const device float* Y    [[buffer(0)]],
     const device int*   pos  [[buffer(1)]],
     device elt*         out  [[buffer(2)]],
     constant int&       topk [[buffer(3)]],
-    // A rank's picks (magi2_moe_topk), and its dropped bin: those picks'
-    // rows hold nothing and are left out. -1: none is (the whole model).
-    const device int*   eid  [[buffer(4)]],
-    constant int&       drop [[buffer(5)]],
+    constant int&       dh   [[buffer(6)]],
+    // A group of heads: rows are (token, gh heads), written at (token, oh0
+    // + head) of oh heads a token. oh 0: each row where it is.
+    constant int&       gh   [[buffer(7)]],
+    constant int&       oh   [[buffer(8)]],
+    constant int&       oh0  [[buffer(9)]],
     uint2 gid [[thread_position_in_grid]])
 {
   const int d = (int)gid.x, row = (int)gid.y;
-  if (d >= kMagi2Dh) { return; }
+  if (d >= dh) { return; }
+  const long orow =
+      oh > 0 ? (long)(row / gh) * oh + oh0 + row % gh : (long)row;
   float v = 0.0f;
   for (int j = 0; j < topk; ++j) {
     const long p = (long)row * topk + j;
-    if (drop >= 0 && eid[p] == drop) { continue; }
-    v += Y[(long)pos[p] * kMagi2Dh + d];
+    v += Y[(long)pos[p] * dh + d];
   }
-  out[(long)row * kMagi2Dh + d] = (elt)v;
+  out[orow * dh + d] = (elt)v;
 }
 
 // ---- element-wise ----------------------------------------------------------
@@ -1174,7 +1271,7 @@ kernel void magi2_round_f32(
 // the same order. maxitems 0: no items (the simdgroup expert kernels).
 //   0:hist [E] 1:boff [E] 2:tile2e [maxtiles] (pre-filled -1) 3:cursor [E]
 //   4:ntiles [1] 5:items [maxitems] 6:E 7:MAXM 8:maxtiles 9:maxitems
-//   10:per 11:ibins (items for bins below it: a rank's dropped bin none)
+//   10:per 11:ibins (items for the bins below it)
 //   grid (1024), threadgroup 1024: exactly 32 simdgroups of 32
 [[kernel, max_total_threads_per_threadgroup(1024)]]
 void magi2_moe_sort_setup(
@@ -1244,3 +1341,283 @@ void magi2_moe_sort_setup(
   }
 }
 
+
+// HEADS REPEATED: dst [H, per] from src [Hs, per] (a head-major K or V of
+// Hs heads), dst head h = src head h / group -- a grouped attention's K/V
+// for a kernel that reads one K/V head a query head (Spark-Attn).
+//   0:src 1:dst 2:per (ushort4s a head) 3:group   grid (per, H)
+kernel void magi2_head_repeat(
+    const device ushort4* src [[buffer(0)]],
+    device ushort4*       dst [[buffer(1)]],
+    constant uint&        per [[buffer(2)]],
+    constant uint&        grp [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  if (gid.x >= per) { return; }
+  dst[(ulong)gid.y * per + gid.x] = src[(ulong)(gid.y / grp) * per + gid.x];
+}
+
+// A plain copy of n 32-bit words (an expert group's f32 row scales moved
+// into the int8 layout's scale slot, bits as they are). Grid {n}.
+kernel void magi2_copy_u32(const device uint* src [[buffer(0)]],
+                           device uint*       dst [[buffer(1)]],
+                           const constant uint& n [[buffer(2)]],
+                           uint i [[thread_position_in_grid]])
+{
+  if (i < n) { dst[i] = src[i]; }
+}
+
+// ---- a NORM or the attention's GATE fused into the int8 quantizer --------
+//
+// The rows a held int8 projection reads, built and quantized in one pass:
+// what magi2_rms1 (MODE 0) or magi2_gate_f32 / magi2_gate (MODE 1 / 2)
+// would write, rounded to the element type as they round it, then the
+// held tier's activation quantizer over it -- I8GemmContext's, restated:
+// the token tiers (TOK: one scale a row, f32) in 256-blocks, rotated by
+// the orthonormal Walsh-Hadamard transform (ROT; quant_i8_tok_r) or not
+// (quant_i8_tok); the fast tier at its group GC, rotated, one scale a
+// group in the element type (quant_i8_row_gc<GC>_r). Each in the same
+// order and arithmetic, so the codes are theirs BIT FOR BIT. MODE 0
+// writes the normed row too (the dense consumers -- the gate's projection,
+// the 16-bit rows -- read it); MODE 1 / 2 do not (the projection is the
+// gated output's only reader).
+//
+// A threadgroup a row of the band, T = max(256, 32 S) threads: S
+// simdgroups each own chunks of GC (8 / 16 / 32 contiguous values a
+// lane), chunk b = sg + j S, j < 2. MODE 0 takes the row's inverse RMS
+// first, on threads 0..255 exactly as magi2_rms1 does.
+//   0:X (norm: the rows; gate: O) 1:Y (norm: the normed rows out) 2:w
+//   (norm: f32 weights) / G (gate: [rows, ldg]) 3:Q 4:S 5:K 6:eps 7:woff
+//   8:r0 (the band's first row, for the span) 9:s1 10:s2 (spans: a row's
+//   weight slab 0 / 1 / 2 below s1 / s2 / past; wstride 0: one slab)
+//   11:wstride 12:hd (gate: a head's width) 13:ldg 14:goff
+//   grid (T, rows), threadgroup T
+template <int PL, int H, int J = 0>
+__attribute__((always_inline)) static inline void
+m2_bfly_(thread float (&v)[PL])
+{
+  if constexpr (J < PL) {
+    if constexpr ((J & H) == 0) {
+      const float a = v[J], b = v[J + H];
+      v[J] = a + b;
+      v[J + H] = a - b;
+    }
+    m2_bfly_<PL, H, J + 1>(v);
+  }
+}
+
+template <int PL, int HL, int H = 1>
+__attribute__((always_inline)) static inline void
+m2_bfly_stages_(thread float (&v)[PL])
+{
+  if constexpr (H < HL) {
+    m2_bfly_<PL, H>(v);
+    m2_bfly_stages_<PL, HL, 2 * H>(v);
+  }
+}
+
+template <int PL, int J = 0>
+__attribute__((always_inline)) static inline void
+m2_xbfly_(thread float (&v)[PL], float sg, ushort m)
+{
+  if constexpr (J < PL) {
+    v[J] = fma(sg, v[J], simd_shuffle_xor(v[J], m));
+    m2_xbfly_<PL, J + 1>(v, sg, m);
+  }
+}
+
+template <int PL, int ML, int M = 1>
+__attribute__((always_inline)) static inline void
+m2_xstages_(thread float (&v)[PL], uint lane)
+{
+  if constexpr (M < ML) {
+    m2_xbfly_<PL>(v, (lane & (uint)M) != 0 ? -1.0f : 1.0f, (ushort)M);
+    m2_xstages_<PL, ML, 2 * M>(v, lane);
+  }
+}
+
+template <int PL, int J = 0>
+__attribute__((always_inline)) static inline void
+m2_scale_(thread float (&v)[PL], float n)
+{
+  if constexpr (J < PL) {
+    v[J] *= n;
+    m2_scale_<PL, J + 1>(v, n);
+  }
+}
+
+// i8c_fwht<GC> (affine_dequant.metal), the same stages in the same order.
+template <int GC>
+__attribute__((always_inline)) static inline void
+m2_fwht_(thread float (&v)[GC / 32], uint lane)
+{
+  constexpr int PL = GC / 32;
+  constexpr int HL = GC < PL ? GC : PL;
+  constexpr int ML = GC > PL ? GC / PL : 1;
+  m2_bfly_stages_<PL, HL>(v);
+  m2_xstages_<PL, ML>(v, lane);
+  m2_scale_<PL>(v, rsqrt((float)GC));
+}
+
+template <int MODE, int GC, bool TOK, bool ROT>
+static inline void
+m2_fused_quant_(
+    const device elt* X, device elt* Y, const device void* WG,
+    device char* Q, device void* SC, int K, float eps, float woff, int r0,
+    int s1, int s2, int wstride, int hd, int ldg, int goff, uint row,
+    uint lid, uint T, uint sg, uint lane, threadgroup float* part,
+    threadgroup float* rrs)
+{
+  constexpr int PL = GC / 32;
+  constexpr int NB = 2;
+  const int G = K / GC;
+  const int S = min(32, G);
+  const long base = (long)row * K;
+  const device elt* x = X + base;
+  // MODE 0: the inverse RMS as magi2_rms1 takes it (threads 0..255: a
+  // thread's strided sum, each simdgroup's sum, the eight in order).
+  float rr = 0.0f;
+  const device float* w = nullptr;
+  if (MODE == 0) {
+    const int gr = r0 + (int)row;
+    const int slab = wstride == 0 ? 0 : gr >= s2 ? 2 : gr >= s1 ? 1 : 0;
+    w = (const device float*)WG + (long)slab * wstride;
+    if (lid < 256) {
+      float ss = 0.0f;
+      for (int i = (int)lid; i < K; i += 256) {
+        const float v = (float)x[i];
+        ss += v * v;
+      }
+      ss = simd_sum(ss);
+      if (lane == 0) { part[sg] = ss; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+      float t = 0.0f;
+      for (int i = 0; i < 8; ++i) { t += part[i]; }
+      rrs[0] = 1.0f / sqrt(t / (float)K + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    rr = rrs[0];
+  }
+  float v[NB][PL];
+  float am = 0.0f;
+#pragma clang loop unroll(full)
+  for (int j = 0; j < NB; ++j) {
+    const int b = (int)sg + j * S;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < PL; ++i) { v[j][i] = 0.0f; }
+    if ((int)sg < S && b < G) {
+      const int c0 = b * GC + (int)lane * PL;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < PL; ++i) {
+        const int c = c0 + i;
+        elt e;
+        if (MODE == 0) {
+          e = (elt)((float)x[c] * rr * (w[c] + woff));
+          Y[base + c] = e;
+        } else if (MODE == 1) {
+          const float g =
+              ((const device float*)WG)[(long)row * ldg + goff + c / hd];
+          e = (elt)((float)x[c] * (1.0f / (1.0f + exp(-g))));
+        } else {
+          const float g = (float)((const device elt*)WG)[(long)row * ldg +
+                                                         goff + c / hd];
+          e = (elt)((float)x[c] / (1.0f + exp(-g)));
+        }
+        v[j][i] = (float)e;
+      }
+      if (ROT) { m2_fwht_<GC>(v[j], lane); }
+      if (TOK) {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < PL; ++i) { am = max(am, fabs(v[j][i])); }
+      } else {
+        // The fast tier: a scale a group.
+        float ga = 0.0f;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < PL; ++i) { ga = max(ga, fabs(v[j][i])); }
+        ga = simd_max(ga);
+        const float inv = ga > 0.0f ? 127.0f / ga : 0.0f;
+        device char* qp = Q + base + c0;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < PL; i += 4) {
+          const int4 r = clamp(int4(rint(float4(v[j][i], v[j][i + 1],
+                                                v[j][i + 2], v[j][i + 3]) *
+                                         inv)),
+                               int4(-127), int4(127));
+          *reinterpret_cast<device char4*>(qp + i) = char4(r);
+        }
+        if (lane == 0) {
+          ((device elt*)SC)[(long)row * G + b] = (elt)(ga * (1.0f / 127.0f));
+        }
+      }
+    }
+  }
+  if (!TOK) { return; }
+  // The token tiers: one scale over the row (i8pt_row_amax).
+  am = simd_max(am);
+  if (lane == 0) { part[8 + sg] = am; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint nsg = (T + 31) / 32;
+  am = lane < nsg ? part[8 + lane] : 0.0f;
+  am = simd_max(am);
+  const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+#pragma clang loop unroll(full)
+  for (int j = 0; j < NB; ++j) {
+    const int b = (int)sg + j * S;
+    if ((int)sg < S && b < G) {
+      device char* qp = Q + base + b * GC + (int)lane * PL;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < PL; i += 4) {
+        const int4 r = clamp(int4(rint(float4(v[j][i], v[j][i + 1],
+                                              v[j][i + 2], v[j][i + 3]) *
+                                       inv)),
+                             int4(-127), int4(127));
+        *reinterpret_cast<device char4*>(qp + i) = char4(r);
+      }
+    }
+  }
+  if (lid == 0) { ((device float*)SC)[row] = am * (1.0f / 127.0f); }
+}
+
+#define M2_FQ(NAME, MODE, GC, TOK, ROT)                                        \
+  kernel void NAME(                                                            \
+      const device elt* X [[buffer(0)]], device elt* Y [[buffer(1)]],          \
+      const device void* WG [[buffer(2)]], device char* Q [[buffer(3)]],       \
+      device void* SC [[buffer(4)]], constant int& K [[buffer(5)]],            \
+      constant float& eps [[buffer(6)]], constant float& woff [[buffer(7)]],   \
+      constant int& r0 [[buffer(8)]], constant int& s1 [[buffer(9)]],          \
+      constant int& s2 [[buffer(10)]], constant int& wstride [[buffer(11)]],   \
+      constant int& hd [[buffer(12)]], constant int& ldg [[buffer(13)]],       \
+      constant int& goff [[buffer(14)]],                                       \
+      uint2 tg [[threadgroup_position_in_grid]],                               \
+      uint lid [[thread_index_in_threadgroup]],                                \
+      uint2 T2 [[threads_per_threadgroup]],                                    \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint lane [[thread_index_in_simdgroup]])                                 \
+  {                                                                            \
+    threadgroup float part[8 + 32];                                            \
+    threadgroup float rrs[1];                                                  \
+    m2_fused_quant_<MODE, GC, TOK, ROT>(X, Y, WG, Q, SC, K, eps, woff, r0,     \
+                                        s1, s2, wstride, hd, ldg, goff, tg.y,  \
+                                        lid, T2.x, sg, lane, part, rrs);       \
+  }
+
+// The norm: token rotated / plain, fast at 256 / 512 / 1024.
+M2_FQ(magi2_nq_tok_r, 0, 256, true, true)
+M2_FQ(magi2_nq_tok, 0, 256, true, false)
+M2_FQ(magi2_nq_gc256, 0, 256, false, true)
+M2_FQ(magi2_nq_gc512, 0, 512, false, true)
+M2_FQ(magi2_nq_gc1024, 0, 1024, false, true)
+// The gate, f32 (MAGI-2's).
+M2_FQ(magi2_gq32_tok_r, 1, 256, true, true)
+M2_FQ(magi2_gq32_tok, 1, 256, true, false)
+M2_FQ(magi2_gq32_gc256, 1, 256, false, true)
+M2_FQ(magi2_gq32_gc512, 1, 512, false, true)
+M2_FQ(magi2_gq32_gc1024, 1, 1024, false, true)
+// The gate, in the element type (the preview's).
+M2_FQ(magi2_gq_tok_r, 2, 256, true, true)
+M2_FQ(magi2_gq_tok, 2, 256, true, false)
+M2_FQ(magi2_gq_gc256, 2, 256, false, true)
+M2_FQ(magi2_gq_gc512, 2, 512, false, true)
+M2_FQ(magi2_gq_gc1024, 2, 1024, false, true)

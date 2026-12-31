@@ -18,6 +18,8 @@
 #include "generative-models/minimax-h3/metal-minimax-h3-transformer.h"
 #include "generative-models/minimax-h3/minimax-h3-text-encoder.h"
 #include "generative-models/wan/metal-umt5-encoder.h"
+#include "generative-models/magi2/magi2-layout.h"
+#include "generative-models/magi2/magi2-text.h"
 #include "generative-models/qwen3/metal-qwen-vision.h"
 #include "generative-models/shared/grounded-encode-params.h"
 #include "generative-models/tokenizer.h"
@@ -176,6 +178,9 @@ private:
   // (`text_encoder_dir`, stages/minimax-h3-parts.h); the VAE keys are
   // accepted and unread here.
   minimax_h3_parts::Parts _h3_parts;
+  // MAGI-2's base model reads `text_encoder_dir` as its Qwen3.5-27B
+  // (magi2-parts/1): the key, resolved, for magi2::resolve_base_layout.
+  genai::magi2::BaseParts magi2_parts_(const std::string& root) const;
   bool        _autotune = true;   // kernel tuners measure (kAutotune)
   // How a reference image pairs with the prompts: the `reference_mode`
   // config key, as the mode of each reference input. "auto" is the rule
@@ -328,6 +333,17 @@ private:
   std::vector<std::vector<std::uint8_t>> _ref_rgb;
   std::vector<int> _ref_rgb_h, _ref_rgb_w;
   int _n_ref = 0;                  // == _ref_rgb.size()
+  bool _said_magi2_refs = false;   // MAGI-2's references, said once
+  // MAGI-2's reference groups off the prompt beat (a JSON list), and their
+  // presentation to the text encoder.
+  FlexData _magi2_groups;
+  bool magi2_references_(
+      metal_compute::MetalCompute* mc,
+      std::vector<genai::magi2::BaseReference>* refs,
+      std::vector<genai::MetalQwenVisionEncoder::Result>* vis) const;
+  // MAGI-2 (the base) encoding the REFINE's conditioning: encode_ takes
+  // the preview's path (the raw prompt, every row) while it is set.
+  mutable bool _magi2_refine_encode = false;
   // Qwen3-VL deepstack features (krea2 grounded encode), bf16 [n_img, EH] each,
   // one per vision deepstack merger. Computed once in vision_tokens_, ADDED to
   // the encoder hidden states at the image rows after LM layers 0.. by encode_.

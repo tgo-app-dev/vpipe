@@ -679,9 +679,13 @@ TEST(sam3, the_accelerated_tiers_hold_their_bars)
     int tier;
     bool sage, pv8;
     double bar;
+    int ane = 0;      // 1 the feed-forward on the ANE, 2 and q/k/v
   };
   const Arm arms[] = {
     {"f16", -1, false, false, 1.25},
+    // The Neural Engine at a pinned half (2048 of 5184 rows a layer).
+    {"ane_ffn", -1, false, false, 1.25, 1},
+    {"ane_ffn+qkv", -1, false, false, 1.25, 2},
     {"accurate", 0, false, false, 3.0},
     {"fast", 1, false, false, 4.0},
     {"token", 2, false, false, 4.0},
@@ -719,6 +723,9 @@ TEST(sam3, the_accelerated_tiers_hold_their_bars)
     cfg.i8_tier = genai::relayvsr::effective_i8_tier(a.tier, mx);
     cfg.sage_attn = a.sage;
     cfg.sage_pv8 = a.pv8;
+    cfg.ane_ffn = a.ane >= 1;
+    cfg.ane_qkv = a.ane >= 2;
+    cfg.ane_rows = a.ane > 0 ? 0.5f : 0.0f;
     const std::uint64_t booked =
         MetalSam3::weight_bytes(cfg.file, cfg.i8_tier, &err);
     {
@@ -767,11 +774,18 @@ TEST(sam3, the_accelerated_tiers_hold_their_bars)
     }
     const std::uint64_t want = MetalSam3::scratch_bytes(cfg, 16, h, w);
     std::printf("  %-15s x the ref bf16:%s; %zu instances; int8 GEMMs %ld, "
-                "Sage %ld; held %.1f MB (booked %.1f), grew %.1f MB "
-                "(booked %.1f); %.0f ms\n",
+                "Sage %ld, ANE rows %ld / %ld; held %.1f MB (booked %.1f), "
+                "grew %.1f MB (booked %.1f); %.0f ms\n",
                 a.name, line.c_str(), out.instances.size(), m->i8_gemms(),
-                m->sage_calls(), m->held_bytes() / 1048576.0,
-                booked / 1048576.0, grew / 1048576.0, want / 1048576.0, ms);
+                m->sage_calls(), m->ane_qkv_rows(), m->ane_rows(),
+                m->held_bytes() / 1048576.0, booked / 1048576.0,
+                grew / 1048576.0, want / 1048576.0, ms);
+    if (a.ane > 0) {
+      // Engaged, and the modules held what the plan books for them.
+      EXPECT_TRUE(m->ane_rows() > 0);
+      EXPECT_TRUE(a.ane < 2 || m->ane_qkv_rows() > 0);
+      EXPECT_TRUE(m->ane_held_bytes() <= MetalSam3::ane_runtime_bytes(cfg));
+    }
     EXPECT_TRUE(worst <= a.bar);
     EXPECT_TRUE(m->held_bytes() == booked);
     EXPECT_TRUE(grew <= want);

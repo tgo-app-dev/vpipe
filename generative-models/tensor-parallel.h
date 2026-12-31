@@ -80,6 +80,16 @@ inline constexpr std::string_view kPromptBands = "prompt_bands";
 // "tensor-parallel-checkpoint-id/1". Unsaid, no identity crosses and the
 // exchanges are numbered as an older rank's.
 inline constexpr std::string_view kCheckpointId = "checkpoint_id";
+// A MiniMax H3 rank checks that every rank PRUNED ITS REFERENCES ALIKE
+// (CodecOPSD: each rank runs its own reference encoder, and `auto` takes
+// libx264 where one host's FFmpeg has it and the estimate where another's
+// does not): each generation's first exchange is the keep masks' record
+// (minimax_h3::codec_pruning_record), 32 bytes of f32, pruned or not;
+// ranks that cut different rows fail by name. It adds that exchange, so
+// a host states it (true) for every rank, and only where every peer
+// lists "tensor-parallel-codec-pruning/1". Unsaid, a rank refuses a
+// pruned clip rather than run it unchecked.
+inline constexpr std::string_view kCodecPruning = "codec_pruning";
 }  // namespace tp_extra
 
 // One rank's share: [head0, head1) of the model's `n_heads` attention

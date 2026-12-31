@@ -22,7 +22,7 @@ std::string
 canon_sampler_method(const std::string& m)
 {
   if (m == "euler" || m == "heun" || m == "dpmpp_2m" || m == "dpmpp_sde" ||
-      m == "dmd" || m == "res_multistep") {
+      m == "dmd" || m == "res_multistep" || m == "er_sde") {
     return m;
   }
   if (m == "dpm++_2m" || m == "dpmpp2m") { return "dpmpp_2m"; }
@@ -33,7 +33,7 @@ canon_sampler_method(const std::string& m)
 
 // The integrators this stage can select, for the editor's dropdown.
 constexpr SpecExtra kMethodChoices[] = {
-  {spec_key::kChoices, "euler,heun,dpmpp_2m,dpmpp_sde,dmd,res_multistep"},
+  {spec_key::kChoices, "euler,heun,dpmpp_2m,dpmpp_sde,dmd,res_multistep,er_sde"},
 };
 const ConfigKey kAttrs[] = {
   {.key = "method", .type = ConfigType::String, .required = false,
@@ -42,18 +42,23 @@ const ConfigKey kAttrs[] = {
           "re-noise; only meaningful on a DMD-distilled checkpoint; "
           "ComfyUI's lcm is the same step, and `lcm` selects it) | "
           "res_multistep (ComfyUI's: second order off the previous step's "
-          "x0, one forward a step). heun and dpmpp_sde take TWO forwards a "
-          "step. minimax-h3 runs euler, dmd (its re-noising step) and "
-          "res_multistep, and warns and runs its default for the rest; the "
-          "other families' built-in samplers do not run res_multistep, and "
-          "run euler",
+          "x0, one forward a step) | er_sde (ComfyUI's ER-SDE-Solver-3: up "
+          "to third order off the last steps' x0, then fresh noise; one "
+          "forward a step; every family that steps through the shared "
+          "sampler, and minimax-h3). heun and dpmpp_sde take TWO forwards "
+          "a step. minimax-h3 runs euler, dmd (its re-noising step), "
+          "res_multistep and er_sde, and warns and runs its default for the "
+          "rest; the other families' built-in samplers do not run "
+          "res_multistep, and run euler",
    .extra = kMethodChoices},
   {.key = "eta", .type = ConfigType::Real, .required = false,
    .doc = "dpmpp_sde stochasticity, 0 = deterministic (default 1.0)"},
   {.key = "s_noise", .type = ConfigType::Real, .required = false,
-   .doc = "dpmpp_sde added-noise scale (default 1.0)"},
+   .doc = "dpmpp_sde / er_sde added-noise scale (default 1.0; er_sde at 0 "
+          "is deterministic)"},
   {.key = "seed", .type = ConfigType::Int, .required = false,
-   .doc = "dpmpp_sde / dmd re-noise seed (default 0). On minimax-h3, 0 "
+   .doc = "dpmpp_sde / dmd / er_sde noise seed (default 0). On minimax-h3, "
+          "0 "
           "draws the re-noise from the clip's own seed"},
   {.key = "conditioning_sigma", .type = ConfigType::Real, .required = false,
    .doc = "dmd only: the sigma the schedule starts at, linspace(this, 1, "
@@ -68,7 +73,7 @@ const PortSpec kOports[] = {
 const StageSpec kSpec = {
   .type_name = "diffusion-sampler-select",
   .doc       = "Choose a diffusion sampler/integrator (euler | heun | dpmpp_2m "
-               "| dpmpp_sde | dmd | res_multistep) and emit its spec as a "
+               "| dpmpp_sde | dmd | res_multistep | er_sde) and emit its spec as a "
                "FlexData beat for a generate-image or generate-video stage "
                "to latch. Pairs with scheduler-select. For the LLM token "
                "sampler see sampler-select instead. "
@@ -106,7 +111,7 @@ DiffusionSamplerSelectStage::DiffusionSamplerSelectStage(
     if (c.empty()) {
       fail_config(fmt("DiffusionSamplerSelectStage('{}'): method must be "
                       "euler | heun | dpmpp_2m | dpmpp_sde | dmd | "
-                      "res_multistep (got \"{}\")",
+                      "res_multistep | er_sde (got \"{}\")",
                       this->id(), _method));
     }
     _method = c;

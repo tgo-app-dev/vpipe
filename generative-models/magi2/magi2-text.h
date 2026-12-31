@@ -66,6 +66,73 @@ std::vector<int> target_span(const Tokenizer& tok,
                              const std::string& text,
                              const std::string& target);
 
+// ---- MAGI-2 (the base model) -----------------------------------------------
+//
+// inference/model/text_encoder.py (read, not run): ONE user chat message,
+// rendered by Qwen3.5-27B's own chat template (no generation prompt),
+//
+//   <|im_start|>user\n RULES  "ref_1 / figure_1: " <image> "\n"
+//   "ref_2 / video_1: " <video> "\n"  "ref_3 / audio_1: [音频素材]\n" ...
+//   "User Prompt:\n" prompt <|im_end|>\n
+//
+// (the content stripped as Jinja's trim does), the stock tokenizer -- no
+// CJK split -- and then the tail REBUILT: everything after the label
+// "User Prompt:" up to <|im_end|> replaced by encode("\n") +
+// encode(prompt), so the prompt is tokenized apart from the newline and
+// keeps its trailing whitespace. The condition is hidden_states[-3]
+// (layer 61 of 64) of the rows from the prompt's first token to the end
+// (<|im_end|> and "\n" included). An audio reference is a text
+// placeholder; a picture or clip its vision block, the pads counted by
+// the caller (the tower's grid).
+inline constexpr int kBaseMaxPromptTokens = 16384;
+inline constexpr int kBaseTapFromEnd = 3;
+const std::string& base_rules();
+
+struct BaseReference {
+  enum class Kind { kImage, kVideo, kAudio };
+  Kind kind = Kind::kAudio;
+  // A picture's or clip's MERGED grid (the tower's grid / 2 a side): its
+  // pad tokens are mh x mw a cell. 0 for audio.
+  int mh = 0, mw = 0;
+  // A clip's cells (frames / 2) and each cell's timestamp, the
+  // processor's: the mean of its two frames' index / fps (an odd count's
+  // last frame repeated). A picture: one cell, no timestamp.
+  int cells = 1;
+  std::vector<double> cell_seconds;
+};
+
+// A clip's cell timestamps: `frames` sampled at `fps`, merged in pairs
+// (Qwen3-VL's _calculate_timestamps).
+std::vector<double> base_cell_seconds(int frames, double fps);
+
+struct BasePrompt {
+  std::vector<std::int32_t> ids;
+  // The first row of the condition (the prompt's first token).
+  int prompt_start = 0;
+  // Each visual reference's pad run, a run a cell (a clip's cells are
+  // runs of their own, each behind its timestamp), in order: its first
+  // row and count, and the reference it belongs to.
+  struct Slot {
+    BaseReference::Kind kind;
+    int row0 = 0;
+    int count = 0;
+    int ref = 0;      // index into the references given
+    int cell = 0;     // the cell of that reference
+  };
+  std::vector<Slot> slots;
+  // The 3-D rotary positions [3, ids.size()] (t | h | w), Qwen3.5's
+  // get_rope_index: text one position a token; a cell's pads at the run's
+  // base (t) and base + row / base + col (h / w), the next text at base +
+  // max(mh, mw).
+  std::vector<std::int32_t> positions;
+};
+
+// The message's ids, as the release builds them; false (with `err`) when
+// the prompt is over kBaseMaxPromptTokens or the tokenizer lacks a token.
+bool base_prompt(const Tokenizer& tok, const std::string& prompt,
+                 const std::vector<BaseReference>& refs, BasePrompt* out,
+                 std::string* err = nullptr);
+
 }  // namespace magi2
 }  // namespace genai
 }  // namespace vpipe

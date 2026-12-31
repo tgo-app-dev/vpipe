@@ -145,6 +145,10 @@ struct ContextManager::Impl {
   size_t                              m_page_bytes   = 0;  // bytes/page
   size_t                              m_conv_bytes   = 0;  // f16
   size_t                              m_ssm_bytes    = 0;  // f32
+  // GDN ring shadow slots given back (gdn_ring_free), handed out again by
+  // the next gdn_ring_begin of any context: the slots held at once are
+  // the rings open at once, not every context that ever speculated.
+  vector<metal_compute::SharedBuffer> m_conv_pool, m_ssm_pool;
 
   // ---- Contiguous KV layout (spec.kv_layout == Contiguous) ---------
   // Per-layer derived tables (computed once in the ctor). c_src[L] = -1
@@ -818,6 +822,82 @@ ContextManager::branch(ContextId parent_id, int n_branches)
   return out;
 }
 
+bool
+ContextManager::can_branch_at() const noexcept
+{
+  return !_impl->has_ssm_layers && !_impl->contig_enabled;
+}
+
+ContextId
+ContextManager::branch_at(ContextId parent_id, int n_tokens)
+{
+  {
+    lock_guard<mutex> lk(_impl->mu);
+    const auto* parent = _impl->find_locked_(parent_id);
+    if (parent == nullptr || n_tokens < 0 || n_tokens > parent->seq_len) {
+      return ContextId{};
+    }
+    if (n_tokens == parent->seq_len) {
+      // the whole parent: an ordinary branch (below, unlocked)
+    } else if (!can_branch_at()) {
+      return ContextId{};
+    } else {
+      Impl::Context child;
+      child.seq_len = n_tokens;
+      int left = n_tokens;
+      for (size_t i = 0; i < parent->page_list.size() && left > 0; ++i) {
+        const int v = std::min(parent->page_valid[i], left);
+        const PageId p = parent->page_list[i];
+        _impl->pages[p.v].refcount += 1;
+        child.page_list.push_back(p);
+        child.page_valid.push_back(v);
+        left -= v;
+      }
+      if (left > 0) {
+        // the parent's pages hold fewer tokens than its seq_len says
+        for (PageId p : child.page_list) { _impl->release_page_locked_(p); }
+        return ContextId{};
+      }
+      // The last shared page may be the parent's live tail: the child
+      // must never write it (the parent's later slots live there).
+      child.tail_frozen = !child.page_list.empty();
+      // No recurrent / contiguous state here (can_branch_at), so the
+      // metal state the child needs is only what acquire_root makes.
+      if (_impl->metal_enabled()
+          && (!_impl->init_metal_state_locked_(&child)
+              || !_impl->init_contig_kv_locked_(&child))) {
+        for (PageId p : child.page_list) { _impl->release_page_locked_(p); }
+        return ContextId{};
+      }
+      ContextId child_id{_impl->next_ctx_id++};
+      _impl->contexts.emplace(child_id.v, std::move(child));
+      return child_id;
+    }
+  }
+  return branch(parent_id);
+}
+
+int
+ContextManager::exclusive_pages(ContextId id) const
+{
+  lock_guard<mutex> lk(_impl->mu);
+  const auto* ctx = _impl->find_locked_(id);
+  if (ctx == nullptr) { return 0; }
+  int n = 0;
+  auto alone = [&](PageId p) {
+    return p.valid() && p.v < _impl->pages.size()
+           && _impl->pages[p.v].refcount == 1;
+  };
+  for (PageId p : ctx->page_list) {
+    if (alone(p)) { ++n; }
+  }
+  // a reserve page not yet appended into sits outside page_list
+  for (size_t i = ctx->retained_cursor; i < ctx->retained.size(); ++i) {
+    if (alone(ctx->retained[i])) { ++n; }
+  }
+  return n;
+}
+
 vector<ContextId>
 ContextManager::reserve_branches(int n, int pages_each)
 {
@@ -1189,6 +1269,8 @@ ContextManager::resident_bytes() const
   for (const auto& b : _impl->m_vpool) { total += b.byte_size(); }
   // Per-context state: the contiguous K/V layout (Gemma) and the GDN
   // recurrent state, whose shadows are the pipelined run-ahead ring.
+  for (const auto& b : _impl->m_conv_pool) { total += b.byte_size(); }
+  for (const auto& b : _impl->m_ssm_pool) { total += b.byte_size(); }
   for (const auto& [id, c] : _impl->contexts) {
     (void)id;
     for (const auto& b : c.c_k) { total += b.byte_size(); }
@@ -1403,6 +1485,15 @@ ContextManager::gdn_ring_begin(ContextId id, int depth)
     auto& cs = ctx->m_conv_shadow[static_cast<size_t>(L)];
     auto& ss = ctx->m_ssm_shadow[static_cast<size_t>(L)];
     while (cs.size() < want) {
+      // a pooled pair first (its contents stale, as a retained slot's:
+      // no slot is read before the ring writes it)
+      if (!_impl->m_conv_pool.empty() && !_impl->m_ssm_pool.empty()) {
+        cs.push_back(std::move(_impl->m_conv_pool.back()));
+        ss.push_back(std::move(_impl->m_ssm_pool.back()));
+        _impl->m_conv_pool.pop_back();
+        _impl->m_ssm_pool.pop_back();
+        continue;
+      }
       auto cb = kv_buffer(_impl->mc, _impl->m_conv_bytes);
       auto sb = kv_buffer(_impl->mc, _impl->m_ssm_bytes);
       if (cb.empty() || sb.empty()) { return false; }
@@ -1462,6 +1553,28 @@ ContextManager::gdn_ring_end(ContextId id)
   }
   ctx->gdn_ring_R = 1;
   ctx->gdn_cur = 0;
+}
+
+void
+ContextManager::gdn_ring_free(ContextId id)
+{
+  lock_guard<mutex> lk(_impl->mu);
+  auto* ctx = _impl->find_locked_(id);
+  if (!ctx || ctx->gdn_ring_R > 1) { return; }
+  // into the pool (the caller's GPU work on them done, or ordered before
+  // the next user's on the same queue)
+  for (auto& v : ctx->m_conv_shadow) {
+    for (auto& b : v) {
+      if (!b.empty()) { _impl->m_conv_pool.push_back(std::move(b)); }
+    }
+  }
+  for (auto& v : ctx->m_ssm_shadow) {
+    for (auto& b : v) {
+      if (!b.empty()) { _impl->m_ssm_pool.push_back(std::move(b)); }
+    }
+  }
+  ctx->m_conv_shadow.clear();
+  ctx->m_ssm_shadow.clear();
 }
 
 // ---------------------------------------------------------------------
@@ -1752,8 +1865,12 @@ ContextManager::export_context(ContextId id, const ByteSink& out) const
   }
   const int pt = I.spec.page_tokens;
   const size_t np = c->page_list.size();
-  for (size_t i = 0; i + 1 < np; ++i) {
-    if (c->page_valid[i] != pt) { return false; }
+  // A page short of full ahead of the tail is written as it lies: a
+  // context branched at the end of a partial page (a shared system turn,
+  // its tail frozen) goes on on a fresh page, and its read-back keeps that
+  // layout (its pages private then, the short one never written again).
+  for (size_t i = 0; i < np; ++i) {
+    if (c->page_valid[i] <= 0 || c->page_valid[i] > pt) { return false; }
   }
   for (PageId p : c->page_list) {
     if (p.v >= I.m_pool_capacity) { return false; }
@@ -1853,7 +1970,7 @@ ContextManager::import_context(const ByteSource& in)
   for (uint32_t i = 0; i < np && ok; ++i) {
     int32_t v = 0;
     pod(v);
-    if (v <= 0 || v > pt || (i + 1 < np && v != pt)) { ok = false; }
+    if (v <= 0 || v > pt) { ok = false; }
     valid[i] = v;
     total += v;
   }

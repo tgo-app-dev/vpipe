@@ -255,6 +255,9 @@ private:
   // built-in `_class_name` chain -- the same order vae-decode uses. Null
   // for every built-in checkpoint, and then nothing here costs anything.
   genai::VaeModelFamily*             _vae_family = nullptr;
+  // What _vae_family points at when the family reads this stage's part
+  // keys (genai::claim_with_parts); the registry's own otherwise.
+  std::shared_ptr<genai::VaeModelFamily> _vae_family_ref;
   std::unique_ptr<genai::VaeEncoder> _plugin_enc;
 
   // Resolve _hf_dir + load the VAE encoder (idempotent: the _load_attempted

@@ -250,6 +250,17 @@ public:
   }
   int i8_tier() const override { return _m->i8_tier(); }
   bool sage() const override { return _m->sage_loaded(); }
+  bool ane_attempted() const override { return _m->ane_attempted(); }
+  std::uint64_t ane_held_bytes() const override
+  {
+    return _m->ane_held_bytes();
+  }
+  long ane_qkv_rows() const override { return _m->ane_qkv_rows(); }
+  long ane_ffn_rows() const override { return _m->ane_rows(); }
+  long ane_split_rows() const override
+  {
+    return (long)MetalSam3::kTok * 32;   // 32 ViT layers
+  }
 
 private:
   // The tracker: a video's objects carried frame to frame, or one
@@ -276,6 +287,7 @@ private:
     MetalSam3::Track* tr = nullptr;
     if (q.track == Track::kPictures) {
       one = MetalSam3::track_begin(1);
+      one->remember = false;  // discarded after this picture
       tr = one.get();
     } else {
       if (!_track) { _track = MetalSam3::track_begin(0); }
@@ -344,6 +356,7 @@ public:
   const char* name() const noexcept override { return "SAM 3"; }
   bool takes_prompt() const noexcept override { return true; }
   bool takes_objects() const noexcept override { return true; }
+  bool takes_ane() const noexcept override { return true; }
 
   bool recognizes(const std::string& path) const override
   {
@@ -360,6 +373,7 @@ public:
     if (held == 0) { return false; }
     if (c.tracker) { held += MetalSam3::tracker_weight_bytes(c.file); }
     out->weights = {{c.file, held}};
+    out->coreml = MetalSam3::ane_runtime_bytes(c);
     const int n = std::clamp(q.max_instances, 1, MetalSam3::kQueries);
     out->max_masks = n;
     const std::uint64_t tr =
@@ -424,6 +438,11 @@ private:
     c->sage_attn = a.sage_attn;
     c->sage_pv8 = a.sage_pv8;
     c->tracker = a.tracker;
+    c->ane_ffn = a.ane_ffn;
+    c->ane_qkv = a.ane_ffn && a.ane_qkv;
+    c->ane_rows = a.ane_rows;
+    c->ane_int8 = c->ane_qkv && a.ane_int8;
+    c->ane_int8_plain = c->ane_int8 && a.ane_int8_plain;
     return true;
   }
 };

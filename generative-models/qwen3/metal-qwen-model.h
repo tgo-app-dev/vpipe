@@ -111,6 +111,12 @@ struct MtpDecodeCtl {
   // The prompt the penalty seen-set starts from (pdecode_begin's `prompt`);
   // first_token is added to it. Unused without penalties.
   std::span<const std::int32_t> prime;
+  // The verifier's pick after the last kept token -- the next round's
+  // anchor, or the stop token that ended the decode -- set after every
+  // round that kept a token. A caller resuming a decode round by round
+  // (a multi-client stage interleaving its turns) passes it as the next
+  // call's first token.
+  std::int32_t* next_token = nullptr;
 };
 
 class MetalQwenModel {
@@ -869,7 +875,7 @@ public:
                                bool matrix_cores,
                                std::int64_t prompt_rows = 0,
                                bool dense = false, bool i8 = false,
-                               int i8_tier = 2);
+                               int i8_tier = 2, int ring_contexts = -1);
   // What a model's int8 prefill holds at `rows` rows, its activations at
   // most `k_act` deep and its widest projection [n_w, k_w]: on the
   // ACCURATE tier its I8GemmContext's (forward_bytes_bound: the codes, the
@@ -1184,6 +1190,14 @@ public:
   bool attach_dflash(std::unique_ptr<MetalDFlashDrafter> drafter,
                      std::string* err = nullptr);
   bool has_dflash() const noexcept { return _dflash != nullptr; }
+  // Conversations the DFlash drafter keeps a cache for beside the one
+  // it follows (MetalDFlashDrafter::select_context), and the bytes of
+  // one such cache (0: no drafter).
+  void set_dflash_contexts(int n);
+  // `cid`'s speculative shadow slots given back (ContextManager::
+  // gdn_ring_free).
+  void trim_context(ContextId cid);
+  std::size_t dflash_context_bytes() const;
   // The split-K verify / batched-decode GEMV tiles (see _ks_verify), on
   // or off for this model -- e.g. a test pinning the row-identical
   // ladder to prove the speculative loop exact against serial decode.
@@ -1236,6 +1250,82 @@ public:
                      std::vector<std::int32_t>& out_ids,
                      const MtpDecodeCtl& ctl = {}, int block = 0,
                      SpecStats* stats = nullptr);
+
+  // SPECULATIVE ROUNDS OF SEVERAL CONTEXTS (a hyper-connection model with
+  // a DFlash drafter; spec-batch-ext.h): every context's block drafted in
+  // one command buffer (hc_draft_many), every context's anchor + drafts
+  // verified in ONE forward, a segment each, each row a decode row
+  // (hc_verify_many: the verifier's argmax at every row, or every row's
+  // logits), then each context's agreeing prefix kept -- the rest rolled
+  // back, its linear layers' state replayed to the kept rows, the kept
+  // rows' taps to the drafter (hc_commit_many, one buffer for all).
+  struct HcDraftReq {
+    ContextId cid;
+    std::int32_t anchor = -1;
+    int L = 0;                          // the anchor + L - 1 drafts
+    std::vector<std::int32_t>* drafts = nullptr;
+  };
+  bool hc_draft_many(std::span<const HcDraftReq> reqs);
+  // Where the last hc_draft_many left request i's candidates (DFlash 2):
+  // the drafter's candidate row of its first draft position, or -1 where
+  // a later request's draft overwrote them (a forward each).
+  // The decode set's partials a forward keeps (hc_run_bytes books them):
+  // rows at kMaxSplit splits -- a decode row and a verify's 8; a batched
+  // forward's rows go in runs that fit (DecodeGqaAttnSet::dispatch_many).
+  static constexpr int kSetRows = 9;
+  int hc_draft_cand_row(std::size_t i) const {
+    return i < _hcd_cand.size() ? _hcd_cand[i] : -1;
+  }
+  // DRAFT TREES: `parents` (empty: every segment a chain) gives each row's
+  // parent within its segment (a segment's first row, its anchor, -1; a
+  // parent before its row) -- each row verified as the DECODE row at its
+  // depth: its position, its linear layers' state, conv windows and
+  // n-gram history, its keys (and QSA's pooled keys) its path's. A tree's
+  // segment is at most 8 rows. Commit one with hc_commit_paths.
+  bool hc_verify_many(std::span<const ContextId> cids,
+                      std::span<const int> seg_rows,
+                      std::span<const std::int32_t> ids,
+                      std::vector<std::int32_t>* picks,
+                      std::vector<float>* logits,
+                      std::span<const int> parents = {});
+  // Whether this model can verify trees (their kernels loaded).
+  bool hc_tree_ready() const;
+  // paths[i]: segment i's kept rows in order (its anchor, row 0, first;
+  // each the one before's child): their K/V, QSA keys, verify caches and
+  // taps moved into the rows from the segment's first on, the rest given
+  // back -- then as hc_commit_many with keep = the path's length.
+  bool hc_commit_paths(std::span<const std::vector<int>> paths,
+                       bool defer = false);
+  // keep[i]: segment i's rows kept (0 .. its rows; 0 gives them all back).
+  // `defer`: the replays and the drafter's reads of the kept rows are
+  // encoded at the head of the next hc_draft_many's buffer (one
+  // submission a round less); anything else first calls hc_settle().
+  bool hc_commit_many(std::span<const int> keep, bool defer = false);
+  bool hc_settle();
+  bool hc_round_pending() const noexcept { return !_hcr.cids.empty(); }
+  bool hc_settle_pending() const noexcept { return _hcr.settling; }
+  // THE DRAFTS A CONTEXT A ROUND, shared out of the verify's rows by what
+  // each context's drafts are worth: a draft at position k is kept only
+  // when the k before it are, with the chance each context's record says
+  // (its kept share by position, decayed; a prior until it has one). A
+  // row goes where that chance is highest, while it is at least
+  // `min_reach` -- a poorly drafted conversation verifies little, a well
+  // drafted one much.
+  struct HcDraftShare {
+    static constexpr int kPos = 16;
+    struct Rec { double reached[kPos] = {}, kept[kPos] = {}; };
+    std::unordered_map<std::uint32_t, Rec> rec;
+    double prior = 0.6;
+    double chance(std::uint32_t key, int k) const;   // draft k kept, given k-1
+    // nd[i]: drafts for context i (at most maxd[i]) within `rows`
+    // (each context's anchor counted).
+    void plan(std::span<const ContextId> cids, std::span<const int> maxd,
+              int rows, double min_reach, std::vector<int>& nd) const;
+    void note(ContextId cid, int drafted, int kept);
+    void forget(ContextId cid) { rec.erase(cid.v); }
+  };
+  // The most rows a batched forward takes (each a decode row).
+  static constexpr int kHcBatchRows = 32;
 
   // Toggle the shared-prefix batched decode attention at runtime (default set
   // at load from VPIPE_QWEN_SHARED_ATTN + kernel availability). For A/B tests
@@ -1569,7 +1659,7 @@ private:
   static constexpr int kQmvBatchMaxRows = 8;
   // The verify's long-context attention, all its rows in one dispatch,
   // takes up to this many key splits (its partials are pooled at it).
-  static constexpr int kVerifyRowsAttnSplits = 256;
+  static constexpr int kVerifyRowsAttnSplits = DecodeGqaAttnSet::kMaxSplit;
   // MoE grouped-GEMM GEMV->steel crossover, by ROUTING DENSITY: the steel
   // tier's 32-row tiles from kMoeSteelDensity routed rows an expert on
   // average (moe_steel_). MEASURED on the M4 Pro, Qwen3.6-35B-A3B (256
@@ -1615,6 +1705,8 @@ private:
   // finalize adds both into the residual x (in-place). M==1 uses the qmv
   // router/shared, M>1 the steel GEMM. All buffers caller-owned. When `grp` is
   // non-null the expert compute uses the grouped (sorted) path.
+  int moe_rows_at_once_(const Layer& ly) const;
+  bool _moe_drows = false;   // (moe_rows_at_once_: decode rows running)
   void encode_moe_mlp_(metal_compute::ComputeEncoder& enc, const Layer& ly,
                        int M, const metal_compute::SharedBuffer& x,
                        const metal_compute::SharedBuffer& hn,
@@ -1869,7 +1961,7 @@ private:
   metal_compute::MetalCompute* _mc = nullptr;
 
   metal_compute::ComputeLibrary _lib_qmv, _lib_qmm, _lib_rms, _lib_elt,
-      _lib_rope, _lib_sdpa, _lib_gdn,
+      _lib_rope, _lib_sdpa, _lib_gdn, _lib_gdn_nax,
       // Matrix-core (M5+) prefill GEMM: dequant 4-bit weight -> bf16/f16
       // scratch, then dense matmul2d on the hardware matrix units; plus the
       // matrix-core flash attention (head_dim 256).
@@ -1926,7 +2018,8 @@ private:
       _fn_sdpa_gqa, _fn_sdpa_gqa_vec, _fn_sdpa_gqa_kbl, _fn_sdpa_gqa_kbl128,
       _fn_sdpa_gqa_vec1, _fn_sdpa_gqa_vec2, _fn_sdpa_gqa_merge2,
       _fn_sdpa_gqa_merge,
-      _fn_gdn_step, _fn_gdn_step_ndv4, _fn_gdn_step_ndv2, _fn_gdn_conv1d,
+      _fn_gdn_step, _fn_gdn_step_ndv4, _fn_gdn_step_ndv2, _fn_gdn_chunk16,
+      _fn_gdn_conv1d,
       _fn_gdn_g_beta, _fn_mrope,
       _fn_gdn_qk_norm, _fn_gdn_gated_rms,
       // batched-decode GEMV (4-bit, MAXM=2; N>2 tiles along grid.z)
@@ -2037,6 +2130,8 @@ private:
       // ...and its GDN layers between the projections in two (the conv, the
       // q / k norms, g / beta; the step, its norm and gate).
       _fn_gdn_prework, _fn_gdn_step_ng,
+      // their batched-step twins (a row a context)
+      _fn_gdn_prework_ctx, _fn_gdn_step_ng_ctx,
       // ...and its full-attention rows into the attention, and back.
       _fn_hc_attn_prework, _fn_hc_attn_post,
       // The GDN conv a (token, channel) a thread, then its state tail.
@@ -2065,6 +2160,12 @@ private:
       _fn_qsa_topk_chunk, _fn_qsa_topk_merge,   // ...their two-phase select
       _fn_qsa_attn_nax,     // ... on the matrix units (M5, sdpa_mma.metal)
       _fn_qsa_attn_nax2,    // ... two simdgroups a row, for occupancy
+      // A draft tree's verify rows (qwen4_hc.metal's _tree twins) and
+      // its commit's moves.
+      _fn_qsa_store_tree, _fn_qsa_pool_tree, _fn_qsa_score_simd_tree,
+      _fn_qsa_attn_part_tree, _fn_qsa_attn_split_tree, _fn_ple_conv_tree,
+      _fn_hc_kv_move, _fn_hc_row_move,
+      _fn_gdn_prework_tree, _fn_gdn_step_ng_tree,
       // Dense f16 MoE gather GEMVs (raw-HF bf16 MoE): the dense twins of the
       // affine gather_swiglu / gather_down / moe_gate above.
       _fn_moe_gather_swiglu_dense, _fn_moe_gather_down_dense,
@@ -2235,7 +2336,8 @@ private:
   // ...and, under it, a few-row forward's picks: pairs and DISTINCT
   // experts a layer, by row count (how many of a verify's pairs share an
   // expert -- what grouping them could save).
-  double _moe_prof_pairs[9] = {}, _moe_prof_distinct[9] = {};
+  double _moe_prof_pairs[kHcBatchRows + 1] = {};
+  double _moe_prof_distinct[kHcBatchRows + 1] = {};
   // Dynamic-int8 accelerated prefill GEMMs (set_i8_gemm); null when off.
   std::unique_ptr<I8GemmContext> _i8;
   std::uint64_t _i8_count = 0;
@@ -2403,6 +2505,21 @@ private:
     return !gdn4 ? (unsigned)Dv
                  : (unsigned)(Dv / (_gdn_ndv == 2 ? 2 : 4));
   }
+  // THE PREFILL'S DELTANET RECURRENCE IN CHUNKS on the matrix cores
+  // (gdn_chunk_nax.metal: MLX's gated_delta_fused_nax, 16 rows a chunk,
+  // the WY inverse and the output's products split hi + lo so the f32
+  // operands keep their bits). A piece of at least _gdn_chunk_min rows
+  // takes it (VPIPE_QWEN_GDN_CHUNK_MIN; 0 never); a verify's or a replay's
+  // rows never do -- they must be decode rows, and the chunked form is the
+  // recurrence's algebra, not its rounding. Not on an M4: MLX's 8-row
+  // simdgroup-matrix twin (qwen3_5_gated_delta_chunk8_f16) measured 1.45x
+  // SLOWER there than ndv4.
+  bool gdn_chunked_(int n) const
+  {
+    return _fn_gdn_chunk16.valid() && _gdn_chunk_min > 0 &&
+           n >= _gdn_chunk_min;
+  }
+  int _gdn_chunk_min = 64;
   int _gdn_ndv = 4;         // tune_gdn_ndv_'s answer
   bool _gdn_ndv_tuned = false;
   static constexpr int kMmaBand = 4096;
@@ -2680,8 +2797,9 @@ private:
   // Prefill rows worth tapping for the drafter: its widest window (every
   // row when a layer attends the full context).
   int dflash_tap_rows_(int n) const;
-  // Point the drafter at `cid`, resetting its cache on a switch.
-  void dflash_bind_ctx_(ContextId cid);
+  // Point the drafter at `cid` (its own cache brought back); `fresh`:
+  // the context starts over, so whatever the drafter kept of it goes.
+  void dflash_bind_ctx_(ContextId cid, bool fresh = false);
   // An embedding / multimodal prefill on `cid`, which the drafter does
   // not tap: resets it when the prefill starts a fresh context.
   void dflash_untapped_(ContextId cid);
@@ -3417,7 +3535,64 @@ private:
     // n-gram rows hashed and gathered there (hc_dev_ids_ok_), so a verify
     // need not read its drafts back before it is encoded.
     const metal_compute::SharedBuffer* dev_ids = nullptr;
+    // A BATCHED DECODE STEP: row i is ONE decode row of context
+    // seg_cids[i] (forward_hc_'s `cid` unread), at its own position
+    // (seg_rope[i] when given, else its KV slot). What is a context's
+    // own -- its linear layers' state, PLE history, page table, QSA keys
+    // -- runs a context at a time in the one command buffer; the rest
+    // reads the weights once for every row. At most kHcBatchRows rows;
+    // none of the fields above with it. Every row's logits returned.
+    std::span<const ContextId> seg_cids;
+    std::span<const std::int32_t> seg_rope;
+    // SEGMENTS OF SEVERAL ROWS (a speculative round across contexts):
+    // segment i is seg_rows[i] consecutive rows of context seg_cids[i] --
+    // its anchor and drafts, a verify's rows each a decode row at its
+    // position -- and seg_verify[i] (when given) keeps what a replay of
+    // its kept prefix reads, its linear layers through ring slots 0 -> 1.
+    // Empty: a row a segment. seg_rope stays a row each. With them, taps
+    // (from row 0) and all_rows + tail may ride too.
+    std::span<const int> seg_rows;
+    std::span<HcVerify* const> seg_verify;
+    // DRAFT TREES (hc_verify_many's `parents`): each row's parent within
+    // its segment; empty, every segment a chain.
+    std::span<const int> seg_parent;
   };
+  // The verify hc_verify_many left for hc_commit_many.
+  struct HcRound {
+    std::vector<ContextId> cids;
+    std::vector<int> rows, row0, pos0;
+    std::vector<std::int32_t> ids;
+    std::vector<HcVerify> verify;
+    metal_compute::SharedBuffer taps, picks;
+    int n = 0;
+    std::vector<int> keep;      // committed, its GPU work owed (settling)
+    bool settling = false;
+    std::vector<int> parent;    // a tree's rows' parents (empty: chains)
+    // A tree's commit: each segment's moves into place (hc_settle_encode_
+    // encodes them first) -- pool rows (element offsets) and row indices
+    // -- at offsets of their own in `moves`.
+    struct Moves {
+      int kv_off = -1, kv_n = 0;        // (dst, src) pairs, ints
+      int row_off = -1, row_n = 0;      // segment-local rows
+      int tap_off = -1, tap_n = 0;      // rows of the taps
+    };
+    std::vector<Moves> mv;
+    metal_compute::SharedBuffer moves;
+  };
+  HcRound _hcr;
+  void hc_settle_encode_(metal_compute::ComputeEncoder& enc);
+  void hc_encode_path_moves_(metal_compute::ComputeEncoder& enc, int g);
+  void hc_settle_finish_(bool ok);
+  std::vector<metal_compute::SharedBuffer> _hcd_blk;   // hc_draft_many's
+  metal_compute::SharedBuffer _hcd_out, _hcd_cat;
+  std::vector<int> _hcd_cand;   // hc_draft_many's candidate rows
+  // A tree verify's tables (forward_hc_): [rows][17] the attention's
+  // (depth, each ancestor's pool offset), [rows][12] the linear layers' and
+  // the n-gram conv's (depth, each ancestor's row, the state snapshot to
+  // keep and to read), and the snapshots [4 a tree][Hv Dv Dk] f32.
+  metal_compute::SharedBuffer _hc_ttab, _hc_gtab, _hc_snap;
+  // Batched decode's page tables, a context a region (forward_hc_).
+  metal_compute::SharedBuffer _hc_bpgt;
   // DFlash rounds run as one submission (their verify's ids on the GPU)
   // since the load -- for tests.
   std::uint64_t _hc_dev_rounds = 0;
@@ -3704,6 +3879,8 @@ private:
   // 2, 4, 8 simdgroups][rows 1..8, 9..16]
   metal_compute::ComputeLibrary _lib_nax_rows;
   metal_compute::ComputeFunction _fn_nax_rows[4][4][2];
+  // 17..32 rows (two fragments over one weight load); invalid: chunks
+  metal_compute::ComputeFunction _fn_nax_rows32[4][4];
   bool _nax_rows = false;
   std::uint64_t _nax_rows_count = 0;   // dispatches taken (tests)
   // Whether a [N, K] affine weight is held as 4-bit codes (hc_w4_set_)
@@ -3788,9 +3965,13 @@ private:
   bool ple_prev_(const metal_compute::SharedBuffer* state_in,
                  const metal_compute::SharedBuffer* state_out,
                  std::int64_t* h0, std::int64_t* h1, std::string* err) const;
+  // `parent` (a draft tree's rows: each row's parent among `ids`, -1 for
+  // one after the history): row t hashed after its own path, not the rows
+  // before it.
   bool ple_rows_(std::int64_t h0, std::int64_t h1,
                  std::span<const std::int32_t> ids,
-                 metal_compute::SharedBuffer& out, std::string* err);
+                 metal_compute::SharedBuffer& out, std::string* err,
+                 std::span<const int> parent = {});
   void ple_note_(const metal_compute::SharedBuffer* state_out,
                  std::int64_t h0, std::int64_t h1,
                  std::span<const std::int32_t> ids) const;

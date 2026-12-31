@@ -554,9 +554,11 @@ VaeEncodeStage::vae_dir_for_release_() const
   // Unless a registered family can say where its own file is, which is
   // the one thing that turns "cannot be located" into a real answer on
   // a single-file pack.
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+  if (const auto f = genai::claim_with_parts(
           session(), root, vae_dir,
-          resolve_model(session(), _hf_dir).model_type)) {
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleVideoEncode,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     // The encoder's own file first, where the family keeps one apart
     // from its decoder's.
     using genai::VaeModelFamily;
@@ -636,10 +638,12 @@ VaeEncodeStage::planned_scratch_() const
       }
     }
     // A registered encoder's own working set, where its family says.
-    if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+    if (const auto f = genai::claim_with_parts(
             session(), root, resolve_vae_dir(root),
-            resolve_model(session(), _hf_dir).model_type)) {
-      working = encode_working_(f, root, (int)frames,
+            resolve_model(session(), _hf_dir).model_type,
+            genai::VaeModelFamily::kRoleVideoEncode,
+            minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
+      working = encode_working_(f.get(), root, (int)frames,
                                 resize ? _target_h : 1024,
                                 resize ? _target_w : 1024);
     }
@@ -759,9 +763,11 @@ VaeEncodeStage::declare_weights_() const
     // that file (MAGI-2's picture encoder keeps the Wan2.2 VAE's encoder
     // half), by the role that named it.
     const std::string root = resolve_model_dir(session(), _hf_dir);
-    if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+    if (const auto f = genai::claim_with_parts(
             session(), root, resolve_vae_dir(root),
-            resolve_model(session(), _hf_dir).model_type)) {
+            resolve_model(session(), _hf_dir).model_type,
+            genai::VaeModelFamily::kRoleVideoEncode,
+            minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
       using genai::VaeModelFamily;
       for (std::string_view role : {VaeModelFamily::kRoleVideoEncode,
                                     VaeModelFamily::kRoleVideo}) {
@@ -949,8 +955,13 @@ VaeEncodeStage::ensure_loaded_()
   // plugin's latent geometry is its own, and asking the built-in
   // `_class_name` chain first would resolve a Comfy-style pack to
   // "krea2" (the fallback) and encode nonsense at the wrong scale.
-  _vae_family = genai::VaeModelRegistry::get().claim_for(
-      session(), root, vae_dir, /*model_type=*/std::string());
+  // Through the stage's part keys where the family reads its parts
+  // apart (MAGI-2's Wan2.2 VAE: video_vae_dir).
+  _vae_family_ref = genai::claim_with_parts(
+      session(), root, vae_dir, /*model_type=*/std::string(),
+      genai::VaeModelFamily::kRoleVideoEncode,
+      minimax_h3_parts::resolved_bag(session(), _h3_parts));
+  _vae_family = _vae_family_ref.get();
   if (_vae_family != nullptr) {
     genai::VaeModelCreateArgs pargs;
     pargs.root = root;

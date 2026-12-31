@@ -1,0 +1,71 @@
+{
+  "id": "prepare-magi2-base-pack-int8",
+  "stages": [
+    {
+      "id": "fetch-magi2-pack-int8",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "mesmertech/MAGI-2-INT8-ConvRot",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-magi2-turbo-vaed",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "sand-ai/MAGI-2-TurboVAED",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-ear-vae",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "earlab/EAR_VAE",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-qwen35-27b",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Qwen/Qwen3.5-27B",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-wan22-vae",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "Wan-AI/Wan2.2-TI2V-5B",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

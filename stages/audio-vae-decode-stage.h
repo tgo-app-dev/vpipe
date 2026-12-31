@@ -118,6 +118,9 @@ private:
   // outlives every stage. Dispatch below is guarded on the POINTER, not
   // on the `_family` string.
   genai::VaeModelFamily*                  _vae_family = nullptr;
+  // What _vae_family points at when the family reads this stage's part
+  // keys (genai::claim_with_parts); the registry's own otherwise.
+  std::shared_ptr<genai::VaeModelFamily>  _vae_family_ref;
   std::unique_ptr<genai::AudioVaeDecoder> _plugin_dec;
   bool _family_probed = false;
 

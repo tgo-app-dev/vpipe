@@ -514,6 +514,13 @@ MetalMiniMaxH3Transformer::GenerationParams::from_flex(const FlexData& fd,
   if (o.contains("audio_seconds")) {
     p.audio_seconds = o.at("audio_seconds").as_real(p.audio_seconds);
   }
+  if (o.contains("audio")) {
+    const FlexData a = o.at("audio");
+    p.silent_audio = a.is_string() && a.as_string() == "silent";
+  }
+  if (o.contains("all_modes_trained")) {
+    p.all_modes_trained = o.at("all_modes_trained").as_bool(false) ? 1 : 0;
+  }
   if (o.contains("refine_start_sigma")) {
     p.refine_start_sigma =
         o.at("refine_start_sigma").as_real(p.refine_start_sigma);
@@ -910,12 +917,14 @@ MetalMiniMaxH3Transformer::config_from_json(const std::string& dit_dir,
   if (out.patch_t != 1) {
     return fail("only patch_size[0] == 1 (no temporal patching) is supported");
   }
-  // The pruned AdaLN kernel reads points of 8 (h3_adaln_pruned_f16), the
-  // width every pruned checkpoint seen carries.
-  if (out.pruned() && (out.time_dim != 8 || out.curve_grid < 2)) {
-    return fail(fmt("a pruned AdaLN of {} x {} (adaln_t_table) is not the "
-                    "8-wide curve this model reads", out.curve_grid,
-                    out.time_dim)());
+  // The pruned AdaLN reads points of the table's width: ComfyUI's 8,
+  // EverWorld-Omni's 12 (h3_adaln_pruned_f16 takes any up to
+  // kMaxCurveDim).
+  if (out.pruned() && (out.time_dim < 1 || out.time_dim > kMaxCurveDim ||
+                       out.curve_grid < 2)) {
+    return fail(fmt("a pruned AdaLN of {} x {} (adaln_t_table) is not a "
+                    "curve this model reads (1 to {} wide)", out.curve_grid,
+                    out.time_dim, kMaxCurveDim)());
   }
   if (out.head_dim != 128) {
     return fail("only attention_head_dim 128 is supported (the steel "
@@ -2350,20 +2359,28 @@ MetalMiniMaxH3Transformer::tp_held_bytes(const std::string& dit_dir,
   };
   for (const std::string& nm : src.tensor_names()) {
     if (consumed(nm)) { continue; }
-    if (nm.find(".adaln_proj.") != std::string::npos ||
-        nm.rfind("norm_out.linear", 0) == 0) {
-      continue;
-    }
     bool refiner = false;
     const int L = h3_block_of_(nm, &refiner);
     if (L >= (refiner ? c.n_refiner : c.n_layers)) { continue; }
     const auto* ti = src.info(nm);
     if (ti == nullptr) { continue; }
+    if (nm.find(".adaln_proj.") != std::string::npos ||
+        nm.rfind("norm_out.linear", 0) == 0) {
+      // PRUNED (its own file's curve), every rank holds the AdaLN
+      // projections whole, as stored, in the trunk (load()'s `held`);
+      // they are never baked, so no tables below. Flash reads them from
+      // the stock DiT (curve_from), a set of its own.
+      if (c.pruned() && c.curve_from.empty() &&
+          nm.find(".adaln_proj.linear.") != std::string::npos) {
+        held += (std::size_t)ti->nbytes;
+      }
+      continue;
+    }
     std::size_t n = 1;
     for (auto d : ti->shape) { n *= (std::size_t)d; }
     const bool host = nm.rfind("time_embedder.", 0) == 0 ||
                       nm.rfind("endpoint_time_embedder.", 0) == 0 ||
-                      nm == "rope.inv_freq";
+                      nm == "rope.inv_freq" || nm == "adaln_t_table";
     const bool wide = ti->dtype == "BF16" || ti->dtype == "F16" ||
                       ti->dtype == "F32";
     const std::size_t b = host   ? n * sizeof(float)
@@ -2371,7 +2388,7 @@ MetalMiniMaxH3Transformer::tp_held_bytes(const std::string& dit_dir,
                                  : (std::size_t)ti->nbytes;
     (!refiner && L >= 0 ? blk[(std::size_t)L] : held) += b;
   }
-  held += adaln_table_bytes_for(c, bake_rows);
+  if (!c.pruned()) { held += adaln_table_bytes_for(c, bake_rows); }
   // Streaming, a rank holds no main block but the one a forward runs and
   // the one read under it (the per-block path: a rank's blocks are cuts,
   // never a slot's refill), so its floor is the rest and the two largest.
@@ -4459,7 +4476,8 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
     }
     return n_layers > 0 && L >= n_layers;
   };
-  // A PRUNED DiT's AdaLN modules: one f32 [D * 9] delta a projection,
+  // A PRUNED DiT's AdaLN modules: one f32 [D * (R + 1)] delta a
+  // projection (R the curve's width: 8, or Omni's 12),
   // whether the file carries factors or `.diff` / `.diff_b` -- held in
   // the trunk, streamed or not -- plus the patch scratch once.
   auto adaln_ = [](const std::string& n) {
@@ -4487,11 +4505,12 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
                        mod.find("norm_out") != std::string::npos;
       const std::size_t d =
           (std::size_t)(fin ? 2 * pruned->hidden : pruned->adaln_out());
-      fp.whole += d * 9 * 4;
+      fp.whole += d * (std::size_t)(pruned->time_dim + 1) * 4;
     }
     if (!deltas.empty()) {
       fp.whole += (std::size_t)std::max(pruned->adaln_out(),
-                                        2 * pruned->hidden) * 9 * 4;
+                                        2 * pruned->hidden) *
+                  (std::size_t)(pruned->time_dim + 1) * 4;
       patch = true;
     }
     // The released MLP, to the host in f32, for an adapter that moves
@@ -4675,12 +4694,14 @@ MetalMiniMaxH3Transformer::lora_footprint(const std::string& path,
     if ((L >= 0 && ends(".adaln_proj.linear.weight")) ||
         nm == "norm_out.linear.weight" ||
         nm == "final_layer.adaln_proj.linear.weight") {
+      const std::size_t rw =
+          pruned != nullptr && pruned->pruned() ? pruned->time_dim : 8;
       if (!ti->shape.empty()) {
-        fp.whole += (std::size_t)ti->shape[0] * 9 * 4;
+        fp.whole += (std::size_t)ti->shape[0] * (rw + 1) * 4;
       }
       if (!patch && pruned != nullptr && pruned->pruned()) {
         fp.whole += (std::size_t)std::max(pruned->adaln_out(),
-                                          2 * pruned->hidden) * 9 * 4;
+                                          2 * pruned->hidden) * (rw + 1) * 4;
         patch = true;
       }
     } else if (nm == "dwd_norm_out.linear.weight" ||
@@ -4939,8 +4960,9 @@ void
 MetalMiniMaxH3Transformer::curve_coords(const std::vector<float>& table,
                                         int knots,
                                         const std::vector<float>& t,
-                                        float* out)
+                                        float* out, int width)
 {
+  const std::size_t W = (std::size_t)width;
   for (std::size_t i = 0; i < t.size(); ++i) {
     // f32 throughout, as the reference's float tensors: pos = t * 1024,
     // lo = floor clamped to knots - 2, w = pos - lo.
@@ -4948,12 +4970,12 @@ MetalMiniMaxH3Transformer::curve_coords(const std::vector<float>& table,
     int lo = (int)std::floor(pos);
     lo = std::max(0, std::min(lo, knots - 2));
     const float w = pos - (float)lo;
-    const float* a = table.data() + (std::size_t)lo * 8;
-    const float* b = a + 8;
-    for (int k = 0; k < 8; ++k) {
+    const float* a = table.data() + (std::size_t)lo * W;
+    const float* b = a + W;
+    for (int k = 0; k < width; ++k) {
       // torch.lerp's two-sided form: exact at both ends.
       const float d = b[k] - a[k];
-      out[i * 8 + (std::size_t)k] =
+      out[i * W + (std::size_t)k] =
           w < 0.5f ? a[k] + w * d : b[k] - d * (1.0f - w);
     }
   }
@@ -5260,7 +5282,8 @@ MetalMiniMaxH3Transformer::pruned_mod_(ComputeEncoder& enc,
   // the bias in f32, slot by slot, into the patch scratch -- which the
   // projection then reads as F32. Serial dispatches on one encoder, so a
   // block's patch is read before the next block's overwrites it.
-  const std::size_t nw = (std::size_t)D * 8;
+  const int R = _cfg.time_dim;
+  const std::size_t nw = (std::size_t)D * R;
   bool first = true;
   // A slot's overwrites (pset, bind_sets_) are its difference from the
   // trunk's weight, added WHOLE -- at 1, not the slot's strength -- while
@@ -5298,6 +5321,7 @@ MetalMiniMaxH3Transformer::pruned_mod_(ComputeEncoder& enc,
   enc.set_function(res != nullptr ? _fn_pruned_res : _fn_pruned_mod);
   enc.set_buffer(0, out);
   if (res != nullptr) { enc.set_buffer(7, *res, res_off); }
+  enc.set_constant(res != nullptr ? 8 : 7, R);
   if (first) {
     enc.set_buffer(1, p.w);
     enc.set_buffer(2, p.b);
@@ -5310,7 +5334,7 @@ MetalMiniMaxH3Transformer::pruned_mod_(ComputeEncoder& enc,
   enc.set_constant(5, n_t);
   enc.set_constant(6, first ? p.dtype : 0);
   enc.dispatch({(unsigned)D, (unsigned)n_t, 1}, {256, 1, 1});
-  _flops.add(2ull * (std::uint64_t)D * 8 * (std::uint64_t)n_t);
+  _flops.add(2ull * (std::uint64_t)D * R * (std::uint64_t)n_t);
 }
 
 namespace {
@@ -5362,6 +5386,104 @@ chol_solve_(std::vector<double>& A, int n, double* B, int nrhs)
         v -= A[(std::size_t)k * n + i] * B[(std::size_t)k * nrhs + c];
       }
       B[(std::size_t)i * nrhs + c] = v / A[(std::size_t)i * n + i];
+    }
+  }
+  return true;
+}
+
+// The same system where it may be singular or nearly so: Cholesky when
+// every pivot stays above 1e-12 of the largest diagonal (the solve as
+// before, bit for bit), else the MINIMUM-NORM solution through A's
+// eigenvectors (cyclic Jacobi), directions under 1e-12 of the largest
+// eigenvalue dropped. An uncentred SVD table (EverWorld-Omni's 12-wide
+// curve) needs it: its trailing columns carry almost nothing, and the
+// curve's mean lies in its span as well as in the fit's constant column.
+bool
+spd_solve_(std::vector<double>& A, int n, double* B, int nrhs)
+{
+  double dmax = 0.0;
+  for (int j = 0; j < n; ++j) {
+    dmax = std::max(dmax, A[(std::size_t)j * n + j]);
+  }
+  if (!(dmax > 0.0)) { return false; }
+  {
+    std::vector<double> L = A;
+    bool ok = true;
+    for (int j = 0; j < n && ok; ++j) {
+      double d = L[(std::size_t)j * n + j];
+      for (int k = 0; k < j; ++k) {
+        d -= L[(std::size_t)j * n + k] * L[(std::size_t)j * n + k];
+      }
+      ok = d > 1e-12 * dmax;
+      if (!ok) { break; }
+      const double l = std::sqrt(d);
+      L[(std::size_t)j * n + j] = l;
+      for (int i = j + 1; i < n; ++i) {
+        double v = L[(std::size_t)i * n + j];
+        for (int k = 0; k < j; ++k) {
+          v -= L[(std::size_t)i * n + k] * L[(std::size_t)j * n + k];
+        }
+        L[(std::size_t)i * n + j] = v / l;
+      }
+    }
+    if (ok) { return chol_solve_(A, n, B, nrhs); }
+  }
+  // A = Q diag(w) Q^T.
+  std::vector<double> a = A, q((std::size_t)n * n, 0.0);
+  for (int i = 0; i < n; ++i) { q[(std::size_t)i * n + i] = 1.0; }
+  auto at = [&](int i, int j) -> double& { return a[(std::size_t)i * n + j]; };
+  for (int sweep = 0; sweep < 100; ++sweep) {
+    double off = 0.0;
+    for (int i = 0; i < n; ++i) {
+      for (int j = i + 1; j < n; ++j) { off += at(i, j) * at(i, j); }
+    }
+    if (off < 1e-30 * dmax * dmax) { break; }
+    for (int p = 0; p < n; ++p) {
+      for (int r = p + 1; r < n; ++r) {
+        if (std::fabs(at(p, r)) < 1e-300) { continue; }
+        const double th = (at(r, r) - at(p, p)) / (2.0 * at(p, r));
+        const double t = (th >= 0 ? 1.0 : -1.0) /
+                         (std::fabs(th) + std::sqrt(th * th + 1.0));
+        const double c = 1.0 / std::sqrt(t * t + 1.0), sn = t * c;
+        for (int k = 0; k < n; ++k) {
+          const double akp = at(k, p), akr = at(k, r);
+          at(k, p) = c * akp - sn * akr;
+          at(k, r) = sn * akp + c * akr;
+        }
+        for (int k = 0; k < n; ++k) {
+          const double apk = at(p, k), ark = at(r, k);
+          at(p, k) = c * apk - sn * ark;
+          at(r, k) = sn * apk + c * ark;
+        }
+        for (int k = 0; k < n; ++k) {
+          double& vp = q[(std::size_t)k * n + p];
+          double& vr = q[(std::size_t)k * n + r];
+          const double kp = vp, kr = vr;
+          vp = c * kp - sn * kr;
+          vr = sn * kp + c * kr;
+        }
+      }
+    }
+  }
+  double wmax = 0.0;
+  for (int i = 0; i < n; ++i) { wmax = std::max(wmax, at(i, i)); }
+  if (!(wmax > 0.0)) { return false; }
+  std::vector<double> y((std::size_t)n);
+  for (int c = 0; c < nrhs; ++c) {
+    for (int k = 0; k < n; ++k) {       // y = diag(w)^+ Q^T b
+      double v = 0.0;
+      for (int i = 0; i < n; ++i) {
+        v += q[(std::size_t)i * n + k] * B[(std::size_t)i * nrhs + c];
+      }
+      const double w = at(k, k);
+      y[(std::size_t)k] = w > 1e-12 * wmax ? v / w : 0.0;
+    }
+    for (int i = 0; i < n; ++i) {       // x = Q y
+      double v = 0.0;
+      for (int k = 0; k < n; ++k) {
+        v += q[(std::size_t)i * n + k] * y[(std::size_t)k];
+      }
+      B[(std::size_t)i * nrhs + c] = v;
     }
   }
   return true;
@@ -5436,24 +5558,29 @@ MetalMiniMaxH3Transformer::ensure_curve_basis_(std::string* err)
     }
     for (auto& f : fs) { f.get(); }
   }
-  // Least squares, S ~ [T | 1] X: the 9 x 9 normal matrix, X [9, M].
-  std::vector<double> A(81, 0.0), X((std::size_t)9 * M, 0.0);
+  // Least squares, S ~ [T | 1] X: the (R+1) x (R+1) normal matrix,
+  // X [R+1, M]. The constant column carries the curve's mean, which
+  // ComfyUI's centred table leaves out of T and an uncentred SVD
+  // (EverWorld-Omni's) puts in it; the fit takes either.
+  const int R = _cfg.time_dim, R1 = R + 1;
+  std::vector<double> A((std::size_t)R1 * R1, 0.0),
+      X((std::size_t)R1 * M, 0.0);
   for (int i = 0; i < n; ++i) {
-    double ta[9];
-    for (int k = 0; k < 8; ++k) {
-      ta[k] = _adaln_t_table[(std::size_t)knots[(std::size_t)i] * 8 + k];
+    double ta[kMaxCurveDim + 1];
+    for (int k = 0; k < R; ++k) {
+      ta[k] = _adaln_t_table[(std::size_t)knots[(std::size_t)i] * R + k];
     }
-    ta[8] = 1.0;
-    for (int a = 0; a < 9; ++a) {
-      for (int b = 0; b < 9; ++b) {
-        A[(std::size_t)a * 9 + b] += ta[a] * ta[b];
+    ta[R] = 1.0;
+    for (int a = 0; a < R1; ++a) {
+      for (int b = 0; b < R1; ++b) {
+        A[(std::size_t)a * R1 + b] += ta[a] * ta[b];
       }
       const float* row = S.data() + (std::size_t)i * M;
       double* x = X.data() + (std::size_t)a * M;
       for (int j = 0; j < M; ++j) { x[j] += ta[a] * (double)row[j]; }
     }
   }
-  if (!chol_solve_(A, 9, X.data(), M)) {
+  if (!spd_solve_(A, R1, X.data(), M)) {
     _basis = CurveBasis{};
     return no("the curve table is degenerate");
   }
@@ -5461,9 +5588,9 @@ MetalMiniMaxH3Transformer::ensure_curve_basis_(std::string* err)
   for (int i = 0; i < n; ++i) {
     const float* row = S.data() + (std::size_t)i * M;
     for (int j = 0; j < M; ++j) {
-      double fit = X[(std::size_t)8 * M + j];
-      for (int k = 0; k < 8; ++k) {
-        fit += _adaln_t_table[(std::size_t)knots[(std::size_t)i] * 8 + k] *
+      double fit = X[(std::size_t)R * M + j];
+      for (int k = 0; k < R; ++k) {
+        fit += _adaln_t_table[(std::size_t)knots[(std::size_t)i] * R + k] *
                X[(std::size_t)k * M + j];
       }
       rr += (row[j] - fit) * (row[j] - fit);
@@ -5480,26 +5607,26 @@ MetalMiniMaxH3Transformer::ensure_curve_basis_(std::string* err)
   CurveBasis b;
   b.mlp = M;
   b.residual = residual;
-  b.u.resize((std::size_t)M * 8);
+  b.u.resize((std::size_t)M * R);
   b.m.resize((std::size_t)M);
   for (int j = 0; j < M; ++j) {
-    for (int k = 0; k < 8; ++k) {
-      b.u[(std::size_t)j * 8 + k] = (float)X[(std::size_t)k * M + j];
+    for (int k = 0; k < R; ++k) {
+      b.u[(std::size_t)j * R + k] = (float)X[(std::size_t)k * M + j];
     }
-    b.m[(std::size_t)j] = (float)X[(std::size_t)8 * M + j];
+    b.m[(std::size_t)j] = (float)X[(std::size_t)R * M + j];
   }
-  // pinv = (U^T U)^-1 U^T, [8, M].
-  std::vector<double> G8(64, 0.0), Ut((std::size_t)8 * M);
+  // pinv = (U^T U)^-1 U^T, [R, M].
+  std::vector<double> G8((std::size_t)R * R, 0.0), Ut((std::size_t)R * M);
   for (int j = 0; j < M; ++j) {
-    for (int a = 0; a < 8; ++a) {
+    for (int a = 0; a < R; ++a) {
       Ut[(std::size_t)a * M + j] = X[(std::size_t)a * M + j];
-      for (int c = 0; c < 8; ++c) {
-        G8[(std::size_t)a * 8 + c] +=
+      for (int c = 0; c < R; ++c) {
+        G8[(std::size_t)a * R + c] +=
             X[(std::size_t)a * M + j] * X[(std::size_t)c * M + j];
       }
     }
   }
-  if (!chol_solve_(G8, 8, Ut.data(), M)) {
+  if (!spd_solve_(G8, R, Ut.data(), M)) {
     _basis = CurveBasis{};
     return no("the curve's basis is degenerate");
   }
@@ -5790,8 +5917,9 @@ MetalMiniMaxH3Transformer::bake_pruned_off_curve_(
       d[(std::size_t)j] =
           (double)silu_bf16_(er[j]) - (double)_basis.m[(std::size_t)j];
     }
-    double cc[8];
-    for (int k = 0; k < 8; ++k) {
+    double cc[kMaxCurveDim];
+    const int R = c.time_dim;
+    for (int k = 0; k < R; ++k) {
       const float* pk = _basis.pinv.data() + (std::size_t)k * M;
       double acc = 0.0;
       for (int j = 0; j < M; ++j) { acc += (double)pk[j] * d[(std::size_t)j]; }
@@ -5799,8 +5927,8 @@ MetalMiniMaxH3Transformer::bake_pruned_off_curve_(
     }
     for (int j = 0; j < M; ++j) {
       double r = d[(std::size_t)j];
-      for (int k = 0; k < 8; ++k) {
-        r -= (double)_basis.u[(std::size_t)j * 8 + k] * cc[k];
+      for (int k = 0; k < R; ++k) {
+        r -= (double)_basis.u[(std::size_t)j * R + k] * cc[k];
       }
       off += r * r;
       tot += d[(std::size_t)j] * d[(std::size_t)j];
@@ -5885,7 +6013,7 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
                                               std::string* err)
 {
   const Config& c = _cfg;
-  const int D = c.adaln_out(), FD = 2 * c.hidden;
+  const int D = c.adaln_out(), FD = 2 * c.hidden, R = c.time_dim;
   slot.pdelta.clear();
   slot.pdelta.resize((std::size_t)c.n_layers);
   slot.pdelta_final = SharedBuffer{};
@@ -5893,9 +6021,9 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
     SharedBuffer& b = L < 0 ? slot.pdelta_final : slot.pdelta[(std::size_t)L];
     const std::size_t d = (std::size_t)(L < 0 ? FD : D);
     if (b.empty()) {
-      b = _mc->make_shared_buffer(d * 9 * 4);
+      b = _mc->make_shared_buffer(d * (std::size_t)(R + 1) * 4);
       if (b.empty()) { return nullptr; }
-      std::memset(b.contents(), 0, d * 9 * 4);
+      std::memset(b.contents(), 0, d * (std::size_t)(R + 1) * 4);
     }
     return static_cast<float*>(b.contents());
   };
@@ -5938,7 +6066,7 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
       const bool shape_ok =
           ti != nullptr &&
           (is_w ? (ti->shape.size() == 2 && ti->shape[0] == d &&
-                   ti->shape[1] == 8)
+                   ti->shape[1] == R)
                 : (ti->shape.size() == 1 && ti->shape[0] == d));
       std::vector<float> v;
       if (L == -2 || !shape_ok || !to_host_f32_(*ws, _mc, nm, v)) {
@@ -5947,7 +6075,7 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
       }
       float* dst = delta(L);
       if (dst == nullptr) { return false; }
-      dst += is_w ? 0 : (std::size_t)d * 8;
+      dst += is_w ? 0 : (std::size_t)d * R;
       for (std::size_t i = 0; i < v.size(); ++i) { dst[i] += v[i]; }
       ++diffs;
     }
@@ -5979,13 +6107,13 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
         continue;
       }
       const int r = hf.rank, M = _basis.mlp;
-      std::vector<double> au((std::size_t)r * 8, 0.0), am((std::size_t)r, 0.0);
+      std::vector<double> au((std::size_t)r * R, 0.0), am((std::size_t)r, 0.0);
       for (int q = 0; q < r; ++q) {
         const float* a = hf.a.data() + (std::size_t)q * M;
         for (int j = 0; j < M; ++j) {
-          const float* u = _basis.u.data() + (std::size_t)j * 8;
-          for (int k = 0; k < 8; ++k) {
-            au[(std::size_t)q * 8 + k] += a[j] * u[k];
+          const float* u = _basis.u.data() + (std::size_t)j * R;
+          for (int k = 0; k < R; ++k) {
+            au[(std::size_t)q * R + k] += a[j] * u[k];
           }
           am[(std::size_t)q] += (double)a[j] * _basis.m[(std::size_t)j];
         }
@@ -5994,17 +6122,17 @@ MetalMiniMaxH3Transformer::bind_pruned_adaln_(lora::Adapter* ad,
       if (dst == nullptr) { return false; }
       for (int j = 0; j < d; ++j) {
         const float* bj = hf.b.data() + (std::size_t)j * r;
-        double w[8] = {0}, bb = 0.0;
+        double w[kMaxCurveDim] = {0}, bb = 0.0;
         for (int q = 0; q < r; ++q) {
-          for (int k = 0; k < 8; ++k) {
-            w[k] += bj[q] * au[(std::size_t)q * 8 + k];
+          for (int k = 0; k < R; ++k) {
+            w[k] += bj[q] * au[(std::size_t)q * R + k];
           }
           bb += bj[q] * am[(std::size_t)q];
         }
-        for (int k = 0; k < 8; ++k) {
-          dst[(std::size_t)j * 8 + k] += (float)w[k];
+        for (int k = 0; k < R; ++k) {
+          dst[(std::size_t)j * R + k] += (float)w[k];
         }
-        dst[(std::size_t)d * 8 + j] += (float)bb;
+        dst[(std::size_t)d * R + j] += (float)bb;
       }
       ++ported;
     }
@@ -6305,14 +6433,16 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
   slot.dwd_norm.clear();
   int n_sets = 0, dwd_head = 0;
   // An AdaLN overwrite as its difference from the trunk's own weight
-  // (and bias), f32 [d * 8 + d]: pruned_mod_ adds it at 1.
+  // (and bias), f32 [d * R + d]: pruned_mod_ adds it at 1. R the pruned
+  // curve's width -- an overwrite of another width is refused by shape.
+  const int RW = c.time_dim;
   auto pdiff = [&](int L) -> float* {
     SharedBuffer& b = L < 0 ? slot.pset_final : slot.pset[(std::size_t)L];
     const std::size_t d = (std::size_t)(L < 0 ? FD : D);
     if (b.empty()) {
-      b = _mc->make_shared_buffer(d * 9 * 4);
+      b = _mc->make_shared_buffer(d * (std::size_t)(RW + 1) * 4);
       if (b.empty()) { return nullptr; }
-      std::memset(b.contents(), 0, d * 9 * 4);
+      std::memset(b.contents(), 0, d * (std::size_t)(RW + 1) * 4);
     }
     return static_cast<float*>(b.contents());
   };
@@ -6348,14 +6478,15 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
         const bool fin = k == Kind::kFinW || k == Kind::kFinB;
         const bool w = k == Kind::kAdalnW || k == Kind::kFinW;
         const int d = fin ? FD : D;
-        if (!shape_is(nm, w ? std::vector<long>{d, 8}
+        if (!shape_is(nm, w ? std::vector<long>{d, RW}
                             : std::vector<long>{d})) {
-          return fail(fmt("{} is not [{}{}]", nm, d, w ? ", 8" : "")());
+          return fail(fmt("{} is not [{}{}]", nm, d,
+                          w ? fmt(", {}", RW)() : std::string())());
         }
         const PrunedAdaln& p =
             fin ? _final_padaln : _padaln[(std::size_t)L];
         const SharedBuffer& base = w ? p.w : p.b;
-        const std::size_t n = (std::size_t)d * (w ? 8 : 1);
+        const std::size_t n = (std::size_t)d * (w ? RW : 1);
         if (base.empty() || base.byte_size() < n) {
           return fail(fmt("the DiT holds no pruned AdaLN for {}", nm)());
         }
@@ -6368,7 +6499,7 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
         }
         float* dst = pdiff(fin ? -1 : L);
         if (dst == nullptr) { return fail("out of memory"); }
-        dst += w ? 0 : (std::size_t)d * 8;
+        dst += w ? 0 : (std::size_t)d * RW;
         for (std::size_t i = 0; i < n; ++i) {
           dst[i] = v[i] - trunk_f32(base, p.dtype, i);
         }
@@ -6465,17 +6596,18 @@ MetalMiniMaxH3Transformer::bind_sets_(const std::string& path,
       }
       case Kind::kDwdNormW: case Kind::kDwdNormB: {
         const bool w = k == Kind::kDwdNormW;
-        if (!shape_is(nm, w ? std::vector<long>{FD, 8}
+        if (!shape_is(nm, w ? std::vector<long>{FD, RW}
                             : std::vector<long>{FD})) {
-          return fail(fmt("{} is not [{}{}]", nm, FD, w ? ", 8" : "")());
+          return fail(fmt("{} is not [{}{}]", nm, FD,
+                          w ? fmt(", {}", RW)() : std::string())());
         }
         std::vector<float> v;
         if (!to_host_f32_(ws, _mc, nm, v)) {
           return fail(fmt("{} cannot be read", nm)());
         }
-        slot.dwd_norm.resize((std::size_t)FD * 9, 0.0f);
+        slot.dwd_norm.resize((std::size_t)FD * (RW + 1), 0.0f);
         std::copy(v.begin(), v.end(),
-                  slot.dwd_norm.begin() + (w ? 0 : (std::ptrdiff_t)FD * 8));
+                  slot.dwd_norm.begin() + (w ? 0 : (std::ptrdiff_t)FD * RW));
         break;
       }
       case Kind::kDwd: ++dwd_head; break;
@@ -9700,7 +9832,8 @@ MetalMiniMaxH3Transformer::load(std::shared_ptr<WeightSet> ws_in,
     if (deltas) {
       const std::size_t D =
           (std::size_t)std::max(cfg.adaln_out(), 2 * cfg.hidden);
-      m->_padaln_patch = mc->make_shared_buffer(D * 9 * 4);
+      m->_padaln_patch = mc->make_shared_buffer(
+          D * (std::size_t)(cfg.time_dim + 1) * 4);
       if (m->_padaln_patch.empty()) { return nullptr; }
     }
   }
@@ -11085,8 +11218,9 @@ MetalMiniMaxH3Transformer::time_embedding(const std::vector<float>& timesteps,
   if (_cfg.pruned() && !project) {
     std::vector<float> t(timesteps);
     for (float& v : t) { v = std::min(1.0f, std::max(0.0f, v)); }
-    out->assign((std::size_t)n_t * 8, 0.0f);
-    curve_coords(_adaln_t_table, _cfg.curve_grid, t, out->data());
+    out->assign((std::size_t)n_t * _cfg.time_dim, 0.0f);
+    curve_coords(_adaln_t_table, _cfg.curve_grid, t, out->data(),
+                 _cfg.time_dim);
     return true;
   }
   if (!mlp_embedding_(timesteps, endpoints, out)) { return false; }
@@ -11096,17 +11230,18 @@ MetalMiniMaxH3Transformer::time_embedding(const std::vector<float>& timesteps,
     // c = pinv (s - m). What it leaves off the curve is the bake's
     // (bake_adaln, pruned) -- of the same rounded s, so the two parts
     // add up to the released W s + b.
-    std::vector<float> pts((std::size_t)n_t * 8);
+    const int R = _cfg.time_dim;
+    std::vector<float> pts((std::size_t)n_t * R);
     for (int t = 0; t < n_t; ++t) {
       const float* e = out->data() + (std::size_t)t * D;
-      for (int k = 0; k < 8; ++k) {
+      for (int k = 0; k < R; ++k) {
         const float* pk = _basis.pinv.data() + (std::size_t)k * D;
         double acc = 0.0;
         for (int j = 0; j < D; ++j) {
           acc += (double)pk[j] *
                  ((double)silu_bf16_(e[j]) - (double)_basis.m[(std::size_t)j]);
         }
-        pts[(std::size_t)t * 8 + k] = (float)acc;
+        pts[(std::size_t)t * R + k] = (float)acc;
       }
     }
     *out = std::move(pts);
@@ -11263,8 +11398,8 @@ MetalMiniMaxH3Transformer::bake_adaln(
   // baked there is the part an adapted embedding leaves off the curve
   // (below), which only an adapter on the timestep MLP makes.
   if (c.pruned() && !pruned_projects_()) {
-    return fail("the pruned AdaLN reads 8 columns and is held from load; "
-                "nothing to bake");
+    return fail("the pruned AdaLN reads its curve's few columns and is held "
+                "from load; nothing to bake");
   }
   const int D = c.adaln_out();
   const int FD = 2 * c.hidden;
@@ -14409,24 +14544,25 @@ MetalMiniMaxH3Transformer::forward(const Step& in, std::string* err)
       }
       const std::vector<float>& wn = _lora[(std::size_t)ds].dwd_norm;
       const int FD = 2 * H;
-      if (wn.size() != (std::size_t)FD * 9 ||
-          pts.size() != (std::size_t)n_t * 8) {
+      const int R = c.time_dim;
+      if (wn.size() != (std::size_t)FD * (R + 1) ||
+          pts.size() != (std::size_t)n_t * R) {
         return fail("the DWD modulation does not fit this DiT");
       }
       _dwd_mod = _mc->make_shared_buffer((std::size_t)n_t * FD * 2);
       if (_dwd_mod.empty()) { return fail("DWD modulation allocation"); }
       auto* dm = static_cast<std::uint16_t*>(_dwd_mod.contents());
       for (int i = 0; i < n_t; ++i) {
-        float sv[8];
-        for (int k = 0; k < 8; ++k) {
+        float sv[kMaxCurveDim];
+        for (int k = 0; k < R; ++k) {
           const float pb = bf16_to_f32_(
-              f32_to_bf16_(pts[(std::size_t)i * 8 + (std::size_t)k]));
+              f32_to_bf16_(pts[(std::size_t)i * R + (std::size_t)k]));
           sv[k] = silu_bf16_(pb);
         }
         for (int n = 0; n < FD; ++n) {
-          float acc = wn[(std::size_t)FD * 8 + (std::size_t)n];
-          for (int k = 0; k < 8; ++k) {
-            acc += wn[(std::size_t)n * 8 + (std::size_t)k] * sv[k];
+          float acc = wn[(std::size_t)FD * R + (std::size_t)n];
+          for (int k = 0; k < R; ++k) {
+            acc += wn[(std::size_t)n * R + (std::size_t)k] * sv[k];
           }
           dm[(std::size_t)i * FD + (std::size_t)n] = f32_to_bf16_(acc);
         }

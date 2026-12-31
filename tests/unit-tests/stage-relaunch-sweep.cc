@@ -370,6 +370,9 @@ sweep_table_(size_t* n)
     {"model-quantize", "{}", true, "needs a model on disk; minutes per run"},
     {"model-eval", "{}", true, "needs a model + eval dataset on disk"},
     {"model-benchmark", "{}", true, "needs a model on disk; minutes per run"},
+    {"multi-chat", "{}", true,
+     "needs a language model on disk; requests arrive as commands"},
+    {"load-tensor", "{}", true, "needs a saved tensor file fixture"},
   };
   *n = sizeof kSweep / sizeof kSweep[0];
   return kSweep;

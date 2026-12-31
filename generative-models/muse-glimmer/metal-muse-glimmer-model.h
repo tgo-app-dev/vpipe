@@ -40,6 +40,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -115,6 +116,11 @@ public:
   // time): a verify's block of up to 16 rows is its decode rows bit for
   // bit.
   static constexpr int kFewRows = 16;
+  // ...and a forward of several SEGMENTS (a batched round's turns, each
+  // at most kFewRows rows) up to this many rows in all: the projections'
+  // decode-row kernels in pieces of kFewRows, the attention a segment at
+  // a time -- each row still its decode row.
+  static constexpr int kVerifyRows = 32;
 
   // Its working memory beside the weights: a prefill piece's buffers, the
   // widened weight, the logits rows, the paged K/V of `kv_tokens` at the
@@ -200,6 +206,46 @@ public:
   bool verify(ContextId cid, std::span<const std::int32_t> ids,
               std::vector<float>* logits);
   bool commit_verify(ContextId cid, int rows, int keep);
+  // SEVERAL CONTEXTS AT ONCE (a host decoding many clients): every
+  // context's draft in one command buffer, the drafter switched to each
+  // conversation's own cache in turn; then one forward() over their
+  // segments verifies them all (each row a decode row), and commit_at
+  // keeps a segment's first `keep` rows -- `row0` its first row among the
+  // forward's `tap_rows`.
+  struct DraftReq {
+    ContextId                  cid;
+    std::int32_t               anchor = -1;
+    int                        L = 0;          // anchor + drafts
+    std::vector<std::int32_t>* drafts = nullptr;
+  };
+  bool draft_many(std::span<const DraftReq> reqs);
+  // Where the last draft_many left request i's candidates (DFlash 2):
+  // the drafter's candidate row of its first draft position (last_cand_*
+  // / last_selector_hidden rows), or -1 where a later request's draft
+  // overwrote them (a forward each).
+  int draft_cand_row(std::size_t i) const {
+    return i < _draft_cand.size() ? _draft_cand[i] : -1;
+  }
+  // forward() without feeding the drafter (commit_at feeds what is kept)
+  bool verify_many(std::span<const Segment> segs,
+                   std::span<const std::int32_t> ids,
+                   std::vector<float>* logits);
+  bool commit_at(ContextId cid, int tap_rows, int row0, int rows, int keep);
+  // DRAFT TREES: a segment's rows may form a tree -- parent[row0 + r] the
+  // row (within its segment) row r follows, -1 its first (the anchor), a
+  // parent before its child. Each row runs as the decode row at its DEPTH
+  // does, reading its ancestors' keys (sdpa_paged_gqa_kbl128_g16_tree), so
+  // a kept row's bits are the decode's. Few rows only (a segment's at most
+  // kFewRows); false (nothing appended) otherwise. commit_path then keeps
+  // `path` (a segment's rows in order, path[0] == 0, each a child of the
+  // one before): their K/V and taps moved to the first path.size() slots,
+  // the rest rolled back, the drafter fed as commit_at feeds it.
+  bool verify_tree(std::span<const Segment> segs,
+                   std::span<const std::int32_t> ids,
+                   std::span<const int> parent,
+                   std::vector<float>* logits);
+  bool commit_path(ContextId cid, int tap_rows, int row0, int rows,
+                   std::span<const int> path);
   // A context released: the drafter forgets it if it followed it.
   void drop_context(ContextId cid);
 
@@ -246,12 +292,15 @@ private:
     metal_compute::SharedBuffer qh, ah, kh, vh; // T heads
     metal_compute::SharedBuffer fg, fu;         // T [rows, F]
     metal_compute::SharedBuffer ids, pos, pgt;
+    metal_compute::SharedBuffer tree, moves;    // int [rows][17], [2 rows]
+    metal_compute::SharedBuffer tmoves;         // the taps' moves
     metal_compute::SharedBuffer oacc, m, l;     // decode attention parts
     metal_compute::SharedBuffer deq;            // a widened weight
     metal_compute::SharedBuffer lrows, lg;      // the logits' rows
     metal_compute::SharedBuffer taps;           // T [nT, rows, H]
   };
-  bool ensure_scratch_(int rows, int logit_rows, int segs);
+  bool ensure_scratch_(int rows, int logit_rows, int segs,
+                       int tbl_pages = 1);
 
   Lin specialize_(std::uint32_t type, int N, int K,
                   metal_compute::SharedBuffer w) const;
@@ -311,7 +360,8 @@ private:
       _lib_sdpa, _lib_attn;
   metal_compute::ComputeFunction _fn_embed, _fn_rms, _fn_post_add,
       _fn_post_add_rms, _fn_heads, _fn_gate, _fn_swiglu, _fn_to_elt,
-      _fn_kv_write, _fn_dec_attn, _fn_dec_kbl, _fn_dec_merge, _fn_attn,
+      _fn_kv_write, _fn_dec_attn, _fn_dec_kbl, _fn_dec_kbl_tree,
+      _fn_kv_move, _fn_row_move, _fn_dec_merge, _fn_attn,
       _fn_attn_win, _fn_gemm, _fn_gemm32, _fn_mma, _fn_mma_deep,
       _fn_mma_tn2, _fn_q4u_pack, _fn_q4u_deq;
   std::unique_ptr<I8GemmContext> _i8;
@@ -327,7 +377,16 @@ private:
   // [rows 1-8 / 9-16] [elt / f32 out]; SK 1, 2, 4, 8, 16
   metal_compute::ComputeLibrary _lib_nax;
   metal_compute::ComputeFunction _fn_nq[5][2][2];
+  // a Q6_K linear's rows on the matrix units, its blocks read in place
+  // (beside the q4u ones: decode and verify rows alike); [sk][r16][f32].
+  // VPIPE_MUSE_NAX_Q6K=0 keeps the ALU GEMV (the A/B)
+  metal_compute::ComputeFunction _fn_nq6[5][2][2];
   bool nax_rows_() const;
+  // true where the Q6_K rows ran on the matrix units
+  bool nax_q6k_gemv_(metal_compute::ComputeEncoder& enc, const Lin& w,
+                     const metal_compute::SharedBuffer& x, std::size_t xoff,
+                     const metal_compute::SharedBuffer& y, std::size_t yoff,
+                     int M, bool f32, float scale, float cap);
   void nax_gemv_(metal_compute::ComputeEncoder& enc, const Lin& w,
                  const metal_compute::SharedBuffer& x, std::size_t xoff,
                  const metal_compute::SharedBuffer& y, std::size_t yoff,
@@ -343,16 +402,29 @@ private:
   std::unique_ptr<MetalDFlashDrafter> _dfl;
   std::unique_ptr<Hooks> _hooks;
   std::vector<int> _tap_layers;   // the residual after these layers
-  ContextId _dfl_cid{};           // the context the drafter follows
-  int _dfl_pos = 0;               // positions it has been fed
+  // The context whose cache the drafter holds now; the drafter keeps
+  // the other conversations' aside (select_context). Known: the
+  // contexts whose positions it has been fed.
+  ContextId _dfl_cid{};
+  std::set<std::uint64_t> _dfl_known;
+  void dfl_select_(ContextId cid, bool fresh);
   int _tap_rows = 0;              // rows the last forward tapped
   // A verify's kept rows not yet fed to the drafter: encoded into the next
   // command buffer (a draft's or a forward's, ahead of anything that
   // writes the taps) rather than one of its own and a wait
-  bool _ing = false;
-  int _ing_rows = 0, _ing_keep = 0, _ing_pos = 0;
+  struct Owed {
+    ContextId cid;
+    int tap_rows = 0, row0 = 0, keep = 0, pos = 0;
+  };
+  std::vector<Owed> _ing;
   void flush_ingest_(metal_compute::ComputeEncoder& enc);
   metal_compute::SharedBuffer _dids, _dout;   // a draft's ids
+  int _q6k_seen = 0, _q6k_nax = 0;   // (VPIPE_MUSE_PROFILE's counts)
+  bool _few = false;   // (forward_: every row a decode row; lin_ reads)
+  std::vector<int> _tree_par;   // verify_tree's parents (empty: a chain)
+  std::vector<int> _draft_cand;   // draft_many's candidate rows
+  std::vector<metal_compute::SharedBuffer> _dids_many;   // draft_many's
+  metal_compute::SharedBuffer _dcat;   // draft_many's blocks in one forward
 };
 
 }  // namespace vpipe::genai

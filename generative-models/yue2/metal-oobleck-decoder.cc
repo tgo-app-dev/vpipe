@@ -694,12 +694,25 @@ MetalOobleckDecoder::decode_cost(const Config& c, int core, int frames,
 std::size_t
 MetalOobleckDecoder::resident_bytes() const
 {
-  std::size_t b = _conv_in.w.byte_size() + _conv_out.w.byte_size() +
-                  _in_proj.w.byte_size();
+  // Every conv's weight and bias and every snake's two vectors: what the
+  // load holds (held_bytes' figure, which the plan books).
+  std::size_t b = 0;
+  auto conv = [&](const Conv& c) { b += c.w.byte_size() + c.b.byte_size(); };
+  auto snake = [&](const Snake& s) {
+    b += s.ealpha.byte_size() + s.rbeta.byte_size();
+  };
+  conv(_conv_in);
+  conv(_conv_out);
+  conv(_in_proj);
+  snake(_act_out);
   for (const Block& k : _blocks) {
-    b += k.up.w.byte_size();
+    snake(k.act);
+    conv(k.up);
     for (const ResUnit& u : k.res) {
-      b += u.c1.w.byte_size() + u.c2.w.byte_size();
+      snake(u.a1);
+      snake(u.a2);
+      conv(u.c1);
+      conv(u.c2);
     }
   }
   return b;

@@ -23,6 +23,9 @@ namespace {
 constexpr SpecExtra kPinsChoices[] = {
   {spec_key::kChoices, "all,chunk"},
 };
+constexpr SpecExtra kAllModesChoices[] = {
+  {spec_key::kChoices, "auto,on,off"},
+};
 
 const ConfigKey kAttrs[] = {
   {.key = "video_shift", .type = ConfigType::Real, .required = false,
@@ -195,6 +198,22 @@ const ConfigKey kAttrs[] = {
           "Union 2.0's ten at every fifth, the first release's five at "
           "every tenth",
    .def_str = ""},
+  {.key = "all_modes_trained", .type = ConfigType::String,
+   .required = false,
+   .doc = "whether the DiT was trained on every H3 mode in ONE checkpoint "
+          "-- EverWorld-Omni (T2VA, I2VA, FL2VA, Ref2VA and Compose2VA). "
+          "On: references on it are its own task, not FL2VA's zero-shot "
+          "Ref2VA-like mode, and keyframes / a guide BESIDE references "
+          "(Compose2VA) its trained layout -- generate-video's "
+          "`keyframes_with_references` defaults on. 'auto' (default): on "
+          "for a DiT file named everworld_omni*",
+   .def_str = "auto", .extra = kAllModesChoices},
+  {.key = "audio", .type = ConfigType::String, .required = false,
+   .doc = "the clip's soundtrack: 'generate' (default) makes it with the "
+          "picture; 'silent' holds the generated audio rows at zero, "
+          "clean, never stepped -- the video alone, as CodecOPSD's "
+          "Ref2VA student was trained and runs",
+   .def_str = "generate"},
   {.key = "controlnet_audio", .type = ConfigType::Bool, .required = false,
    .doc = "whether the ControlNet's hints reach the soundtrack's rows. "
           "Off (default), as the release trains and runs it: the "
@@ -499,6 +518,17 @@ MiniMaxH3ModelConfigStage::MiniMaxH3ModelConfigStage(
     }
   }
   _controlnet_audio = attr_bool("controlnet_audio");
+  _all_modes = attr_str("all_modes_trained");
+  _audio_mode = attr_str("audio");
+  if (_audio_mode != "generate" && _audio_mode != "silent") {
+    fail_config(fmt("MiniMaxH3ModelConfigStage('{}'): audio is '{}', not "
+                    "generate or silent", this->id(), _audio_mode));
+  }
+  if (!_all_modes.empty() && _all_modes != "auto" && _all_modes != "on" &&
+      _all_modes != "off") {
+    fail_config(fmt("MiniMaxH3ModelConfigStage('{}'): all_modes_trained is "
+                    "'{}', not auto, on or off", this->id(), _all_modes));
+  }
   {
     // Parsed here so a bad list fails the config, not the load.
     const std::string t = attr_str("controlnet_places");
@@ -752,6 +782,15 @@ MiniMaxH3ModelConfigStage::resolved_config() const
   if (!_linear_branch.empty()) {
     o.insert_or_assign("linear_branch",
                        FlexData::make_string(_linear_branch));
+  }
+  // Emitted only when said (`auto` / `generate` leave the consumer's
+  // default).
+  if (_audio_mode == "silent") {
+    o.insert_or_assign("audio", FlexData::make_string("silent"));
+  }
+  if (_all_modes == "on" || _all_modes == "off") {
+    o.insert_or_assign("all_modes_trained",
+                       FlexData::make_bool(_all_modes == "on"));
   }
   // Emitted only when SET, as the branch's key is; its three companions
   // ride with it.

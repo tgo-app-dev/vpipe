@@ -26,6 +26,8 @@
 #include "apple-silicon/metal-compute/compute-encoder.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "apple-silicon/metal-compute/shared-buffer.h"
+#include "generative-models/shared/fp8-expand.h"
+#include "generative-models/shared/fp8-layout.h"
 #include "generative-models/shared/sage-attention.h"
 
 #include <cstddef>
@@ -90,11 +92,25 @@ bool sage_pv8_at(const sage::Config& cfg, int step);
 // replaced for a linear, appended for an N-D stack (the routed experts).
 // Quantized along the LAST axis; each value scale * code + bias.
 std::string pack_part(const std::string& name, const char* part);
+//
+// A COMFYUI-QUANTIZED tensor (a `.comfy_quant` record beside it -- the
+// community packs of MAGI-2: int8 ConvRot, ConvRot W4A4, W4A8, NVFP4;
+// shared/fp8-layout.h reads each) is the other kind: `comfy` set, `f8`
+// how it is stored, `bits` 8 (int8) or 4 (the nibble formats), `group` 0.
+// Kept as stored and widened per call (shared/fp8-expand.h's Expander),
+// or converted into the held layout on a tier that holds one.
 struct PackInfo {
   int bits = 0;                   // 0: the tensor is not a pack
   int group = 0;
-  std::uint64_t bytes = 0;        // codes, scales and biases as stored
+  std::uint64_t bytes = 0;        // every part as stored
+  bool comfy = false;
+  fp8::Weight f8;
 };
+// What an [m x N, K] stacked projection holds at `tier`: the held layout
+// where the tier holds one at K, else a pack or ComfyUI tensor as stored
+// (`pk`), else bf16.
+std::uint64_t stack_bytes(int m, int N, int K, int tier,
+                          const PackInfo& pk);
 // A tensor's last axis as a model reads it: a pack's at its group of 64
 // (pack_of checks the rest at load), else as stored. 0 if missing.
 std::int64_t logical_cols(const MetalLlamaWeights& src,
@@ -118,19 +134,35 @@ struct Proj {
   metal_compute::SharedBuffer q, qs, qb;
   int bits = 0;                   // 0: not a pack
   int n = 0, k = 0;
+  // A ComfyUI-quantized slab kept as stored (PackInfo::comfy): its codes
+  // `q`, its scale `qs` (f32, a row's or one), its relative / block scales
+  // `qb` (W4A8, NVFP4) and the codebook; how they read (f8's fields).
+  bool comfy = false;
+  fp8::Weight f8;
+  metal_compute::SharedBuffer qcb;
+  // False: never the int8 route, whatever the tier -- held as stored (bf16,
+  // or a pack widened per call) and run dense. MAGI-2's split_linear: its
+  // output is what the router picks experts from, and an int8 activation
+  // there moves the picks (load_stacked / load_cut's `i8`).
+  bool i8 = true;
+  // A later slab of a ComfyUI stack whose one scale / codebook it shares
+  // with the first: not counted again in bytes().
+  bool shares = false;
   bool held() const noexcept { return gc != 0; }
   bool packed() const noexcept { return bits != 0 && gc == 0; }
   bool valid() const noexcept
   {
     return n > 0 && k > 0 &&
            (held()     ? !codes.empty() && !scales.empty()
-            : packed() ? !q.empty() && !qs.empty() && !qb.empty()
+            : packed() ? !q.empty() && !qs.empty() && (comfy || !qb.empty())
                        : !w.empty());
   }
   std::uint64_t bytes() const noexcept
   {
     return held()     ? codes.byte_size() + scales.byte_size()
-           : packed() ? q.byte_size() + qs.byte_size() + qb.byte_size()
+           : packed() ? q.byte_size() + qb.byte_size() +
+                            (shares && !f8.per_row ? 0 : qs.byte_size()) +
+                            (shares ? 0 : qcb.byte_size())
                       : w.byte_size();
   }
 };
@@ -169,9 +201,10 @@ class Gemms {
   // takes its width, else windows into its cached codes, scales and
   // biases, widened per call (into one scratch, made here at the widest
   // pack's [N, K] bf16 -- pack_scratch_bytes). False with `err`.
+  // `i8` false: the projection never takes the int8 route (Proj::i8).
   bool load_stacked(WeightSet& ws, const std::string& name, int m, int N,
                     int K, const std::string& key, std::vector<Proj>* out,
-                    std::string* err);
+                    std::string* err, bool i8 = true);
   // The widening scratch the packs kept as stored need: their widest [N, K]
   // at bf16 (0: none).
   std::uint64_t pack_scratch_bytes() const noexcept { return _wdeq_need; }
@@ -185,7 +218,19 @@ class Gemms {
   // with `err`.
   bool load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
                 const std::vector<std::pair<int, int>>& rows, int c0, int c1,
-                std::vector<Proj>* out, std::string* err);
+                std::vector<Proj>* out, std::string* err, bool i8 = true);
+
+  // THE 16-BIT ROWS (accel::kI8GemmAllRows false, the default). A
+  // sequence whose prompt and soundtrack rows sit beside the picture's
+  // runs those rows' projections in 16 bits and the picture's in int8:
+  // proj_rows' rows [r16, M) take the dense route on the projection's
+  // 16-bit weight -- the checkpoint's bf16 where it is held (the accurate
+  // tier), else the held layout widened back to bf16 (its weight's
+  // rounding stays, the activation's quantization goes). Settled BEFORE
+  // the first load: on a holding tier the widening scratch is then made at
+  // load, at the widest held projection (pack_scratch_bytes counts it).
+  void set_keep16(bool on) noexcept { _keep16 = on; }
+  bool keep16() const noexcept { return _keep16; }
 
   // y[M, N] = x[M, K] W[N, K]^T, bf16, byte offsets -- matmul2d from 64
   // rows on matrix cores, else the steel tiles, in row bands that keep each
@@ -211,6 +256,36 @@ class Gemms {
             const metal_compute::SharedBuffer& x, std::size_t x_off,
             const Proj& p, const metal_compute::SharedBuffer& y,
             std::size_t y_off, int M) const;
+  // ...rows [0, r16) through proj()'s route, rows [r16, M) in 16 bits
+  // (proj16). r16 >= M: proj().
+  void proj_rows(metal_compute::ComputeEncoder& enc,
+                 const metal_compute::SharedBuffer& x, std::size_t x_off,
+                 const Proj& p, const metal_compute::SharedBuffer& y,
+                 std::size_t y_off, int M, int r16) const;
+  // ...every row in 16 bits: dense on the bf16 weight, a pack widened or
+  // a held layout widened back first (into the one scratch).
+  void proj16(metal_compute::ComputeEncoder& enc,
+              const metal_compute::SharedBuffer& x, std::size_t x_off,
+              const Proj& p, const metal_compute::SharedBuffer& y,
+              std::size_t y_off, int M) const;
+
+  // THE ACTIVATION QUANTIZED BY THE CALLER (a norm or a gate fused into
+  // the quantizer). A held projection's activation layout: its group
+  // (Proj::gc -- I8GemmContext::kTokenGroup, or the fast tier's 256 / 512
+  // / 1024) and whether it is rotated (the fast tier always; the token
+  // tier unless token_plain). act_scratch hands out the context's
+  // activation codes [M, K] and scales for M rows at that group -- a
+  // caller writes them -- and proj_quantized then runs the held GEMM over
+  // them (false, nothing encoded, where M, K or the group are not the
+  // ones handed out, or the tier declines the shape).
+  bool act_rotated(int gc) const noexcept;
+  bool act_scratch(int M, int K, int gc, metal_compute::SharedBuffer* xq,
+                   metal_compute::SharedBuffer* as) const;
+  // Whether proj_quantized takes p over M rows (the GEMM's own limits).
+  bool quantized_accepts(const Proj& p, int M) const noexcept;
+  bool proj_quantized(metal_compute::ComputeEncoder& enc, const Proj& p,
+                      const metal_compute::SharedBuffer& y,
+                      std::size_t y_off, int M) const;
 
   // At the top of a forward, with no encoder open: the accurate tier's
   // split-K tuning of the shapes it met (a no-op otherwise).
@@ -270,7 +345,29 @@ class Gemms {
 
   metal_compute::ComputeLibrary _lib_gemm, _lib_mma, _lib_dq;
   metal_compute::ComputeFunction _fn_dq4, _fn_dq8;
+  // A ComfyUI-quantized tensor's widening (int8, W4A4 / W4A8, NVFP4).
+  fp8::Expander _f8x;
+  bool _f8x_ok = false;
+  // A ComfyUI tensor's parts read (`cached`: the set's entries, kept; else
+  // read uncached for a conversion) and widened whole into `dst`.
+  bool comfy_parts_(WeightSet& ws, const std::string& name,
+                    const PackInfo& pk, bool cached,
+                    metal_compute::SharedBuffer* q,
+                    metal_compute::SharedBuffer* s,
+                    metal_compute::SharedBuffer* r,
+                    metal_compute::SharedBuffer* cb, std::string* err);
+  bool comfy_widen_(metal_compute::ComputeEncoder& enc,
+                    const fp8::Weight& f8,
+                    const metal_compute::SharedBuffer& q,
+                    const metal_compute::SharedBuffer& s,
+                    const metal_compute::SharedBuffer& r,
+                    const metal_compute::SharedBuffer& cb,
+                    const metal_compute::SharedBuffer& dst, int N,
+                    int K) const;
   std::uint64_t _wdeq_need = 0;
+  bool _keep16 = false;
+  // The 16-bit rows' widening of a held layout, made at load (above).
+  bool need_wdeq_(std::uint64_t bytes, std::string* err);
   metal_compute::ComputeFunction _fn_dgemm, _fn_dgemm_bn64, _fn_mma_n128,
       _fn_mma_deep, _fn_mma_tn2, _fn_mma_n128_b, _fn_mma_deep_b;
   // A held layout widened back to bf16, for a GEMM its tier declines

@@ -10,6 +10,7 @@
 //                        subset of its layers) and that directory
 
 #include "minitest.h"
+#include <array>
 
 #include "apple-silicon/metal-compute/metal-compute.h"
 #include "common/flex-bag.h"
@@ -24,6 +25,12 @@
 #include "generative-models/magi2/magi2-refine.h"
 #include "generative-models/magi2/metal-magi2-turbo.h"
 #include "generative-models/magi2/magi2-audio.h"
+#include "generative-models/magi2/magi2-base.h"
+#include "generative-models/magi2/magi2-ear.h"
+#include "generative-models/magi2/magi2-references.h"
+#include "generative-models/vidu-s3/metal-vidu-s3-vae.h"
+#include "generative-models/qwen3/metal-qwen-vision.h"
+#include "generative-models/muse-glimmer/metal-muse-glimmer-vision.h"
 #include "generative-models/magi2/magi2-schedule.h"
 #include "generative-models/magi2/magi2-preview.h"
 #include "generative-models/magi2/magi2-family.h"
@@ -34,6 +41,8 @@
 #include "generative-models/video-host-ext.h"
 #include "generative-models/shared/accel-settings.h"
 #include "generative-models/magi2/magi2-layout.h"
+#include "generative-models/magi2/magi2-quantize.h"
+#include "generative-models/shared/fp8.h"
 #include "generative-models/video-model-registry.h"
 #include "generative-models/vae-model-registry.h"
 #include "generative-models/yue2/metal-oobleck-decoder.h"
@@ -53,6 +62,9 @@
 #include "stages/model-memory-host.h"
 #include "stages/model-detect.h"
 #include "stages/model-quantize-stage.h"
+#include "pipeline/stage-registry.h"
+#include "plugin/plugin-abi.h"
+#include "plugin/plugin-context.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/quantize/model-quantizer.h"
 #include "generative-models/quantize/safetensors-writer.h"
@@ -60,10 +72,12 @@
 #include <algorithm>
 #include <malloc/malloc.h>
 #include <chrono>
+#include <random>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
 #include <map>
+#include <set>
 #include <mutex>
 #include <cmath>
 #include <tuple>
@@ -216,17 +230,19 @@ force_golden_routes(genai::MetalMagi2Dit& dit, const fs::path& d,
   const auto& c = dit.config();
   const std::vector<int> ours = release_rows(s);
   const int n = (int)ours.size();
+  // Every head of the checkpoint (a rank's config runs its own alone).
+  const int Hm = c.moe_heads_total();
   for (std::size_t i = 0; i < la.size(); ++i) {
     const int li = (int)la.at(i).as_int(0);
     std::ifstream in(d / fmt("routes_{}.bin", li)(), std::ios::binary);
-    std::vector<int> ref((std::size_t)c.moe_heads * n * c.top_k);
+    std::vector<int> ref((std::size_t)Hm * n * c.top_k);
     in.read(reinterpret_cast<char*>(ref.data()),
             (std::streamsize)(ref.size() * 4));
     std::vector<int> picks(ref.size());
-    for (int h = 0; h < c.moe_heads; ++h) {
+    for (int h = 0; h < Hm; ++h) {
       for (int r = 0; r < n; ++r) {
         for (int j = 0; j < c.top_k; ++j) {
-          picks[((std::size_t)ours[r] * c.moe_heads + h) * c.top_k + j] =
+          picks[((std::size_t)ours[r] * Hm + h) * c.top_k + j] =
               ref[((std::size_t)h * n + r) * c.top_k + j];
         }
       }
@@ -406,6 +422,2460 @@ TEST(magi2, preview_dit_matches_reference)
     EXPECT_TRUE(dit->uses_nax_f32_gemms());
     EXPECT_TRUE(dit->nax_f32_gemm_dispatches() > 0);
   }
+}
+
+// MAGI-2 ITSELF (sand-ai/MAGI-2): tools/dump_magi2_base_golden.py's
+// `small` golden (VPIPE_MAGI2_BASE_GOLDEN) -- a synthetic DiT of the
+// release's structure (mm, mm, MoE, MoE, mm, mm; GQA, 2 MoE heads of 512).
+// The coordinates the release's data proxy writes, exactly; each case's
+// velocities with fp32's picks forced, within 1.25x the reference's own
+// bf16 distance from its fp32.
+namespace {
+
+struct BaseCase {
+  FlexData meta;
+  std::vector<float> video, audio, text, coords, tvals;
+  std::vector<float> vv32, va32, vvbf, vabf;
+  // The references (a r2v case): meta.refs's shapes, their latents.
+  std::vector<std::vector<float>> ref_audio, ref_image, ref_video;
+  std::vector<int> audio_n, audio_parent;
+  std::vector<std::array<int, 3>> image_thw, video_thw;
+};
+
+bool
+load_base_case(const fs::path& d, BaseCase* c)
+{
+  c->ref_audio.clear();
+  c->ref_image.clear();
+  c->ref_video.clear();
+  c->audio_n.clear();
+  c->audio_parent.clear();
+  c->image_thw.clear();
+  c->video_thw.clear();
+  c->meta = read_json(d / "meta.json");
+  if (!c->meta.is_object()) { return false; }
+  c->video = read_f32(d / "video.f32");
+  c->audio = read_f32(d / "audio.f32");
+  c->text = read_f32(d / "text.f32");
+  c->coords = read_f32(d / "coords.f32");
+  c->tvals = read_f32(d / "tvals.f32");
+  c->vv32 = read_f32(d / "vel_video_fp32.f32");
+  c->va32 = read_f32(d / "vel_audio_fp32.f32");
+  c->vvbf = read_f32(d / "vel_video_bf16.f32");
+  c->vabf = read_f32(d / "vel_audio_bf16.f32");
+  auto o = c->meta.as_object();
+  if (o.contains("refs")) {
+    const FlexData refs(o.at("refs"));
+    auto r = refs.as_object();
+    const FlexData au(r.at("audios")), im(r.at("images")),
+        vi(r.at("videos"));
+    int k = 0;
+    for (const FlexData& e : au.as_array()) {
+      c->audio_n.push_back((int)e.as_array()[0].as_int(0));
+      c->audio_parent.push_back((int)e.as_array()[1].as_int(-1));
+      c->ref_audio.push_back(read_f32(d / fmt("ref_audio_{}.f32", k++)()));
+    }
+    k = 0;
+    for (const FlexData& e : im.as_array()) {
+      c->image_thw.push_back({1, (int)e.as_array()[0].as_int(0),
+                              (int)e.as_array()[1].as_int(0)});
+      c->ref_image.push_back(read_f32(d / fmt("ref_image_{}.f32", k++)()));
+    }
+    k = 0;
+    for (const FlexData& e : vi.as_array()) {
+      c->video_thw.push_back({(int)e.as_array()[0].as_int(0),
+                              (int)e.as_array()[1].as_int(0),
+                              (int)e.as_array()[2].as_int(0)});
+      c->ref_video.push_back(read_f32(d / fmt("ref_video_{}.f32", k++)()));
+    }
+  }
+  return true;
+}
+
+// This model's row r -> the release's row: [video][pictures][clips]
+// [audio][soundtracks][text] against the release's [video][audio][text]
+// [soundtracks][pictures][clips] (identity without references).
+std::vector<int>
+base_release_rows(const genai::MetalMagi2Dit::Sample& s)
+{
+  const int V = s.T * s.H * s.W, A = s.audio_len, L = s.text_len;
+  const int RA = s.ref_audio_rows();
+  int RI = 0;
+  for (const auto& v : s.ref_images) { RI += v.t * v.h * v.w; }
+  const int RV = s.ref_video_rows() - RI;
+  // The release's offsets.
+  const int rA = V, rL = V + A, rRA = V + A + L, rRI = rRA + RA,
+            rRV = rRI + RI;
+  std::vector<int> m;
+  for (int i = 0; i < V; ++i) { m.push_back(i); }
+  for (int i = 0; i < RI; ++i) { m.push_back(rRI + i); }
+  for (int i = 0; i < RV; ++i) { m.push_back(rRV + i); }
+  for (int i = 0; i < A; ++i) { m.push_back(rA + i); }
+  for (int i = 0; i < RA; ++i) { m.push_back(rRA + i); }
+  for (int i = 0; i < L; ++i) { m.push_back(rL + i); }
+  return m;
+}
+
+genai::MetalMagi2Dit::Sample
+base_sample_of(const BaseCase& c)
+{
+  auto o = c.meta.as_object();
+  genai::MetalMagi2Dit::Sample s;
+  s.T = (int)o.at("T").as_int(0);
+  s.H = (int)o.at("H").as_int(0);
+  s.W = (int)o.at("W").as_int(0);
+  s.video = c.video.data();
+  s.audio_len = (int)o.at("A").as_int(0);
+  s.audio = c.audio.data();
+  s.text_len = (int)o.at("L").as_int(0);
+  s.text = c.text.data();
+  s.t = (float)o.at("t").as_real(0.0);
+  s.fps = (float)o.at("fps").as_real(25.0);
+  s.stride = (int)o.at("stride").as_int(4);
+  const int hw = s.H * s.W, nvg = s.T * hw;
+  s.frame_t.resize((std::size_t)s.T);
+  for (int f = 0; f < s.T; ++f) {
+    s.frame_t[(std::size_t)f] = c.tvals[(std::size_t)f * hw];
+  }
+  s.t_audio = s.audio_len > 0 ? c.tvals[(std::size_t)nvg] : -1.0f;
+  for (std::size_t k = 0; k < c.ref_audio.size(); ++k) {
+    s.ref_audios.push_back({c.ref_audio[k].data(), c.audio_n[k],
+                            c.audio_parent[k]});
+  }
+  for (std::size_t k = 0; k < c.ref_image.size(); ++k) {
+    s.ref_images.push_back({c.ref_image[k].data(), c.image_thw[k][0],
+                            c.image_thw[k][1], c.image_thw[k][2]});
+  }
+  for (std::size_t k = 0; k < c.ref_video.size(); ++k) {
+    s.ref_videos.push_back({c.ref_video[k].data(), c.video_thw[k][0],
+                            c.video_thw[k][1], c.video_thw[k][2]});
+  }
+  return s;
+}
+
+// The golden's picks (release row order), in this model's (`rows`: this
+// model's row -> the release's; empty: the same order).
+void
+force_base_routes(genai::MetalMagi2Dit& dit, const fs::path& d,
+                  const std::vector<int>& rows = {})
+{
+  for (int li : dit.config().layers) {
+    std::ifstream in(d / fmt("routes_{}.i32", li)(), std::ios::binary);
+    if (!in) { continue; }
+    in.seekg(0, std::ios::end);
+    std::vector<int> picks((std::size_t)in.tellg() / 4);
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(picks.data()),
+            (std::streamsize)(picks.size() * 4));
+    if (!rows.empty() && picks.size() % rows.size() == 0) {
+      const std::size_t per = picks.size() / rows.size();
+      std::vector<int> p(picks.size());
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        std::copy_n(picks.begin() + (long)((std::size_t)rows[i] * per),
+                    per, p.begin() + (long)(i * per));
+      }
+      picks = std::move(p);
+    }
+    dit.force_routes(li, std::move(picks));
+  }
+}
+
+}  // namespace
+
+// Each case of a base golden through `dit`: the layout's coordinates
+// exact, the velocities within `bar` x the reference's bf16 distance
+// from fp32 (fp32's routes forced).
+static bool
+run_base_cases(genai::MetalMagi2Dit& dit_ref,
+               const genai::MetalMagi2Dit::Config& cfg,
+               const fs::path& dir,
+               std::initializer_list<const char*> names, double bar,
+               std::vector<float>* all = nullptr,
+               std::vector<double>* errs = nullptr)
+{
+  genai::MetalMagi2Dit* dit = &dit_ref;
+  std::string err;
+  bool ok = true;
+  const std::vector<float> bands = genai::MetalMagi2Dit::base_bands(cfg);
+  for (const char* nm : names) {
+    BaseCase c;
+    if (!load_base_case(dir / nm, &c)) { continue; }
+    const genai::MetalMagi2Dit::Sample s = base_sample_of(c);
+    const genai::MetalMagi2Dit::Layout L =
+        genai::MetalMagi2Dit::layout_base(s, cfg, bands);
+    const std::vector<int> rows = base_release_rows(s);
+    std::size_t off = 0;
+    const std::size_t cd = (std::size_t)L.cdim;
+    const bool sized = L.coords.size() == c.coords.size() &&
+                       rows.size() * cd == c.coords.size();
+    for (std::size_t i = 0; sized && i < rows.size(); ++i) {
+      for (std::size_t j = 0; j < cd; ++j) {
+        if (L.coords[i * cd + j] != c.coords[(std::size_t)rows[i] * cd + j]) {
+          ++off;
+        }
+      }
+    }
+    std::printf("[magi2] %s: %d rows, %zu of %zu coordinates off\n", nm,
+                L.n, sized ? off : c.coords.size(), c.coords.size());
+    ok = ok && off == 0 && sized;
+    force_base_routes(*dit, dir / nm, rows);
+    std::vector<float> vv, va;
+    if (!dit->forward(s, &vv, &va, &err)) {
+      std::printf("[magi2] %s: %s\n", nm, err.c_str());
+      ok = false;
+      continue;
+    }
+    const double dv = rel(vv, c.vv32), da = rel(va, c.va32);
+    const double bv = rel(c.vvbf, c.vv32), ba = rel(c.vabf, c.va32);
+    if (all != nullptr) {
+      all->insert(all->end(), vv.begin(), vv.end());
+      all->insert(all->end(), va.begin(), va.end());
+    }
+    if (errs != nullptr) {
+      errs->push_back(dv / bv);
+      errs->push_back(da / ba);
+    }
+    std::printf("[magi2] %s: video %.5f (ref bf16 %.5f, %.2fx)  audio "
+                "%.5f (ref bf16 %.5f, %.2fx)\n", nm, dv, bv, dv / bv, da,
+                ba, da / ba);
+    ok = ok && dv <= bar * bv && da <= bar * ba;
+  }
+  return ok;
+}
+
+TEST(magi2, base_dit_matches_reference)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  if (!err.empty()) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(cfg.base);
+  std::printf("[magi2] base config: hidden %d, q/kv %d/%d, mid %d, %d "
+              "heads x %d experts top %d, expert %d, rope R %d\n",
+              cfg.hidden, cfg.n_q, cfg.n_kv, cfg.moe_mid(), cfg.moe_heads,
+              cfg.moe_experts, cfg.top_k, cfg.expert_inter, cfg.rope_r());
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(dit != nullptr);
+  if (dit == nullptr) { return; }
+  EXPECT_TRUE(run_base_cases(*dit, cfg, g, {"t2v", "i2v", "t2v_12"},
+                             1.25));
+}
+
+// MAGI-2 WITH REFERENCES (R2V) against the dumper's `r2v` case of the
+// small golden model: a standalone soundtrack, two pictures, a clip with
+// its own track and one without -- data_proxy.py's slots, each a second
+// past the last on the time axis and one position on the text axis. The
+// coordinates exact (row for row, this model's spans against the
+// release's order), the velocities within 1.25x the reference's bf16
+// distance with fp32's picks forced. And the references MATTER: the
+// same request without them moves the velocity far past that bar.
+//   VPIPE_MAGI2_BASE_REFS_GOLDEN  dump_magi2_base_golden.py small (r2v)
+TEST(magi2, base_references_match_reference)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REFS_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  ASSERT_TRUE(dit != nullptr);
+  if (dit == nullptr) { return; }
+  EXPECT_TRUE(run_base_cases(*dit, cfg, g, {"r2v"}, 1.25));
+  // Without the references (the clip's own rows, the same text).
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "r2v", &c));
+  genai::MetalMagi2Dit::Sample s = base_sample_of(c);
+  // A forward with references grows within the figure the family books
+  // for their ROWS (its sample: the references as one picture of that
+  // many rows -- their shapes do not move the figure).
+  {
+    int rv = 0, ra = 0;
+    for (const auto* refs : {&s.ref_images, &s.ref_videos}) {
+      for (const auto& v : *refs) { rv += v.t * v.h * v.w; }
+    }
+    for (const auto& a : s.ref_audios) { ra += a.n; }
+    genai::MetalMagi2Dit::Sample d = s;
+    d.ref_images = {{nullptr, 1, rv, 1}};
+    d.ref_videos.clear();
+    d.ref_audios = {{nullptr, ra, -1}};
+    const genai::MetalMagi2Dit::Layout L = genai::MetalMagi2Dit::
+        layout_base(d, cfg, genai::MetalMagi2Dit::base_bands(cfg));
+    const int inputs = cfg.video_c * (d.T * d.H * d.W + rv) +
+                       cfg.audio_c * (d.audio_len + ra) +
+                       cfg.text_c * d.text_len;
+    const std::size_t booked =
+        genai::MetalMagi2Dit::scratch_bytes(cfg, L.n, 1, inputs);
+    dit->release_scratch();
+    std::vector<float> v0, a0;
+    bool ok = false;
+    const std::size_t grew = device_peak_of_(
+        mc, [&] { ok = dit->forward(s, &v0, &a0, &err); });
+    ASSERT_TRUE(ok);
+    std::printf("[magi2] r2v forward (%d tokens, %d + %d reference rows) "
+                "allocated %.3f MB, booked %.3f MB\n", L.n, rv, ra,
+                grew / 1048576.0, booked / 1048576.0);
+    EXPECT_TRUE(grew <= booked);
+  }
+  EXPECT_TRUE(!s.ref_audios.empty() && !s.ref_images.empty() &&
+              !s.ref_videos.empty());
+  s.ref_audios.clear();
+  s.ref_images.clear();
+  s.ref_videos.clear();
+  std::vector<float> vv, va;
+  ASSERT_TRUE(dit->forward(s, &vv, &va, &err));
+  const double mv = rel(vv, c.vv32), ma = rel(va, c.va32);
+  const double bv = rel(c.vvbf, c.vv32), ba = rel(c.vabf, c.va32);
+  std::printf("[magi2] r2v without its references: video %.4f, audio "
+              "%.4f (%.0fx / %.0fx the bar)\n", mv, ma, mv / bv, ma / ba);
+  EXPECT_TRUE(mv > 4.0 * bv && ma > 4.0 * ba);
+}
+
+// MAGI-2's REFERENCE SOUNDTRACK ENCODER (EAR_VAE.encode + the latent
+// statistics) against the dumper's `ear-encode`: two 6 s waveforms read as
+// the release reads them (music, speech), fp32 on the host. The bar is the
+// float32 summation order: the encoder multiplies a rounding error ~10x a
+// block (f16 activations land 0.31 / 0.61 from fp32 -- recorded in the
+// golden), so ours is held to a small fraction of that. And held ==
+// booked.
+//   VPIPE_MAGI2_EAR_ENCODE_GOLDEN  dump_magi2_base_golden.py ear-encode
+//   VPIPE_MAGI2_EAR_DIR            earlab/EAR_VAE
+//   VPIPE_MAGI2_BASE_TEST_MODEL_PATH  sand-ai/MAGI-2 (the statistics)
+// The JOINT prompt of an R2V request (Qwen3.5's processor, transformers
+// 5.17, over a picture, a clip and a soundtrack): the media prepared as
+// the release does, ids and 3-D rotary positions identical, the vision
+// tower's features at the reference's bf16 distance from fp32.
+//   VPIPE_MAGI2_BASE_JOINT_GOLDEN  dump_magi2_base_golden.py joint
+//   VPIPE_MAGI2_BASE_TEXT_ENCODER  Qwen/Qwen3.5-27B (tokenizer + tower)
+TEST(magi2, base_joint_prompt_matches_the_processor)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_JOINT_GOLDEN");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEXT_ENCODER");
+  if (g == nullptr || m == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  const FFmpegLibraries* libs = sess.ffmpeg_libraries();
+  ASSERT_TRUE(mc != nullptr && libs != nullptr);
+  if (mc == nullptr || libs == nullptr) { return; }
+  auto tok = genai::Tokenizer::from_huggingface_json(
+      (fs::path(m) / "tokenizer.json").string(), nullptr);
+  genai::ModelLoader loader(&sess);
+  const auto mcfg = loader.load_config(m);
+  ASSERT_TRUE(tok != nullptr && mcfg.has_value());
+  if (tok == nullptr || !mcfg) { return; }
+  auto vcfg = genai::MetalQwenVisionEncoder::config_from(*mcfg);
+  vcfg.weight_prefix = "model.visual.";
+  vcfg.use_bf16 = true;
+  auto tower = genai::MetalQwenVisionEncoder::load(m, mc, vcfg);
+  ASSERT_TRUE(tower != nullptr);
+  if (tower == nullptr) { return; }
+  const auto& vc = tower->config();
+  const int factor = vc.patch_size * vc.spatial_merge;
+  const FlexData meta = read_json(fs::path(g) / "meta.json");
+  auto mo = meta.as_object();
+  int cases = 0;
+  for (const auto& kv : mo) {
+    const std::string name(kv.first);
+    const FlexData cm = kv.second;
+    auto c = cm.as_object();
+    const fs::path d = fs::path(g) / name;
+    std::vector<genai::magi2::refs::Group> groups;
+    std::string err;
+    ASSERT_TRUE(genai::magi2::refs::parse_groups(libs, c.at("groups"),
+                                                 &groups, &err));
+    if (!err.empty()) { std::printf("[magi2] %s\n", err.c_str()); }
+    std::vector<genai::magi2::BaseReference> refs;
+    std::vector<genai::MetalQwenVisionEncoder::Result> enc;
+    const FlexData vis = c.at("visuals");
+    auto va = vis.as_array();
+    std::size_t vi = 0;
+    for (const auto& G : groups) {
+      genai::magi2::BaseReference b;
+      using K = genai::magi2::BaseReference::Kind;
+      if (G.image.empty() && G.video.empty()) {
+        b.kind = K::kAudio;
+        refs.push_back(b);
+        continue;
+      }
+      const FlexData v = va.at(vi);
+      auto vo = v.as_object();
+      const FlexData grid = vo.at("grid");
+      auto ga = grid.as_array();
+      std::vector<std::uint8_t> rgb;
+      int H = 0, W = 0, F = 1;
+      double fps = 0.0;
+      bool prep = false;
+      if (!G.image.empty()) {
+        b.kind = K::kImage;
+        prep = genai::magi2::refs::qwen_image(
+            libs, G.image, factor, vc.min_pixels, vc.max_pixels, &rgb, &H,
+            &W, &err);
+      } else {
+        b.kind = K::kVideo;
+        prep = genai::magi2::refs::qwen_video_frames(
+            libs, G.video, factor, vc.temporal_patch, vc.video_min_pixels,
+            vc.video_max_pixels, &rgb, &F, &H, &W, &fps, &err);
+        // The clip's frames as the processor got them, byte for byte.
+        std::ifstream in(d / fmt("vis{}_rgb.u8", vi)(), std::ios::binary);
+        std::vector<std::uint8_t> want(
+            (std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        std::size_t off = 0;
+        for (std::size_t k = 0; k < std::min(want.size(), rgb.size()); ++k) {
+          off += want[k] != rgb[k];
+        }
+        std::printf("[magi2] %s clip: %d frames %dx%d at %.3f fps (want "
+                    "%d at %.3f), %zu of %zu bytes off\n", name.c_str(), F,
+                    W, H, fps, (int)vo.at("frames").as_int(0),
+                    vo.at("fps").as_real(0.0), off, want.size());
+        EXPECT_TRUE(want.size() == rgb.size() && off == 0);
+      }
+      ASSERT_TRUE(prep);
+      if (!prep) {
+        std::printf("[magi2] %s\n", err.c_str());
+        return;
+      }
+      const std::vector<float> want =
+          read_f32(d / fmt("vis{}_fp32.f32", vi)());
+      const double bar = vo.at("bf16").as_real(1.0);
+      auto features = [&](const genai::MetalQwenVisionEncoder::Result& r) {
+        std::vector<float> f((std::size_t)r.n_tokens * r.out_hidden);
+        const std::uint16_t* e =
+            static_cast<const std::uint16_t*>(r.embeddings.contents());
+        for (std::size_t k = 0; k < f.size(); ++k) {
+          std::uint32_t u = (std::uint32_t)e[k] << 16;
+          std::memcpy(&f[k], &u, 4);
+        }
+        return f;
+      };
+      if (b.kind == K::kImage) {
+        // Our decode is FFmpeg's, the release's Pillow's: the tower moves
+        // ~0.17 for 0.4 of a level on this photo (the release's own tower
+        // reads its FFmpeg decode 0.171 from its Pillow one). Said, not
+        // held; the tower is held on the picture Pillow decoded.
+        auto ours = tower->encode(rgb.data(), H, W);
+        std::printf("[magi2] %s picture through FFmpeg's decode: %.5f from "
+                    "fp32 (the decoders' difference)\n", name.c_str(),
+                    rel(features(ours), want));
+        const int sh = (int)vo.at("height").as_int(0);
+        const int sw = (int)vo.at("width").as_int(0);
+        std::ifstream in(d / fmt("vis{}_rgb.u8", vi)(), std::ios::binary);
+        std::vector<std::uint8_t> src(
+            (std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        ASSERT_TRUE(src.size() == (std::size_t)3 * sh * sw);
+        if (src.size() != (std::size_t)3 * sh * sw) { return; }
+        genai::MetalMuseGlimmerVisionEncoder::resize_u8(src.data(), sh, sw,
+                                                        rgb.data(), H, W);
+      }
+      auto r = b.kind == K::kImage ? tower->encode(rgb.data(), H, W)
+                                   : tower->encode_video(rgb.data(), F, H,
+                                                         W);
+      // The Result's grid is the patches'; the prompt's the merged one.
+      const bool grid_ok = r.grid_t == (int)ga.at(0).as_int(0) &&
+                           r.grid_h == (int)ga.at(1).as_int(0) &&
+                           r.grid_w == (int)ga.at(2).as_int(0);
+      EXPECT_TRUE(grid_ok);
+      b.mh = r.grid_h / vc.spatial_merge;
+      b.mw = r.grid_w / vc.spatial_merge;
+      b.cells = r.grid_t;
+      if (b.kind == K::kVideo) {
+        b.cell_seconds = genai::magi2::base_cell_seconds(F, fps);
+      }
+      // The tower against fp32.
+      const double rr = rel(features(r), want);
+      std::printf("[magi2] %s tower %zu: grid %dx%dx%d, %.5f from fp32 (ref "
+                  "bf16 %.5f, %.2fx)\n", name.c_str(), vi, r.grid_t,
+                  r.grid_h, r.grid_w, rr, bar, rr / bar);
+      EXPECT_TRUE(rr <= 1.25 * bar);
+      refs.push_back(b);
+      enc.push_back(std::move(r));
+      ++vi;
+    }
+    genai::magi2::BasePrompt bp;
+    ASSERT_TRUE(genai::magi2::base_prompt(
+        *tok, std::string(c.at("prompt").as_string()), refs, &bp, &err));
+    std::vector<std::int32_t> want_ids;
+    {
+      std::ifstream in(d / "ids.i32", std::ios::binary);
+      std::int32_t x;
+      while (in.read(reinterpret_cast<char*>(&x), 4)) { want_ids.push_back(x); }
+    }
+    std::vector<std::int32_t> want_pos;
+    {
+      std::ifstream in(d / "positions.i32", std::ios::binary);
+      std::int32_t x;
+      while (in.read(reinterpret_cast<char*>(&x), 4)) { want_pos.push_back(x); }
+    }
+    std::size_t first = 0;
+    while (first < want_ids.size() && first < bp.ids.size() &&
+           want_ids[first] == bp.ids[first]) {
+      ++first;
+    }
+    std::size_t pos_off = 0;
+    for (std::size_t k = 0; k < std::min(want_pos.size(),
+                                         bp.positions.size()); ++k) {
+      pos_off += want_pos[k] != bp.positions[k];
+    }
+    std::printf("[magi2] %s: %zu ids (want %zu, first difference %zu), "
+                "start %d (want %d), %zu of %zu positions off\n",
+                name.c_str(), bp.ids.size(), want_ids.size(), first,
+                bp.prompt_start, (int)c.at("prompt_start").as_int(0),
+                pos_off, want_pos.size());
+    EXPECT_TRUE(bp.ids == want_ids);
+    EXPECT_TRUE(bp.prompt_start == (int)c.at("prompt_start").as_int(0));
+    EXPECT_TRUE(bp.positions.size() == want_pos.size() && pos_off == 0);
+    ++cases;
+  }
+  EXPECT_TRUE(cases == 2);
+}
+
+// The DiT's references as the release prepares and encodes them: the
+// picture on its bucket (Pillow LANCZOS) and the clip at 12.5 fps on its
+// grid, byte for byte; their Wan2.2 latents (vae2_2.py in f32) at the
+// reference's bf16 distance from fp64.
+//   VPIPE_MAGI2_BASE_REFS_ENCODE_GOLDEN  dump_magi2_base_golden.py
+//                                        refs-encode
+//   VPIPE_MAGI2_WAN22_VAE                Wan2.2_VAE.pth
+// A rotated clip and a clip whose own track starts late or skips, against
+// the release's ffmpeg lines (references.py: prepare_reference_video,
+// load_reference_audio with own_track both ways). The frames turned
+// upright by the display matrix (90 degrees, and 180 with a flip), at the
+// displayed size -- BYTE-EXACT; the soundtracks with aresample's async
+// padding at the start and across a gap, sample for sample in length and
+// within resampler rounding in value. The golden's ffmpeg is the release's
+// (imageio's); ours is the libraries this build loads.
+//   VPIPE_MAGI2_BASE_ROTALIGN_GOLDEN  dump_magi2_base_golden.py rotalign
+TEST(magi2, base_rotated_clips_and_late_tracks_match_the_release)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_ROTALIGN_GOLDEN");
+  if (g == nullptr) { return; }
+  namespace R = genai::magi2::refs;
+  Session sess;
+  const FFmpegLibraries* libs = sess.ffmpeg_libraries();
+  ASSERT_TRUE(libs != nullptr);
+  if (libs == nullptr) { return; }
+  const FlexData meta = read_json(fs::path(g) / "meta.json");
+  auto mo = meta.as_object();
+  auto file = [&](const std::string& f) {
+    std::ifstream in(fs::path(g) / f, std::ios::binary);
+    return std::vector<char>((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+  };
+  const FlexData vids = mo.at("videos");
+  int k = 0;
+  for (const FlexData& v : vids.as_array()) {
+    auto o = v.as_object();
+    const std::string path(o.at("path").as_string());
+    const int T = (int)o.at("T").as_int(0), H = (int)o.at("H").as_int(0),
+              W = (int)o.at("W").as_int(0);
+    const std::vector<char> want = file(fmt("video{}.u8", k++)());
+    std::vector<std::uint8_t> rgb;
+    int t = 0, h = 0, w = 0;
+    std::string err;
+    const bool ok = R::prepare_video(libs, path, &rgb, &t, &h, &w, &err);
+    if (!ok) { std::printf("[magi2] %s: %s\n", path.c_str(), err.c_str()); }
+    ASSERT_TRUE(ok);
+    if (!ok) { continue; }
+    std::size_t off = rgb.size() == want.size() ? 0 : rgb.size();
+    for (std::size_t i = 0; rgb.size() == want.size() && i < rgb.size();
+         ++i) {
+      off += rgb[i] != (std::uint8_t)want[i];
+    }
+    std::printf("[magi2] %s: %dx%dx%d (release %dx%dx%d), %zu of %zu "
+                "bytes off\n", fs::path(path).filename().c_str(), t, w, h, T,
+                W, H, off, want.size());
+    EXPECT_TRUE(t == T && h == H && w == W && off == 0);
+  }
+  const FlexData auds = mo.at("audios");
+  for (const FlexData& a : auds.as_array()) {
+    auto o = a.as_object();
+    const std::string path(o.at("path").as_string());
+    const bool own = o.at("own").as_bool(false);
+    const int S = (int)o.at("S").as_int(0);
+    const std::vector<char> raw = file(std::string(o.at("file").as_string()));
+    std::vector<float> want(raw.size() / 4);
+    std::memcpy(want.data(), raw.data(), want.size() * 4);
+    std::vector<float> pcm;
+    int n = 0;
+    std::string err;
+    const double sec = o.at("seconds").as_real(R::kMaxSeconds);
+    const bool ok = R::load_audio(libs, path, own, &pcm, &n, &err, sec);
+    if (!ok) { std::printf("[magi2] %s: %s\n", path.c_str(), err.c_str()); }
+    ASSERT_TRUE(ok);
+    if (!ok) { continue; }
+    double num = 0.0, den = 0.0;
+    float worst = 0.0f;
+    if (n == S) {
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        const double d = (double)pcm[i] - want[i];
+        num += d * d;
+        den += (double)want[i] * want[i];
+        worst = std::max(worst, std::fabs((float)d));
+      }
+    }
+    // Where the release pads, the head is silence: count the leading
+    // silent samples on each side.
+    auto lead = [&](const std::vector<float>& x, int len) {
+      int z = 0;
+      while (z < len && x[z] == 0.0f && x[len + z] == 0.0f) { ++z; }
+      return z;
+    };
+    const double r = den > 0.0 ? std::sqrt(num / den) : 1.0;
+    std::printf("[magi2] %s %s, %g s: %d samples (release %d), leading "
+                "silence %d (release %d), rel-L2 %.2e, worst %.2e\n",
+                fs::path(path).filename().c_str(),
+                own ? "own track" : "plain", sec, n, S,
+                n == S ? lead(pcm, n) : -1, lead(want, S), r, worst);
+    EXPECT_TRUE(n == S && r < 2e-4);
+  }
+}
+
+TEST(magi2, base_reference_media_match_the_release)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REFS_ENCODE_GOLDEN");
+  const char* v = std::getenv("VPIPE_MAGI2_WAN22_VAE");
+  if (g == nullptr || v == nullptr) { return; }
+  namespace R = genai::magi2::refs;
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  const FFmpegLibraries* libs = sess.ffmpeg_libraries();
+  ASSERT_TRUE(mc != nullptr && libs != nullptr);
+  if (mc == nullptr || libs == nullptr) { return; }
+  const FlexData meta = read_json(fs::path(g) / "meta.json");
+  auto mo = meta.as_object();
+  auto bytes = [&](const char* f) {
+    std::ifstream in(fs::path(g) / f, std::ios::binary);
+    return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
+                                     std::istreambuf_iterator<char>());
+  };
+  auto off = [](const std::vector<std::uint8_t>& a,
+                const std::vector<std::uint8_t>& b) {
+    std::size_t n = a.size() == b.size() ? 0 : std::max(a.size(), b.size());
+    for (std::size_t k = 0; k < std::min(a.size(), b.size()); ++k) {
+      n += a[k] != b[k];
+    }
+    return n;
+  };
+  // The picture, from Pillow's decode (ours is FFmpeg's: said).
+  const FlexData im = mo.at("image");
+  auto io = im.as_object();
+  const int sh = (int)io.at("src_h").as_int(0);
+  const int sw = (int)io.at("src_w").as_int(0);
+  const std::vector<std::uint8_t> src = bytes("img_src.u8");
+  const std::vector<std::uint8_t> want_img = bytes("img_prep.u8");
+  ASSERT_TRUE(src.size() == (std::size_t)3 * sh * sw);
+  if (src.size() != (std::size_t)3 * sh * sw) { return; }
+  std::vector<std::uint8_t> img;
+  int H = 0, W = 0;
+  R::prepare_image_pixels(src.data(), sh, sw, &img, &H, &W);
+  std::printf("[magi2] picture %dx%d (want %dx%d), %zu of %zu bytes off\n",
+              W, H, (int)io.at("W").as_int(0), (int)io.at("H").as_int(0),
+              off(img, want_img), want_img.size());
+  EXPECT_TRUE(off(img, want_img) == 0);
+  {
+    std::vector<std::uint8_t> ff;
+    int fh = 0, fw = 0;
+    std::string err;
+    ASSERT_TRUE(R::prepare_image(libs, std::string(io.at("path").as_string()),
+                                 &ff, &fh, &fw, &err));
+    double mad = 0.0;
+    for (std::size_t k = 0; k < std::min(ff.size(), img.size()); ++k) {
+      mad += std::abs((int)ff[k] - (int)img[k]);
+    }
+    std::printf("[magi2] the same through FFmpeg's decode: %.3f levels "
+                "apart on average\n", mad / std::max<std::size_t>(1,
+                                                                  img.size()));
+  }
+  // The clip.
+  const FlexData vm = mo.at("video");
+  auto vo = vm.as_object();
+  std::vector<std::uint8_t> vid;
+  int T = 0, vh = 0, vw = 0;
+  std::string err;
+  ASSERT_TRUE(R::prepare_video(libs, std::string(vo.at("path").as_string()),
+                               &vid, &T, &vh, &vw, &err));
+  const std::vector<std::uint8_t> want_vid = bytes("vid_prep.u8");
+  std::printf("[magi2] clip %d frames %dx%d (want %d %dx%d), %zu of %zu "
+              "bytes off\n", T, vw, vh, (int)vo.at("T").as_int(0),
+              (int)vo.at("W").as_int(0), (int)vo.at("H").as_int(0),
+              off(vid, want_vid), want_vid.size());
+  EXPECT_TRUE(off(vid, want_vid) == 0);
+  // The encodes, from the release's pixels.
+  auto ws = genai::WeightSet::open(v, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  if (ws == nullptr) { return; }
+  auto vae = genai::MetalViduS3Vae::load(ws, nullptr, mc, &err, true);
+  ASSERT_TRUE(vae != nullptr);
+  if (vae == nullptr) {
+    std::printf("[magi2] %s\n", err.c_str());
+    return;
+  }
+  auto to_f = [](const std::uint8_t* p, std::size_t n) {
+    std::vector<float> f(n);
+    for (std::size_t k = 0; k < n; ++k) { f[k] = p[k] / 127.5f - 1.0f; }
+    return f;
+  };
+  {
+    const std::vector<float> x = to_f(want_img.data(), want_img.size());
+    const int h = H / 16, w = W / 16;
+    std::vector<float> lat((std::size_t)48 * h * w);
+    ASSERT_TRUE(vae->encode_image(x.data(), H, W, lat.data(), &err));
+    const double r = rel(lat, read_f32(fs::path(g) / "img_lat_fp64.f32"));
+    const double bar = io.at("bf16").as_real(1.0);
+    std::printf("[magi2] picture latent %.5f from fp64 (ref bf16 %.5f, "
+                "%.2fx)\n", r, bar, r / bar);
+    EXPECT_TRUE(r <= 1.25 * bar);
+  }
+  {
+    const int Tw = (int)vo.at("T").as_int(0);
+    const int h = vh / 16, w = vw / 16, Tz = (Tw - 1) / 4 + 1;
+    const std::size_t plane = (std::size_t)vh * vw;
+    std::vector<float> lat((std::size_t)48 * Tz * h * w);
+    ASSERT_TRUE(vae->encode_begin(vh, vw, &err));
+    std::vector<float> chunk, out((std::size_t)48 * h * w);
+    for (int t0 = 0, z = 0; t0 < Tw; ++z) {
+      const int n = t0 == 0 ? 1 : 4;
+      chunk.assign((std::size_t)3 * n * plane, 0.0f);
+      for (int c = 0; c < 3; ++c) {
+        for (int f = 0; f < n; ++f) {
+          const std::uint8_t* p =
+              want_vid.data() + ((std::size_t)(t0 + f) * 3 + c) * plane;
+          float* q = chunk.data() + ((std::size_t)c * n + f) * plane;
+          for (std::size_t k = 0; k < plane; ++k) {
+            q[k] = p[k] / 127.5f - 1.0f;
+          }
+        }
+      }
+      ASSERT_TRUE(vae->encode_chunk(chunk.data(), n, out.data(), &err));
+      for (int c = 0; c < 48; ++c) {
+        std::memcpy(lat.data() + ((std::size_t)c * Tz + z) * h * w,
+                    out.data() + (std::size_t)c * h * w,
+                    (std::size_t)h * w * 4);
+      }
+      t0 += n;
+    }
+    vae->encode_end();
+    const double r = rel(lat, read_f32(fs::path(g) / "vid_lat_fp64.f32"));
+    const double bar = vo.at("bf16").as_real(1.0);
+    std::printf("[magi2] clip latent [48, %d, %d, %d] %.5f from fp64 (ref "
+                "bf16 %.5f, %.2fx)\n", Tz, h, w, r, bar, r / bar);
+    EXPECT_TRUE(r <= 1.25 * bar);
+  }
+}
+
+TEST(magi2, the_ear_encoder_matches_the_release)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_EAR_ENCODE_GOLDEN");
+  const char* ed = std::getenv("VPIPE_MAGI2_EAR_DIR");
+  const char* md = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (g == nullptr || ed == nullptr || md == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const fs::path ck = fs::path(ed) / "pretrained_weight" / "ear_vae_44k.pyt";
+  auto ws = genai::WeightSet::open(ck.string(), nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  if (ws == nullptr) { return; }
+  std::string err;
+  auto enc = genai::magi2::EarEncoder::load(
+      ws, (fs::path(md) / "audio_latent_stats.safetensors").string(), mc,
+      &err);
+  if (!enc) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(enc != nullptr);
+  if (!enc) { return; }
+  const std::size_t held = enc->resident_bytes();
+  const std::size_t booked = genai::magi2::EarEncoder::held_bytes(ws->src());
+  std::printf("[magi2] EAR encoder held %zu, booked %zu\n", held, booked);
+  EXPECT_TRUE(held == booked);
+  const FlexData meta = read_json(fs::path(g) / "meta.json");
+  for (const char* nm : {"music", "speech"}) {
+    const fs::path d = fs::path(g) / nm;
+    auto o = FlexData(meta.as_object().at(nm));
+    const auto pcm = read_f32(d / "pcm.f32");
+    const int S = (int)o.as_object().at("samples").as_int(0);
+    std::vector<float> lat;
+    const auto t0 = std::chrono::steady_clock::now();
+    ASSERT_TRUE(enc->encode(pcm.data(), S, &lat, &err));
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    const auto f32 = read_f32(d / "latent_fp32.f32");
+    const double e = rel(lat, f32);
+    const double b16 = o.as_object().at("bar_f16").as_real(0.0);
+    std::printf("[magi2] EAR encode %s: %d frames, %.6f from fp32 (f16 "
+                "activations %.4f), %.0f ms\n", nm,
+                genai::magi2::EarEncoder::encoded_frames(S), e, b16, ms);
+    EXPECT_TRUE(lat.size() == f32.size() && e < 0.01);
+    // The soundtrack as references.py loads it (ffmpeg's resample to
+    // 44.1 kHz stereo, -31 dB RMS at most), from the file.
+    auto mo = meta.as_object();
+    if (o.as_object().contains("path") && mo.contains("seconds")) {
+      Session s2;
+      std::vector<float> mine;
+      int ms2 = 0;
+      ASSERT_TRUE(genai::magi2::refs::load_audio(
+          s2.ffmpeg_libraries(),
+          std::string(o.as_object().at("path").as_string()), false, &mine,
+          &ms2, &err, mo.at("seconds").as_real(0.0)));
+      const double ea = rel(mine, pcm);
+      double worst = 0.0;
+      for (std::size_t k = 0; k < std::min(mine.size(), pcm.size()); ++k) {
+        worst = std::max(worst, (double)std::fabs(mine[k] - pcm[k]));
+      }
+      std::printf("[magi2] the soundtrack loaded from %s: %d samples (want "
+                  "%d), %.2e from the release's, worst %.2e\n", nm, ms2, S,
+                  ea, worst);
+      // Not bit for bit: the release's ffmpeg stops reading at the cut
+      // (its resampler flushes there), this resamples the file and cuts,
+      // and a resample from 48 kHz reads a few 1e-5 apart.
+      EXPECT_TRUE(ms2 == S && ea < 2e-4);
+    }
+  }
+}
+
+// MAGI-2's WHOLE LOOP (magi2::base::run) against the dumper's `loop`: 3
+// Euler steps on the small golden model from the release's seeded noise,
+// text- and image-to-video (frame 0 held clean at t 0), fp32's picks
+// forced each step; the final latents within 1.25x the reference's bf16
+// distance, and the held frame the picture to the bit. And the live
+// preview's hooks: asked each step, built where wanted, the last one the
+// clip to the bit.
+//   VPIPE_MAGI2_BASE_GOLDEN       the small golden (the model)
+//   VPIPE_MAGI2_BASE_LOOP_GOLDEN  dump_magi2_base_golden.py loop
+TEST(magi2, base_loop_is_the_releases)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  const char* lg = std::getenv("VPIPE_MAGI2_BASE_LOOP_GOLDEN");
+  if (g == nullptr || lg == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  ASSERT_TRUE(dit != nullptr);
+  if (dit == nullptr) { return; }
+  for (const char* nm : {"t2v", "i2v"}) {
+    const fs::path d = fs::path(lg) / nm;
+    const FlexData meta = read_json(d / "meta.json");
+    auto o = meta.as_object();
+    genai::magi2::base::Run r;
+    r.T = (int)o.at("T").as_int(0);
+    r.h = (int)o.at("H").as_int(0);
+    r.w = (int)o.at("W").as_int(0);
+    r.audio_len = (int)o.at("A").as_int(0);
+    r.steps = (int)o.at("steps").as_int(0);
+    r.fps = o.at("fps").as_real(25.0);
+    r.seed = (std::uint64_t)o.at("seed").as_int(0);
+    const std::vector<float> text = read_f32(d / "text.f32");
+    r.text = text.data();
+    r.text_len = (int)o.at("L").as_int(0);
+    std::vector<float> ff;
+    if (o.at("i2v").as_bool(false)) {
+      ff = read_f32(d / "first_frame.f32");
+      r.first_frame = ff.data();
+    }
+    r.before_step = [&](int i) {
+      for (int li : dit->config().layers) {
+        std::ifstream in(d / fmt("routes_{}_{}.i32", i, li)(),
+                         std::ios::binary);
+        if (!in) { continue; }
+        in.seekg(0, std::ios::end);
+        std::vector<int> picks((std::size_t)in.tellg() / 4);
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(picks.data()),
+                (std::streamsize)(picks.size() * 4));
+        dit->force_routes(li, std::move(picks));
+      }
+    };
+    // The live preview: asked once a step (every other answered no), each
+    // yes handed the step's clean estimate; the last step's IS the clip
+    // (x - t v at the final t is the step to 0), its frame 0 the picture.
+    std::vector<int> asked, built;
+    std::vector<float> last;
+    r.preview_wanted = [&](int s, int n) {
+      asked.push_back(s);
+      return s % 2 == 0 || s == n;
+    };
+    r.preview = [&](int s, int, const std::vector<float>& x0) {
+      built.push_back(s);
+      last = x0;
+    };
+    std::vector<float> vid, aud;
+    ASSERT_TRUE(genai::magi2::base::run(*dit, r, &vid, &aud, &err));
+    std::vector<int> want_asked, want_built;
+    for (int s = 1; s <= r.steps; ++s) {
+      want_asked.push_back(s);
+      if (s % 2 == 0 || s == r.steps) { want_built.push_back(s); }
+    }
+    EXPECT_TRUE(asked == want_asked && built == want_built);
+    EXPECT_TRUE(last == vid);
+    const auto v32 = read_f32(d / "video_fp32.f32");
+    const auto a32 = read_f32(d / "audio_fp32.f32");
+    const auto vbf = read_f32(d / "video_bf16.f32");
+    const auto abf = read_f32(d / "audio_bf16.f32");
+    const double dv = rel(vid, v32), da = rel(aud, a32);
+    const double bv = rel(vbf, v32), ba = rel(abf, a32);
+    bool held = true;
+    if (!ff.empty()) {
+      const std::size_t HW = (std::size_t)r.h * r.w;
+      for (int ch = 0; held && ch < cfg.video_c; ++ch) {
+        held = std::equal(ff.begin() + (long)(ch * HW),
+                          ff.begin() + (long)((ch + 1) * HW),
+                          vid.begin() + (long)(ch * r.T * HW));
+      }
+    }
+    std::printf("[magi2] loop %s: video %.5f (ref bf16 %.5f, %.2fx)  audio "
+                "%.5f (ref bf16 %.5f, %.2fx)%s\n", nm, dv, bv, dv / bv, da,
+                ba, da / ba, ff.empty() ? "" : held ? ", frame 0 held"
+                                                     : ", frame 0 MOVED");
+    EXPECT_TRUE(dv <= 1.25 * bv && da <= 1.25 * ba && held);
+  }
+}
+
+// MAGI-2's ROOT and its parts, in both layouts: the release's ckpt/
+// siblings and model-fetch's <org>/<repo> -- built from empty files (the
+// root's index naming its tensors), so no weights are needed.
+TEST(magi2, base_layout_finds_its_parts)
+{
+  const fs::path t =
+      fs::temp_directory_path() / fmt("magi2-layout-{}", ::getpid())();
+  fs::remove_all(t);
+  auto touch = [](const fs::path& p, const std::string& body = "") {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p) << body;
+  };
+  const std::string index =
+      "{\"weight_map\": {\"pre_adapter.video_embedder.weight\": \"a\", "
+      "\"block.layers.0.mhc_attn.proj.weight\": \"a\"}}";
+  // The release's ckpt/ layout.
+  const fs::path ck = t / "ckpt";
+  touch(ck / "base" / "model.safetensors.index.json", index);
+  touch(ck / "base" / "audio_latent_stats.safetensors");
+  touch(ck / "turbo_vae" / "model.safetensors");
+  touch(ck / "ear_vae" / "pretrained_weight" / "ear_vae_44k.pyt");
+  touch(ck / "text_encoder" / "model.safetensors.index.json");
+  touch(ck / "vae" / "Wan2.2_VAE.pth");
+  genai::magi2::BaseLayout l;
+  EXPECT_TRUE(genai::magi2::resolve_base_layout((ck / "base").string(), &l));
+  EXPECT_TRUE(l.turbo == (ck / "turbo_vae").string() &&
+              l.ear == (ck / "ear_vae" / "pretrained_weight" /
+                        "ear_vae_44k.pyt").string() &&
+              l.text_encoder == (ck / "text_encoder").string() &&
+              l.wan_vae == (ck / "vae" / "Wan2.2_VAE.pth").string());
+  // model-fetch's layout; the encoder's tokenizer alone does not count.
+  const fs::path m = t / "models";
+  touch(m / "sand-ai" / "MAGI-2" / "model.safetensors.index.json", index);
+  touch(m / "sand-ai" / "MAGI-2" / "audio_latent_stats.safetensors");
+  touch(m / "sand-ai" / "MAGI-2-TurboVAED" / "model.safetensors");
+  touch(m / "earlab" / "EAR_VAE" / "pretrained_weight" / "ear_vae_44k.pyt");
+  touch(m / "Qwen" / "Qwen3.5-27B" / "tokenizer.json");
+  genai::magi2::BaseLayout l2;
+  EXPECT_TRUE(genai::magi2::resolve_base_layout(
+      (m / "sand-ai" / "MAGI-2").string(), &l2));
+  EXPECT_TRUE(l2.turbo == (m / "sand-ai" / "MAGI-2-TurboVAED").string() &&
+              !l2.ear.empty() && l2.text_encoder.empty() &&
+              l2.wan_vae.empty());
+  // Neither a preview root nor a stats-less copy is MAGI-2's.
+  touch(t / "bare" / "model.safetensors.index.json", index);
+  EXPECT_TRUE(!genai::magi2::is_base_root((t / "bare").string()));
+  EXPECT_TRUE(!genai::magi2::is_root((ck / "base").string()));
+  fs::remove_all(t);
+}
+
+// MAGI-2's PARTS GIVEN APART (feature magi2-parts/1): a host keeping
+// models in two places -- the checkpoint on one drive, a part on another
+// -- names where each part is. Named, a part is read from there and never
+// searched for beside the checkpoint (a copy there is passed over); a
+// named path holding nothing leaves the part absent and says so; unnamed,
+// the search is as it was. Empty files: no weights anywhere.
+TEST(magi2, base_parts_given_apart_are_read_there)
+{
+  const fs::path t =
+      fs::temp_directory_path() / fmt("magi2-parts-{}", ::getpid())();
+  fs::remove_all(t);
+  auto touch = [](const fs::path& p, const std::string& body = "") {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p) << body;
+  };
+  const std::string index =
+      "{\"weight_map\": {\"pre_adapter.video_embedder.weight\": \"a\", "
+      "\"block.layers.0.mhc_attn.proj.weight\": \"a\"}}";
+  // The slow drive: the checkpoint, beside it its own copies of the turbo
+  // decoder, the EAR VAE and the text encoder -- no Wan2.2 VAE, no
+  // refiner.
+  const fs::path a = t / "dock" / "models";
+  const fs::path root = a / "sand-ai" / "MAGI-2";
+  touch(root / "model.safetensors.index.json", index);
+  touch(root / "audio_latent_stats.safetensors");
+  touch(a / "sand-ai" / "MAGI-2-TurboVAED" / "model.safetensors");
+  touch(a / "earlab" / "EAR_VAE" / "pretrained_weight" / "ear_vae_44k.pyt");
+  touch(a / "Qwen" / "Qwen3.5-27B" / "model.safetensors.index.json");
+  // The internal drive: every part.
+  const fs::path b = t / "internal" / "models";
+  const fs::path b_turbo = b / "sand-ai" / "MAGI-2-TurboVAED";
+  const fs::path b_ear_dir = b / "earlab" / "EAR_VAE";
+  const fs::path b_ear = b_ear_dir / "pretrained_weight" / "ear_vae_44k.pyt";
+  const fs::path b_wan_dir = b / "Wan-AI" / "Wan2.2-TI2V-5B";
+  const fs::path b_wan = b_wan_dir / "Wan2.2_VAE.pth";
+  const fs::path b_te = b / "Qwen" / "Qwen3.5-27B";
+  const fs::path b_ref = b / "sand-ai" / "MAGI-2-preview";
+  touch(b_turbo / "model.safetensors");
+  touch(b_ear);
+  touch(b_wan);
+  touch(b_te / "model.safetensors.index.json");
+  touch(b_ref / "refiner" / "model.safetensors.index.json");
+  namespace M = genai::magi2;
+  const std::string r = root.string();
+
+  // None named: the search, as before.
+  M::BaseLayout l0, l0b;
+  EXPECT_TRUE(M::resolve_base_layout(r, M::BaseParts{}, &l0) &&
+              M::resolve_base_layout(r, &l0b));
+  EXPECT_TRUE(l0.turbo == l0b.turbo && l0.ear == l0b.ear &&
+              l0.text_encoder == l0b.text_encoder &&
+              l0.wan_vae == l0b.wan_vae && l0.refiner == l0b.refiner);
+  EXPECT_TRUE(l0.turbo == (a / "sand-ai" / "MAGI-2-TurboVAED").string() &&
+              l0.wan_vae.empty() && l0.refiner.empty());
+
+  // Every part named on the other drive, as folders: each from there,
+  // the checkpoint's own copies passed over.
+  M::BaseParts g;
+  g.text_encoder = b_te.string();
+  g.turbo = b_turbo.string();
+  g.ear = b_ear_dir.string();
+  g.wan_vae = b_wan_dir.string();
+  g.refiner = b_ref.string();
+  M::BaseLayout l1;
+  EXPECT_TRUE(M::resolve_base_layout(r, g, &l1));
+  EXPECT_TRUE(l1.turbo == b_turbo.string() && l1.ear == b_ear.string() &&
+              l1.text_encoder == b_te.string() &&
+              l1.wan_vae == b_wan.string() &&
+              l1.refiner == (b_ref / "refiner").string() &&
+              l1.stats == (root / "audio_latent_stats.safetensors")
+                              .string());
+  EXPECT_TRUE(M::base_parts_problem(g).empty());
+  // As files: the turbo decoder's weights, the EAR and Wan files.
+  M::BaseParts gf;
+  gf.turbo = (b_turbo / "model.safetensors").string();
+  gf.ear = b_ear.string();
+  gf.wan_vae = b_wan.string();
+  M::BaseLayout l2;
+  EXPECT_TRUE(M::resolve_base_layout(r, gf, &l2));
+  EXPECT_TRUE(l2.turbo == b_turbo.string() && l2.ear == b_ear.string() &&
+              l2.wan_vae == b_wan.string() &&
+              l2.text_encoder == l0.text_encoder);
+
+  // A named path holding nothing: the part absent, never the copy
+  // beside the checkpoint; the problem names each key and its path.
+  M::BaseParts bad;
+  bad.turbo = (t / "nowhere").string();
+  bad.ear = b_wan_dir.string();  // a folder, but no EAR VAE in it
+  M::BaseLayout l3;
+  EXPECT_TRUE(M::resolve_base_layout(r, bad, &l3));
+  EXPECT_TRUE(l3.turbo.empty() && l3.ear.empty() &&
+              l3.text_encoder == l0.text_encoder);
+  const std::string why = M::base_parts_problem(bad);
+  std::printf("[magi2] parts: %s\n", why.c_str());
+  EXPECT_TRUE(why.find("turbo_vae_dir") != std::string::npos &&
+              why.find(bad.turbo) != std::string::npos &&
+              why.find("ear_vae") != std::string::npos &&
+              why.find(bad.ear) != std::string::npos);
+
+  // Off a config object: strings only, empty is not named.
+  {
+    FlexData c = FlexData::make_object();
+    auto o = c.as_object();
+    o.insert("wan_vae", FlexData::make_string(b_wan.string()));
+    o.insert("refiner_dir", FlexData::make_string(""));
+    o.insert("ear_vae", FlexData::make_int(3));
+    const M::BaseParts p = M::base_parts_of(&c);
+    EXPECT_TRUE(p.wan_vae == b_wan.string() && p.refiner.empty() &&
+                p.ear.empty() && p.any());
+    EXPECT_TRUE(!M::base_parts_of(nullptr).any());
+  }
+
+  // The VAE family reads a stage's own keys (genai::claim_with_parts):
+  // video_vae_dir is the turbo decoder for the video role, the Wan2.2 VAE
+  // for the encoder's, audio_vae_dir the EAR VAE.
+  {
+    using genai::VaeModelFamily;
+    auto bag = [](const char* k, const std::string& v) {
+      FlexData c = FlexData::make_object();
+      c.as_object().insert(k, FlexData::make_string(v));
+      return c;
+    };
+    auto path = [&](std::string_view role, const FlexData& parts) {
+      const auto f = genai::claim_with_parts(nullptr, r, r, "", role, parts);
+      return f ? f->vae_path(r, role) : std::string("<unclaimed>");
+    };
+    const FlexData none = FlexData::make_object();
+    const std::string a_turbo = genai::MetalMagi2Turbo::weights_file(
+        (a / "sand-ai" / "MAGI-2-TurboVAED").string());
+    EXPECT_TRUE(path(VaeModelFamily::kRoleVideo, none) == a_turbo);
+    EXPECT_TRUE(path(VaeModelFamily::kRoleVideo,
+                     bag("video_vae_dir", b_turbo.string())) ==
+                genai::MetalMagi2Turbo::weights_file(b_turbo.string()));
+    EXPECT_TRUE(path(VaeModelFamily::kRoleVideoEncode,
+                     bag("video_vae_dir", b_wan_dir.string())) ==
+                b_wan.string());
+    EXPECT_TRUE(path(VaeModelFamily::kRoleVideoEncode, none).empty());
+    EXPECT_TRUE(path(VaeModelFamily::kRoleAudio,
+                     bag("audio_vae_dir", b_ear_dir.string())) ==
+                b_ear.string());
+    // Named where none is: nothing, not the copy beside the checkpoint.
+    EXPECT_TRUE(path(VaeModelFamily::kRoleVideo,
+                     bag("video_vae_dir", (t / "nowhere").string()))
+                    .empty());
+  }
+
+  // The launch's decode arena is sized from the decoder the model config
+  // names (VideoConfigPlan::decode_working_bytes): with a real turbo
+  // decoder (VPIPE_MAGI2_TURBO_DIR) named on the other drive, a figure;
+  // from the empty copy beside the checkpoint, none.
+  if (const char* td = std::getenv("VPIPE_MAGI2_TURBO_DIR");
+      td != nullptr && *td != '\0') {
+    const fs::path real = b / "real-turbo";
+    fs::create_directory_symlink(td, real);
+    genai::VideoModelFamily* fam =
+        genai::VideoModelRegistry::get().find("magi2-base");
+    auto* cplan = fam != nullptr
+                      ? static_cast<genai::VideoConfigPlan*>(
+                            fam->query_extension(genai::kVideoConfigPlanExt))
+                      : nullptr;
+    ASSERT_TRUE(cplan != nullptr);
+    if (cplan != nullptr) {
+      FlexData c = FlexData::make_object();
+      c.as_object().insert("turbo_vae_dir",
+                           FlexData::make_string(real.string()));
+      const std::size_t named =
+          cplan->decode_working_bytes(r, &c, 896, 512, 121);
+      const std::size_t beside =
+          cplan->decode_working_bytes(r, nullptr, 896, 512, 121);
+      std::printf("[magi2] parts: decode working set %.1f MB named, %.1f "
+                  "MB beside\n", named / 1048576.0, beside / 1048576.0);
+      EXPECT_TRUE(named > 0 && beside == 0);
+    }
+  }
+
+  // The stages claim the part where it is named, and not the copy beside
+  // the checkpoint.
+  {
+    Session sess;
+    auto claims = [&](const char* type,
+                      std::vector<std::pair<std::string, std::string>> kv) {
+      FlexData cfg = FlexData::make_object();
+      cfg.as_object().insert("hf_dir", FlexData::make_string(r));
+      for (auto& [k, v] : kv) {
+        cfg.as_object().insert_or_assign(k, FlexData::make_string(v));
+      }
+      StagePtr st = StageRegistry::get().create(type, &sess, "s", {},
+                                                std::move(cfg));
+      std::vector<std::string> keys;
+      if (!st) { return keys; }
+      for (const ResourceClaim& c : st->declare_resources()) {
+        keys.push_back(c.key);
+      }
+      std::printf("[magi2] parts: %s claims", type);
+      for (const std::string& k : keys) { std::printf(" %s", k.c_str()); }
+      std::printf("\n");
+      return keys;
+    };
+    auto has = [](const std::vector<std::string>& ks, const fs::path& p) {
+      for (const std::string& k : ks) {
+        std::error_code ec;
+        if (fs::equivalent(k, p, ec)) { return true; }
+      }
+      return false;
+    };
+    const auto ad0 = claims("audio-vae-decode", {});
+    const auto ad1 =
+        claims("audio-vae-decode", {{"audio_vae_dir", b_ear_dir.string()}});
+    EXPECT_TRUE(
+        has(ad0, a / "earlab" / "EAR_VAE" / "pretrained_weight" /
+                     "ear_vae_44k.pyt") &&
+        has(ad1, b_ear) &&
+        !has(ad1, a / "earlab" / "EAR_VAE" / "pretrained_weight" /
+                      "ear_vae_44k.pyt"));
+    const auto ve1 =
+        claims("vae-encode", {{"video_vae_dir", b_wan.string()}});
+    EXPECT_TRUE(has(ve1, b_wan));
+    // magi2-references books its encoders where they are named, and
+    // nothing at all when a named one is not there.
+    const auto mr1 = claims("magi2-references",
+                            {{"wan_vae", b_wan.string()},
+                             {"ear_vae", b_ear.string()}});
+    const auto mr2 = claims("magi2-references",
+                            {{"wan_vae", (t / "nowhere").string()}});
+    EXPECT_TRUE(!mr1.empty() && mr2.empty());
+    const auto dc0 = claims("diffusion-conditioner", {});
+    const auto dc1 = claims("diffusion-conditioner",
+                            {{"text_encoder_dir", b_te.string()}});
+    EXPECT_TRUE(has(dc0, a / "Qwen" / "Qwen3.5-27B") && has(dc1, b_te) &&
+                !has(dc1, a / "Qwen" / "Qwen3.5-27B"));
+  }
+
+  // magi2-model-config hands the five keys on for the base (empty: left
+  // out), and refuses them for the preview.
+  {
+    Session sess;
+    FlexData c = FlexData::make_object();
+    auto o = c.as_object();
+    o.insert("model", FlexData::make_string("base"));
+    o.insert("wan_vae", FlexData::make_string(b_wan.string()));
+    o.insert("refiner_dir", FlexData::make_string(b_ref.string()));
+    o.insert("turbo_vae_dir", FlexData::make_string(""));
+    Magi2ModelConfigStage s(&sess, "m", std::vector<InEdge>{}, c);
+    EXPECT_TRUE(s.config_error().empty());
+    FlexData out = s.resolved_config();
+    const M::BaseParts p = M::base_parts_of(&out);
+    EXPECT_TRUE(p.wan_vae == b_wan.string() && p.refiner == b_ref.string() &&
+                p.turbo.empty() && !out.as_object().contains("turbo_vae_dir"));
+    FlexData pc = FlexData::make_object();
+    pc.as_object().insert("wan_vae", FlexData::make_string(b_wan.string()));
+    Magi2ModelConfigStage sp(&sess, "p", std::vector<InEdge>{}, pc);
+    EXPECT_TRUE(!sp.config_error().empty());
+  }
+
+  EXPECT_TRUE(std::string_view(VPIPE_FEATURE_MAGI2_PARTS) ==
+              "magi2-parts/1");
+  EXPECT_TRUE(host_has_feature("magi2-parts/1"));
+  fs::remove_all(t);
+}
+
+// MAGI-2's REQUEST AND SAMPLING against the dumper's `sampling` (the
+// release's latent_lengths, _shift and sample_noise restated): latent
+// lengths exact, every grid point and every noise value to the bit, and
+// the sizes table's corners.
+//   VPIPE_MAGI2_BASE_SAMPLING_GOLDEN  the golden dir (sampling.json)
+TEST(magi2, base_sampling_is_the_releases)
+{
+  namespace mb = genai::magi2::base;
+  int w = 0, h = 0;
+  EXPECT_TRUE(mb::size_of("540p", "16:9", &w, &h) && w == 896 && h == 512);
+  EXPECT_TRUE(mb::size_of("720p", "21:9", &w, &h) && w == 1472 &&
+              h == 640);
+  EXPECT_TRUE(!mb::size_of("1080p", "16:9", &w, &h));
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_SAMPLING_GOLDEN");
+  if (g == nullptr) { return; }
+  const FlexData d = read_json(fs::path(g) / "sampling.json");
+  auto o = d.as_object();
+  int bad = 0, n = 0;
+  {
+    const FlexData L = o.at("lengths");
+    auto la = L.as_array();
+    for (std::size_t i = 0; i < la.size(); ++i) {
+      const FlexData e = la.at(i);
+      auto ea = e.as_array();
+      int T = 0, A = 0;
+      const bool ok = mb::latent_lengths(ea.at(0).as_real(0.0),
+                                         ea.at(1).as_real(0.0), &T, &A);
+      bad += ok && T == (int)ea.at(2).as_int(0) &&
+                     A == (int)ea.at(3).as_int(0)
+                 ? 0 : 1;
+      ++n;
+    }
+  }
+  {
+    const FlexData G = o.at("grids");
+    auto ga = G.as_array();
+    for (std::size_t i = 0; i < ga.size(); ++i) {
+      const FlexData e = ga.at(i);
+      auto ea = e.as_array();
+      const std::vector<float> t = mb::grid((int)ea.at(0).as_int(0),
+                                            ea.at(1).as_real(0.0));
+      const FlexData v = ea.at(2);
+      auto va = v.as_array();
+      bool same = t.size() == va.size();
+      for (std::size_t k = 0; same && k < t.size(); ++k) {
+        same = t[k] == (float)va.at(k).as_real(0.0);
+      }
+      bad += same ? 0 : 1;
+      ++n;
+    }
+  }
+  {
+    const FlexData N = o.at("noise");
+    auto na = N.as_array();
+    for (std::size_t i = 0; i < na.size(); ++i) {
+      const FlexData e = na.at(i);
+      auto ea = e.as_array();
+      const std::vector<float> z = mb::noise(
+          (std::uint64_t)ea.at(0).as_int(0),
+          std::string(ea.at(1).as_string()),
+          (std::size_t)ea.at(2).as_int(0));
+      const FlexData v = ea.at(3);
+      auto va = v.as_array();
+      bool same = z.size() == va.size();
+      for (std::size_t k = 0; same && k < z.size(); ++k) {
+        same = z[k] == (float)va.at(k).as_real(0.0);
+      }
+      bad += same ? 0 : 1;
+      ++n;
+    }
+  }
+  std::printf("[magi2] sampling: %d of %d cases off\n", bad, n);
+  EXPECT_TRUE(bad == 0 && n == 17);
+}
+
+// MAGI-2's PROMPT as its text encoder reads it, against the dumper's
+// `prompt` cases (the repo's chat template through transformers, the
+// release's tail rebuild): every id and the condition's first row.
+//   VPIPE_MAGI2_BASE_PROMPT_GOLDEN  the golden dir (prompts.json)
+//   VPIPE_MAGI2_BASE_TOKENIZER      Qwen3.5-27B's dir (tokenizer.json)
+TEST(magi2, base_prompt_is_the_releases)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_PROMPT_GOLDEN");
+  const char* t = std::getenv("VPIPE_MAGI2_BASE_TOKENIZER");
+  if (g == nullptr || t == nullptr) { return; }
+  auto tok = genai::Tokenizer::from_huggingface_json(
+      (fs::path(t) / "tokenizer.json").string(), nullptr);
+  ASSERT_TRUE(tok != nullptr);
+  if (tok == nullptr) { return; }
+  const FlexData cases = read_json(fs::path(g) / "prompts.json");
+  auto arr = cases.as_array();
+  ASSERT_TRUE(arr.size() > 0);
+  int good = 0, cases_run = 0;
+  for (std::size_t i = 0; i < arr.size(); ++i) {
+    const FlexData c = arr.at(i);
+    auto o = c.as_object();
+    const std::string name(o.at("name").as_string());
+    std::vector<genai::magi2::BaseReference> refs;
+    const FlexData rf = o.at("refs");
+    auto ra = rf.as_array();
+    // A clip is one run of pads in this golden; the processor gives it a
+    // run a cell behind timestamps -- the joint golden checks clips
+    // (base_joint_prompt_matches_the_processor).
+    bool clip = false;
+    for (std::size_t r = 0; r < ra.size(); ++r) {
+      const FlexData e = ra.at(r);
+      clip = clip || e.as_array().at(0).as_string() == "video";
+    }
+    if (clip) { continue; }
+    ++cases_run;
+    for (std::size_t r = 0; r < ra.size(); ++r) {
+      const FlexData e = ra.at(r);
+      auto ea = e.as_array();
+      const std::string k(ea.at(0).as_string());
+      genai::magi2::BaseReference b;
+      b.kind = k == "image"   ? genai::magi2::BaseReference::Kind::kImage
+               : k == "video" ? genai::magi2::BaseReference::Kind::kVideo
+                              : genai::magi2::BaseReference::Kind::kAudio;
+      b.mh = 1;
+      b.mw = (int)ea.at(1).as_int(0);
+      refs.push_back(b);
+    }
+    std::vector<std::int32_t> want;
+    const FlexData idf = o.at("ids");
+    auto ia = idf.as_array();
+    for (std::size_t k = 0; k < ia.size(); ++k) {
+      want.push_back((std::int32_t)ia.at(k).as_int(0));
+    }
+    genai::magi2::BasePrompt bp;
+    std::string err;
+    const bool ok = genai::magi2::base_prompt(
+        *tok, std::string(o.at("prompt").as_string()), refs, &bp, &err);
+    std::size_t first = 0;
+    while (first < want.size() && first < bp.ids.size() &&
+           want[first] == bp.ids[first]) {
+      ++first;
+    }
+    const bool same = ok && bp.ids == want &&
+                      bp.prompt_start == (int)o.at("prompt_start").as_int(0);
+    std::printf("[magi2] prompt %s: %zu ids (want %zu), start %d (want "
+                "%d), %s%s\n", name.c_str(), bp.ids.size(), want.size(),
+                bp.prompt_start, (int)o.at("prompt_start").as_int(0),
+                same ? "IDENTICAL" : "first difference at ",
+                same ? "" : std::to_string(first).c_str());
+    if (!ok) { std::printf("[magi2]   %s\n", err.c_str()); }
+    good += same ? 1 : 0;
+    // Each visual reference's pads where the slot says.
+    for (const auto& sl : bp.slots) {
+      const std::int32_t pad = tok->special_token_id(
+          sl.kind == genai::magi2::BaseReference::Kind::kImage
+              ? "<|image_pad|>" : "<|video_pad|>");
+      bool run = sl.row0 + sl.count <= (int)bp.ids.size();
+      for (int k = 0; run && k < sl.count; ++k) {
+        run = bp.ids[(std::size_t)(sl.row0 + k)] == pad;
+      }
+      EXPECT_TRUE(run);
+    }
+  }
+  EXPECT_TRUE(cases_run > 0 && good == cases_run);
+}
+
+// MAGI-2's RELEASE, a subset of its layers (the golden's: 0, 1, 2, 38,
+// 39 -- the mm layers and one MoE layer, 26 GB of experts streamed a head
+// group at a time):
+//   VPIPE_MAGI2_BASE_REAL_GOLDEN      dump_magi2_base_golden.py real
+//   VPIPE_MAGI2_BASE_TEST_MODEL_PATH  sand-ai/MAGI-2
+TEST(magi2, base_dit_matches_reference_on_the_release)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REAL_GOLDEN");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (g == nullptr || m == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const FlexData gc = read_json(fs::path(g) / "config.json");
+  ASSERT_TRUE(gc.is_object());
+  std::vector<int> layers;
+  const FlexData lf = gc.as_object().at("layers");
+  auto la = lf.as_array();
+  for (std::size_t i = 0; i < la.size(); ++i) {
+    layers.push_back((int)la.at(i).as_int(0));
+  }
+  auto ws = genai::WeightSet::open(m, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err, layers));
+  ASSERT_TRUE(cfg.base);
+  std::printf("[magi2] release: hidden %d, q/kv %d/%d, mid %d, %d heads x "
+              "%d experts top %d (scale %.2f), audio %.3f latents/s, %zu "
+              "layers\n", cfg.hidden, cfg.n_q, cfg.n_kv, cfg.moe_mid(),
+              cfg.moe_heads, cfg.moe_experts, cfg.top_k, cfg.route_scale,
+              cfg.audio_fps, cfg.layers.size());
+  cfg.resident_moe = 0;
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(dit != nullptr);
+  if (dit == nullptr) { return; }
+  std::printf("[magi2] release streamed by head groups of %d\n",
+              dit->streamed_head_group());
+  // An int8 ConvRot pack (magi2-quantize.h) sits at its quantization's
+  // floor, not bf16's.
+  EXPECT_TRUE(run_base_cases(*dit, cfg, g, {"t2v", "i2v"},
+                             cfg.expert_convrot > 0 ? 2.0 : 1.25));
+}
+
+// MAGI-2 FULLY RESIDENT (a bench; VPIPE_MAGI2_BASE_BENCH=1 with
+// VPIPE_MAGI2_BASE_TEST_MODEL_PATH): a subset of the release's layers
+// (VPIPE_MAGI2_BASE_BENCH_LAYERS, default "0,4,5,6") every one HELD, at
+// a geometry of latents (VPIPE_MAGI2_BASE_BENCH_GRID "T,H,W", default
+// 896x512x250 frames' 63,32,56; audio 10 s, 512 text rows), random
+// inputs, one forward to warm, one measured under the section profile:
+// each section's ms, FLOPs and TOP/s, per arm (VPIPE_MAGI2_BENCH_ARMS:
+// bf16 | accurate | fast | token | token_plain, each with +sage / +pv8),
+// and the whole model's step from it (dense and MoE layers scaled to the
+// release's counts).
+TEST(magi2, base_bench)
+{
+  const char* on = std::getenv("VPIPE_MAGI2_BASE_BENCH");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (on == nullptr || m == nullptr) { return; }
+  // VPIPE_MAGI2_BENCH_NOPROF=1: no section profile (its commits cost the
+  // wall time); VPIPE_MAGI2_BENCH_REPS=<n>: the best of n timed forwards.
+  const bool prof = std::getenv("VPIPE_MAGI2_BENCH_NOPROF") == nullptr;
+  if (prof) { setenv("VPIPE_MAGI2_DIT_PROFILE", "1", 1); }
+  const int reps = std::max(1, std::getenv("VPIPE_MAGI2_BENCH_REPS")
+                                   ? std::atoi(std::getenv(
+                                         "VPIPE_MAGI2_BENCH_REPS"))
+                                   : 1);
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ints = [](const char* e, std::vector<int> d) {
+    if (e == nullptr) { return d; }
+    std::vector<int> v;
+    std::string str = e;
+    std::size_t i = 0;
+    while (i < str.size()) {
+      const std::size_t j = str.find(',', i);
+      v.push_back(std::atoi(str.substr(i, j - i).c_str()));
+      if (j == std::string::npos) { break; }
+      i = j + 1;
+    }
+    return v;
+  };
+  const std::vector<int> layers =
+      ints(std::getenv("VPIPE_MAGI2_BASE_BENCH_LAYERS"), {0, 4, 5, 6});
+  const std::vector<int> grid =
+      ints(std::getenv("VPIPE_MAGI2_BASE_BENCH_GRID"), {63, 32, 56});
+  ASSERT_TRUE(grid.size() == 3);
+  auto ws = genai::WeightSet::open(m, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config base;
+  std::string err;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*ws, &base, &err, layers));
+  genai::MetalMagi2Dit::Config whole;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &whole, &err));
+  genai::MetalMagi2Dit::Sample smp;
+  smp.T = grid[0];
+  smp.H = grid[1];
+  smp.W = grid[2];
+  smp.audio_len = (int)std::lround(10.0 * base.audio_fps);
+  smp.text_len = 512;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  auto fill = [&](std::size_t nn) {
+    std::vector<float> v(nn);
+    for (float& x : v) { x = nd(rng); }
+    return v;
+  };
+  const std::vector<float> vid = fill((std::size_t)base.video_c * smp.T *
+                                      smp.H * smp.W);
+  const std::vector<float> aud =
+      fill((std::size_t)smp.audio_len * base.audio_c);
+  std::vector<float> txt = fill((std::size_t)smp.text_len * base.text_c);
+  for (float& x : txt) { x *= 0.05f; }
+  smp.video = vid.data();
+  smp.audio = aud.data();
+  smp.text = txt.data();
+  smp.t = 0.6f;
+  // MoE or dense, a layer of the subset and of the whole release.
+  int dense = 0, moe = 0, wd = 0, wm = 0;
+  for (char f : base.moe) { (f != 0 ? moe : dense) += 1; }
+  for (char f : whole.moe) { (f != 0 ? wm : wd) += 1; }
+  std::vector<float> v0, a0;
+  std::string arm0;
+  const char* arms_e = std::getenv("VPIPE_MAGI2_BENCH_ARMS");
+  std::string arms = arms_e != nullptr ? arms_e : "bf16,token+sage+pv8";
+  std::size_t i0 = 0;
+  while (i0 < arms.size()) {
+    std::size_t j = arms.find(',', i0);
+    const std::string arm =
+        arms.substr(i0, j == std::string::npos ? std::string::npos
+                                               : j - i0);
+    i0 = j == std::string::npos ? arms.size() : j + 1;
+    genai::MetalMagi2Dit::Config cfg = base;
+    int tier = -1;
+    for (const auto& [nm, t] : std::vector<std::pair<std::string, int>>{
+             {"accurate", 0}, {"fast", 1}, {"token_plain", 3},
+             {"token", 2}}) {
+      if (arm.rfind(nm, 0) == 0) { tier = t; break; }
+    }
+    cfg.i8_tier = genai::magi2::effective_i8_tier(tier, true);
+    {
+      const char* e = std::getenv("VPIPE_MAGI2_BENCH_ALL_ROWS");
+      cfg.i8_all_rows = (e != nullptr && e[0] == '1') ||
+                        arm.find("+allrows") != std::string::npos;
+    }
+    // "+nofuse" / "+split8" / "+down64": the A/B switches for this arm.
+    struct ArmEnv {
+      const char* tag;
+      const char* var;
+      const char* val;
+    };
+    const ArmEnv ae[] = {{"+nofuse", "VPIPE_MAGI2_FUSE_QUANT", "0"},
+                         {"+split8", "VPIPE_MAGI2_SPLIT_I8", "1"},
+                         {"+down64", "VPIPE_MAGI2_OM_DOWN64", "1"},
+                         {"+first", "VPIPE_MAGI2_SPREAD_HELD", "0"}};
+    for (const ArmEnv& x : ae) {
+      if (arm.find(x.tag) != std::string::npos) { setenv(x.var, x.val, 1); }
+    }
+    struct Unset {
+      const ArmEnv* b;
+      const ArmEnv* e;
+      ~Unset()
+      {
+        for (const ArmEnv* x = b; x != e; ++x) { unsetenv(x->var); }
+      }
+    } unset_{ae, ae + 4};
+    cfg.sage.enabled = arm.find("sage") != std::string::npos;
+    cfg.sage.pv8 = arm.find("pv8") != std::string::npos;
+    // "+sol<tau>" / "+spark<top-k share>", e.g. token+sage+pv8+sol1.
+    if (std::size_t p = arm.find("sol"); p != std::string::npos) {
+      cfg.sol.enabled = true;
+      cfg.sol.tau = (float)std::atof(arm.c_str() + p + 3);
+    }
+    if (std::size_t p = arm.find("spark"); p != std::string::npos) {
+      cfg.spark.enabled = true;
+      cfg.spark.topk_ratio = (float)std::atof(arm.c_str() + p + 5);
+    }
+    cfg.resident_moe = -1;
+    auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+    if (!dit) { std::printf("[magi2] %s: %s\n", arm.c_str(), err.c_str()); }
+    ASSERT_TRUE(dit != nullptr);
+    if (dit == nullptr) { return; }
+    std::vector<float> v, a;
+    ASSERT_TRUE(dit->forward(smp, &v, &a, &err));   // warm
+    double wall = 1e30;
+    for (int r = 0; r < reps; ++r) {
+      const auto t0 = std::chrono::steady_clock::now();
+      ASSERT_TRUE(dit->forward(smp, &v, &a, &err));
+      wall = std::min(wall, std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count());
+    }
+    std::printf("[magi2] bench %s: %zu layers (%d dense, %d MoE) all held "
+                "(%d), %d x %d x %d latents; experts %s; forward %.2f s\n",
+                arm.c_str(), layers.size(), dense, moe, dit->moe_held(),
+                smp.T, smp.H, smp.W,
+                dit->uses_i8_experts()   ? "int8"
+                : dit->uses_nax_experts() ? "matrix-core bf16"
+                                          : "simdgroup bf16",
+                wall);
+    double ms = 0, fl = 0;
+    for (const auto& sec : dit->last_profile()) {
+      ms += sec.ms;
+      fl += sec.flops;
+      std::printf("[magi2]   %-22s %9.1f ms %10.2f TFLOP %7.1f T%s/s\n",
+                  sec.name.c_str(), sec.ms, sec.flops / 1e12,
+                  sec.ms > 0 ? sec.flops / 1e9 / sec.ms : 0.0,
+                  tier >= 0 ? "OP" : "FLOP");
+    }
+    std::printf("[magi2]   %-22s %9.1f ms %10.2f TFLOP %7.1f\n", "all",
+                ms, fl / 1e12, ms > 0 ? fl / 1e9 / ms : 0.0);
+    // The whole model: each section per layer of its kind, scaled to the
+    // release's counts (attention and hyper-connections every layer, the
+    // dense MLP its layers', the MoE sections theirs; the embedding once).
+    double step = 0;
+    const int L = dense + moe, WL = wd + wm;
+    for (const auto& sec : dit->last_profile()) {
+      if (sec.name == "embed") { step += sec.ms; }
+      else if (sec.name == "dense MLP") {
+        step += dense > 0 ? sec.ms / dense * wd : 0.0;
+      } else if (sec.name.rfind("MoE", 0) == 0 ||
+                 sec.name.rfind("int8 experts", 0) == 0 ||
+                 sec.name == "routed experts") {
+        step += moe > 0 ? sec.ms / moe * wm : 0.0;
+      } else {
+        step += sec.ms / L * WL;
+      }
+    }
+    std::printf("[magi2]   whole model (%d dense + %d MoE layers), every "
+                "layer held: ~%.1f s a forward\n", wd, wm, step / 1000.0);
+    // Each arm's velocity against the first arm's (the same sample).
+    auto rel = [](const std::vector<float>& x, const std::vector<float>& r) {
+      double num = 0, den = 0;
+      for (std::size_t i = 0; i < x.size() && i < r.size(); ++i) {
+        const double d = (double)x[i] - r[i];
+        num += d * d;
+        den += (double)r[i] * r[i];
+      }
+      return den > 0 ? std::sqrt(num / den) : 0.0;
+    };
+    if (v0.empty()) {
+      v0 = v;
+      a0 = a;
+      arm0 = arm;
+    } else {
+      std::printf("[magi2]   from %s: video %.4f audio %.4f (rel-L2)\n",
+                  arm0.c_str(), rel(v, v0), rel(a, a0));
+    }
+    if (dit->sol_on() || dit->spark_on()) {
+      std::printf("[magi2]   sol %ld / spark %ld calls\n", dit->sol_calls(),
+                  dit->spark_calls());
+    }
+  }
+}
+
+// MAGI-2'S EXPERTS IN INT8 (matrix cores; om_i8_experts): W8A8 over int8
+// ConvRot weights, the small golden's bf16 experts converted on the GPU --
+// held (at load), streamed whole, streamed a head at a time through a
+// ring of 3 -- and its int8 ConvRot pack (the model-quantize writer's)
+// read as stored:
+//   * every hold the same velocities to the bit, and the pack the
+//     converted checkpoint's (the GPU converter is the writer's
+//     arithmetic);
+//   * the held layers at the plan's int8 figure (om_layer), their
+//     conversion staging and the ring's as planned;
+//   * within 5x the reference's bf16 distance of fp32 (fp32's routes;
+//     the fast tier's projections run beside them).
+TEST(magi2, base_int8_experts_run_as_one_layout)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[magi2] no matrix cores: the int8 experts decline -- "
+                "SKIPPED\n");
+    return;
+  }
+  const fs::path pack = fs::temp_directory_path() /
+                        fmt("vpipe-magi2-om-i8-{}", (int)::getpid())();
+  std::error_code ec;
+  fs::remove_all(pack, ec);
+  genai::magi2::BaseQuantizeReport rep;
+  std::string err;
+  ASSERT_TRUE(genai::magi2::quantize_base_int8_convrot(g, pack.string(),
+                                                       &rep, &err));
+  auto wb = genai::WeightSet::open(g, nullptr);
+  auto wp = genai::WeightSet::open(pack.string(), nullptr);
+  ASSERT_TRUE(wb != nullptr && wp != nullptr);
+  genai::MetalMagi2Dit::Config cb, cp;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wb, &cb, &err));
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wp, &cp, &err));
+  cb.i8_tier = cp.i8_tier = 1;
+  ASSERT_TRUE(genai::MetalMagi2Dit::om_i8_experts(cb, true));
+  genai::magi2::DitPlan pl;
+  ASSERT_TRUE(genai::magi2::dit_plan(g, &pl));
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  const genai::MetalMagi2Dit::Sample smp = base_sample_of(c);
+  struct Arm {
+    const char* name;
+    bool packed;
+    int resident, slots;
+    const char* group;
+  };
+  std::vector<float> v0, a0;
+  for (const Arm& arm :
+       {Arm{"bf16 held", false, -1, 2, nullptr},
+        Arm{"bf16 streamed", false, 0, 2, nullptr},
+        Arm{"bf16 a head at a time, a ring of 3", false, 0, 3, "1"},
+        Arm{"pack held", true, -1, 2, nullptr},
+        Arm{"pack a head at a time", true, 0, 2, "1"}}) {
+    if (arm.group != nullptr) {
+      setenv("VPIPE_MAGI2_HEAD_GROUP", arm.group, 1);
+    }
+    genai::MetalMagi2Dit::Config cc = arm.packed ? cp : cb;
+    cc.resident_moe = arm.resident;
+    cc.stream_slots = arm.slots;
+    auto m = genai::MetalMagi2Dit::load(arm.packed ? wp : wb, mc, cc, &err);
+    unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+    if (!m) { std::printf("[magi2] %s: %s\n", arm.name, err.c_str()); }
+    ASSERT_TRUE(m != nullptr);
+    if (m == nullptr) { break; }
+    std::vector<float> v, a;
+    ASSERT_TRUE(m->forward(smp, &v, &a, &err));
+    const bool used = m->uses_i8_experts();
+    bool same = true;
+    if (v0.empty()) {
+      v0 = v;
+      a0 = a;
+    } else {
+      same = v == v0 && a == a0;
+    }
+    // Held: every MoE layer at the int8 figure.
+    std::uint64_t held = m->resident_bytes();
+    std::printf("[magi2] int8 experts, %s: engaged %d, %s the first arm; "
+                "%llu B held (%d MoE layers held, int8 layer %zu B)\n",
+                arm.name, used ? 1 : 0,
+                same ? "IDENTICAL to" : "DIFFERENT from",
+                (unsigned long long)held, m->moe_held(), pl.om_layer);
+    EXPECT_TRUE(used && same);
+    if (arm.resident < 0 && !arm.packed) {
+      const std::uint64_t want =
+          genai::MetalMagi2Dit::trunk_bytes(*wb, cc) +
+          (std::uint64_t)m->moe_held() * pl.om_layer;
+      std::printf("[magi2] held %llu B against %llu planned\n",
+                  (unsigned long long)held, (unsigned long long)want);
+      EXPECT_TRUE(held <= want && want - held <= want / 50);
+    }
+    if (arm.resident < 0 && arm.packed) {
+      // i8_tier 1: the fast tier's projections too (their own cost
+      // 3.3-3.7x on the release's weights; base_acceleration_tiers' bar).
+      EXPECT_TRUE(run_base_cases(*m, cc, g, {"t2v", "i2v", "t2v_12"},
+                                 5.0));
+    }
+  }
+  fs::remove_all(pack, ec);
+}
+
+// MAGI-2'S TIERS ON THE RELEASE'S WEIGHTS (matrix cores): the release
+// golden's layer subset (experts streamed a head group at a time) at each
+// int8 tier on the block projections and with SageAttention (its int8 QK,
+// then with the int8 P*V): ENGAGED as asked, the trunk held at what the
+// plan books for the tier, the velocities within the arm's bar of fp32 (a
+// multiple of the reference's own bf16 distance; fp32's routes forced).
+// The int8 context's row floor is lowered (VPIPE_I8_GEMM_MIN_M=16) so the
+// golden's 68 rows reach the accurate tier. The bars are GROSS -- each
+// tier's own cost on the release's weights (M5 Ultra, video / audio:
+// accurate 2.3-2.8x / 1.0x, fast 3.3-3.7x / 1.7x, token 4.6-5.3x /
+// 1.9-2.0x) with room, a broken route reading 10x and more -- and Sage's
+// audio reads 2.1-2.3x where its video reads 1.3x: at 68 rows one of its
+// 64-row blocks spans video, audio and text under one scale.
+TEST(magi2, base_acceleration_tiers_hold_their_bars)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REAL_GOLDEN");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (g == nullptr || m == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[magi2] no matrix cores: the tiers decline -- SKIPPED\n");
+    return;
+  }
+  setenv("VPIPE_I8_GEMM_MIN_M", "16", 1);
+  const FlexData gc = read_json(fs::path(g) / "config.json");
+  ASSERT_TRUE(gc.is_object());
+  std::vector<int> layers;
+  const FlexData lf = gc.as_object().at("layers");
+  auto la = lf.as_array();
+  for (std::size_t i = 0; i < la.size(); ++i) {
+    layers.push_back((int)la.at(i).as_int(0));
+  }
+  auto ws = genai::WeightSet::open(m, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config base;
+  std::string err;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*ws, &base, &err, layers));
+  base.resident_moe = 0;
+  struct BArm {
+    const char* name;
+    int tier;
+    bool sage, pv8;
+    double bar;
+  };
+  const BArm arms[] = {
+      {"bf16", -1, false, false, 1.25},
+      {"accurate", 0, false, false, 4.0},
+      {"fast", 1, false, false, 5.0},
+      {"token", 2, false, false, 6.5},
+      {"token_plain", 3, false, false, 12.0},
+      {"sage", -1, true, false, 2.5},
+      {"sage+pv8", -1, true, true, 2.5},
+      {"token+sage+pv8", 2, true, true, 6.5},
+  };
+  for (const BArm& a : arms) {
+    genai::MetalMagi2Dit::Config cfg = base;
+    cfg.i8_tier = genai::magi2::effective_i8_tier(a.tier, true);
+    cfg.sage.enabled = a.sage;
+    cfg.sage.pv8 = a.pv8;
+    auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+    if (!dit) { std::printf("[magi2] %s: %s\n", a.name, err.c_str()); }
+    ASSERT_TRUE(dit != nullptr);
+    if (dit == nullptr) { break; }
+    const bool ok = run_base_cases(*dit, cfg, g, {"t2v", "i2v"}, a.bar);
+    const bool engaged =
+        dit->i8_tier() == cfg.i8_tier &&
+        (a.tier < 0 || dit->i8_gemms() > 0) &&
+        dit->sage_on() == a.sage && (!a.sage || dit->sage_calls() > 0) &&
+        (dit->sage_pv8_calls() > 0) == (a.sage && a.pv8);
+    const std::size_t held = dit->resident_bytes();
+    std::printf("[magi2] base %-15s tier %-11s %ld int8 / %ld dense GEMMs, "
+                "sage %ld (pv8 %ld); held %.1f MB %s\n", a.name,
+                genai::magi2::tier_name(dit->i8_tier()), dit->i8_gemms(),
+                dit->dense_gemms(), dit->sage_calls(),
+                dit->sage_pv8_calls(), held / 1048576.0,
+                ok && engaged ? "ok" : "FAIL");
+    EXPECT_TRUE(ok && engaged);
+  }
+  unsetenv("VPIPE_I8_GEMM_MIN_M");
+}
+
+// THE INT8 TIERS' ROWS, SPLIT AND FUSED QUANTIZERS on the release golden's
+// layer subset (matrix cores). On each holding tier (fast, token,
+// token_plain) the default -- the prompt's and soundtrack's rows in 16
+// bits, split_linear dense, the norms and the gate fused into the
+// quantizer -- against the same model with:
+//   VPIPE_MAGI2_FUSE_QUANT=0   the passes apart: BIT-IDENTICAL (the fused
+//                              kernels write the codes the quantizer would)
+//   i8_all_rows                every row int8: the default no further from
+//                              fp32, its holding less by the 16-bit rows'
+//                              widening exactly as trunk_bytes says
+//   VPIPE_MAGI2_SPLIT_I8=1     split in int8 again: no closer to fp32
+// and the accurate tier (16-bit rows, nothing fused). fp32's routes forced.
+TEST(magi2, base_int8_rows_split_and_fused_quantizers)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REAL_GOLDEN");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (g == nullptr || m == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  if (!mc->supports_matrix_cores()) {
+    std::printf("[magi2] no matrix cores: the tiers decline -- SKIPPED\n");
+    return;
+  }
+  setenv("VPIPE_I8_GEMM_MIN_M", "16", 1);
+  const FlexData gc = read_json(fs::path(g) / "config.json");
+  ASSERT_TRUE(gc.is_object());
+  std::vector<int> layers;
+  const FlexData lf = gc.as_object().at("layers");
+  auto la = lf.as_array();
+  for (std::size_t i = 0; i < la.size(); ++i) {
+    layers.push_back((int)la.at(i).as_int(0));
+  }
+  auto ws = genai::WeightSet::open(m, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config base;
+  std::string err;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*ws, &base, &err, layers));
+  base.resident_moe = 0;
+  struct Run {
+    std::vector<float> v;
+    std::vector<double> e;
+    std::size_t held = 0, plan = 0;
+    long fq = 0, i8 = 0, dense = 0;
+    bool ok = false;
+  };
+  auto run = [&](int tier, bool all_rows, double bar) {
+    Run r;
+    genai::MetalMagi2Dit::Config cfg = base;
+    cfg.i8_tier = genai::magi2::effective_i8_tier(tier, true);
+    cfg.i8_all_rows = all_rows;
+    auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+    if (!dit) {
+      std::printf("[magi2] load: %s\n", err.c_str());
+      return r;
+    }
+    r.ok = run_base_cases(*dit, cfg, g, {"t2v", "i2v"}, bar, &r.v, &r.e);
+    r.held = dit->resident_bytes();
+    r.plan = genai::MetalMagi2Dit::trunk_bytes(*ws, cfg);
+    r.fq = dit->fused_quant_calls();
+    r.i8 = dit->i8_gemms();
+    r.dense = dit->dense_gemms();
+    return r;
+  };
+  auto worst = [](const Run& r) {
+    double w = 0.0;
+    for (double x : r.e) { w = std::max(w, x); }
+    return w;
+  };
+  struct T {
+    const char* name;
+    int tier;
+    double bar;
+  };
+  for (const T& t : {T{"fast", 1, 5.0}, T{"token", 2, 6.5},
+                     T{"token_plain", 3, 12.0}}) {
+    const Run d = run(t.tier, false, t.bar);
+    setenv("VPIPE_MAGI2_FUSE_QUANT", "0", 1);
+    const Run u = run(t.tier, false, t.bar);
+    unsetenv("VPIPE_MAGI2_FUSE_QUANT");
+    const Run a = run(t.tier, true, t.bar);
+    setenv("VPIPE_MAGI2_SPLIT_I8", "1", 1);
+    const Run sp = run(t.tier, false, t.bar);
+    unsetenv("VPIPE_MAGI2_SPLIT_I8");
+    const bool same = !d.v.empty() && d.v == u.v;
+    // The 16-bit rows' widening: what the model holds beyond every row's
+    // run, as the plan books it.
+    const long long dh = (long long)d.held - (long long)a.held;
+    const long long dp = (long long)d.plan - (long long)a.plan;
+    std::printf("[magi2] %-11s default %.2fx (fused %ld bands, %ld int8 / "
+                "%ld dense) | unfused %s | every row %.2fx | split int8 "
+                "%.2fx | held +%.1f MB, planned +%.1f MB\n", t.name,
+                worst(d), d.fq, d.i8, d.dense,
+                same ? "IDENTICAL" : "DIFFERENT", worst(a), worst(sp),
+                dh / 1048576.0, dp / 1048576.0);
+    EXPECT_TRUE(d.ok && u.ok && a.ok && sp.ok);
+    EXPECT_TRUE(same && d.fq > 0 && u.fq == 0);
+    EXPECT_TRUE(worst(d) <= worst(a) * 1.05 && worst(d) <= worst(sp) * 1.05);
+    EXPECT_TRUE(dh == dp && dh > 0);
+  }
+  {
+    const Run d = run(0, false, 4.0);
+    const Run a = run(0, true, 4.0);
+    std::printf("[magi2] accurate   default %.2fx (fused %ld) | every row "
+                "%.2fx | held %+.1f MB\n", worst(d), d.fq, worst(a),
+                ((long long)d.held - (long long)a.held) / 1048576.0);
+    EXPECT_TRUE(d.ok && a.ok && d.fq == 0 && d.held == a.held);
+  }
+  unsetenv("VPIPE_I8_GEMM_MIN_M");
+}
+
+// WHICH MoE LAYERS ARE HELD (MetalMagi2Dit::held_moe_pick): `resident` of
+// them spread through the stack, the first and then every M / R-th; the
+// first R under VPIPE_MAGI2_SPREAD_HELD=0; all at -1 or past M; none at 0.
+// And a load holds the picked ones (the small golden's two MoE layers).
+TEST(magi2, held_layers_spread_through_the_stack)
+{
+  auto held = [](int M, int R) {
+    std::vector<int> v;
+    const std::vector<bool> p = genai::MetalMagi2Dit::held_moe_pick(M, R);
+    for (int j = 0; j < (int)p.size(); ++j) {
+      if (p[(std::size_t)j]) { v.push_back(j); }
+    }
+    return v;
+  };
+  EXPECT_TRUE(held(36, 4) == (std::vector<int>{0, 9, 18, 27}));
+  EXPECT_TRUE(held(36, 12).size() == 12 && held(36, 12)[1] == 3);
+  EXPECT_TRUE(held(36, 7).size() == 7);
+  EXPECT_TRUE(held(36, 0).empty() && held(36, -1).size() == 36 &&
+              held(4, 9).size() == 4);
+  setenv("VPIPE_MAGI2_SPREAD_HELD", "0", 1);
+  EXPECT_TRUE(held(36, 4) == (std::vector<int>{0, 1, 2, 3}));
+  unsetenv("VPIPE_MAGI2_SPREAD_HELD");
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  std::vector<int> moe;
+  for (std::size_t i = 0; i < cfg.layers.size(); ++i) {
+    if (cfg.moe[i]) { moe.push_back(cfg.layers[i]); }
+  }
+  ASSERT_TRUE(moe.size() >= 2);
+  // One held of two: the first; then the second alone (resident 1 of 2
+  // under a pick of the last -- the pool's refusal aside, a picked layer
+  // past an unpicked one is held).
+  cfg.resident_moe = 1;
+  auto d1 = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  ASSERT_TRUE(d1 != nullptr);
+  if (d1 == nullptr) { return; }
+  std::printf("[magi2] held of %zu MoE layers at 1: %zu (layer %d)\n",
+              moe.size(), d1->held_moe_layers().size(),
+              d1->held_moe_layers().empty() ? -1
+                                            : d1->held_moe_layers()[0]);
+  EXPECT_TRUE(d1->held_moe_layers() == std::vector<int>{moe[0]});
+}
+
+// SOL-ATTN AND SPARK-ATTN ON THE BASE, on the release golden's layer
+// subset. THE GOLDEN IS UNDER BOTH FLOORS: Sol keeps every key block of a
+// sequence this short (so its routed arm reads as dense does) and Spark
+// needs a video segment of two 64-row blocks, which the golden's video
+// rows are not -- so the Spark arms check that it loads and leaves the
+// attention to the dense path (no call), at the bf16 bar. The routed
+// halves are measured at the release's geometry by magi2.base_bench
+// (each arm's velocity against the dense one's) and by a clip.
+TEST(magi2, base_sparse_attention_holds_its_bar)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REAL_GOLDEN");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (g == nullptr || m == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const FlexData gc = read_json(fs::path(g) / "config.json");
+  ASSERT_TRUE(gc.is_object());
+  std::vector<int> layers;
+  const FlexData lf = gc.as_object().at("layers");
+  auto la = lf.as_array();
+  for (std::size_t i = 0; i < la.size(); ++i) {
+    layers.push_back((int)la.at(i).as_int(0));
+  }
+  auto ws = genai::WeightSet::open(m, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config base;
+  std::string err;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*ws, &base, &err, layers));
+  base.resident_moe = 0;
+  const bool mx = mc->supports_matrix_cores();
+  struct SArm {
+    const char* name;
+    bool sol, spark, sage;
+    float knob;   // Sol's tau, Spark's top-k share
+    double bar;
+  };
+  const SArm arms[] = {
+      {"sol keep-all", true, false, false, -1e30f, 1.25},
+      {"sol tau 1", true, false, false, 1.0f, 1.25},
+      {"spark top 0.1", false, true, false, 0.1f, 1.25},
+      {"sol tau 1+sage+pv8", true, false, true, 1.0f, 2.5},
+  };
+  for (const SArm& a : arms) {
+    if (a.sage && !mx) { continue; }
+    genai::MetalMagi2Dit::Config cfg = base;
+    cfg.sol.enabled = a.sol;
+    if (a.sol) { cfg.sol.tau = a.knob; }
+    cfg.spark.enabled = a.spark;
+    if (a.spark) {
+      cfg.spark.topk_ratio = a.knob;
+      cfg.spark.min_tokens = 0;
+    }
+    cfg.sage.enabled = a.sage;
+    cfg.sage.pv8 = a.sage;
+    auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+    if (!dit) { std::printf("[magi2] %s: %s\n", a.name, err.c_str()); }
+    ASSERT_TRUE(dit != nullptr);
+    if (dit == nullptr) { break; }
+    const bool ok = run_base_cases(*dit, cfg, g, {"t2v", "i2v"}, a.bar);
+    const bool engaged =
+        (!a.sol || dit->sol_calls() > 0) &&
+        (!a.spark || (dit->spark_on() && dit->spark_calls() == 0)) &&
+        (!a.sage || dit->sage_pv8_calls() > 0);
+    std::printf("[magi2] base %-20s sol %ld spark %ld sage %ld (pv8 %ld) "
+                "%s\n", a.name, dit->sol_calls(), dit->spark_calls(),
+                dit->sage_calls(), dit->sage_pv8_calls(),
+                ok && engaged ? "ok" : "FAIL");
+    EXPECT_TRUE(ok && engaged);
+  }
+}
+
+// THE RELEASE'S EXPERTS IN INT8 CONVROT: the shards holding the release
+// golden's MoE layers' experts packed (the rest linked as stored) into
+// VPIPE_MAGI2_BASE_INT8_OUT -- on the release's volume, so the links are
+// free -- and that layer subset loaded off the pack, streamed a head group
+// at a time: within 2x the reference's bf16 distance (fp32's routes).
+// A rerun keeps the packed shard.
+TEST(magi2, the_releases_experts_pack_to_int8_convrot)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REAL_GOLDEN");
+  const char* m = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  const char* o = std::getenv("VPIPE_MAGI2_BASE_INT8_OUT");
+  if (g == nullptr || m == nullptr || o == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const FlexData gc = read_json(fs::path(g) / "config.json");
+  ASSERT_TRUE(gc.is_object());
+  std::vector<int> layers;
+  const FlexData lf = gc.as_object().at("layers");
+  auto la = lf.as_array();
+  for (std::size_t i = 0; i < la.size(); ++i) {
+    layers.push_back((int)la.at(i).as_int(0));
+  }
+  // The shards holding those layers' experts.
+  std::set<std::string> want;
+  {
+    const FlexData ix =
+        read_json(fs::path(m) / "model.safetensors.index.json");
+    ASSERT_TRUE(ix.is_object());
+    const FlexData wm = ix.as_object().at("weight_map");
+    for (const auto& [k, v] : wm.as_object()) {
+      for (int li : layers) {
+        if (k.rfind(fmt("block.layers.{}.mlp.moe_mlp.W_", li)(), 0) == 0) {
+          want.insert(std::string(v.as_string("")));
+        }
+      }
+    }
+  }
+  ASSERT_TRUE(!want.empty());
+  genai::magi2::BaseQuantizeReport rep;
+  std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(genai::magi2::quantize_base_int8_convrot(
+      m, o, &rep, &err, {}, {},
+      [&](const std::string& f) { return want.count(f) > 0; }));
+  const double sec = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - t0).count();
+  std::printf("[magi2] release pack: %d shard(s) packed (%d kept), %d "
+              "stacks, in %.1f s\n", rep.shards, rep.shards_kept,
+              rep.tensors_quantized, sec);
+  auto ws = genai::WeightSet::open(o, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err, layers));
+  EXPECT_TRUE(cfg.expert_convrot == 256);
+  cfg.resident_moe = 0;
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(dit != nullptr);
+  if (dit == nullptr) { return; }
+  std::printf("[magi2] the pack streamed by head groups of %d, %llu B a "
+              "layer\n", dit->streamed_head_group(),
+              (unsigned long long)dit->expert_layer_bytes());
+  EXPECT_TRUE(run_base_cases(*dit, cfg, g, {"t2v", "i2v"}, 2.0));
+  dit.reset();
+  // ...AND WITH THE TRUNK (quantize_base_int8_convrot's `trunk`): every
+  // shard holding those layers packed into VPIPE_MAGI2_BASE_INT8_OUT
+  // + "-trunk", the block projections at int8 beside the experts; the
+  // subset within 4x the reference's bf16 distance (the community INT8
+  // pack, its trunk quantized too, reads 1.9-3.4x).
+  std::set<std::string> any;
+  {
+    const FlexData ix =
+        read_json(fs::path(m) / "model.safetensors.index.json");
+    const FlexData wm = ix.as_object().at("weight_map");
+    for (const auto& [k, v] : wm.as_object()) {
+      for (int li : layers) {
+        if (k.rfind(fmt("block.layers.{}.", li)(), 0) == 0) {
+          any.insert(std::string(v.as_string("")));
+        }
+      }
+    }
+  }
+  const std::string ot = std::string(o) + "-trunk";
+  genai::magi2::BaseQuantizeReport rt;
+  ASSERT_TRUE(genai::magi2::quantize_base_int8_convrot(
+      m, ot, &rt, &err, {}, {},
+      [&](const std::string& f) { return any.count(f) > 0; }, true));
+  std::printf("[magi2] release pack with its trunk: %d shard(s) packed (%d "
+              "kept), %d tensors at int8\n", rt.shards, rt.shards_kept,
+              rt.tensors_quantized);
+  auto wt = genai::WeightSet::open(ot, nullptr);
+  ASSERT_TRUE(wt != nullptr);
+  genai::MetalMagi2Dit::Config ct;
+  ASSERT_TRUE(
+      genai::MetalMagi2Dit::config_from_weights(*wt, &ct, &err, layers));
+  ct.resident_moe = 0;
+  std::printf("[magi2] its trunk held: %zu B (the experts-only pack's "
+              "%zu)\n", genai::MetalMagi2Dit::trunk_bytes(*wt, ct),
+              genai::MetalMagi2Dit::trunk_bytes(*ws, cfg));
+  EXPECT_TRUE(genai::MetalMagi2Dit::trunk_bytes(*wt, ct) <
+              genai::MetalMagi2Dit::trunk_bytes(*ws, cfg));
+  auto dt = genai::MetalMagi2Dit::load(wt, mc, ct, &err);
+  if (!dt) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(dt != nullptr);
+  if (dt == nullptr) { return; }
+  EXPECT_TRUE(run_base_cases(*dt, ct, g, {"t2v", "i2v"}, 4.0));
+}
+
+// MAGI-2's experts STREAMED A HEAD AT A TIME (as the release's 26 GB
+// layers must be) against the same model holding them: the same velocity
+// to the bit, with fp32's picks forced and free.
+TEST(magi2, base_streamed_heads_are_the_held_experts)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "i2v", &c));
+  const genai::MetalMagi2Dit::Sample s = base_sample_of(c);
+  auto run = [&](int resident, const char* group, bool forced,
+                 std::vector<float>* vv, std::vector<float>* va,
+                 int* hg) {
+    if (group != nullptr) {
+      setenv("VPIPE_MAGI2_HEAD_GROUP", group, 1);
+    } else {
+      unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+    }
+    genai::MetalMagi2Dit::Config cc = cfg;
+    cc.resident_moe = resident;
+    auto dit = genai::MetalMagi2Dit::load(ws, mc, cc, &err);
+    unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+    if (!dit) {
+      std::printf("[magi2] %s\n", err.c_str());
+      return false;
+    }
+    *hg = dit->streamed_head_group();
+    if (forced) { force_base_routes(*dit, fs::path(g) / "i2v"); }
+    if (!dit->forward(s, vv, va, &err)) {
+      std::printf("[magi2] %s\n", err.c_str());
+      return false;
+    }
+    return true;
+  };
+  for (bool forced : {true, false}) {
+    std::vector<float> hv, ha, sv, sa;
+    int hg0 = 0, hg1 = 0;
+    ASSERT_TRUE(run(-1, nullptr, forced, &hv, &ha, &hg0));
+    for (const char* grp : {"1", "2"}) {
+      ASSERT_TRUE(run(0, grp, forced, &sv, &sa, &hg1));
+      const bool same = sv == hv && sa == ha;
+      std::printf("[magi2] %s picks, every layer streamed %s head(s) a "
+                  "slot (%d): %s\n", forced ? "forced" : "free", grp, hg1,
+                  same ? "IDENTICAL to held" : "DIFFERENT");
+      EXPECT_TRUE(same);
+      EXPECT_TRUE(hg1 == std::atoi(grp));
+    }
+  }
+}
+
+// MAGI-2's plan: the DiT held at what dit_plan's figures say -- trunk,
+// held layers and the two slots (a head group's, streamed by head) -- and
+// a forward's growth within scratch_bytes.
+TEST(magi2, the_plan_books_what_the_base_dit_holds)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  const std::size_t trunk = genai::MetalMagi2Dit::trunk_bytes(*ws, cfg);
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  const genai::MetalMagi2Dit::Sample smp = base_sample_of(c);
+  for (const char* grp : {(const char*)nullptr, "1", "1+ring"}) {
+    for (int resident : {-1, 0}) {
+      const bool ring = grp != nullptr && grp[1] == '+';
+      if (grp != nullptr) { setenv("VPIPE_MAGI2_HEAD_GROUP", "1", 1); }
+      genai::MetalMagi2Dit::Config cc = cfg;
+      cc.resident_moe = resident;
+      cc.stream_slots = ring ? 5 : 2;
+      auto m = genai::MetalMagi2Dit::load(ws, mc, cc, &err);
+      ASSERT_TRUE(m != nullptr);
+      if (m == nullptr) {
+        unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+        return;
+      }
+      const std::size_t ex = m->expert_layer_bytes();
+      const int H = cfg.moe_heads;
+      const int hg = genai::MetalMagi2Dit::stream_heads(cfg, ex);
+      unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+      const std::size_t slot = hg >= H ? ex : ex / H * hg;
+      const std::size_t want =
+          trunk + (std::size_t)m->moe_held() * ex +
+          (m->moe_streamed() > 0 ? (std::size_t)cc.stream_slots * slot : 0);
+      const std::size_t held = m->resident_bytes();
+      const genai::MetalMagi2Dit::Layout L = genai::MetalMagi2Dit::
+          layout_base(smp, cfg, genai::MetalMagi2Dit::base_bands(cfg));
+      const int inputs = cfg.video_c * smp.T * smp.H * smp.W +
+                         cfg.audio_c * smp.audio_len +
+                         cfg.text_c * smp.text_len;
+      const std::size_t booked =
+          genai::MetalMagi2Dit::scratch_bytes(cfg, L.n, 1, inputs);
+      m->release_scratch();
+      std::vector<float> vv, va;
+      bool ok = false;
+      const std::size_t grew = device_peak_of_(
+          mc, [&] { ok = m->forward(smp, &vv, &va, &err); });
+      ASSERT_TRUE(ok);
+      std::printf("[magi2] base, experts %s%s: held %zu B against %zu "
+                  "planned; a forward (%d tokens) allocated %.2f MB, booked "
+                  "%.2f MB\n", resident == 0 ? "streamed" : "held",
+                  grp != nullptr && resident == 0
+                      ? (ring ? " a head at a time, a ring of 5"
+                              : " a head at a time")
+                      : "",
+                  held, want, L.n, grew / 1048576.0, booked / 1048576.0);
+      EXPECT_TRUE(held <= want && want - held <= want / 50);
+      EXPECT_TRUE(grew <= booked);
+    }
+  }
+}
+
+// THE READ-AHEAD RING (Config::stream_slots): every MoE layer streamed a
+// head at a time through rings of 2, 3, 5 and 16 slots, and with each
+// unit's tensors read in turn (VPIPE_MAGI2_SERIAL_READS) -- the same
+// velocities to the bit. The ring changes WHEN a unit is read, never
+// what the GPU reads: a slot is refilled only after the unit before in
+// it has run.
+TEST(magi2, a_ring_streams_as_the_slot_pair)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  const genai::MetalMagi2Dit::Sample smp = base_sample_of(c);
+  struct Arm {
+    int slots;
+    bool serial;
+  };
+  std::vector<float> v0, a0;
+  bool first = true;
+  setenv("VPIPE_MAGI2_HEAD_GROUP", "1", 1);
+  for (const Arm& arm : {Arm{2, false}, Arm{3, false}, Arm{5, false},
+                         Arm{16, false}, Arm{5, true}}) {
+    if (arm.serial) { setenv("VPIPE_MAGI2_SERIAL_READS", "1", 1); }
+    genai::MetalMagi2Dit::Config cc = cfg;
+    cc.resident_moe = 0;
+    cc.stream_slots = arm.slots;
+    auto m = genai::MetalMagi2Dit::load(ws, mc, cc, &err);
+    ASSERT_TRUE(m != nullptr);
+    if (m == nullptr) { break; }
+    std::vector<float> vv, va;
+    // Two forwards: the second starts with the ring as the first left it.
+    bool ok = m->forward(smp, &vv, &va, &err) &&
+              m->forward(smp, &vv, &va, &err);
+    unsetenv("VPIPE_MAGI2_SERIAL_READS");
+    ASSERT_TRUE(ok);
+    if (!ok) { break; }
+    ASSERT_TRUE(m->moe_streamed() > 0 && m->moe_held() == 0);
+    if (first) {
+      v0 = vv;
+      a0 = va;
+      first = false;
+      continue;
+    }
+    const bool same =
+        vv.size() == v0.size() && va.size() == a0.size() &&
+        std::memcmp(vv.data(), v0.data(), vv.size() * 4) == 0 &&
+        std::memcmp(va.data(), a0.data(), va.size() * 4) == 0;
+    std::printf("[magi2] ring of %d%s: %s the slot pair's\n", arm.slots,
+                arm.serial ? ", tensors read in turn" : "",
+                same ? "IDENTICAL to" : "DIFFERENT from");
+    EXPECT_TRUE(same);
+  }
+  unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+}
+
+// MAGI-2's SOUNDTRACK DECODER (earlab/EAR_VAE) against the dumper's
+// restatement of inference/model/ear_vae.py (`ear`):
+//   VPIPE_MAGI2_EAR_GOLDEN  the golden dir
+//   VPIPE_MAGI2_EAR_PATH    the EAR_VAE root (pretrained_weight/...pyt)
+//   VPIPE_MAGI2_BASE_TEST_MODEL_PATH  the MAGI-2 root (its latent stats)
+// The transformer's output as the reference's to f32 (its attention in
+// f16 both sides); the waveform within the f16 emulation's distance and
+// its median window's; held as planned.
+TEST(magi2, the_ear_soundtrack_decodes_as_the_release)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_EAR_GOLDEN");
+  const char* e = std::getenv("VPIPE_MAGI2_EAR_PATH");
+  const char* r = std::getenv("VPIPE_MAGI2_BASE_TEST_MODEL_PATH");
+  if (g == nullptr || e == nullptr || r == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const std::string ckpt =
+      (fs::path(e) / "pretrained_weight" / "ear_vae_44k.pyt").string();
+  const std::string stats =
+      (fs::path(r) / "audio_latent_stats.safetensors").string();
+  auto ws = genai::WeightSet::open(ckpt, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  std::string err;
+  auto d = genai::magi2::EarDecoder::load(ws, stats, mc, &err);
+  if (!d) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(d != nullptr);
+  if (d == nullptr) { return; }
+  const FlexData meta = read_json(fs::path(g) / "meta.json");
+  auto o = meta.as_object();
+  const int A = (int)o.at("frames").as_int(0);
+  const std::vector<float> lat = read_f32(fs::path(g) / "latent.bin");
+  const std::vector<float> ztr = read_f32(fs::path(g) / "z_tr.bin");
+  const std::vector<float> want = read_f32(fs::path(g) / "pcm.bin");
+  ASSERT_TRUE((int)lat.size() == A * 64);
+  const std::vector<float> z = d->transform(lat.data(), A);
+  const double dz = rel(z, ztr);
+  std::vector<float> pcm;
+  ASSERT_TRUE(d->decode(lat.data(), A, &pcm, {}, &err));
+  const double dp = rel(pcm, want);
+  const double bar = o.at("bar_f16").as_real(0.0);
+  const double wbar = o.at("window_median_f16").as_real(0.0);
+  // The median 128-sample window's worst error.
+  double wm = 1e30;
+  if (pcm.size() == want.size()) {
+    const std::size_t n = pcm.size() / 2, w = 128;
+    std::vector<double> win;
+    for (std::size_t s0 = 0; s0 + w <= n; s0 += w) {
+      double m = 0.0;
+      for (std::size_t c = 0; c < 2; ++c) {
+        for (std::size_t i = s0; i < s0 + w; ++i) {
+          m = std::max(m, std::fabs((double)pcm[c * n + i] -
+                                    (double)want[c * n + i]));
+        }
+      }
+      win.push_back(m);
+    }
+    std::nth_element(win.begin(), win.begin() + win.size() / 2, win.end());
+    wm = win[win.size() / 2];
+  }
+  const auto w = genai::MetalLlamaWeights::open_model(ckpt);
+  const std::size_t planned =
+      w.has_value() ? genai::magi2::EarDecoder::held_bytes(*w) : 0;
+  std::printf("[magi2] EAR VAE, %d latents -> %zu samples: transformer "
+              "%.2e from the reference, waveform %.5f (f16 emulation "
+              "%.5f), median window %.2e (f16 %.2e); held %zu B, planned "
+              "%zu B\n", A, pcm.size() / 2, dz, dp, bar, wm, wbar,
+              d->resident_bytes(), planned);
+  EXPECT_TRUE(dz <= 1e-5);
+  EXPECT_TRUE(dp <= 1.5 * bar);
+  EXPECT_TRUE(wm <= 2.0 * wbar);
+  EXPECT_TRUE(pcm.size() == (std::size_t)2 * A * 1024);
+  EXPECT_TRUE(planned == d->resident_bytes());
 }
 
 // THE RELEASE'S WEIGHTS, a subset of the layers (the golden's).
@@ -1037,11 +3507,15 @@ TEST(magi2, the_turbo_config_passes_over_appledouble_files)
   if (d != nullptr && *d != '\0') {
     const fs::path real = base / "real";
     fs::create_directories(real);
-    fs::create_symlink(fs::path(d) / "checkpoint.ckpt",
-                       real / "checkpoint.ckpt", ec);
-    fs::create_symlink(fs::path(d) / kRel, real / kRel, ec);
-    decoy(real / (std::string("._") + kRel));
-    decoy(real / "._checkpoint.ckpt");
+    // The preview's layout, or MAGI-2's (model.safetensors +
+    // config.json), each beside its companions.
+    const bool plain = fs::is_regular_file(fs::path(d) / "model.safetensors");
+    const std::string wf = plain ? "model.safetensors" : "checkpoint.ckpt";
+    const std::string cf = plain ? "config.json" : kRel;
+    fs::create_symlink(fs::path(d) / wf, real / wf, ec);
+    fs::create_symlink(fs::path(d) / cf, real / cf, ec);
+    decoy(real / ("._" + cf));
+    decoy(real / ("._" + wf));
     EXPECT_TRUE(load(real).empty());
     std::size_t w = 0;
     EXPECT_TRUE(genai::MetalMagi2Turbo::plan(real.string(), 3, 4, 4, &w,
@@ -3215,7 +5689,8 @@ TEST(magi2, the_int8_experts_are_the_bf16_ones)
 }
 
 // magi2-model-config hands the refine keys on when set, none when not,
-// and refuses a refine given half (width without height) or too small.
+// and refuses a refine given half (width without height) or too small;
+// with `model: base` it speaks for MAGI-2 itself (family magi2-base).
 TEST(magi2, the_model_config_carries_the_refine)
 {
   Session sess;
@@ -3252,6 +5727,104 @@ TEST(magi2, the_model_config_carries_the_refine)
                             make({{"refine_width", FlexData::make_int(8)},
                                   {"refine_height", FlexData::make_int(8)}}));
     EXPECT_TRUE(!s.config_error().empty());
+  }
+  // `model: base`: family magi2-base, its own keys alone (guidance keys a
+  // form may write are not passed on), its refine (the preview's refiner,
+  // an option) carried; steps 0 leaves the release's count.
+  {
+    Magi2ModelConfigStage s(
+        &sess, "e", std::vector<InEdge>{},
+        make({{"model", FlexData::make_string("base")},
+              {"steps", FlexData::make_int(12)},
+              {"shift", FlexData::make_real(5.0)},
+              {"audio_shift", FlexData::make_real(2.5)},
+              {"video_guidance", FlexData::make_real(5.0)},
+              {"preview_vae", FlexData::make_string("/t/taew2_2")}}));
+    EXPECT_TRUE(s.config_error().empty());
+    FlexData out = s.resolved_config();
+    auto o = out.as_object();
+    EXPECT_TRUE(model_config::family_of(out) == "magi2-base");
+    EXPECT_TRUE(o.contains("steps") && o.at("steps").as_int(0) == 12 &&
+                o.at("shift").as_real(0) == 5.0 &&
+                o.at("audio_shift").as_real(0) == 2.5 &&
+                !o.contains("video_guidance") &&
+                o.contains("preview_vae"));
+  }
+  {
+    Magi2ModelConfigStage s(&sess, "f", std::vector<InEdge>{},
+                            make({{"model", FlexData::make_string("base")},
+                                  {"steps", FlexData::make_int(0)}}));
+    FlexData out = s.resolved_config();
+    EXPECT_TRUE(s.config_error().empty() &&
+                !out.as_object().contains("steps"));
+  }
+  {
+    Magi2ModelConfigStage s(
+        &sess, "g", std::vector<InEdge>{},
+        make({{"model", FlexData::make_string("base")},
+              {"refine_width", FlexData::make_int(1920)},
+              {"refine_height", FlexData::make_int(1088)},
+              {"refine_steps", FlexData::make_int(4)},
+              {"refine_guidance", FlexData::make_real(2.0)},
+              {"video_guidance", FlexData::make_real(5.0)}}));
+    EXPECT_TRUE(s.config_error().empty());
+    FlexData out = s.resolved_config();
+    auto o = out.as_object();
+    const genai::magi2::RefineAsk ra = genai::magi2::refine_ask(&out);
+    EXPECT_TRUE(model_config::family_of(out) == "magi2-base" && ra.on() &&
+                ra.grid_w() == 120 && ra.grid_h() == 68 && ra.steps == 4 &&
+                !o.contains("video_guidance"));
+  }
+  {
+    // dit_dir (magi2-dit-dir/1): the base's, carried as given; "" left
+    // out; refused for the preview.
+    Magi2ModelConfigStage s(
+        &sess, "h", std::vector<InEdge>{},
+        make({{"model", FlexData::make_string("base")},
+              {"dit_dir", FlexData::make_string("/m/magi2.safetensors")}}));
+    const FlexData out = s.resolved_config();
+    EXPECT_TRUE(s.config_error().empty() &&
+                genai::magi2::dit_dir_of(&out) == "/m/magi2.safetensors");
+    Magi2ModelConfigStage e(
+        &sess, "h2", std::vector<InEdge>{},
+        make({{"model", FlexData::make_string("base")},
+              {"dit_dir", FlexData::make_string("")}}));
+    const FlexData eo = e.resolved_config();
+    EXPECT_TRUE(e.config_error().empty() &&
+                !eo.as_object().contains("dit_dir"));
+    Magi2ModelConfigStage pv(
+        &sess, "h3", std::vector<InEdge>{},
+        make({{"dit_dir", FlexData::make_string("/m/magi2.safetensors")}}));
+    EXPECT_TRUE(!pv.config_error().empty());
+  }
+  {
+    // Half a refine, or 0 written by a form for both (unset), on either.
+    Magi2ModelConfigStage s(
+        &sess, "g2", std::vector<InEdge>{},
+        make({{"model", FlexData::make_string("base")},
+              {"refine_width", FlexData::make_int(1920)}}));
+    EXPECT_TRUE(!s.config_error().empty());
+    Magi2ModelConfigStage z(
+        &sess, "g3", std::vector<InEdge>{},
+        make({{"model", FlexData::make_string("base")},
+              {"refine_width", FlexData::make_int(0)},
+              {"refine_height", FlexData::make_int(0)}}));
+    const FlexData zo = z.resolved_config();
+    EXPECT_TRUE(z.config_error().empty() &&
+                !genai::magi2::refine_ask(&zo).on());
+  }
+  {
+    Magi2ModelConfigStage s(&sess, "h", std::vector<InEdge>{},
+                            make({{"model", FlexData::make_string("large")}}));
+    EXPECT_TRUE(!s.config_error().empty());
+  }
+  {
+    // Unsaid: the preview, as before; audio_shift is not its key.
+    Magi2ModelConfigStage s(&sess, "i", std::vector<InEdge>{},
+                            make({{"audio_shift", FlexData::make_real(2.0)}}));
+    FlexData out = s.resolved_config();
+    EXPECT_TRUE(model_config::family_of(out) == "magi2" &&
+                !out.as_object().contains("audio_shift"));
   }
   // The release floors pixels to whole cells: 1080 is 67 cells, 1072 px.
   FlexData f = FlexData::make_object();
@@ -3853,11 +6426,12 @@ magi2_rank_(const genai::MetalMagi2Dit::Config& base, int r, int h, int f)
   c.tp.rank = r;
   c.tp.ranks = 2;
   c.tp.n_heads = base.n_q;
-  c.tp.n_ffn = base.moe_experts;
+  // The feed-forward counts MoE heads: `f` of them on rank 0.
+  c.tp.n_ffn = base.moe_heads_total();
   c.tp.head0 = r == 0 ? 0 : h;
   c.tp.head1 = r == 0 ? h : base.n_q;
   c.tp.ffn0 = r == 0 ? 0 : f;
-  c.tp.ffn1 = r == 0 ? f : base.moe_experts;
+  c.tp.ffn1 = r == 0 ? f : base.moe_heads_total();
   // Every rank checks the others run its checkpoint (the identity the
   // generation's first exchange).
   c.tp.extra = FlexData::make_object();
@@ -3990,13 +6564,13 @@ check_preview_split_(metal_compute::MetalCompute* mc,
     int h, f;
     bool accel = false;
   };
-  std::vector<ShareArm> shares = {{"even", cfg.n_q / 2, cfg.moe_experts / 2},
+  std::vector<ShareArm> shares = {{"even", cfg.n_q / 2, cfg.moe_heads / 2},
                                   {"uneven", cfg.n_q / 4,
-                                   cfg.moe_experts / 4}};
+                                   std::max(1, cfg.moe_heads / 4)}};
   if (release) {
     shares.resize(1);
   } else if (mc->supports_matrix_cores()) {
-    shares.push_back({"accel", cfg.n_q / 2, cfg.moe_experts / 2, true});
+    shares.push_back({"accel", cfg.n_q / 2, cfg.moe_heads / 2, true});
   }
   const double plain_bar =
       pack ? std::max(1.5, 1.25 * whole_worst) : 1.5;
@@ -4031,10 +6605,17 @@ check_preview_split_(metal_compute::MetalCompute* mc,
         // What each rank holds against what the plan books for its share.
         bool booked = true;
         for (int r = 0; r < 2 && !release; ++r) {
+          // A held layer at what the rank holds it in: int8 where its
+          // int8 experts run (a rank holds whole MoE heads, so it can).
           const std::size_t xb = m[r]->expert_layer_bytes();
+          const std::size_t hx =
+              m[r]->uses_i8_experts()
+                  ? (std::size_t)genai::MetalMagi2Dit::i8_expert_layer_bytes(
+                        m[r]->config())
+                  : xb;
           const std::size_t want =
               genai::MetalMagi2Dit::trunk_bytes(*ws, m[r]->config()) +
-              (std::size_t)m[r]->moe_held() * xb +
+              (std::size_t)m[r]->moe_held() * hx +
               (m[r]->moe_streamed() > 0 ? 2 * xb : 0);
           const std::size_t held = m[r]->resident_bytes();
           // ...and the family's plan of the share says the same, at the
@@ -4044,7 +6625,8 @@ check_preview_split_(metal_compute::MetalCompute* mc,
               genai::magi2::dit_plan(plan_dir, m[r]->config().tp, &dp) &&
               dp.trunk(m[r]->config().i8_tier) ==
                   genai::MetalMagi2Dit::trunk_bytes(*ws, m[r]->config()) &&
-              dp.expert_layer == m[r]->expert_layer_bytes();
+              dp.expert_layer == m[r]->expert_layer_bytes() &&
+              dp.held_expert(m[r]->config().i8_tier) == hx;
           const bool ok = held <= want && want - held <= want / 50 &&
                           planned;
           if (!ok) {
@@ -4106,13 +6688,13 @@ check_preview_split_(metal_compute::MetalCompute* mc,
         const std::uint64_t got_x = ch[0]->exchanges.load();
         const int oos = ch[0]->out_of_step.load() + ch[1]->out_of_step.load();
         std::printf("[magi2] split %-6s experts %-8s %-8s: heads %d/%d, "
-                    "experts %d/%d a head; ranks %s; worst %.2fx ref bf16 "
+                    "MoE heads %d/%d; ranks %s; worst %.2fx ref bf16 "
                     "from fp32 (bar %.1f; unsplit %.2fx)%s; %llu of %llu "
                     "exchanges, out of step %d, mismatched %d; overlapped "
                     "%d; held %s\n",
                     sa.name, resident == 0 ? "streamed" : "held",
                     lag ? "lagged" : "in line", sa.h, cfg.n_q - sa.h, sa.f,
-                    cfg.moe_experts - sa.f, same ? "IDENTICAL" : "DIFFER",
+                    cfg.moe_heads - sa.f, same ? "IDENTICAL" : "DIFFER",
                     worst, sa.accel ? 5.0 : plain_bar, whole_worst,
                     lag == 0 ? (lag_same ? "; = overlapped" : "; != OVERLAPPED")
                              : "",
@@ -4193,7 +6775,7 @@ TEST(magi2, a_rank_that_falls_behind_is_waited_out)
   std::unique_ptr<genai::MetalMagi2Dit> m[2];
   for (int r = 0; r < 2; ++r) {
     genai::MetalMagi2Dit::Config c =
-        magi2_rank_(cfg, r, cfg.n_q / 2, cfg.moe_experts / 2);
+        magi2_rank_(cfg, r, cfg.n_q / 2, cfg.moe_heads / 2);
     c.resident_moe = r == 0 ? -1 : 0;   // rank 0 holds, rank 1 streams
     m[r] = genai::MetalMagi2Dit::load(ws, mc, c, &err);
     ASSERT_TRUE(m[r] != nullptr);
@@ -4270,6 +6852,306 @@ TEST(magi2, a_split_release_is_the_unsplit_one)
   ASSERT_TRUE(
       genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err, layers));
   EXPECT_TRUE(check_preview_split_(mc, ws, g, cfg, true));
+}
+
+// MAGI-2 SPLIT (tensor parallel): two ranks of the base golden (heads by
+// kv group, an even and an uneven run of each MoE head's experts) over an
+// in-process channel, their forwards at once on two threads -- experts
+// held, streamed a layer a slot, and streamed ONE HEAD a slot (the base
+// model's head groups; VPIPE_MAGI2_HEAD_GROUP). Every arm: the ranks'
+// velocities BIT-IDENTICAL; with fp32's picks forced, within 1.5x the
+// reference's own bf16 distance; each rank holding what the share's plan
+// books (trunk, held layers, two slots of its run of a group's experts).
+// A split base DiT: two ranks of a share, each a whole model's forward
+// over its heads (even and uneven, experts held / streamed a layer / a
+// head a slot; on matrix cores int8 experts + Sage's int8 P*V) -- ranks
+// BIT-IDENTICAL, within the bar of fp32 with its MoE picks forced, held
+// as the share's plan says. Text-, image- AND reference-to-video: a
+// rank's sequence holds every reference's rows, attended over its heads.
+//   VPIPE_MAGI2_BASE_GOLDEN       golden-small (t2v, i2v)
+//   VPIPE_MAGI2_BASE_REFS_GOLDEN  golden-small-refs (r2v)
+TEST(magi2, a_split_base_dit_is_the_unsplit_one)
+{
+  auto split_base_cases_ = [&](const char* g,
+                               std::vector<const char*> cases) {
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  ASSERT_TRUE(cfg.base);
+  const int grp = cfg.n_q / std::max(1, cfg.n_kv);
+  struct Arm {
+    const char* name;
+    int h, f;
+    bool accel = false;
+  };
+  // (An uneven MoE share needs 3+ MoE heads: the small golden's 2 split
+  // evenly, its uneven arm then uneven in the dense MLPs alone.) On
+  // matrix cores the token tier with Sage's int8 P*V: a rank holds whole
+  // MoE heads, so it runs its experts in int8 as the whole model does
+  // (the tiers' own bar: random weights put int8 at its floor).
+  std::vector<Arm> arms = {{"even", cfg.n_q / 2, cfg.moe_heads / 2},
+                           {"uneven", grp, std::max(1, cfg.moe_heads / 4)}};
+  if (mc->supports_matrix_cores()) {
+    arms.push_back({"accel", cfg.n_q / 2, cfg.moe_heads / 2, true});
+  }
+  for (const char* cs : cases) {
+    BaseCase c;
+    ASSERT_TRUE(load_base_case(fs::path(g) / cs, &c));
+    const genai::MetalMagi2Dit::Sample s = base_sample_of(c);
+    const double bv = rel(c.vvbf, c.vv32), ba = rel(c.vabf, c.va32);
+    for (const Arm& a : arms) {
+      for (int mode = 0; mode < 3; ++mode) {
+        // 0 held, 1 streamed a layer a slot, 2 streamed a head a slot.
+        if (mode == 2) {
+          setenv("VPIPE_MAGI2_HEAD_GROUP", "1", 1);
+        } else {
+          unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+        }
+        std::unique_ptr<genai::MetalMagi2Dit> m[2];
+        for (int r = 0; r < 2; ++r) {
+          genai::MetalMagi2Dit::Config rc = magi2_rank_(cfg, r, a.h, a.f);
+          rc.resident_moe = mode == 0 ? -1 : 0;
+          if (a.accel) {
+            rc.i8_tier = genai::magi2::effective_i8_tier(2, true);
+            rc.sage.enabled = true;
+            rc.sage.pv8 = true;
+          }
+          m[r] = genai::MetalMagi2Dit::load(ws, mc, rc, &err);
+          if (m[r] == nullptr) { std::printf("[magi2] %s\n", err.c_str()); }
+          ASSERT_TRUE(m[r] != nullptr);
+          if (m[r] == nullptr) {
+            unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+            return;
+          }
+        }
+        // Held against the share's plan.
+        bool booked = true;
+        for (int r = 0; r < 2; ++r) {
+          genai::magi2::DitPlan dp;
+          const bool planned =
+              genai::magi2::dit_plan(g, m[r]->config().tp, &dp);
+          // (At the rank's tier: its trunk's layout, a held layer in
+          // int8 where the int8 experts run, and their staging set.)
+          const int tr = m[r]->config().i8_tier;
+          const std::size_t want =
+              dp.trunk(tr) +
+              (std::size_t)m[r]->moe_held() * dp.held_expert(tr) +
+              (m[r]->moe_streamed() > 0 ? 2 * dp.slot() + dp.stage(tr)
+                                        : 0);
+          const std::size_t held = m[r]->resident_bytes();
+          const bool ok = planned && held <= want &&
+                          want - held <= want / 50 &&
+                          dp.expert_layer == m[r]->expert_layer_bytes();
+          if (!ok) {
+            std::printf("[magi2]   rank %d held %zu, the share's plan %zu\n",
+                        r, held, want);
+          }
+          booked = booked && ok;
+        }
+        const int hg = m[0]->streamed_head_group();
+        unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+        auto link = std::make_shared<Magi2PairLink>();
+        std::shared_ptr<Magi2PairChannel> ch[2];
+        for (int r = 0; r < 2; ++r) {
+          ch[r] = std::make_shared<Magi2PairChannel>(link, r);
+          std::string be;
+          ASSERT_TRUE(m[r]->begin_tp_generation(ch[r], {}, &be));
+          force_base_routes(*m[r], fs::path(g) / cs, base_release_rows(s));
+        }
+        std::vector<float> v[2], au[2];
+        std::string e1;
+        bool ok1 = false;
+        std::thread t([&]() { ok1 = m[1]->forward(s, &v[1], &au[1], &e1); });
+        std::string e0;
+        const bool ok0 = m[0]->forward(s, &v[0], &au[0], &e0);
+        t.join();
+        for (int r = 0; r < 2; ++r) { m[r]->end_tp_generation(); }
+        if (!ok0 || !ok1) {
+          std::printf("[magi2] split: %s | %s\n", e0.c_str(), e1.c_str());
+        }
+        ASSERT_TRUE(ok0 && ok1);
+        if (!ok0 || !ok1) { return; }
+        const bool same = v[0] == v[1] && au[0] == au[1];
+        const double dv = rel(v[0], c.vv32), da = rel(au[0], c.va32);
+        std::printf("[magi2] base %s, %s share (%d heads, %d MoE heads), "
+                    "experts %s: ranks %s, video %.5f (%.2fx ref bf16), "
+                    "audio %.5f (%.2fx), held %s\n", cs, a.name, a.h, a.f,
+                    mode == 0 ? "held"
+                    : mode == 1 ? "streamed a layer a slot"
+                                : "streamed a head a slot",
+                    same ? "IDENTICAL" : "DIFFERENT", dv, dv / bv, da,
+                    da / ba, booked ? "as booked" : "NOT AS BOOKED");
+        EXPECT_TRUE(same);
+        const double bar = a.accel ? 5.0 : 1.5;
+        EXPECT_TRUE(dv <= bar * bv && da <= bar * ba);
+        EXPECT_TRUE(booked);
+        if (mode == 2) { EXPECT_TRUE(hg == 1); }
+        if (a.accel) {
+          EXPECT_TRUE(m[0]->uses_i8_experts() && m[1]->uses_i8_experts());
+        }
+      }
+    }
+  }
+  };
+  if (const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN")) {
+    split_base_cases_(g, {"t2v", "i2v"});
+  }
+  if (const char* g = std::getenv("VPIPE_MAGI2_BASE_REFS_GOLDEN")) {
+    split_base_cases_(g, {"r2v"});
+  }
+}
+
+// SOL AND SPARK IN THE BASE DiT, AT A SIZE THEY ENGAGE: the golden's 68
+// rows are under both floors (Sol's 16 key blocks, Spark's two 64-row
+// video blocks), so the small golden's weights take a 3 x 24 x 24 clip of
+// random latents (1728 video rows). Per arm (dense, Sol tau 1, Spark top
+// 0.25): the unsplit forward's device growth within scratch_bytes (the
+// plan's figure for that arm), and two ranks of an even share (a kv group
+// each) -- ranks BIT-IDENTICAL, each engaging the arm, within 2x the dense
+// split's own distance from unsplit, the unsplit model's MoE picks forced
+// on the ranks: a head's routing reads only its own q / k / v, whichever
+// rank holds it.
+TEST(magi2, base_sparse_attention_runs_split_and_as_booked)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  ASSERT_TRUE(cfg.base);
+  cfg.resident_moe = -1;
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  genai::MetalMagi2Dit::Sample s = base_sample_of(c);
+  s.H = 24;
+  s.W = 24;
+  std::vector<float> video((std::size_t)cfg.video_c * s.T * s.H * s.W);
+  {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& x : video) { x = nd(rng); }
+  }
+  s.video = video.data();
+  const genai::MetalMagi2Dit::Layout L = genai::MetalMagi2Dit::layout_base(
+      s, cfg, genai::MetalMagi2Dit::base_bands(cfg));
+  const int inputs = cfg.video_c * s.T * s.H * s.W +
+                     cfg.audio_c * s.audio_len + cfg.text_c * s.text_len;
+  struct Arm {
+    const char* name;
+    bool sol, spark;
+  };
+  double d_dense = 0.0;
+  for (const Arm& a : {Arm{"dense", false, false},
+                       Arm{"sol tau 1", true, false},
+                       Arm{"spark top 0.25", false, true}}) {
+    genai::MetalMagi2Dit::Config ac = cfg;
+    ac.sol.enabled = a.sol;
+    ac.sol.tau = 1.0f;
+    ac.sol.dense_layers = 0;
+    ac.spark.enabled = a.spark;
+    ac.spark.topk_ratio = 0.25f;
+    ac.spark.dense_layers = 0;
+    ac.spark.min_tokens = 0;
+    std::vector<float> uv, ua;
+    // A throwaway model's forward first: Sol's / Spark's first encode at a
+    // geometry builds its pipelines (~1 MB a session, no buffer holds
+    // them), which the measured forward would count wherever no earlier
+    // test built them.
+    {
+      auto w = genai::MetalMagi2Dit::load(ws, mc, ac, &err);
+      ASSERT_TRUE(w != nullptr && w->forward(s, &uv, &ua, &err));
+    }
+    // Unsplit: the forward within the plan's scratch.
+    auto m = genai::MetalMagi2Dit::load(ws, mc, ac, &err);
+    if (m == nullptr) { std::printf("[magi2] %s\n", err.c_str()); }
+    ASSERT_TRUE(m != nullptr);
+    if (m == nullptr) { return; }
+    const std::size_t booked =
+        genai::MetalMagi2Dit::scratch_bytes(ac, L.n, 1, inputs);
+    bool ok = false;
+    m->release_scratch();
+    m->keep_routes(true);
+    const std::size_t grew =
+        device_peak_of_(mc, [&] { ok = m->forward(s, &uv, &ua, &err); });
+    ASSERT_TRUE(ok);
+    if (!ok) { return; }
+    const bool engaged_u = (!a.sol || m->sol_calls() > 0) &&
+                           (!a.spark || m->spark_calls() > 0);
+    // The unsplit picks, forced on the ranks: random latents sit the
+    // routers on near ties, which the split's other sums would flip.
+    std::vector<std::pair<int, std::vector<int>>> picks;
+    for (std::size_t i = 0; i < cfg.layers.size(); ++i) {
+      if (cfg.moe[i]) {
+        picks.emplace_back(cfg.layers[i], m->routes(cfg.layers[i]));
+      }
+    }
+    m.reset();
+    // Split, an even share.
+    std::unique_ptr<genai::MetalMagi2Dit> r[2];
+    for (int k = 0; k < 2; ++k) {
+      genai::MetalMagi2Dit::Config rc =
+          magi2_rank_(ac, k, cfg.n_q / 2, cfg.moe_heads / 2);
+      r[k] = genai::MetalMagi2Dit::load(ws, mc, rc, &err);
+      ASSERT_TRUE(r[k] != nullptr);
+      if (r[k] == nullptr) { return; }
+    }
+    // A rank's forward within ITS plan's scratch (rank 0, alone first,
+    // would wait on its peer: measured over the pair).
+    const std::size_t booked_r =
+        genai::MetalMagi2Dit::scratch_bytes(r[0]->config(), L.n, 1, inputs);
+    auto link = std::make_shared<Magi2PairLink>();
+    std::shared_ptr<Magi2PairChannel> ch[2];
+    for (int k = 0; k < 2; ++k) {
+      ch[k] = std::make_shared<Magi2PairChannel>(link, k);
+      std::string be;
+      ASSERT_TRUE(r[k]->begin_tp_generation(ch[k], {}, &be));
+      for (const auto& [idx, pk] : picks) { r[k]->force_routes(idx, pk); }
+      r[k]->release_scratch();
+    }
+    std::vector<float> v[2], au[2];
+    std::string e0, e1;
+    bool ok0 = false, ok1 = false;
+    const std::size_t grew_r = device_peak_of_(mc, [&] {
+      std::thread t([&]() { ok1 = r[1]->forward(s, &v[1], &au[1], &e1); });
+      ok0 = r[0]->forward(s, &v[0], &au[0], &e0);
+      t.join();
+    });
+    for (int k = 0; k < 2; ++k) { r[k]->end_tp_generation(); }
+    if (!ok0 || !ok1) {
+      std::printf("[magi2] split: %s | %s\n", e0.c_str(), e1.c_str());
+    }
+    ASSERT_TRUE(ok0 && ok1);
+    if (!ok0 || !ok1) { return; }
+    const bool same = v[0] == v[1] && au[0] == au[1];
+    const bool engaged_r =
+        (!a.sol || (r[0]->sol_calls() > 0 && r[1]->sol_calls() > 0)) &&
+        (!a.spark || (r[0]->spark_calls() > 0 && r[1]->spark_calls() > 0));
+    const double d = std::max(rel(v[0], uv), rel(au[0], ua));
+    if (!a.sol && !a.spark) { d_dense = d; }
+    const bool close = d <= 2.0 * d_dense + 1e-4;
+    std::printf("[magi2] base %s at %d tokens: unsplit grew %.2f MB of "
+                "%.2f booked; split ranks %s, %s, %.5f from unsplit (dense "
+                "split %.5f), the pair grew %.2f MB of 2 x %.2f booked\n",
+                a.name, L.n, grew / 1048576.0, booked / 1048576.0,
+                same ? "IDENTICAL" : "DIFFERENT",
+                engaged_u && engaged_r ? "engaged" : "NOT ENGAGED", d,
+                d_dense, grew_r / 1048576.0, booked_r / 1048576.0);
+    EXPECT_TRUE(grew <= booked);
+    EXPECT_TRUE(grew_r <= 2 * booked_r);
+    EXPECT_TRUE(same);
+    EXPECT_TRUE(engaged_u && engaged_r);
+    EXPECT_TRUE(close);
+  }
 }
 
 // THE REFINER SPLIT (tensor parallel), as the preview's: two ranks of the
@@ -4643,6 +7525,47 @@ TEST(magi2, the_preview_dit_counts_its_flops)
   }
 }
 
+// THE EARLY SUBMIT (read_ok, 2026-12-30): with every MoE layer streamed and
+// each read held back as a drive slower than the GPU would, the forward
+// hands the GPU its encoded work before waiting -- and the result is the
+// undelayed forward's bit for bit, its FLOPs credited as counted.
+TEST(magi2, a_streamed_forward_submits_before_a_slow_read)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  auto ws = genai::WeightSet::open(g, nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  genai::MetalMagi2Dit::Config cfg;
+  std::string err;
+  ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+  Case cs;
+  ASSERT_TRUE(load_case(fs::path(g) / "t2v", &cs));
+  const genai::MetalMagi2Dit::Sample smp = sample_of(cs, cfg);
+  cfg.resident_moe = 0;
+  auto m = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+  if (!m) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(m != nullptr);
+  if (m == nullptr) { return; }
+  ASSERT_TRUE(m->moe_streamed() > 0);
+  std::vector<float> v0, a0, v1, a1;
+  ASSERT_TRUE(m->forward(smp, &v0, &a0, &err));
+  const long before = m->early_submits();
+  m->set_read_delay_for_test(30);
+  const MeterSince ms(m->gpu_flops());
+  ASSERT_TRUE(m->forward(smp, &v1, &a1, &err));
+  const auto [f, gc] = ms.take(m->gpu_flops());
+  m->set_read_delay_for_test(0);
+  std::printf("[magi2] early submits %ld, credited %.6f of %.6f GFLOP\n",
+              m->early_submits() - before, gc / 1e9, f / 1e9);
+  EXPECT_TRUE(m->early_submits() > before);
+  EXPECT_TRUE(v1 == v0);
+  EXPECT_TRUE(a1 == a0);
+  EXPECT_TRUE(gc == f);
+}
+
 // THE REFINER on the small golden: counted == derived from the config and
 // the window's tiles (each query tile's rows times its key blocks' keys,
 // as the kernel visits them) == credited. Seq::pairs is that sum, and with
@@ -4927,7 +7850,1168 @@ scratch_dir_(const std::string& leaf)
          fmt("vpipe-magi2-{}-{}", leaf, (int)::getpid())();
 }
 
+// An int8 ConvRot pack's DEQUANTIZED TWIN: every packed stack written as
+// the bf16 values its codes stand for -- the codes un-rotated in integers
+// (fp8::convrot_unrotate), times the row's scale, times 1 / sqrt(group),
+// rounded once (the GPU's i8_convrot_dequant to the bit) -- every other
+// tensor as stored; the records and scales left out.
+bool
+convrot_twin_(const fs::path& pack, const fs::path& out)
+{
+  std::error_code ec;
+  fs::remove_all(out, ec);
+  fs::create_directories(out, ec);
+  auto w = genai::MetalLlamaWeights::open_model(pack.string());
+  if (!w.has_value()) { return false; }
+  genai::SafetensorsWriter wr(out.string());
+  int packed = 0;
+  for (const std::string& n : w->tensor_names()) {
+    const auto* ti = w->info(n);
+    auto ends = [&](const char* suf) {
+      const std::size_t k = std::strlen(suf);
+      return n.size() > k && n.compare(n.size() - k, k, suf) == 0;
+    };
+    if (ends(".weight_scale") || ends(".comfy_quant")) { continue; }
+    std::vector<std::uint8_t> b((std::size_t)ti->nbytes);
+    if (!w->read_into(n, b.data(), b.size())) { return false; }
+    if (ti->dtype != "I8") {
+      if (!wr.add(n, ti->dtype, ti->shape, b.data(), b.size())) {
+        return false;
+      }
+      continue;
+    }
+    // A stack's scale beside its name; a projection's `<P>.weight`'s at
+    // `<P>.weight_scale`.
+    const std::string sn =
+        (ends(".weight") ? n.substr(0, n.size() - 7) : n) + ".weight_scale";
+    const auto* si = w->info(sn);
+    if (si == nullptr) { return false; }
+    std::vector<float> sc((std::size_t)si->nbytes / 4);
+    if (!w->read_into(sn, sc.data(), si->nbytes)) {
+      return false;
+    }
+    const std::size_t k = (std::size_t)ti->shape.back();
+    const std::size_t rows = b.size() / k;
+    const int g = genai::magi2::kConvrotGroup;
+    const float inv = genai::fp8::convrot_norm(g);
+    std::vector<std::uint16_t> v(b.size());
+    std::vector<std::int32_t> row(k);
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t c = 0; c < k; ++c) {
+        row[c] = (std::int32_t)(std::int8_t)b[r * k + c];
+      }
+      genai::fp8::convrot_unrotate(row.data(), k, g);
+      for (std::size_t c = 0; c < k; ++c) {
+        v[r * k + c] = bf16_rne_((float)row[c] * sc[r] * inv);
+      }
+    }
+    if (!wr.add(n, "BF16", ti->shape, v.data(), v.size() * 2)) {
+      return false;
+    }
+    ++packed;
+  }
+  return wr.close() && packed > 0;
+}
+
 }  // namespace
+
+// MAGI-2's INT8 CONVROT PACK (magi2::quantize_base_int8_convrot, the
+// model-quantize route for the base model), written from the small
+// golden:
+//   * the writer: every expert stack packed (codes, an f32 scale a row, a
+//     comfy_quant record), a row's decode within int8's floor of its
+//     bf16, and a second run keeping the finished shard;
+//   * the load: the experts read as stored and widened a head group at a
+//     time on the GPU -- held, streamed whole, streamed a head at a time
+//     through a ring of 3 -- the SAME VELOCITIES TO THE BIT as a bf16
+//     checkpoint of the pack's dequantized weights in the same hold; the
+//     DiT holding what dit_plan's figures say (trunk, held layers at the
+//     pack's bytes, the slots and the staging set);
+//   * against the reference (fp32's routes forced): the int8 floor, held
+//     to 2x the reference's own bf16 distance.
+TEST(magi2, an_int8_convrot_pack_runs_as_its_dequantized_weights)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  for (bool trunk_q : {false, true}) {
+    const fs::path pack = scratch_dir_(trunk_q ? "i8cr-t" : "i8cr");
+    const fs::path twin = scratch_dir_(trunk_q ? "i8cr-t-twin" : "i8cr-twin");
+    std::error_code ec;
+    fs::remove_all(pack, ec);
+    genai::magi2::BaseQuantizeReport rep;
+    std::string err;
+    ASSERT_TRUE(genai::magi2::quantize_base_int8_convrot(
+        g, pack.string(), &rep, &err, {}, {}, {}, trunk_q));
+    if (!err.empty()) { std::printf("[magi2] %s\n", err.c_str()); }
+    std::printf("[magi2] int8 convrot pack%s: %d shard(s), %d tensors, %llu "
+                "-> %llu bytes\n", trunk_q ? " (trunk too)" : "", rep.shards,
+                rep.tensors_quantized,
+                (unsigned long long)rep.bytes_in,
+                (unsigned long long)rep.bytes_out);
+    // The trunk arm: the block projections whose inputs are a multiple of
+    // 256 at int8 in ComfyUI's `.weight` spelling; the rest as stored.
+    {
+      auto pw = genai::MetalLlamaWeights::open_model(pack.string());
+      ASSERT_TRUE(pw.has_value());
+      int proj8 = 0, stacks8 = 0;
+      for (const std::string& n : pw->tensor_names()) {
+        const auto* ti = pw->info(n);
+        if (ti->dtype != "I8") { continue; }
+        const bool w = n.size() > 7 &&
+                       n.compare(n.size() - 7, 7, ".weight") == 0;
+        (w ? proj8 : stacks8) += 1;
+        if (w) {
+          EXPECT_TRUE(genai::magi2::base_quantizes(n, true));
+          EXPECT_TRUE(pw->info(n.substr(0, n.size() - 7) +
+                               ".weight_scale") != nullptr);
+        }
+      }
+      std::printf("[magi2]   %d projections and %d expert stacks at int8\n",
+                  proj8, stacks8);
+      EXPECT_TRUE(stacks8 > 0 && (trunk_q ? proj8 > 0 : proj8 == 0));
+    }
+    genai::magi2::BaseQuantizeReport again;
+    ASSERT_TRUE(genai::magi2::quantize_base_int8_convrot(
+        g, pack.string(), &again, &err, {}, {}, {}, trunk_q));
+    EXPECT_TRUE(again.shards == 0 && again.shards_kept == 1);
+    // A row's decode against its bf16.
+    {
+      auto src = genai::MetalLlamaWeights::open_model(g);
+      ASSERT_TRUE(src.has_value());
+      const std::string nm = "block.layers.2.mlp.moe_mlp.W_down";
+      const auto* ti = src->info(nm);
+      ASSERT_TRUE(ti != nullptr);
+      const std::size_t k = (std::size_t)ti->shape.back();
+      std::vector<std::uint16_t> w(k);
+      ASSERT_TRUE(src->pread_range_into(nm, 0, k * 2, w.data()));
+      std::vector<std::int8_t> q(k);
+      const float s = genai::magi2::convrot_quantize_row(w.data(), k, q.data());
+      std::vector<std::int32_t> v(q.begin(), q.end());
+      genai::fp8::convrot_unrotate(v.data(), k, genai::magi2::kConvrotGroup);
+      std::vector<float> a(k), b(k);
+      for (std::size_t i = 0; i < k; ++i) {
+        a[i] = (float)v[i] * s * genai::fp8::convrot_norm(256);
+        b[i] = bf16_f_(w[i]);
+      }
+      const double e = rel(a, b);
+      std::printf("[magi2] a row's int8 ConvRot decode: %.5f from its bf16\n",
+                  e);
+      EXPECT_TRUE(e < 0.012);
+    }
+    ASSERT_TRUE(convrot_twin_(pack, twin));
+    fs::copy_file(fs::path(g) / "config.json", twin / "config.json",
+                  fs::copy_options::overwrite_existing, ec);
+    auto wp = genai::WeightSet::open(pack.string(), nullptr);
+    auto wt = genai::WeightSet::open(twin.string(), nullptr);
+    ASSERT_TRUE(wp != nullptr && wt != nullptr);
+    genai::MetalMagi2Dit::Config cp, ct;
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wp, &cp, &err));
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wt, &ct, &err));
+    EXPECT_TRUE(cp.expert_convrot == 256 && ct.expert_convrot == 0);
+    int moe0 = -1;
+    for (std::size_t i = 0; i < cp.layers.size(); ++i) {
+      if (cp.moe[i]) { moe0 = cp.layers[i]; break; }
+    }
+    ASSERT_TRUE(moe0 >= 0);
+    BaseCase c;
+    ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+    const genai::MetalMagi2Dit::Sample smp = base_sample_of(c);
+    const std::size_t trunk = genai::MetalMagi2Dit::trunk_bytes(*wp, cp);
+    struct Arm {
+      const char* name;
+      int resident, slots;
+      const char* group;
+    };
+    for (const Arm& arm :
+         {Arm{"held", -1, 2, nullptr}, Arm{"streamed", 0, 2, nullptr},
+          Arm{"a head at a time, a ring of 3", 0, 3, "1"}}) {
+      if (arm.group != nullptr) {
+        setenv("VPIPE_MAGI2_HEAD_GROUP", arm.group, 1);
+      }
+      std::vector<float> v[2], a[2];
+      std::uint64_t held = 0, want = 0;
+      bool ok = true;
+      for (int side = 0; side < 2; ++side) {
+        genai::MetalMagi2Dit::Config cc = side == 0 ? cp : ct;
+        cc.resident_moe = arm.resident;
+        cc.stream_slots = arm.slots;
+        auto m = genai::MetalMagi2Dit::load(side == 0 ? wp : wt, mc, cc, &err);
+        ok = ok && m != nullptr;
+        if (m == nullptr) {
+          std::printf("[magi2] %s\n", err.c_str());
+          break;
+        }
+        ok = ok && m->forward(smp, &v[side], &a[side], &err) &&
+             m->forward(smp, &v[side], &a[side], &err);
+        if (side == 0) {
+          const std::uint64_t ex = m->expert_layer_bytes();
+          const int hg = genai::MetalMagi2Dit::stream_heads(cc, ex);
+          const std::uint64_t slot =
+              hg >= cc.moe_heads ? ex : ex / cc.moe_heads * hg;
+          held = m->resident_bytes();
+          want = trunk + (std::uint64_t)m->moe_held() * ex +
+                 (m->moe_streamed() > 0 ? (std::uint64_t)arm.slots * slot
+                                        : 0) +
+                 genai::MetalMagi2Dit::staging_bytes(*wp, moe0, cc);
+        }
+      }
+      unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+      ASSERT_TRUE(ok);
+      if (!ok) { break; }
+      const bool same =
+          v[0].size() == v[1].size() && a[0].size() == a[1].size() &&
+          std::memcmp(v[0].data(), v[1].data(), v[0].size() * 4) == 0 &&
+          std::memcmp(a[0].data(), a[1].data(), a[0].size() * 4) == 0;
+      std::printf("[magi2] int8 convrot%s, %s: %s its dequantized twin; "
+                  "held %llu B against %llu planned\n",
+                  trunk_q ? " (trunk too)" : "", arm.name,
+                  same ? "IDENTICAL to" : "DIFFERENT from",
+                  (unsigned long long)held, (unsigned long long)want);
+      EXPECT_TRUE(same);
+      EXPECT_TRUE(held <= want && want - held <= want / 50);
+    }
+    {
+      auto m = genai::MetalMagi2Dit::load(wp, mc, cp, &err);
+      ASSERT_TRUE(m != nullptr);
+      if (m != nullptr) {
+        // (With the trunk at int8 too: its rounding on the experts', 2.5x.)
+        EXPECT_TRUE(run_base_cases(*m, cp, g, {"t2v", "i2v", "t2v_12"},
+                                   trunk_q ? 2.5 : 2.0));
+      }
+    }
+    fs::remove_all(pack, ec);
+    fs::remove_all(twin, ec);
+  }
+}
+
+namespace {
+
+// THE COMMUNITY PACKS' FORMS (ComfyUI's records), written from a bf16
+// checkpoint: every projection and expert stack quantized in form `f`,
+// spelled as the packs spell it (`<base>.weight` + its parts + a
+// `.comfy_quant` record), every other tensor as stored -- and its
+// DEQUANTIZED TWIN, the same tensors as the bf16 values the host decoders
+// (shared/fp8-layout.h, the GPU widenings to the bit) read them as, in the
+// bf16 checkpoint's names. The quantizers only have to make valid codes:
+// the twin is the comparison.
+// kI8Plain: int8_tensorwise with no rotation (plain W8A8); kNvfp4Mo /
+// kNvfp4Mo1: NVFP4 in ModelOpt's spelling (no record, the low nibble
+// first, block scales row by row), scale_2 an expert / one for a stack.
+enum class CqForm { kI8, kW4A4, kW4A8, kNvfp4, kI8Plain, kNvfp4Mo,
+                    kNvfp4Mo1 };
+
+const char*
+cq_name_(CqForm f)
+{
+  switch (f) {
+    case CqForm::kI8: return "int8 ConvRot";
+    case CqForm::kW4A4: return "convrot_w4a4";
+    case CqForm::kW4A8: return "asym_w4a8_int8";
+    case CqForm::kI8Plain: return "int8 plain (W8A8)";
+    case CqForm::kNvfp4Mo: return "nvfp4, ModelOpt's spelling";
+    case CqForm::kNvfp4Mo1: return "nvfp4, ModelOpt's, one scale_2";
+    default: return "nvfp4";
+  }
+}
+
+// The regular Hadamard over groups of `g` of a row, normalized, in f32:
+// what a ConvRot pack's codes quantize.
+void
+cq_rotate_(float* v, std::size_t n, int g)
+{
+  for (std::size_t o = 0; o < n; o += (std::size_t)g) {
+    for (int st = 1; st < g; st *= 4) {
+      for (int t = 0; t < g / 4; ++t) {
+        const int base = (t / st) * st * 4 + t % st;
+        float* a = v + o + base;
+        const float a0 = a[0], a1 = a[st], a2 = a[2 * st], a3 = a[3 * st];
+        const float sum = a0 + a1 + a2 + a3;
+        a[0] = sum - 2 * a3;
+        a[st] = sum - 2 * a2;
+        a[2 * st] = sum - 2 * a1;
+        a[3 * st] = sum - 2 * a0;
+      }
+    }
+    const float inv = genai::fp8::convrot_norm(g);
+    for (int i = 0; i < g; ++i) { v[o + (std::size_t)i] *= inv; }
+  }
+}
+
+// The E4M3 code nearest a positive value.
+std::uint8_t
+e4m3_of_(float x)
+{
+  std::uint8_t best = 0;
+  float bd = 1e30f;
+  for (int c = 0; c < 127; ++c) {
+    const float d = std::fabs(
+        genai::fp8::to_f32((std::uint8_t)c, genai::fp8::Format::kE4M3) - x);
+    if (d < bd) {
+      bd = d;
+      best = (std::uint8_t)c;
+    }
+  }
+  return best;
+}
+
+int
+cq_group_(std::size_t k)
+{
+  for (int g : {256, 64, 16, 4}) {
+    if (k % (std::size_t)g == 0) { return g; }
+  }
+  return 0;
+}
+
+// One tensor [rows, k] (`lead` its leading dims, `per` rows an expert)
+// quantized into the pack and decoded into the twin.
+// `i8twin`: a W4A4 / W4A8 expert stack's twin is an int8 ConvRot stack
+// of its codes' int8 values and the same row scales (what the int8
+// experts read), not bf16.
+bool
+cq_tensor_(CqForm f, const std::string& name, bool stack,
+           const std::vector<std::int64_t>& shape,
+           const std::vector<std::uint16_t>& w, genai::SafetensorsWriter& pk,
+           genai::SafetensorsWriter& tw, bool i8twin = false)
+{
+  namespace f8 = genai::fp8;
+  const std::size_t k = (std::size_t)shape.back();
+  const std::size_t rows = w.size() / k;
+  const std::size_t per = stack ? (std::size_t)shape[1] : rows;
+  const std::vector<std::int64_t> lead(shape.begin(), shape.end() - 1);
+  auto plus = [&](std::int64_t last) {
+    std::vector<std::int64_t> s = lead;
+    s.push_back(last);
+    return s;
+  };
+  std::vector<std::int64_t> half = shape;
+  half.back() /= 2;
+  const std::string b = name;
+  const int g = cq_group_(k);
+  std::vector<std::uint16_t> out(w.size());
+  std::string rec;
+  std::vector<float> row(k);
+  if (f == CqForm::kNvfp4 || f == CqForm::kNvfp4Mo ||
+      f == CqForm::kNvfp4Mo1) {
+    const bool mo = f != CqForm::kNvfp4;
+    const bool one = f == CqForm::kNvfp4Mo1;
+    const std::size_t nb = k / 16;
+    std::vector<std::uint8_t> codes(rows * k / 2), blocks(rows * nb);
+    const std::size_t ne = rows / per;
+    std::vector<float> s2(ne);
+    static const float kE2[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    for (std::size_t e = 0; e < ne; ++e) {
+      float amax = 1e-12f;
+      for (std::size_t i = e * per * k; i < (e + 1) * per * k; ++i) {
+        amax = std::max(amax, std::fabs(bf16_f_(w[i])));
+      }
+      s2[e] = amax / (6.0f * 448.0f);
+    }
+    if (one) {
+      const float m = *std::max_element(s2.begin(), s2.end());
+      std::fill(s2.begin(), s2.end(), m);
+    }
+    for (std::size_t r = 0; r < rows; ++r) {
+      const float sc2 = s2[r / per];
+      for (std::size_t bb = 0; bb < nb; ++bb) {
+        float am = 0;
+        for (std::size_t i = 0; i < 16; ++i) {
+          am = std::max(am, std::fabs(bf16_f_(w[r * k + bb * 16 + i])));
+        }
+        const std::uint8_t sc = e4m3_of_(std::max(am / 6.0f / sc2, 1e-3f));
+        const std::size_t ri = r % per, base = (r / per) * per * nb;
+        blocks[base + f8::nvfp4_scale_index(ri, bb, nb, !mo)] = sc;
+        const float s = f8::to_f32(sc, f8::Format::kE4M3) * sc2;
+        for (std::size_t i = 0; i < 16; ++i) {
+          const std::size_t c = bb * 16 + i;
+          const float x = bf16_f_(w[r * k + c]) / s;
+          int bi = 0;
+          for (int j = 1; j < 8; ++j) {
+            if (std::fabs(std::fabs(x) - kE2[j]) <
+                std::fabs(std::fabs(x) - kE2[bi])) {
+              bi = j;
+            }
+          }
+          const std::uint8_t q = (std::uint8_t)(bi | (x < 0 ? 8 : 0));
+          std::uint8_t& by = codes[(r * k + c) / 2];
+          if (mo) {   // ModelOpt: the even column low
+            by = (c & 1) ? (std::uint8_t)(by | (q << 4)) : q;
+          } else {
+            by = (c & 1) ? (std::uint8_t)(by | q) : (std::uint8_t)(q << 4);
+          }
+        }
+      }
+    }
+    for (std::size_t e = 0; e < ne; ++e) {
+      f8::decode_nvfp4_bf16(codes.data() + e * per * k / 2,
+                            blocks.data() + e * per * nb, s2[e], nullptr,
+                            per, k, !mo, !mo, out.data() + e * per * k);
+    }
+    rec = mo ? std::string() : "{\"format\": \"nvfp4\"}";
+    if (!pk.add(b + ".weight", "U8", half, codes.data(), codes.size()) ||
+        !pk.add(b + ".weight_scale", "F8_E4M3", plus((std::int64_t)nb),
+                blocks.data(), blocks.size()) ||
+        !(stack && !one
+              ? pk.add(b + ".weight_scale_2", "F32", {(std::int64_t)ne},
+                       s2.data(), ne * 4)
+              : pk.add(b + ".weight_scale_2", "F32", {}, s2.data(), 4))) {
+      return false;
+    }
+  } else {
+    if (g == 0) { return false; }
+    std::vector<float> sc(rows);
+    const bool i8 = f == CqForm::kI8 || f == CqForm::kI8Plain;
+    std::vector<std::uint8_t> codes(i8 ? rows * k : rows * k / 2);
+    std::vector<std::uint8_t> srel(f == CqForm::kW4A8 ? rows * k / 16 : 0);
+    std::vector<float> cb(16);
+    for (int i = 0; i < 16; ++i) { cb[i] = ((float)i - 7.5f) / 7.5f; }
+    for (std::size_t r = 0; r < rows; ++r) {
+      for (std::size_t c = 0; c < k; ++c) { row[c] = bf16_f_(w[r * k + c]); }
+      if (f != CqForm::kI8Plain) { cq_rotate_(row.data(), k, g); }
+      float amax = 1e-12f;
+      for (float v : row) { amax = std::max(amax, std::fabs(v)); }
+      for (std::size_t c = 0; c < k; ++c) {
+        if (i8) {
+          sc[r] = amax / 127.0f;
+          codes[r * k + c] = (std::uint8_t)(std::int8_t)std::lround(
+              std::max(-127.0f, std::min(127.0f, row[c] / sc[r])));
+          continue;
+        }
+        std::uint8_t q;
+        if (f == CqForm::kW4A4) {
+          sc[r] = amax / 7.0f;
+          const long v = std::lround(row[c] / sc[r]);
+          q = (std::uint8_t)(std::max(-8L, std::min(7L, v)) & 15);
+        } else {
+          sc[r] = amax / 127.0f;
+          if (c % 16 == 0) {
+            float gm = 1e-12f;
+            for (std::size_t i = 0; i < 16; ++i) {
+              gm = std::max(gm, std::fabs(row[c + i]));
+            }
+            srel[(r * k + c) / 16] = e4m3_of_(std::max(127.0f * gm / amax,
+                                                       1.0f));
+          }
+          const float sr = f8::to_f32(srel[(r * k + c) / 16],
+                                      f8::Format::kE4M3);
+          const float x = row[c] / (sc[r] * sr);
+          int bi = 0;
+          for (int j = 1; j < 16; ++j) {
+            if (std::fabs(cb[j] - x) < std::fabs(cb[bi] - x)) { bi = j; }
+          }
+          q = (std::uint8_t)bi;
+        }
+        std::uint8_t& by = codes[(r * k + c) / 2];
+        by = (c & 1) ? (std::uint8_t)(by | (q << 4)) : q;
+      }
+    }
+    if (i8twin && stack && !i8) {
+      // The int8 codes these 4-bit codes are, the same row scales.
+      std::vector<float> tab(16);
+      for (int i = 0; i < 16; ++i) { tab[i] = (float)(i < 8 ? i : i - 16); }
+      std::vector<std::int8_t> q8(rows * k);
+      for (std::size_t e = 0; e < rows * k; ++e) {
+        const std::uint8_t by = codes[e / 2];
+        const std::uint8_t nb = (e & 1) ? (std::uint8_t)(by >> 4)
+                                        : (std::uint8_t)(by & 15);
+        q8[e] = (std::int8_t)(f == CqForm::kW4A4
+                                  ? f8::w4a8_code(nb, 1.0f, tab.data())
+                                  : f8::w4a8_code(
+                                        nb,
+                                        f8::to_f32(srel[e / 16],
+                                                   f8::Format::kE4M3),
+                                        cb.data()));
+      }
+      const std::string r8 =
+          fmt("{{\"format\": \"int8_tensorwise\", \"convrot\": true, "
+              "\"convrot_groupsize\": {}}}", g)();
+      if (!tw.add(name, "I8", shape, q8.data(), q8.size()) ||
+          !tw.add(name + ".weight_scale", "F32", plus(1), sc.data(),
+                  rows * 4) ||
+          !tw.add(name + ".comfy_quant", "U8", {(std::int64_t)r8.size()},
+                  r8.data(), r8.size())) {
+        return false;
+      }
+    }
+    if (i8) {
+      const bool plain = f == CqForm::kI8Plain;
+      f8::decode_bf16(codes.data(), out.data(), rows, k, f8::Format::kI8, sc,
+                      plain ? 0 : g);
+      rec = plain ? std::string("{\"format\": \"int8_tensorwise\"}")
+                  : fmt("{{\"format\": \"int8_tensorwise\", \"convrot\": "
+                        "true, \"convrot_groupsize\": {}}}", g)();
+      if (!pk.add(b + ".weight", "I8", shape, codes.data(), codes.size()) ||
+          !pk.add(b + ".weight_scale", "F32", plus(1), sc.data(),
+                  rows * 4)) {
+        return false;
+      }
+    } else if (f == CqForm::kW4A4) {
+      std::vector<float> tab(16);
+      for (int i = 0; i < 16; ++i) { tab[i] = (float)(i < 8 ? i : i - 16); }
+      std::vector<std::uint8_t> one(rows * k / 16, 0x38);
+      f8::decode_w4a8_bf16(codes.data(), one.data(), tab.data(), sc, rows, k,
+                           16, g, out.data());
+      rec = fmt("{{\"format\": \"convrot_w4a4\", \"convrot\": true, "
+                "\"convrot_groupsize\": {}, \"quant_group_size\": 64}}",
+                g)();
+      if (!pk.add(b + ".weight", "I8", half, codes.data(), codes.size()) ||
+          !pk.add(b + ".weight_scale", "F32", lead, sc.data(), rows * 4)) {
+        return false;
+      }
+    } else {
+      f8::decode_w4a8_bf16(codes.data(), srel.data(), cb.data(), sc, rows, k,
+                           16, g, out.data());
+      rec = fmt("{{\"format\": \"asym_w4a8_int8\", \"convrot\": true, "
+                "\"convrot_groupsize\": {}, \"group_size\": 16}}", g)();
+      if (!pk.add(b + ".weight", "I8", half, codes.data(), codes.size()) ||
+          !pk.add(b + ".weight_s_channel", "F32", lead, sc.data(),
+                  rows * 4) ||
+          !pk.add(b + ".weight_s_rel", "F8_E4M3", plus((std::int64_t)k / 16),
+                  srel.data(), srel.size()) ||
+          !pk.add(b + ".weight_codebook", "F32", {16}, cb.data(), 64)) {
+        return false;
+      }
+    }
+  }
+  if (!rec.empty() &&
+      !pk.add(b + ".comfy_quant", "U8", {(std::int64_t)rec.size()},
+              rec.data(), rec.size())) {
+    return false;
+  }
+  if (i8twin && stack && (f == CqForm::kW4A4 || f == CqForm::kW4A8)) {
+    return true;   // the int8 twin is written
+  }
+  const std::string tn = stack ? name : name + ".weight";
+  return tw.add(tn, "BF16", shape, out.data(), out.size() * 2);
+}
+
+bool
+cq_pack_(CqForm f, const fs::path& src, const fs::path& pack,
+         const fs::path& twin, bool i8twin = false)
+{
+  std::error_code ec;
+  for (const fs::path& d : {pack, twin}) {
+    fs::remove_all(d, ec);
+    fs::create_directories(d, ec);
+  }
+  auto w = genai::MetalLlamaWeights::open_model(src.string());
+  if (!w.has_value()) { return false; }
+  genai::SafetensorsWriter pk(pack.string()), tw(twin.string());
+  static const char* kProj[] = {
+      "attention.linear_qkv.weight", "attention.linear_proj.weight",
+      "mlp.split_linear.weight", "mlp.merge_linear.weight",
+      "mlp.shared_gate_up_proj.weight", "mlp.shared_down_proj.weight",
+      "mlp.modality_gate_up_proj.weight", "mlp.modality_down_proj.weight",
+      "mlp.gate_up_proj.weight", "mlp.down_proj.weight"};
+  int n = 0;
+  for (const std::string& nm : w->tensor_names()) {
+    const auto* ti = w->info(nm);
+    auto ends = [&](const char* suf) {
+      const std::size_t k = std::strlen(suf);
+      return nm.size() > k && nm.compare(nm.size() - k, k, suf) == 0;
+    };
+    const bool stack = ends("moe_mlp.W_gate_up") || ends("moe_mlp.W_down");
+    bool proj = false;
+    for (const char* p : kProj) { proj = proj || ends(p); }
+    std::vector<std::uint8_t> b((std::size_t)ti->nbytes);
+    if (!w->read_into(nm, b.data(), b.size())) { return false; }
+    if (!(stack || proj) || ti->dtype != "BF16") {
+      if (!pk.add(nm, ti->dtype, ti->shape, b.data(), b.size()) ||
+          !tw.add(nm, ti->dtype, ti->shape, b.data(), b.size())) {
+        return false;
+      }
+      continue;
+    }
+    std::vector<std::uint16_t> v(b.size() / 2);
+    std::memcpy(v.data(), b.data(), b.size());
+    const std::string base =
+        stack ? nm : nm.substr(0, nm.size() - std::strlen(".weight"));
+    if (!cq_tensor_(f, base, stack, ti->shape, v, pk, tw, i8twin)) {
+      return false;
+    }
+    ++n;
+  }
+  fs::copy_file(src / "config.json", pack / "config.json",
+                fs::copy_options::overwrite_existing, ec);
+  fs::copy_file(src / "config.json", twin / "config.json",
+                fs::copy_options::overwrite_existing, ec);
+  return pk.close() && tw.close() && n > 0;
+}
+
+// `pack` rewritten as ONE .safetensors at `file`, every name under
+// `prefix` -- a ComfyUI save (model.diffusion_model.).
+bool
+cq_prefixed_file_(const fs::path& pack, const fs::path& file,
+                  const std::string& prefix)
+{
+  auto w = genai::MetalLlamaWeights::open_model(pack.string());
+  if (!w.has_value()) { return false; }
+  const fs::path tmp = file.parent_path() / (file.stem().string() + ".dir");
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+  {
+    genai::SafetensorsWriter wr(tmp.string(), ~0ull >> 1);
+    for (const std::string& nm : w->tensor_names()) {
+      const auto* ti = w->info(nm);
+      std::vector<std::uint8_t> b((std::size_t)ti->nbytes);
+      if (!w->read_into(nm, b.data(), b.size()) ||
+          !wr.add(prefix + nm, ti->dtype, ti->shape, b.data(), b.size())) {
+        return false;
+      }
+    }
+    if (!wr.close()) { return false; }
+  }
+  for (const auto& e : fs::directory_iterator(tmp)) {
+    if (e.path().extension() == ".safetensors") {
+      fs::rename(e.path(), file, ec);
+      break;
+    }
+  }
+  fs::remove_all(tmp, ec);
+  return fs::is_regular_file(file, ec);
+}
+
+}  // namespace
+
+// THE COMMUNITY PACKS' FORMS (mesmertech/MAGI-2-{INT8-ConvRot, INT4-
+// ConvRot, W4A8-ConvRot, NVFP4}: ComfyUI's int8_tensorwise, convrot_w4a4,
+// asym_w4a8_int8 and nvfp4, trunk projections and expert stacks alike,
+// `.weight`-spelled), each written from the small golden: the format read
+// off its records, and the forward -- held, streamed whole, streamed a
+// head at a time through a ring of 3 -- the SAME VELOCITIES TO THE BIT as
+// its dequantized twin's in the same hold; the DiT holding what the plan
+// says.
+TEST(magi2, the_community_pack_forms_run_as_their_dequantized_weights)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  const genai::MetalMagi2Dit::Sample smp = base_sample_of(c);
+  // (Plain W8A8, ModelOpt's NVFP4 both ways, and a W4A8 pack saved by
+  // ComfyUI -- one file, every name under model.diffusion_model. -- read
+  // as the same model: feature magi2-comfy-forms/1.)
+  struct Form {
+    CqForm f;
+    bool prefixed;
+  };
+  for (const Form& fm :
+       {Form{CqForm::kI8, false}, Form{CqForm::kW4A4, false},
+        Form{CqForm::kW4A8, false}, Form{CqForm::kNvfp4, false},
+        Form{CqForm::kI8Plain, false}, Form{CqForm::kNvfp4Mo, false},
+        Form{CqForm::kNvfp4Mo1, false}, Form{CqForm::kW4A8, true}}) {
+    const CqForm f = fm.f;
+    const fs::path pack =
+        scratch_dir_(fmt("cq{}{}", (int)f, fm.prefixed ? "p" : "")());
+    const fs::path twin = scratch_dir_(fmt("cq{}-twin", (int)f)());
+    ASSERT_TRUE(cq_pack_(f, g, pack, twin));
+    fs::path read = pack;
+    if (fm.prefixed) {
+      read = pack / "comfy_magi2.safetensors";
+      ASSERT_TRUE(cq_prefixed_file_(pack, read, "model.diffusion_model."));
+      auto raw = genai::MetalLlamaWeights::open(read.string());
+      ASSERT_TRUE(raw.has_value() &&
+                  raw->has("model.diffusion_model.pre_adapter."
+                           "video_embedder.weight"));
+      std::string why;
+      EXPECT_TRUE(genai::magi2::is_base_dit(read.string(), &why));
+    }
+    auto wp = genai::WeightSet::open(read.string(), nullptr);
+    auto wt = genai::WeightSet::open(twin.string(), nullptr);
+    ASSERT_TRUE(wp != nullptr && wt != nullptr);
+    genai::MetalMagi2Dit::Config cp, ct;
+    std::string err;
+    const bool okp =
+        genai::MetalMagi2Dit::config_from_weights(*wp, &cp, &err);
+    if (!okp) { std::printf("[magi2] %s\n", err.c_str()); }
+    ASSERT_TRUE(okp);
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wt, &ct, &err));
+    const int want_q = f == CqForm::kI8 || f == CqForm::kI8Plain ? 1
+                       : f == CqForm::kW4A4                     ? 2
+                       : f == CqForm::kW4A8                     ? 3
+                                                                : 4;
+    EXPECT_TRUE(cp.expert_q == want_q && ct.expert_q == 0);
+    EXPECT_TRUE((f == CqForm::kI8Plain) == (cp.expert_convrot == 1));
+    EXPECT_TRUE((f == CqForm::kNvfp4Mo || f == CqForm::kNvfp4Mo1) ==
+                cp.expert_nv_modelopt);
+    EXPECT_TRUE((f == CqForm::kNvfp4Mo1) == cp.expert_nv_scale1);
+    EXPECT_TRUE(cp.hidden == ct.hidden && cp.head_dim == ct.head_dim &&
+                cp.expert_inter == ct.expert_inter &&
+                cp.moe_heads == ct.moe_heads);
+    int moe0 = -1;
+    for (std::size_t i = 0; i < cp.layers.size(); ++i) {
+      if (cp.moe[i]) { moe0 = cp.layers[i]; break; }
+    }
+    const std::size_t trunk = genai::MetalMagi2Dit::trunk_bytes(*wp, cp);
+    struct Arm {
+      const char* name;
+      int resident, slots;
+      const char* group;
+    };
+    for (const Arm& arm :
+         {Arm{"held", -1, 2, nullptr}, Arm{"streamed", 0, 2, nullptr},
+          Arm{"a head at a time, a ring of 3", 0, 3, "1"}}) {
+      if (arm.group != nullptr) {
+        setenv("VPIPE_MAGI2_HEAD_GROUP", arm.group, 1);
+      }
+      std::vector<float> v[2], a[2];
+      std::uint64_t held = 0, want = 0;
+      bool ok = true;
+      for (int side = 0; side < 2; ++side) {
+        genai::MetalMagi2Dit::Config cc = side == 0 ? cp : ct;
+        cc.resident_moe = arm.resident;
+        cc.stream_slots = arm.slots;
+        auto m =
+            genai::MetalMagi2Dit::load(side == 0 ? wp : wt, mc, cc, &err);
+        ok = ok && m != nullptr;
+        if (m == nullptr) {
+          std::printf("[magi2] %s\n", err.c_str());
+          break;
+        }
+        ok = ok && m->forward(smp, &v[side], &a[side], &err) &&
+             m->forward(smp, &v[side], &a[side], &err);
+        if (!ok) { std::printf("[magi2] %s\n", err.c_str()); }
+        if (side == 0) {
+          const std::uint64_t ex = m->expert_layer_bytes();
+          const int hg = genai::MetalMagi2Dit::stream_heads(cc, ex);
+          const std::uint64_t slot =
+              genai::MetalMagi2Dit::slot_bytes(*wp, moe0, cc, hg);
+          held = m->resident_bytes();
+          want = trunk + (std::uint64_t)m->moe_held() * ex +
+                 (m->moe_streamed() > 0 ? (std::uint64_t)arm.slots * slot
+                                        : 0) +
+                 genai::MetalMagi2Dit::staging_bytes(*wp, moe0, cc);
+        }
+      }
+      unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+      ASSERT_TRUE(ok);
+      if (!ok) { break; }
+      const bool same =
+          v[0].size() == v[1].size() && a[0].size() == a[1].size() &&
+          std::memcmp(v[0].data(), v[1].data(), v[0].size() * 4) == 0 &&
+          std::memcmp(a[0].data(), a[1].data(), a[0].size() * 4) == 0;
+      std::printf("[magi2] %s%s, %s: %s its dequantized twin; held %llu B "
+                  "against %llu planned\n", cq_name_(f),
+                  fm.prefixed ? " (ComfyUI's prefix, one file)" : "",
+                  arm.name,
+                  same ? "IDENTICAL to" : "DIFFERENT from",
+                  (unsigned long long)held, (unsigned long long)want);
+      EXPECT_TRUE(same);
+      EXPECT_TRUE(held <= want && want - held <= want / 50);
+    }
+    std::error_code ec;
+    if (std::getenv("VPIPE_MAGI2_KEEP_PACKS") != nullptr) {
+      std::printf("[magi2] kept %s and %s\n", pack.c_str(), twin.c_str());
+      continue;
+    }
+    fs::remove_all(pack, ec);
+    fs::remove_all(twin, ec);
+  }
+}
+
+// ...AND IN INT8 on an M5's lossy tiers (om_i8_experts): each 4-bit
+// head group converted into the int8 experts' layout as it is used --
+// W4A4 / W4A8 each code to the int8 code its arithmetic is (exact), the
+// row scales beside them; NVFP4 widened to bf16 and converted as a bf16
+// group is. The SAME VELOCITIES TO THE BIT as a twin holding exactly what
+// the int8 experts then read -- an int8 ConvRot stack of those codes and
+// scales (W4A4, W4A8), the bf16 decode (NVFP4) -- with the trunk the
+// dequantized weights on the same tier, held / streamed / a head at a
+// time; the int8 experts engaged; held within the plan.
+TEST(magi2, the_community_pack_forms_run_in_int8_on_the_m5)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->supports_matrix_cores()) { return; }
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  const genai::MetalMagi2Dit::Sample smp = base_sample_of(c);
+  // (ModelOpt's NVFP4, both ways, widened then converted as ComfyUI's
+  // is; plain int8 has no int8-expert form -- its codes are not rotated --
+  // so it runs widened, its twin the bf16 decode.)
+  for (CqForm f : {CqForm::kW4A4, CqForm::kW4A8, CqForm::kNvfp4,
+                   CqForm::kNvfp4Mo, CqForm::kNvfp4Mo1, CqForm::kI8Plain}) {
+    const fs::path pack = scratch_dir_(fmt("cqi{}", (int)f)());
+    const fs::path twin = scratch_dir_(fmt("cqi{}-twin", (int)f)());
+    ASSERT_TRUE(cq_pack_(f, g, pack, twin, /*i8twin=*/true));
+    auto wp = genai::WeightSet::open(pack.string(), nullptr);
+    auto wt = genai::WeightSet::open(twin.string(), nullptr);
+    ASSERT_TRUE(wp != nullptr && wt != nullptr);
+    genai::MetalMagi2Dit::Config cp, ct;
+    std::string err;
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wp, &cp, &err));
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*wt, &ct, &err));
+    cp.i8_tier = ct.i8_tier = 2;
+    const bool plain = f == CqForm::kI8Plain;
+    // Plain int8: the int8 experts read ConvRot codes alone, so it is
+    // not offered them -- run (both sides) on the widened route, the
+    // trunk still on the tier.
+    EXPECT_TRUE(genai::MetalMagi2Dit::om_i8_experts(cp, true) == !plain);
+    if (plain) { setenv("VPIPE_MAGI2_I8_EXPERTS", "0", 1); }
+    int moe0 = -1;
+    for (std::size_t i = 0; i < cp.layers.size(); ++i) {
+      if (cp.moe[i]) { moe0 = cp.layers[i]; break; }
+    }
+    const std::size_t trunk = genai::MetalMagi2Dit::trunk_bytes(*wp, cp);
+    struct Arm {
+      const char* name;
+      int resident, slots;
+      const char* group;
+    };
+    for (const Arm& arm :
+         {Arm{"held", -1, 2, nullptr}, Arm{"streamed", 0, 2, nullptr},
+          Arm{"a head at a time, a ring of 3", 0, 3, "1"}}) {
+      if (arm.group != nullptr) {
+        setenv("VPIPE_MAGI2_HEAD_GROUP", arm.group, 1);
+      }
+      std::vector<float> v[2], a[2];
+      std::uint64_t held = 0, want = 0;
+      long engaged = 0;
+      bool ok = true;
+      for (int side = 0; side < 2; ++side) {
+        genai::MetalMagi2Dit::Config cc = side == 0 ? cp : ct;
+        cc.resident_moe = arm.resident;
+        cc.stream_slots = arm.slots;
+        auto m =
+            genai::MetalMagi2Dit::load(side == 0 ? wp : wt, mc, cc, &err);
+        ok = ok && m != nullptr;
+        if (m == nullptr) {
+          std::printf("[magi2] %s\n", err.c_str());
+          break;
+        }
+        ok = ok && m->forward(smp, &v[side], &a[side], &err) &&
+             m->forward(smp, &v[side], &a[side], &err);
+        if (!ok) { std::printf("[magi2] %s\n", err.c_str()); }
+        if (side == 0) {
+          engaged = m->i8_expert_dispatches();
+          const std::uint64_t ex = m->expert_layer_bytes();
+          const int hg = genai::MetalMagi2Dit::stream_heads(cc, ex);
+          const std::uint64_t slot =
+              genai::MetalMagi2Dit::slot_bytes(*wp, moe0, cc, hg);
+          held = m->resident_bytes();
+          want = trunk + (std::uint64_t)m->moe_held() * ex +
+                 (m->moe_streamed() > 0 ? (std::uint64_t)arm.slots * slot
+                                        : 0) +
+                 genai::MetalMagi2Dit::staging_bytes(*wp, moe0, cc);
+        }
+      }
+      unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+      ASSERT_TRUE(ok);
+      if (!ok) { break; }
+      const bool same =
+          v[0].size() == v[1].size() && a[0].size() == a[1].size() &&
+          std::memcmp(v[0].data(), v[1].data(), v[0].size() * 4) == 0 &&
+          std::memcmp(a[0].data(), a[1].data(), a[0].size() * 4) == 0;
+      std::printf("[magi2] %s in int8, %s: %s its twin (%ld int8 expert "
+                  "dispatches); held %llu B against %llu planned\n",
+                  cq_name_(f), arm.name,
+                  same ? "IDENTICAL to" : "DIFFERENT from", engaged,
+                  (unsigned long long)held, (unsigned long long)want);
+      EXPECT_TRUE(same && (plain ? engaged == 0 : engaged > 0));
+      EXPECT_TRUE(held <= want && want - held <= want / 50);
+    }
+    unsetenv("VPIPE_MAGI2_I8_EXPERTS");
+    std::error_code ec;
+    fs::remove_all(pack, ec);
+    fs::remove_all(twin, ec);
+  }
+}
+
+// ...and THE COMMUNITY PACK FORMS SPLIT (each written from the small
+// golden as the twin test writes it: int8 ConvRot, W4A4, W4A8, NVFP4,
+// trunk and experts): an even share, its experts held / streamed a layer
+// a slot / a head a slot -- the trunk's projections widened and cut to
+// the share, the experts the share's run of every part (W4A8's codebook
+// whole) -- and on matrix cores the token tier with Sage's int8 P*V, the
+// 4-bit experts in int8 on a rank. The ranks BIT-IDENTICAL; within 1.25x
+// the unsplit pack's own distance from fp32 (fp32's routes forced, at
+// least the bf16 split's 1.5x the reference's bf16; the tiers' 5x); each
+// rank holding what its share's plan books.
+TEST(magi2, the_community_pack_forms_run_split)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  BaseCase c;
+  ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &c));
+  const genai::MetalMagi2Dit::Sample s = base_sample_of(c);
+  const double bv = rel(c.vvbf, c.vv32), ba = rel(c.vabf, c.va32);
+  for (CqForm f : {CqForm::kI8, CqForm::kW4A4, CqForm::kW4A8,
+                   CqForm::kNvfp4, CqForm::kI8Plain, CqForm::kNvfp4Mo,
+                   CqForm::kNvfp4Mo1}) {
+    const fs::path pack = scratch_dir_(fmt("cqs{}", (int)f)());
+    const fs::path twin = scratch_dir_(fmt("cqs{}-twin", (int)f)());
+    ASSERT_TRUE(cq_pack_(f, g, pack, twin));
+    auto ws = genai::WeightSet::open(pack.string(), nullptr);
+    ASSERT_TRUE(ws != nullptr);
+    genai::MetalMagi2Dit::Config cfg;
+    std::string err;
+    ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err));
+    for (bool accel : {false, true}) {
+      if (accel && !mc->supports_matrix_cores()) { continue; }
+      genai::MetalMagi2Dit::Config uc = cfg;
+      if (accel) {
+        uc.i8_tier = genai::magi2::effective_i8_tier(2, true);
+        uc.sage.enabled = true;
+        uc.sage.pv8 = true;
+      }
+      // The unsplit pack's own distance, the routes fp32's.
+      double uv = 0, ua = 0;
+      {
+        auto m = genai::MetalMagi2Dit::load(ws, mc, uc, &err);
+        ASSERT_TRUE(m != nullptr);
+        if (m == nullptr) { return; }
+        force_base_routes(*m, fs::path(g) / "t2v");
+        std::vector<float> v, a;
+        ASSERT_TRUE(m->forward(s, &v, &a, &err));
+        uv = rel(v, c.vv32);
+        ua = rel(a, c.va32);
+      }
+      for (int mode = 0; mode < 3; ++mode) {
+        if (mode == 2) {
+          setenv("VPIPE_MAGI2_HEAD_GROUP", "1", 1);
+        } else {
+          unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+        }
+        std::unique_ptr<genai::MetalMagi2Dit> m[2];
+        bool booked = true;
+        for (int r = 0; r < 2; ++r) {
+          genai::MetalMagi2Dit::Config rc =
+              magi2_rank_(uc, r, uc.n_q / 2, uc.moe_heads / 2);
+          rc.resident_moe = mode == 0 ? -1 : 0;
+          m[r] = genai::MetalMagi2Dit::load(ws, mc, rc, &err);
+          if (m[r] == nullptr) { std::printf("[magi2] %s\n", err.c_str()); }
+          ASSERT_TRUE(m[r] != nullptr);
+          if (m[r] == nullptr) {
+            unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+            return;
+          }
+          genai::magi2::DitPlan dp;
+          const bool planned =
+              genai::magi2::dit_plan(pack.string(), m[r]->config().tp, &dp);
+          const int tr = m[r]->config().i8_tier;
+          const std::size_t want =
+              dp.trunk(tr) +
+              (std::size_t)m[r]->moe_held() * dp.held_expert(tr) +
+              (m[r]->moe_streamed() > 0 ? 2 * dp.slot() : 0) + dp.stage(tr);
+          const std::size_t held = m[r]->resident_bytes();
+          const bool ok = planned && held <= want &&
+                          want - held <= want / 50 &&
+                          dp.expert_layer == m[r]->expert_layer_bytes();
+          if (!ok) {
+            std::printf("[magi2]   rank %d held %zu, the share's plan %zu\n",
+                        r, held, want);
+          }
+          booked = booked && ok;
+        }
+        unsetenv("VPIPE_MAGI2_HEAD_GROUP");
+        auto link = std::make_shared<Magi2PairLink>();
+        std::shared_ptr<Magi2PairChannel> ch[2];
+        for (int r = 0; r < 2; ++r) {
+          ch[r] = std::make_shared<Magi2PairChannel>(link, r);
+          std::string be;
+          ASSERT_TRUE(m[r]->begin_tp_generation(ch[r], {}, &be));
+          force_base_routes(*m[r], fs::path(g) / "t2v");
+        }
+        std::vector<float> v[2], au[2];
+        std::string e0, e1;
+        bool ok1 = false;
+        std::thread t([&]() { ok1 = m[1]->forward(s, &v[1], &au[1], &e1); });
+        const bool ok0 = m[0]->forward(s, &v[0], &au[0], &e0);
+        t.join();
+        for (int r = 0; r < 2; ++r) { m[r]->end_tp_generation(); }
+        if (!ok0 || !ok1) {
+          std::printf("[magi2] split: %s | %s\n", e0.c_str(), e1.c_str());
+        }
+        ASSERT_TRUE(ok0 && ok1);
+        if (!ok0 || !ok1) { return; }
+        const bool same = v[0] == v[1] && au[0] == au[1];
+        const double dv = rel(v[0], c.vv32), da = rel(au[0], c.va32);
+        const double fl = accel ? 5.0 : 1.5;
+        const double barv = std::max(1.25 * uv, fl * bv);
+        const double bara = std::max(1.25 * ua, fl * ba);
+        std::printf("[magi2] %s split%s, experts %s: ranks %s, video %.5f "
+                    "(unsplit %.5f), audio %.5f (unsplit %.5f), held %s%s\n",
+                    cq_name_(f), accel ? " (token + Sage P*V)" : "",
+                    mode == 0   ? "held"
+                    : mode == 1 ? "streamed a layer a slot"
+                                : "streamed a head a slot",
+                    same ? "IDENTICAL" : "DIFFERENT", dv, uv, da, ua,
+                    booked ? "as booked" : "NOT AS BOOKED",
+                    accel && m[0]->uses_i8_experts() ? ", int8 experts"
+                                                     : "");
+        EXPECT_TRUE(same);
+        EXPECT_TRUE(dv <= barv && da <= bara);
+        EXPECT_TRUE(booked);
+        // (Plain int8 has no int8-expert form: its experts widen.)
+        if (accel) {
+          const bool want = f != CqForm::kI8Plain;
+          EXPECT_TRUE(m[0]->uses_i8_experts() == want &&
+                      m[1]->uses_i8_experts() == want);
+        }
+      }
+    }
+    std::error_code ec;
+    fs::remove_all(pack, ec);
+    fs::remove_all(twin, ec);
+  }
+}
+
+// THE COMMUNITY PACKS OF THE RELEASE (mesmertech/MAGI-2-{INT8-ConvRot,
+// INT4-ConvRot, W4A8-ConvRot, NVFP4}), each a subset of the golden's
+// layers range-fetched as stored (VPIPE_MAGI2_BASE_PACK_SUBSETS: their
+// dirs joined by ':'): the form read off the records, the trunk and the
+// experts widened as stored, the experts streamed a head group at a time
+// -- against the fp32 reference (fp32's routes forced), within the
+// form's bar of the reference's own bf16 distance. MEASURED on the M5
+// Ultra (t2v / i2v, video and audio): INT8 1.9-3.4x, W4A8 11-25x, NVFP4
+// 15-32x, INT4 31-56x -- each 2-2.7x its weights' own rel-L2 against the
+// release (0.073 W4A8, 0.095 NVFP4, 0.13-0.16 INT4): the packs'
+// quantization (and the trunk's, which the INT8 pack quantizes too). The
+// bars, 4 / 30 / 40 / 70x, stand under a misread decode's (~1.0, 150x
+// and up) On matrix cores also at the token tier with Sage's int8
+// P*V (the experts in int8: 1.5x the bar); and every pack split evenly
+// across two ranks: the ranks bit-identical, within a quarter of the
+// unsplit pack's distance.
+TEST(magi2, the_community_packs_run_the_releases_layers)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_REAL_GOLDEN");
+  const char* d = std::getenv("VPIPE_MAGI2_BASE_PACK_SUBSETS");
+  if (g == nullptr || d == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  const FlexData gc = read_json(fs::path(g) / "config.json");
+  ASSERT_TRUE(gc.is_object());
+  std::vector<int> layers;
+  const FlexData lf = gc.as_object().at("layers");
+  auto la = lf.as_array();
+  for (std::size_t i = 0; i < la.size(); ++i) {
+    layers.push_back((int)la.at(i).as_int(0));
+  }
+  std::string all = d;
+  for (std::size_t a = 0; a <= all.size();) {
+    std::size_t b = all.find(':', a);
+    if (b == std::string::npos) { b = all.size(); }
+    const std::string dir = all.substr(a, b - a);
+    a = b + 1;
+    if (dir.empty()) { continue; }
+    auto ws = genai::WeightSet::open(dir, nullptr);
+    ASSERT_TRUE(ws != nullptr);
+    if (ws == nullptr) { continue; }
+    genai::MetalMagi2Dit::Config cfg;
+    std::string err;
+    const bool cok =
+        genai::MetalMagi2Dit::config_from_weights(*ws, &cfg, &err, layers);
+    if (!cok) { std::printf("[magi2] %s\n", err.c_str()); }
+    ASSERT_TRUE(cok);
+    if (!cok) { continue; }
+    cfg.resident_moe = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto dit = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+    if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
+    ASSERT_TRUE(dit != nullptr);
+    if (dit == nullptr) { continue; }
+    const double sec = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - t0).count();
+    std::printf("[magi2] %s: experts form %d (ConvRot %d), head groups of "
+                "%d, %llu B a layer, trunk %zu B, loaded in %.1f s\n",
+                fs::path(dir).filename().c_str(), cfg.expert_q,
+                cfg.expert_convrot, dit->streamed_head_group(),
+                (unsigned long long)dit->expert_layer_bytes(),
+                genai::MetalMagi2Dit::trunk_bytes(*ws, cfg), sec);
+    EXPECT_TRUE(cfg.expert_q != 0);
+    const double bar = cfg.expert_q == 1   ? 4.0
+                       : cfg.expert_q == 3 ? 30.0
+                       : cfg.expert_q == 4 ? 40.0
+                                           : 70.0;
+    EXPECT_TRUE(run_base_cases(*dit, cfg, g, {"t2v", "i2v"}, bar));
+    dit.reset();
+    // The int8 tier (token, Sage's int8 P*V): the experts in int8.
+    if (mc->supports_matrix_cores()) {
+      genai::MetalMagi2Dit::Config ac = cfg;
+      ac.i8_tier = genai::magi2::effective_i8_tier(2, true);
+      ac.sage.enabled = true;
+      ac.sage.pv8 = true;
+      auto m = genai::MetalMagi2Dit::load(ws, mc, ac, &err);
+      ASSERT_TRUE(m != nullptr);
+      if (m != nullptr) {
+        std::printf("[magi2] %s at the token tier + Sage P*V (int8 "
+                    "experts %s):\n", fs::path(dir).filename().c_str(),
+                    m->uses_i8_experts() ? "on" : "OFF");
+        EXPECT_TRUE(m->uses_i8_experts());
+        EXPECT_TRUE(run_base_cases(*m, ac, g, {"t2v", "i2v"}, 1.5 * bar));
+      }
+    }
+    // SPLIT EVENLY across two ranks, the experts streamed a head group at
+    // a time: the ranks bit-identical and the unsplit pack's distance
+    // within a quarter.
+    {
+      BaseCase bc;
+      ASSERT_TRUE(load_base_case(fs::path(g) / "t2v", &bc));
+      const genai::MetalMagi2Dit::Sample sm = base_sample_of(bc);
+      double uv = 0;
+      {
+        auto m = genai::MetalMagi2Dit::load(ws, mc, cfg, &err);
+        ASSERT_TRUE(m != nullptr);
+        if (m == nullptr) { continue; }
+        force_base_routes(*m, fs::path(g) / "t2v");
+        std::vector<float> v, au;
+        ASSERT_TRUE(m->forward(sm, &v, &au, &err));
+        uv = rel(v, bc.vv32);
+      }
+      std::unique_ptr<genai::MetalMagi2Dit> m[2];
+      for (int r = 0; r < 2; ++r) {
+        genai::MetalMagi2Dit::Config rc =
+            magi2_rank_(cfg, r, cfg.n_q / 2, cfg.moe_heads / 2);
+        rc.resident_moe = 0;
+        m[r] = genai::MetalMagi2Dit::load(ws, mc, rc, &err);
+        if (m[r] == nullptr) { std::printf("[magi2] %s\n", err.c_str()); }
+        ASSERT_TRUE(m[r] != nullptr);
+      }
+      if (m[0] == nullptr || m[1] == nullptr) { continue; }
+      auto link = std::make_shared<Magi2PairLink>();
+      std::shared_ptr<Magi2PairChannel> ch[2];
+      for (int r = 0; r < 2; ++r) {
+        ch[r] = std::make_shared<Magi2PairChannel>(link, r);
+        std::string be;
+        ASSERT_TRUE(m[r]->begin_tp_generation(ch[r], {}, &be));
+        force_base_routes(*m[r], fs::path(g) / "t2v");
+      }
+      std::vector<float> v[2], au[2];
+      std::string e0, e1;
+      bool ok1 = false;
+      std::thread t([&]() { ok1 = m[1]->forward(sm, &v[1], &au[1], &e1); });
+      const bool ok0 = m[0]->forward(sm, &v[0], &au[0], &e0);
+      t.join();
+      for (int r = 0; r < 2; ++r) { m[r]->end_tp_generation(); }
+      if (!ok0 || !ok1) {
+        std::printf("[magi2] split: %s | %s\n", e0.c_str(), e1.c_str());
+      }
+      ASSERT_TRUE(ok0 && ok1);
+      if (!ok0 || !ok1) { continue; }
+      const bool same = v[0] == v[1] && au[0] == au[1];
+      const double dv = rel(v[0], bc.vv32);
+      std::printf("[magi2] %s split evenly (head groups of %d): ranks %s, "
+                  "video %.5f (unsplit %.5f)\n",
+                  fs::path(dir).filename().c_str(),
+                  m[0]->streamed_head_group(),
+                  same ? "IDENTICAL" : "DIFFERENT", dv, uv);
+      EXPECT_TRUE(same && dv <= 1.25 * uv);
+    }
+  }
+}
 
 // SOL-ATTN ON THE PREVIEW'S ATTENTION, over the small golden's weights at
 // a sample long enough to route (5 x 16 x 24 latent cells, ~2,200 rows:
@@ -5434,7 +9518,7 @@ TEST(magi2, a_split_pack_is_the_unsplit_pack)
   ASSERT_TRUE(bws != nullptr);
   genai::MetalMagi2Dit::Config bcfg;
   ASSERT_TRUE(genai::MetalMagi2Dit::config_from_weights(*bws, &bcfg, &err));
-  const int h = cfg.n_q / 2, f = cfg.moe_experts / 2;
+  const int h = cfg.n_q / 2, f = cfg.moe_heads / 2;
   // Unasked (`checkpoint_id` unsaid, as a host with a peer before
   // tensor-parallel-checkpoint-id/1 states it) no identity crosses: the
   // exchanges are an older rank's, the forwards run.
@@ -5891,6 +9975,87 @@ TEST(magi2, a_refiner_pack_runs_as_its_dequantized_weights)
 // detection reads it as magi2, the other components are linked as they
 // were, and its preview loads -- its plan off the headers -- and forwards
 // within the reference's bar.
+// MAGI-2's BASE ROOT THROUGH model-quantize: a root of the small golden's
+// weights (shards + index + the audio statistics) packed with the stage's
+// defaults (format empty = int8_convrot for this model) -- the output a
+// base root again, claimed by the magi2-base family and detected as it,
+// its statistics linked, its plan the pack's (experts at int8, the
+// staging set in the floor, the read-ahead ring), and the DiT loaded off
+// it within 2x the reference's bf16 distance (fp32's routes forced).
+TEST(magi2, a_base_root_quantizes_to_int8_convrot_and_loads)
+{
+  const char* g = std::getenv("VPIPE_MAGI2_BASE_GOLDEN");
+  if (g == nullptr) { return; }
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  std::error_code ec;
+  const fs::path root = scratch_dir_("base-root");
+  const fs::path out = scratch_dir_("base-root-i8");
+  fs::remove_all(root, ec);
+  fs::remove_all(out, ec);
+  fs::create_directories(root, ec);
+  fs::create_symlink(fs::path(g) / "model.safetensors",
+                     root / "model-00001-of-00001.safetensors", ec);
+  fs::create_symlink(fs::path(g) / "config.json", root / "config.json", ec);
+  {
+    auto w = genai::MetalLlamaWeights::open_model(g);
+    ASSERT_TRUE(w.has_value());
+    std::string idx = "{\"metadata\":{},\"weight_map\":{";
+    bool first = true;
+    for (const std::string& n : w->tensor_names()) {
+      idx += fmt("{}\"{}\":\"model-00001-of-00001.safetensors\"",
+                 first ? "" : ",", n)();
+      first = false;
+    }
+    idx += "}}";
+    std::ofstream(root / "model.safetensors.index.json") << idx;
+  }
+  std::ofstream(root / "audio_latent_stats.safetensors") << "x";
+  ASSERT_TRUE(genai::magi2::is_base_root(root.string()));
+  FlexData cfg = FlexData::make_object();
+  {
+    auto o = cfg.as_object();
+    o.insert("src_model", FlexData::make_string(root.string()));
+    o.insert("output_name", FlexData::make_string(out.string()));
+    o.insert("skip_existing", FlexData::make_bool(false));
+  }
+  {
+    ModelQuantizeStage st(&sess, "mq", std::vector<InEdge>{},
+                          std::move(cfg));
+    ASSERT_TRUE(st.config_error().empty());
+    ASSERT_TRUE(st.quantize_once());
+  }
+  ASSERT_TRUE(genai::magi2::is_base_root(out.string()));
+  auto* vf = genai::VideoModelRegistry::get().claim_for(nullptr,
+                                                        out.string(), "");
+  ASSERT_TRUE(vf != nullptr);
+  EXPECT_TRUE(vf->tag() == "magi2-base");
+  const DetectedModel dm = detect_model_dir(out.string());
+  std::printf("[magi2] the int8 base root detected as '%s'\n",
+              dm.model_type.c_str());
+  EXPECT_TRUE(dm.model_type == "magi2-base");
+  EXPECT_TRUE(fs::exists(out / "audio_latent_stats.safetensors", ec));
+  genai::magi2::DitPlan p;
+  ASSERT_TRUE(genai::magi2::dit_plan(out.string(), &p));
+  std::printf("[magi2] the pack's plan: experts %zu B a layer, staging "
+              "%zu B, floor %zu B\n", p.expert_layer, p.staging,
+              genai::magi2::dit_floor_bytes(p));
+  EXPECT_TRUE(p.cfg.expert_convrot == 256 && p.staging > 0);
+  auto ws = genai::WeightSet::open(out.string(), nullptr);
+  ASSERT_TRUE(ws != nullptr);
+  std::string err;
+  auto dit = genai::MetalMagi2Dit::load(ws, mc, p.cfg, &err);
+  if (!dit) { std::printf("[magi2] %s\n", err.c_str()); }
+  ASSERT_TRUE(dit != nullptr);
+  if (dit != nullptr) {
+    EXPECT_TRUE(run_base_cases(*dit, p.cfg, g, {"t2v", "i2v"}, 2.0));
+  }
+  dit.reset();
+  fs::remove_all(root, ec);
+  fs::remove_all(out, ec);
+}
+
 TEST(magi2, a_quantized_root_is_detected_and_loads)
 {
   const char* g = std::getenv("VPIPE_MAGI2_GOLDEN");
@@ -5972,4 +10137,26 @@ TEST(magi2, a_quantized_root_is_detected_and_loads)
   dit.reset();
   fs::remove_all(root, ec);
   fs::remove_all(out, ec);
+}
+
+// THE STEP COUNT: generate-video's `steps` defaults to 40, which is
+// neither release's (base 16, cfg-distilled; preview 100). A family takes
+// the stage's count only where the graph said it (gen_request::
+// kStepsSaid); an older host, which says nothing, keeps the old reading.
+TEST(magi2, the_release_step_count_unless_steps_is_said)
+{
+  namespace m = genai::magi2;
+  FlexData said = FlexData::make_object(), unsaid = FlexData::make_object();
+  said.as_object().insert_or_assign(
+      std::string(genai::gen_request::kStepsSaid), FlexData::make_bool(true));
+  unsaid.as_object().insert_or_assign(
+      std::string(genai::gen_request::kStepsSaid),
+      FlexData::make_bool(false));
+  FlexData mc = FlexData::make_object();
+  mc.as_object().insert_or_assign("steps", FlexData::make_int(12));
+  EXPECT_TRUE(m::request_steps(nullptr, 40, &unsaid, 16) == 16);
+  EXPECT_TRUE(m::request_steps(nullptr, 40, &said, 16) == 40);
+  EXPECT_TRUE(m::request_steps(nullptr, 40, nullptr, 16) == 40);
+  EXPECT_TRUE(m::request_steps(&mc, 40, &unsaid, 16) == 12);
+  EXPECT_TRUE(m::request_steps(nullptr, 0, &said, 100) == 100);
 }

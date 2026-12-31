@@ -133,11 +133,53 @@ pack_part(const std::string& name, const char* part)
   return name + "." + part;
 }
 
+std::uint64_t
+stack_bytes(int m, int N, int K, int tier, const PackInfo& pk)
+{
+  if (held_group(K, tier) != 0 || pk.bits == 0) {
+    return (std::uint64_t)m * proj_bytes(N, K, tier);
+  }
+  return pk.bytes;
+}
+
+namespace {
+
+// A tensor ComfyUI quantized (a record beside it): how it is stored, or
+// false (`f8` kNone) when it is not one; false with `err` when it is one
+// this port cannot read.
+bool
+comfy_of_(const MetalLlamaWeights& src, const std::string& name,
+          fp8::Weight* f8, std::string* err)
+{
+  *f8 = fp8::Weight{};
+  const auto* ti = src.info(name);
+  if (ti == nullptr || (ti->dtype != "I8" && ti->dtype != "U8")) {
+    return false;
+  }
+  std::string e;
+  if (!fp8::resolve(src, name, f8, &e, /*int8=*/true, /*nvfp4=*/true,
+                    /*w4a4=*/true)) {
+    if (!e.empty() && err != nullptr) { *err = e; }
+    return false;
+  }
+  return f8->format == fp8::Format::kI8 ||
+         f8->format == fp8::Format::kW4A8 ||
+         f8->format == fp8::Format::kNVFP4;
+}
+
+}  // namespace
+
 std::int64_t
 logical_cols(const MetalLlamaWeights& src, const std::string& name)
 {
   const auto* ti = src.info(name);
   if (ti == nullptr || ti->shape.empty()) { return 0; }
+  {
+    fp8::Weight f8;
+    if (comfy_of_(src, name, &f8, nullptr)) {
+      return fp8::logical_cols(f8, ti->shape.back());
+    }
+  }
   if (ti->dtype == "U32") {
     const auto* s = src.info(pack_part(name, "scales"));
     if (s != nullptr && s->shape.size() == ti->shape.size()) {
@@ -158,6 +200,38 @@ pack_of(const MetalLlamaWeights& src, const std::string& name,
   *out = PackInfo{};
   const auto* q = src.info(name);
   if (q == nullptr) { return fail("missing"); }
+  if (q->dtype == "I8" || q->dtype == "U8") {
+    // A COMFYUI-QUANTIZED tensor: what it is, and every part's bytes.
+    fp8::Weight f8;
+    std::string e;
+    if (!comfy_of_(src, name, &f8, &e)) {
+      if (!e.empty()) { return fail(e); }
+      return true;
+    }
+    if (q->shape.size() != 2) { return fail("not a 2-D projection"); }
+    const std::int64_t K = fp8::logical_cols(f8, q->shape.back());
+    if (cols > 0 && K != cols) {
+      return fail(fmt("{} columns where {} are asked", K, cols)());
+    }
+    const std::uint64_t rows = (std::uint64_t)q->shape[0];
+    std::uint64_t b = q->nbytes;
+    if (!f8.scale.empty()) { b += f8.per_row ? rows * 4 : 4; }
+    if (!f8.s_rel.empty()) {
+      const auto* r = src.info(f8.s_rel);
+      if (r == nullptr) { return fail("its relative scales are missing"); }
+      b += r->nbytes;
+    }
+    if (!f8.codebook.empty()) { b += 16 * 4; }
+    if (!f8.pre_quant.empty()) {
+      return fail("an AWQ pre_quant_scale (this port does not read it)");
+    }
+    out->comfy = true;
+    out->f8 = f8;
+    out->bits = f8.format == fp8::Format::kI8 ? 8 : 4;
+    out->group = 0;
+    out->bytes = b;
+    return true;
+  }
   if (q->dtype != "U32") { return true; }
   const auto* s = src.info(pack_part(name, "scales"));
   const auto* b = src.info(pack_part(name, "biases"));
@@ -213,6 +287,22 @@ sage_pv8_at(const sage::Config& cfg, int step)
 
 // ---- the GEMM routes -------------------------------------------------------
 
+namespace {
+
+// A projection loaded with `i8` false is marked so on every way out.
+struct Mark16 {
+  std::vector<Proj>* out;
+  bool i8;
+  ~Mark16()
+  {
+    if (!i8) {
+      for (Proj& p : *out) { p.i8 = false; }
+    }
+  }
+};
+
+}  // namespace
+
 Gemms::Gemms() = default;
 Gemms::~Gemms() = default;
 
@@ -245,7 +335,70 @@ Gemms::load(MetalCompute* mc, std::string* err)
   _lib_dq = mc->load_library("affine_dequant_bf16");
   _fn_dq4 = _lib_dq.function("affine_dequant_w4g64");
   _fn_dq8 = _lib_dq.function("affine_dequant_w8g64");
+  // ...and a ComfyUI tensor's (each format's kernel optional: a tensor
+  // whose kernel is missing is refused at its load).
+  _f8x_ok = _f8x.load(mc);
   return true;
+}
+
+bool
+Gemms::comfy_parts_(WeightSet& ws, const std::string& name,
+                    const PackInfo& pk, bool cached, SharedBuffer* q,
+                    SharedBuffer* s, SharedBuffer* r, SharedBuffer* cb,
+                    std::string* err)
+{
+  const MetalLlamaWeights& src = ws.src();
+  const auto C = WeightSet::Residency::Copied;
+  auto get = [&](const std::string& nm) {
+    return cached ? ws.tensor(nm, _mc, C) : ws.read(nm, _mc, C);
+  };
+  // The scale as f32 (a row's, or one), as the widening reads it.
+  auto f32 = [&](const std::string& nm, std::size_t rows) -> SharedBuffer {
+    auto build = [&]() -> SharedBuffer {
+      std::vector<float> v;
+      if (!fp8::read_scale(src, pk.f8, rows, &v, err) || v.empty()) {
+        return {};
+      }
+      SharedBuffer b = _mc->make_shared_buffer(v.size() * sizeof(float));
+      if (!b.empty()) {
+        std::memcpy(b.contents(), v.data(), v.size() * sizeof(float));
+      }
+      return b;
+    };
+    return cached ? ws.derived("magi2-comfy-scale/" + nm, build) : build();
+  };
+  const auto* ti = src.info(name);
+  if (ti == nullptr || ti->shape.empty()) { return false; }
+  const std::size_t rows = (std::size_t)ti->shape[0];
+  *q = get(name);
+  *s = pk.f8.scale.empty() ? SharedBuffer{} : f32(pk.f8.scale, rows);
+  *r = pk.f8.s_rel.empty() ? SharedBuffer{} : get(pk.f8.s_rel);
+  *cb = pk.f8.codebook.empty() ? SharedBuffer{} : get(pk.f8.codebook);
+  return !q->empty() && (pk.f8.scale.empty() || !s->empty()) &&
+         (pk.f8.s_rel.empty() || !r->empty()) &&
+         (pk.f8.codebook.empty() || !cb->empty());
+}
+
+bool
+Gemms::comfy_widen_(ComputeEncoder& enc, const fp8::Weight& f8,
+                    const SharedBuffer& q, const SharedBuffer& s,
+                    const SharedBuffer& r, const SharedBuffer& cb,
+                    const SharedBuffer& dst, int N, int K) const
+{
+  if (!_f8x_ok) { return false; }
+  fp8::Codes c;
+  c.codes = &q;
+  c.format = f8.format;
+  c.scale = s.empty() ? nullptr : &s;
+  c.per_row = f8.per_row;
+  c.rot_group = f8.rot_group;
+  c.s_rel = r.empty() ? nullptr : &r;
+  c.codebook = cb.empty() ? nullptr : &cb;
+  c.qgroup = f8.format == fp8::Format::kNVFP4 ? 16 : f8.qgroup;
+  c.nibble_hi = f8.nibble_hi;
+  c.swizzled = f8.swizzled;
+  c.w4a4 = f8.w4a4;
+  return _f8x.encode(enc, c, dst, (std::size_t)N, (std::size_t)K);
 }
 
 bool
@@ -275,16 +428,118 @@ Gemms::set_i8(int tier, bool autotune)
 bool
 Gemms::load_stacked(WeightSet& ws, const std::string& name, int m, int N,
                     int K, const std::string& key, std::vector<Proj>* out,
-                    std::string* err)
+                    std::string* err, bool want_i8)
 {
   auto fail = [&](const std::string& msg) {
     if (err != nullptr) { *err = fmt("{}: {}", name, msg)(); }
     return false;
   };
   out->clear();
+  const Mark16 mark{out, want_i8};
+  const bool hold = _i8 && _i8_tier >= 1 && want_i8;
   const auto* info = ws.src().info(name);
   if (info == nullptr) { return fail("missing"); }
   const std::size_t nk = (std::size_t)N * (std::size_t)K;
+  if (info->dtype == "I8" || info->dtype == "U8") {
+    // A COMFYUI-QUANTIZED tensor (int8 ConvRot, W4A4, W4A8, NVFP4).
+    PackInfo pk;
+    std::string pe;
+    if (!pack_of(ws.src(), name, K, &pk, &pe) || !pk.comfy) {
+      return fail(pe.empty() ? "int8 / u8 with no quantization record the "
+                               "port reads" : pe);
+    }
+    if (info->shape.size() != 2 || info->shape[0] != (std::int64_t)m * N) {
+      return fail(fmt("{} rows where {} x {} are asked",
+                      info->shape.empty() ? 0 : info->shape[0], m, N)());
+    }
+    const bool nib = pk.bits == 4;
+    const bool nv = pk.f8.format == fp8::Format::kNVFP4;
+    if (nv && pk.f8.swizzled && (N % 128 != 0 || (K / 16) % 4 != 0)) {
+      return fail("NVFP4 slabs that do not start on a scale tile");
+    }
+    const int gc = hold ? _i8->fast_group(K) : 0;
+    if (gc != 0) {
+      // THE HELD LAYOUT: the stack widened whole to bf16 (its stored
+      // arithmetic, once), then quantized into the tier's layout -- the
+      // parts read uncached and consumed here.
+      const std::size_t sb = I8GemmContext::fast_scale_bytes(N, K, gc);
+      const std::size_t codes = (std::size_t)m * nk;
+      MetalCompute* mc = _mc;
+      I8GemmContext* i8 = _i8.get();
+      std::string be;
+      SharedBuffer both = ws.derived(
+          key + "comfy/" + _i8->layout_tag(gc) + "/" + name,
+          [&]() -> SharedBuffer {
+            SharedBuffer q, s, r, cb;
+            if (!comfy_parts_(ws, name, pk, /*cached=*/false, &q, &s, &r,
+                              &cb, &be)) {
+              return {};
+            }
+            SharedBuffer wide = mc->make_shared_buffer(codes * 2);
+            SharedBuffer o =
+                mc->make_shared_buffer(codes + (std::size_t)m * sb);
+            if (wide.empty() || o.empty()) { return {}; }
+            metal_compute::CommandStream st = mc->make_command_stream();
+            bool ok = false;
+            {
+              ComputeEncoder e = st.begin_compute();
+              ok = comfy_widen_(e, pk.f8, q, s, r, cb, wide, m * N, K) &&
+                   i8->encode_quant_fast(
+                       e, wide, o.subview(0, codes),
+                       o.subview(codes, (std::size_t)m * sb), gc, m * N, K);
+            }
+            return ok && st.commit().wait_ok(nullptr) ? std::move(o)
+                                                      : SharedBuffer{};
+          });
+      if (both.empty()) {
+        return fail("the int8 layout did not build" +
+                    (be.empty() ? std::string{} : ": " + be));
+      }
+      for (int i = 0; i < m; ++i) {
+        Proj p;
+        p.n = N;
+        p.k = K;
+        p.gc = gc;
+        p.bits = pk.bits;
+        p.codes = both.subview((std::size_t)i * nk, nk);
+        p.scales = both.subview(codes + (std::size_t)i * sb, sb);
+        out->push_back(std::move(p));
+      }
+      return !_keep16 || need_wdeq_(nk * 2, err);
+    }
+    SharedBuffer q, s, r, cb;
+    std::string be;
+    if (!comfy_parts_(ws, name, pk, /*cached=*/true, &q, &s, &r, &cb, &be)) {
+      return fail("its parts did not read" +
+                  (be.empty() ? std::string{} : ": " + be));
+    }
+    const std::size_t qb = nib ? nk / 2 : nk;
+    const std::size_t rb =
+        r.empty() ? 0 : r.byte_size() / (std::size_t)m;
+    for (int i = 0; i < m; ++i) {
+      Proj p;
+      p.n = N;
+      p.k = K;
+      p.bits = pk.bits;
+      p.comfy = true;
+      p.f8 = pk.f8;
+      p.q = q.subview((std::size_t)i * qb, qb);
+      p.qs = pk.f8.per_row
+                 ? s.subview((std::size_t)i * N * 4, (std::size_t)N * 4)
+                 : s.subview(0, s.byte_size());
+      if (!r.empty()) { p.qb = r.subview((std::size_t)i * rb, rb); }
+      if (!cb.empty()) { p.qcb = cb.subview(0, cb.byte_size()); }
+      p.shares = i > 0;
+      out->push_back(std::move(p));
+    }
+    _wdeq_need = std::max<std::uint64_t>(_wdeq_need, (std::uint64_t)nk * 2);
+    if (_wdeq.byte_size() < _wdeq_need) {
+      _wdeq = SharedBuffer{};
+      _wdeq = _mc->make_shared_buffer((std::size_t)_wdeq_need);
+      if (_wdeq.empty()) { return fail("no room for its widening"); }
+    }
+    return true;
+  }
   if (info->dtype == "U32") {
     // A MODEL-QUANTIZE PACK.
     PackInfo pk;
@@ -299,7 +554,7 @@ Gemms::load_stacked(WeightSet& ws, const std::string& name, int m, int N,
     }
     const std::size_t qb = nk * (std::size_t)pk.bits / 8;
     const std::size_t sb64 = (std::size_t)N * (std::size_t)(K / 64) * 2;
-    const int gc = _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
+    const int gc = hold ? _i8->fast_group(K) : 0;
     if (gc != 0 && _i8->fast_converts(pk.bits, gc)) {
       // THE HELD LAYOUT, from the pack: each value dequantized, its group
       // rotated and requantized (encode_to_fast), rows of the whole stack.
@@ -345,7 +600,7 @@ Gemms::load_stacked(WeightSet& ws, const std::string& name, int m, int N,
         p.scales = both.subview(codes + (std::size_t)i * sb, sb);
         out->push_back(std::move(p));
       }
-      return true;
+      return !_keep16 || need_wdeq_(nk * 2, err);
     }
     const ComputeFunction& dq = pk.bits == 8 ? _fn_dq8 : _fn_dq4;
     if (!dq.valid()) { return fail("the pack's dequant kernel is missing"); }
@@ -381,7 +636,7 @@ Gemms::load_stacked(WeightSet& ws, const std::string& name, int m, int N,
     return fail(fmt("{} bytes where [{} x {}, {}] bf16 takes {}",
                     info->nbytes, m, N, K, (std::size_t)m * nk * 2)());
   }
-  const int gc = _i8 && _i8_tier >= 1 ? _i8->fast_group(K) : 0;
+  const int gc = hold ? _i8->fast_group(K) : 0;
   if (gc == 0) {
     SharedBuffer w = ws.tensor(name, _mc, WeightSet::Residency::Copied);
     if (w.empty()) { return fail("did not read"); }
@@ -429,19 +684,21 @@ Gemms::load_stacked(WeightSet& ws, const std::string& name, int m, int N,
     p.scales = both.subview(codes + (std::size_t)i * sb, sb);
     out->push_back(std::move(p));
   }
-  return true;
+  return !_keep16 || need_wdeq_(nk * 2, err);
 }
 
 bool
 Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
                 const std::vector<std::pair<int, int>>& rows, int c0, int c1,
-                std::vector<Proj>* out, std::string* err)
+                std::vector<Proj>* out, std::string* err, bool want_i8)
 {
   auto fail = [&](const std::string& msg) {
     if (err != nullptr) { *err = fmt("{}: {}", name, msg)(); }
     return false;
   };
   out->clear();
+  const Mark16 mark{out, want_i8};
+  const bool hold = _i8 && _i8_tier >= 1 && want_i8;
   const auto* info = ws.src().info(name);
   if (info == nullptr) { return fail("missing"); }
   // A MODEL-QUANTIZE PACK: widened whole to bf16 on the GPU -- each value
@@ -449,7 +706,38 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
   // shares' columns fall anywhere in a group of 64). The share is then
   // held as a bf16 share is: dense, or in the tier's layout.
   SharedBuffer wide;
-  if (info->dtype == "U32") {
+  if (info->dtype == "I8" || info->dtype == "U8") {
+    // A COMFYUI-QUANTIZED tensor: widened whole (its stored arithmetic),
+    // then cut as the bf16 is.
+    PackInfo pk;
+    std::string pe;
+    if (!pack_of(ws.src(), name, K, &pk, &pe) || !pk.comfy) {
+      return fail(pe.empty() ? "int8 / u8 with no quantization record the "
+                               "port reads" : pe);
+    }
+    if (info->shape.size() != 2 || info->shape[0] != (std::int64_t)m * N) {
+      return fail(fmt("{} rows where {} x {} are asked",
+                      info->shape.empty() ? 0 : info->shape[0], m, N)());
+    }
+    SharedBuffer q, s, r, cb;
+    std::string be;
+    if (!comfy_parts_(ws, name, pk, /*cached=*/false, &q, &s, &r, &cb,
+                      &be)) {
+      return fail("its parts did not read" +
+                  (be.empty() ? std::string{} : ": " + be));
+    }
+    wide = _mc->make_shared_buffer((std::size_t)m * N * K * 2);
+    if (wide.empty()) { return fail("no room to widen it"); }
+    metal_compute::CommandStream& st = cut_stream_();
+    bool ok = false;
+    {
+      ComputeEncoder e = st.begin_compute();
+      ok = comfy_widen_(e, pk.f8, q, s, r, cb, wide, m * N, K);
+    }
+    if (!ok || !st.commit().wait_ok(nullptr)) {
+      return fail("it did not widen");
+    }
+  } else if (info->dtype == "U32") {
     PackInfo pk;
     std::string pe;
     if (!pack_of(ws.src(), name, K, &pk, &pe)) {
@@ -526,7 +814,7 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
   }
   if (cut.empty()) { return fail("the share did not cut"); }
   const std::size_t nk = (std::size_t)nl * (std::size_t)kl;
-  const int gc = _i8 && _i8_tier >= 1 ? _i8->fast_group(kl) : 0;
+  const int gc = hold ? _i8->fast_group(kl) : 0;
   if (gc == 0) {
     for (int i = 0; i < m; ++i) {
       Proj p;
@@ -562,7 +850,7 @@ Gemms::load_cut(WeightSet& ws, const std::string& name, int m, int N, int K,
     p.scales = o.subview(codes + (std::size_t)i * sb, sb);
     out->push_back(std::move(p));
   }
-  return true;
+  return !_keep16 || need_wdeq_(nk * 2, err);
 }
 
 metal_compute::CommandStream&
@@ -662,7 +950,7 @@ Gemms::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
   // weight's routes over the widened copy.
   if (p.packed() && !widen_(enc, p)) { return; }
   const SharedBuffer& w = p.packed() ? _wdeq : p.w;
-  if (!_i8) {
+  if (!_i8 || !p.i8) {
     ++_n_dense;
     dense_(enc, x, x_off, w, 0, y, y_off, M, p.n, p.k);
     return;
@@ -704,9 +992,105 @@ Gemms::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
 }
 
 bool
+Gemms::need_wdeq_(std::uint64_t bytes, std::string* err)
+{
+  _wdeq_need = std::max(_wdeq_need, bytes);
+  if (_wdeq.byte_size() < _wdeq_need) {
+    _wdeq = SharedBuffer{};
+    _wdeq = _mc->make_shared_buffer((std::size_t)_wdeq_need);
+    if (_wdeq.empty()) {
+      if (err != nullptr) { *err = "no room for the 16-bit rows' widening"; }
+      return false;
+    }
+  }
+  return true;
+}
+
+void
+Gemms::proj_rows(ComputeEncoder& enc, const SharedBuffer& x,
+                 std::size_t x_off, const Proj& p, const SharedBuffer& y,
+                 std::size_t y_off, int M, int r16) const
+{
+  const int r = std::max(0, std::min(r16, M));
+  proj(enc, x, x_off, p, y, y_off, r);
+  if (r < M) {
+    proj16(enc, x, x_off + (std::size_t)r * p.k * 2, p, y,
+           y_off + (std::size_t)r * p.n * 2, M - r);
+  }
+}
+
+void
+Gemms::proj16(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
+              const Proj& p, const SharedBuffer& y, std::size_t y_off,
+              int M) const
+{
+  if (M <= 0) { return; }
+  if (_flops != nullptr) { _flops->gemm(M, p.n, p.k); }
+  const SharedBuffer* w = &p.w;
+  if (p.packed()) {
+    if (!widen_(enc, p)) { return; }
+    w = &_wdeq;
+  } else if (p.held()) {
+    const std::size_t need = (std::size_t)p.n * p.k * 2;
+    if (_wdeq.byte_size() < need ||
+        !_i8->encode_dequant_fast(enc, p.codes, p.scales, p.gc, _wdeq, p.n,
+                                  p.k)) {
+      return;
+    }
+    ++_n_widened;
+    w = &_wdeq;
+  }
+  ++_n_dense;
+  dense_(enc, x, x_off, *w, 0, y, y_off, M, p.n, p.k);
+}
+
+bool
+Gemms::act_rotated(int gc) const noexcept
+{
+  if (!_i8) { return false; }
+  return gc == I8GemmContext::kTokenGroup ? _i8->token_rotated() : gc > 0;
+}
+
+bool
+Gemms::act_scratch(int M, int K, int gc, SharedBuffer* xq,
+                   SharedBuffer* as) const
+{
+  return _i8 && _i8->fast_act_scratch(M, K, gc, xq, as);
+}
+
+bool
+Gemms::quantized_accepts(const Proj& p, int M) const noexcept
+{
+  return _i8 && p.held() && _i8->fast_accepts(M, p.n, p.k);
+}
+
+bool
+Gemms::proj_quantized(ComputeEncoder& enc, const Proj& p,
+                      const SharedBuffer& y, std::size_t y_off, int M) const
+{
+  if (!_i8 || !p.held() || M <= 0 ||
+      !_i8->gemm_fast_quantized(enc, p.codes, p.scales, p.gc,
+                                SharedBuffer{}, y, y_off / 2, M, p.n,
+                                p.k)) {
+    return false;
+  }
+  if (_flops != nullptr) { _flops->gemm(M, p.n, p.k); }
+  ++_n_i8;
+  return true;
+}
+
+bool
 Gemms::widen_(ComputeEncoder& enc, const Proj& p) const
 {
   const std::size_t need = (std::size_t)p.n * (std::size_t)p.k * 2;
+  if (p.comfy) {
+    if (_wdeq.byte_size() < need ||
+        !comfy_widen_(enc, p.f8, p.q, p.qs, p.qb, p.qcb, _wdeq, p.n, p.k)) {
+      return false;
+    }
+    ++_n_widened;
+    return true;
+  }
   const ComputeFunction& fn = p.bits == 8 ? _fn_dq8 : _fn_dq4;
   if (_wdeq.byte_size() < need || !fn.valid()) { return false; }
   enc.set_function(fn);

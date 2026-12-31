@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "er-sde.h"
+
 namespace vpipe {
 namespace genai {
 
@@ -277,6 +279,10 @@ private:
   std::vector<float>              _uni_last_sample;
   bool                            _uni_have_last = false;
   int                             _uni_order     = 0;   // warmed-up order
+
+  // er_sde: ComfyUI's solver over its sigmas (the first offset off 1).
+  ErSdeStepper        _er;
+  std::vector<double> _er_sigmas;
 };
 
 // The flow-matching shift a diffusers checkpoint states in its OWN

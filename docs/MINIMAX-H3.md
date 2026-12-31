@@ -77,11 +77,17 @@ arrives in **8–16 steps** instead of 30+.
     - [Where vpipe differs from the release](#where-vpipe-differs-from-the-release)
     - [What six steps cost](#what-six-steps-cost)
     - [Checked without the release](#checked-without-the-release)
+  - [Fewer reference tokens — CodecOPSD](#fewer-reference-tokens--codecopsd)
+    - [Get the adapters](#get-the-adapters)
+    - [The settings](#the-settings)
+    - [Exact or estimated](#exact-or-estimated)
+    - [What was checked](#what-was-checked-codecopsd)
   - [Two or four steps, no VAE decoder — pi-H3](#two-or-four-steps-no-vae-decoder--pi-h3)
     - [Get the base and the adapters](#get-the-base-and-the-adapters)
     - [What the adapter changes](#what-the-adapter-changes)
     - [DWD: frames straight from the transformer](#dwd-frames-straight-from-the-transformer)
     - [What two and four steps cost](#what-two-and-four-steps-cost)
+  - [Every mode in one DiT — EverWorld-Omni](#every-mode-in-one-dit--everworld-omni)
   - [A draft, then 2K, no VAE decoder — DWD UltraFrame](#a-draft-then-2k-no-vae-decoder--dwd-ultraframe)
     - [Get the adapter, its base and the upscaler](#get-the-adapter-its-base-and-the-upscaler)
     - [The draft enlarged in pixel space](#the-draft-enlarged-in-pixel-space)
@@ -258,6 +264,13 @@ you want to see the model work before spending the hours and the 115 GB.
   adapters, and run text, an opening frame, or both ends through the 4-step
   one, whose pixel head decodes the frames itself (see
   [Two or four steps, no VAE decoder](#two-or-four-steps-no-vae-decoder--pi-h3)).
+- **[`prepare-everworld-omni.vpipeline`](pipelines/prepare-everworld-omni.vpipeline)**
+  / **[`everworld-omni-text-to-video.vpipeline`](pipelines/everworld-omni-text-to-video.vpipeline)**,
+  **[`everworld-omni-compose-to-video.vpipeline`](pipelines/everworld-omni-compose-to-video.vpipeline)**
+  — fetch EverWorld-Omni's Turbo and Base DiTs and Comfy-Org's int8 video
+  VAE, and run text, or references with an opening frame (Compose2VA),
+  through Turbo's six steps (see
+  [Every mode in one DiT](#every-mode-in-one-dit--everworld-omni)).
 - **[`prepare-minimax-h3-taomate.vpipeline`](pipelines/prepare-minimax-h3-taomate.vpipeline)**
   / **[`minimax-h3-taomate.vpipeline`](pipelines/minimax-h3-taomate.vpipeline)**
   — fetch TaoLiveAIGC's **3-step** adapter and run its **streaming** method:
@@ -2904,7 +2917,9 @@ Many community files are saved in ComfyUI's *pruned* form (named
 in BF16, int8 ConvRot and W4A8. The timestep MLP is gone. In its place
 is a table, `adaln_t_table` (1025 × 8), of points along the
 time-embedding curve, and every AdaLN projection reads an 8-wide point
-instead of the 2,688-wide embedding: `[96768, 8]` a block, where the
+instead of the 2,688-wide embedding (EverWorld-Omni's pruned files use
+12-wide points, an uncentred fit of the same curve; any width up to 32
+reads): `[96768, 8]` a block, where the
 released form's is `[96768, 2688]`.
 
 - **The point:** for a timestep t (clamped to 0…1), the lerp of the
@@ -3425,6 +3440,112 @@ There is nothing to run the release against on a Mac (its package needs an
   reproduces itself from a seed; another seed or Euler moves it. The plan
   books what the load holds, to the byte.
 
+### Fewer reference tokens — CodecOPSD
+
+[CodecOPSD](https://huggingface.co/HikariDawn/CodecOPSD-H3-Ref2VA)
+(HikariDawn) trains the Ref2VA transformer to read only part of its
+references. Each picture and clip is re-encoded with H.264, and a 32 × 32
+token is kept only where the encoder spent bits on it: motion, or residual
+it could not predict. A clip loses at least 66–70% of its tokens, a picture
+whatever the encoder found flat. The text encoder drops the same tokens
+from its vision blocks. The released V1.5 adapter is a rank-128 LoRA trained
+**on top of Pika H3 Flex's ref2va adapter** and its six-step sampler, so a
+graph binds both.
+
+Licences: CodecOPSD's code is Apache-2.0; its weights are under the MiniMax
+H3 Community License, like the model they adapt — not licensed in the EU,
+the UK, Korea or the USA.
+
+#### Get the adapters
+
+[`prepare-codecopsd-h3-ref2va.vpipeline`](pipelines/prepare-codecopsd-h3-ref2va.vpipeline)
+fetches Pika H3 Flex's ref2va adapter and CodecOPSD V1.5 (2.7 GB) and
+registers them as `Pika-Labs/Pika-H3-Flex-ref2va` and
+`HikariDawn/CodecOPSD-H3-Ref2VA`:
+
+```sh
+vpipe --launch docs/pipelines/prepare-codecopsd-h3-ref2va.vpipeline
+```
+
+[`codecopsd-h3-reference-to-video.vpipeline`](pipelines/codecopsd-h3-reference-to-video.vpipeline)
+is the Pika reference graph with CodecOPSD's settings: the authors'
+frisbee-dog example (two pictures and a clip, 832 × 480, 124 frames). Put
+your own files in `references` and the prompt in `text-prompt`.
+
+#### The settings
+
+On **video-ref-encoder**:
+
+| key | what it does |
+| --- | --- |
+| `codec_pruning` | `off` (default), `exact`, `estimate` or `auto` — see below |
+| `codec_video_drop` | the share of each clip's tokens dropped at least; negative (default) is V1.5's rule, 0.66 at 480 × 832 rising to 0.70 at 768 × 1344 (0.70 when no output size is said) |
+| `codec_video_drop_select` | `max` (default, V1.5's training) keeps the encoder's own decision where it already drops more; `exact` always drops exactly the share — the authors' examples use `exact` with 0.7 |
+| `codec_vlm_drop` | whether the text encoder drops the same vision tokens (default on, as V1.5 was trained) |
+| `output_width`, `output_height` | the clip being made, for the drop rule and the sizing below |
+| `reference_sizing` | `codecopsd` sizes references as the student was trained: a picture keeps its own short edge within 1024–2048, a clip goes on the output's tier (short edge 320 / 480 / 544 / 576 / 768) |
+
+On **minimax-h3-model-config**: `audio: silent`. CodecOPSD's student was
+trained with the soundtrack's rows held at zero, clean, never generated; this
+holds them so. `generate` (the default) makes a soundtrack as usual, which
+V1.5 was not trained on.
+
+#### Exact or estimated
+
+The masks come from an H.264 encoder's decisions, and there are two ways to
+get them:
+
+- **`exact`** re-encodes each reference with libx264 at the authors'
+  settings and reads the stream back with vpipe's own reader. The masks are
+  the authors' **bit for bit** on every golden. It needs an FFmpeg built
+  with libx264 — Homebrew's has it; an app's bundled LGPL FFmpeg usually does
+  not.
+- **`estimate`** runs an H.264-shaped encoder of the luma on the GPU in
+  milliseconds: intra 16 × 16, a full ±16-pixel motion search against its
+  own reconstruction, x264's quantizer and decimation, a skip probe, and a
+  per-frame qp from x264's rate model. Its masks agree with the exact ones
+  by a Jaccard index of 0.78–0.93 on pictures and 0.56–0.83 on clips (the
+  goldens), so it keeps mostly the same tokens, not the same tokens.
+- **`auto`** takes `exact` where libx264 is loaded, else `estimate`. The
+  log says which ran.
+
+`exact` follows the authors' x264 thread count, one thread per two
+macroblock rows, and x264 keeps a set of frames for each thread. A
+2048-row picture therefore holds about 2.6 GB on the host while it is
+re-encoded (64 threads at 2048 wide), and a 3640-row portrait about
+17 GB. The plan books it; `estimate` holds a few MB.
+
+**Split across hosts.** Each rank runs its own video-ref-encoder, so each
+prunes its own references. Pin `codec_pruning` to `exact` or `estimate`
+on every rank, never `auto` (a host without libx264 would take the
+estimate), and add `codec_pruning: true` to every rank's
+`tensor_parallel` (peers listing `tensor-parallel-codec-pruning/1`). The
+ranks then compare their masks before the first block and refuse a clip
+they pruned differently. Without that key a rank refuses a pruned
+clip.
+
+#### What was checked <a id="what-was-checked-codecopsd"></a>
+
+- **The masks.** On seven goldens from the authors' own code (pictures at
+  1000 × 700 to 2048 × 1152, clips of 22 to 119 frames, the V1.5 drop rule
+  among them): the reader's per-macroblock signals, the per-token signals
+  and both masks equal theirs, and so does the whole exact route.
+- **The estimate.** Its signals equal a numpy restatement
+  (`tools/dump_codecopsd_estimate.py`) bit for bit on every golden; its
+  agreement with the exact masks is the figure above.
+- **The sequence.** A pruned layout is the full one with the dropped rows
+  left out, every kept row at its own position — what the authors' ComfyUI
+  patch builds. Keeping every token reproduces the unpruned encode byte for
+  byte, and the kept rows are the unpruned rows bit for bit.
+- **End to end** (M4 Pro, the bf16 Ref2VA transformer streamed, the
+  frisbee-dog example at 39 frames): the DiT read 4,376 of 11,208 reference
+  rows and 5,447 of 7,398 conditioning rows; pruning took 42–86 ms a
+  reference against 7–9 s for the vision tower and 16–95 s for the VAE. The
+  clip follows the prompt and the references.
+
+Not followed: the authors sample each picture's VAE posterior (seed 42);
+vpipe uses its mean, as for every Ref2VA reference.
+
 ### Two or four steps, no VAE decoder — pi-H3
 
 [pi-H3](https://huggingface.co/Lakonik/pi-H3) distills the FL2VA transformer
@@ -3569,6 +3690,83 @@ SSD, the README's fox prompt at 640 × 352 × 73, whole graph: the 4-step
 adapter **195 s** (about 70 s a step), the 4-step DWD adapter **163 s** —
 the same shot, 25.6 dB apart. On an M5, `i8_gemm` with `i8_gemm_tier: token`
 runs the pruned file's int8 ConvRot codes as stored.
+
+### Every mode in one DiT — EverWorld-Omni
+
+[EverWorld-Omni-1.0](https://huggingface.co/EverWorld/EverWorld-Omni-1.0-ComfyUI)
+fine-tunes the H3 transformer once for **every** task: text, a first frame,
+first and last frames, references (Ref2VA), and **Compose2VA** — references
+*and* keyframes or a guide in one request, e.g. a subject from a picture
+walking into a scene set by an opening frame. One file serves all of them;
+the text encoder and both VAEs are H3's own.
+
+It ships as ComfyUI single files, a Base and a Turbo in five forms each:
+
+| record | form | size |
+|---|---|---|
+| `EverWorld/EverWorld-Omni-1.0-turbo-pruned-int8-convrot` | pruned, int8 ConvRot | 21 GB |
+| `EverWorld/EverWorld-Omni-1.0-turbo-pruned-fp8-scaled` | pruned, fp8 | 21 GB |
+| `EverWorld/EverWorld-Omni-1.0-turbo-int8-convrot` | int8 ConvRot | 34 GB |
+| `EverWorld/EverWorld-Omni-1.0-turbo-fp8-scaled` | fp8 | 34 GB |
+| `EverWorld/EverWorld-Omni-1.0-turbo-bf16` | bf16 | 66 GB |
+
+and the same five without `turbo-` for the Base. The pruned files keep
+the AdaLN as a curve over **12** coordinates (Comfy-Org's pruned files
+use 8); vpipe reads either width. Name the file in `generate-video`'s
+`dit_dir`, with a released partition (FL2VA) as `hf_dir` for the text
+encoder and the VAEs.
+
+**Sampling.** Turbo is six steps on its knots (1, 0.75, 0.5, 0.25, 0.10,
+0.04) shifted 12 for video and 3 for audio, re-noised at every step: the
+shipped graphs set the model config's `sigmas` to
+`1.0,0.972972973,0.923076923,0.8,0.571428571,0.333333333,0.0` and wire a
+`diffusion-sampler-select` with `method: dmd` (ComfyUI's `lcm`) to
+generate-video's `sampler` port — what EverWorld's own ComfyUI workflows
+do. Base is 50 Euler steps on H3's own schedule: no `sigmas`, no sampler.
+Neither needs guidance (CFG 1).
+
+**Compose2VA.** References go through `video-ref-encoder` as for Ref2VA,
+keyframes through `vae-encode` to ports 5 / 6, a guide to ports 12 / 13,
+all in one request. vpipe packs them where EverWorld's ComfyUI nodes do
+(every row's rotary position checked equal to ComfyUI's PackedLayout,
+`everworld_omni.compose2va_positions_are_comfyuis`). A DiT the model config
+calls `all_modes_trained` takes keyframes beside references by default
+(generate-video's `keyframes_with_references`, which a graph may still
+say), and is not described as running a zero-shot mode; `auto` (the
+default) recognises a file named `everworld_omni*`. On a split clip,
+every host must run a build that knows the key (feature
+`minimax-h3-everworld-omni/1`), or the graph should say
+`keyframes_with_references` itself; an older build defaults it off and its
+rank packs a shorter sequence. As in the ComfyUI
+workflow, a keyframe is not shown to the text encoder: only the
+references are `<Picture i>`.
+
+**Split across hosts.** generate-video's `tensor_parallel` splits an
+Omni DiT as any H3 DiT: heads and feed-forward rows cut, and on a pruned
+file the 12-wide AdaLN curve held whole on every host. A flow-map or
+timestep adapter on it runs split too.
+
+**A lighter video VAE.** Comfy-Org's
+`vae/minimax_h3_video_vae_int8_convrot.safetensors`
+(`Comfy-Org/MiniMax-H3-video-vae-int8-convrot`, 2.8 GB) keeps the
+decoder's 144 transformer projections in int8 and widens each one for its
+GEMM. The decoder then holds 2.3 GB where the fp16 file's holds 4.6, and
+decodes to the same values as the file's dense decode
+(`minimax_h3_vvae.an_int8_convrot_vae_decodes_as_its_dense_twin`); against
+the released VAE it is 1.0% (rel-L2) apart on a test latent. Name it in
+`vae-decode`'s `video_vae_dir`. The Neural Engine tier reads its codes too.
+
+[`prepare-everworld-omni.vpipeline`](pipelines/prepare-everworld-omni.vpipeline)
+fetches the Turbo and Base pruned int8 DiTs and that VAE;
+[`everworld-omni-text-to-video.vpipeline`](pipelines/everworld-omni-text-to-video.vpipeline)
+and
+[`everworld-omni-compose-to-video.vpipeline`](pipelines/everworld-omni-compose-to-video.vpipeline)
+run Turbo (the second needs a subject picture and an opening frame).
+
+**Licence.** The weights are under the MiniMax H3 Community License, and
+EverWorld's terms add a territory clause: the model is **not** licensed
+for use in the European Union, the United Kingdom, the Republic of Korea
+or the United States. EverWorld's workflows and scripts are Apache-2.0.
 
 ### A draft, then 2K, no VAE decoder — DWD UltraFrame
 
@@ -5944,6 +6142,12 @@ Pika Labs (Mellis, Inc.). The adapters are Model Derivatives of MiniMax H3,
 distributed under the same **MiniMax H3 Community Licence Agreement**, with
 the required notice in the repository's `NOTICE`, which the prepare graph
 fetches beside them.
+
+**CodecOPSD** — the codec-pruned Ref2VA adapter of
+[Fewer reference tokens](#fewer-reference-tokens--codecopsd) — is by
+HikariDawn. Its code is Apache-2.0; the V1.5 weights are a Model Derivative
+of MiniMax H3 under the same **MiniMax H3 Community Licence Agreement**,
+with the notice in the repository's `NOTICE`, fetched beside them.
 
 - Weights: <https://huggingface.co/Pika-Labs/Pika-H3-Flex>
 - Technical deep dive: <https://pika.art/blog/pika-h3-flex-research>

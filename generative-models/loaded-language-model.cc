@@ -1,9 +1,11 @@
 #include "generative-models/loaded-language-model.h"
+#include "generative-models/spec-batch-ext.h"
 #include "generative-models/lm-pending-tokenizer.h"
 #include "generative-models/i8-prefill-tier.h"
 
 #include "generative-models/chat-template.h"
 #include "generative-models/context-io.h"
+#include "generative-models/context-tree-ext.h"
 #include "generative-models/lm-memory-limit.h"
 #include "generative-models/lm-vision-dir.h"
 #include "generative-models/qwen3/metal-audio-encoder.h"
@@ -1741,6 +1743,83 @@ LoadedLanguageModel::branch(const Context& parent, int n_branches)
   return out;
 }
 
+namespace {
+ContextTreeExt*
+tree_ext_(ModelExec* exec)
+{
+  if (exec == nullptr || !exec->owns_kv()) { return nullptr; }
+  return static_cast<ContextTreeExt*>(
+      exec->query_extension(context_tree::kExtensionId));
+}
+}  // namespace
+
+LoadedLanguageModel::Context
+LoadedLanguageModel::branch_at(const Context& parent, int n_tokens)
+{
+  if (!valid() || !parent.valid() || n_tokens < 0) { return Context{}; }
+  const int len = parent.seq_len();
+  if (n_tokens > len) { return Context{}; }
+  if (n_tokens == len) { return branch(parent); }
+  if (n_tokens == 0) { return make_context(); }
+  auto* t = tree_ext_(_impl->exec.get());
+  if (t == nullptr || !t->can_branch_at()) { return Context{}; }
+  Context c;
+  // The LM-side manager is bookkeeping-only for an exec that owns its
+  // K/V (its lengths stay 0), so the child's id is a fresh root there;
+  // the exec cuts its own pages.
+  c._id = dispatch_(_impl->runtime, [this] {
+    return _impl->ctx_mgr->acquire_root();
+  });
+  if (!c._id.valid()) { return Context{}; }
+  c._lm = this;
+  const bool ok = dispatch_(_impl->runtime, [&]() {
+    return t->branch_context_at(parent._id, c._id, n_tokens);
+  });
+  if (!ok) { return Context{}; }
+  c._last_predicted = -1;
+  c._rope_next_position = -1;
+  return c;
+}
+
+bool
+LoadedLanguageModel::can_branch_at() const
+{
+  if (!valid()) { return false; }
+  auto* t = tree_ext_(_impl->exec.get());
+  return t != nullptr && t->can_branch_at();
+}
+
+bool
+LoadedLanguageModel::kv_pool(KvPool* out) const
+{
+  if (!valid() || out == nullptr) { return false; }
+  auto* t = tree_ext_(_impl->exec.get());
+  context_tree::Pool p;
+  if (t == nullptr || !t->pool(&p)) { return false; }
+  out->page_tokens = p.page_tokens;
+  out->max_pages   = p.max_pages;
+  out->free_pages  = p.free_pages;
+  out->in_use      = p.in_use;
+  return true;
+}
+
+void
+LoadedLanguageModel::trim_context(const Context& ctx)
+{
+  if (!valid() || !ctx.valid()) { return; }
+  auto* t = tree_ext_(_impl->exec.get());
+  if (t == nullptr) { return; }
+  dispatch_(_impl->runtime, [&] { t->trim_context(ctx._id); });
+}
+
+int
+LoadedLanguageModel::exclusive_pages(const Context& ctx) const
+{
+  if (!valid() || !ctx.valid()) { return -1; }
+  auto* t = tree_ext_(_impl->exec.get());
+  return t != nullptr ? t->exclusive_pages(ctx._id) : -1;
+}
+
 int32_t
 LoadedLanguageModel::prefill(Context&                       ctx,
                              span<const int32_t>            tokens)
@@ -2736,6 +2815,65 @@ LoadedLanguageModel::spec_generate(
   if (hit_stop) { *hit_stop = r.hit_stop; }
   if (stats) { *stats = std::move(r); }
   return ok;
+}
+
+namespace {
+SpecBatchExt*
+spec_batch_ext_(ModelExec* exec)
+{
+  if (exec == nullptr) { return nullptr; }
+  return static_cast<SpecBatchExt*>(
+      exec->query_extension(spec_batch::kExtensionId));
+}
+}  // namespace
+
+int
+LoadedLanguageModel::spec_batch_rows() const
+{
+  if (!valid() || !_impl->exec) { return 0; }
+  SpecDecodeExt* sx = spec_ext_(_impl->exec.get());
+  if (sx == nullptr || sx->drafter().empty()) { return 0; }
+  SpecBatchExt* bx = spec_batch_ext_(_impl->exec.get());
+  return bx != nullptr ? bx->max_rows() : 0;
+}
+
+std::size_t
+LoadedLanguageModel::set_drafter_contexts(int n)
+{
+  if (!valid() || !_impl->exec) { return 0; }
+  auto* x = static_cast<DrafterContextsExt*>(
+      _impl->exec->query_extension(spec_batch::kContextsExtensionId));
+  if (x == nullptr) { return 0; }
+  return dispatch_(_impl->runtime, [&]() -> std::size_t {
+    x->set_drafter_contexts(n);
+    return x->drafter_context_bytes();
+  });
+}
+
+std::size_t
+LoadedLanguageModel::drafter_held_bytes() const
+{
+  if (!valid() || !_impl->exec) { return 0; }
+  auto* x = static_cast<const DrafterContextsExt*>(
+      _impl->exec->query_extension(spec_batch::kContextsExtensionId));
+  return x != nullptr ? x->drafter_held_bytes() : 0;
+}
+
+bool
+LoadedLanguageModel::spec_round_batch(
+    LmSpecTurn* turns, int n,
+    const std::function<bool(std::int32_t)>& is_stop, int block)
+{
+  if (!valid() || !_impl->exec || turns == nullptr || n <= 0) {
+    return false;
+  }
+  SpecBatchExt* bx = spec_batch_ext_(_impl->exec.get());
+  if (bx == nullptr) { return false; }
+  PerfAuxScope _perf(_impl->session, kPerfLaneLLM, kGvidLlmDecode,
+                     kPerfLlmDecodeBegin, (std::uint64_t)n);
+  return dispatch_(_impl->runtime, [&]() -> bool {
+    return bx->spec_round_batch(turns, n, is_stop, block);
+  });
 }
 
 // The profile API is only meaningful for LlamaModelExec (the

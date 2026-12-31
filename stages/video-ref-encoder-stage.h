@@ -10,6 +10,7 @@
 // metal-compute modules on the VPIPE_BUILD_APPLE_SILICON axis. On
 // non-Apple builds the stage is an inert stub.
 #ifdef VPIPE_BUILD_APPLE_SILICON
+#include "generative-models/minimax-h3/codec-estimate.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-audio-vae.h"
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
 #include "generative-models/minimax-h3/minimax-h3-reference-encoder.h"
@@ -466,6 +467,15 @@ private:
   // 0 = uncapped, the released checkpoint's image rule.
   int           _img_max_pixels = 0;
   bool          _img_upscale = true;
+  // Codec pruning (CodecOPSD): `codec_pruning` and its keys.
+  std::string   _codec_mode = "off";
+  std::string   _sizing = "released";
+  double        _codec_drop = -1.0;
+  bool          _codec_vlm = true;
+  bool          _codec_select_max = true;
+  std::unique_ptr<genai::codecopsd::GpuEstimator> _codec_est;
+  int           _out_w = 0, _out_h = 0;
+  bool          _codec_warned = false;
   // Reference iport numbers (1-based) whose audio is the SOUNDTRACK of
   // the reference before it. A beat's own `attach` sideband overrides.
   std::vector<int> _attach_audio;
@@ -535,6 +545,13 @@ private:
   // Warn about every reference the encoder had to reshape, and log the
   // ones it took as given. See the definition for why this is WARN.
   void report_fits_(const genai::minimax_h3::EncodedReferences& enc);
+  // Codec pruning for this request: plan_ the route (empty: off) and
+  // its booking, with a stand-in source (the launch's figure); set_ the
+  // real source.
+  std::string plan_codec_pruning_(genai::minimax_h3::ReferencePlan* plan,
+                                  bool* x264) const;
+  bool set_codec_pruning_(genai::minimax_h3::ReferencePlan* plan);
+  void apply_reference_sizing_(genai::minimax_h3::ReferencePlan* plan) const;
 
 
   // ---- idle unload -------------------------------------------------

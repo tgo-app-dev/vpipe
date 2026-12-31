@@ -1,7 +1,9 @@
 #ifndef VPIPE_GENERATIVE_MODELS_MAGI2_METAL_MAGI2_TURBO_H
 #define VPIPE_GENERATIVE_MODELS_MAGI2_METAL_MAGI2_TURBO_H
 
-// MAGI-2-preview's video decoder: the distilled "TurboV3-Wan22-TinyShallow"
+// MAGI-2-preview's video decoder -- and MAGI-2's (sand-ai/MAGI-2-
+// TurboVAED, the same network in a plain model.safetensors + config.json)
+// -- the distilled "TurboV3-Wan22-TinyShallow"
 // (turbo_vae/: its config JSON and checkpoint.ckpt, a torch.save of the
 // training state whose `ema_state_dict` is the model), written from the
 // release's inference/model/turbo_vaed.py -- read, not run. The release
@@ -44,6 +46,10 @@ namespace magi2 { class Gemms; }
 
 class MetalMagi2Turbo {
  public:
+  // The file a directory's weights are in: model.safetensors (MAGI-2's
+  // sand-ai/MAGI-2-TurboVAED, config.json beside it, the model's own
+  // names) where it is there, else checkpoint.ckpt (the preview's).
+  static std::string weights_file(const std::string& dir);
   // `dir`: the release's turbo_vae/ (the config JSON and checkpoint.ckpt);
   // `ckpt` the checkpoint's set, opened through the manager (null: a
   // private one).
@@ -179,6 +185,9 @@ class MetalMagi2Turbo {
   std::size_t frame_plane_elems_(int h, int w) const;
 
   std::shared_ptr<WeightSet> _ws;
+  // The tensors' prefix: the training state's EMA model
+  // ("ema_state_dict.module.decoder.") or the plain file's ("decoder.").
+  std::string _prefix;
   metal_compute::MetalCompute* _mc = nullptr;
   Conv _conv_in, _conv_out;
   std::vector<Resnet> _mid;

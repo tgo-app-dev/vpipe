@@ -1,22 +1,31 @@
 #include "generative-models/magi2/metal-magi2-dit.h"
+#include "generative-models/shared/i8-gemm.h"
 
 #include "common/vpipe-format.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/magi2/magi2-accel.h"
+#include "generative-models/shared/fp8.h"
 #include "generative-models/shared/metal-sage-attention.h"
 #include "generative-models/shared/metal-sol-attention.h"
+#include "generative-models/shared/metal-spark-attention.h"
 #include "generative-models/shared/mma-tile.h"
 #include "generative-models/shared/tp-cut.h"
 #include "generative-models/shared/tp-overlap.h"
 #include "generative-models/shared/wired-pool.h"
 #include "generative-models/weight-set.h"
+#include "common/flex-data.h"
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
+#include <utility>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <set>
 
 namespace vpipe {
 namespace genai {
@@ -43,6 +52,19 @@ struct SteelAttnParams {
   std::int64_t Q_strides[3], K_strides[3], V_strides[3], O_strides[3];
 };
 
+bool om_h_pass_();
+bool om_down64_();
+
+// Whether split_linear takes the int8 tiers: never (its output is what the
+// router picks experts from; MEASURED in magi2.base_acceleration_tiers_
+// hold_their_bars), VPIPE_MAGI2_SPLIT_I8=1 the A/B.
+bool
+split_i8_()
+{
+  const char* e = std::getenv("VPIPE_MAGI2_SPLIT_I8");
+  return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+}
+
 // gpu-kernels/metal/ops/magi2.metal's Magi2G32.
 struct G32 {
   int M, N, K;
@@ -64,15 +86,53 @@ to_bf16(float v)
 constexpr int kMaxm = 32;   // the expert kernel's tile (kMagi2Tm)
 
 // A routed-expert tensor's parts as one buffer holds them: its codes (or
-// bf16 values) at 0, then a pack's scales and biases, each from a 256-byte
-// boundary. n 1 for a bf16 tensor, 3 for a pack; false where a part is
-// missing.
+// bf16 values) at 0, then the parts beside them, each from a 256-byte
+// boundary: a pack's scales and biases (kPack); a ComfyUI tensor's scale
+// (kScaled: int8 ConvRot, W4A4), with W4A8's relative scales and codebook
+// (kW4A8), or NVFP4's block scales and scale_2 (kNvfp4). A WHOLE part
+// (W4A8's codebook) is the tensor's, not its experts': every share and
+// group holds all of it. False where a part is missing.
 struct ExpertParts {
-  std::string name[3];
-  std::uint64_t at[3] = {0, 0, 0}, len[3] = {0, 0, 0};
+  enum Kind { kBf16, kPack, kScaled, kW4A8, kNvfp4 };
+  Kind kind = kBf16;
+  std::string name[4];
+  std::uint64_t at[4] = {0, 0, 0, 0}, len[4] = {0, 0, 0, 0};
+  bool whole[4] = {false, false, false, false};
   int n = 0;
   std::uint64_t total = 0;
 };
+
+// An expert stack's name without the `.weight` a ComfyUI file spells it
+// with (its parts are named from that).
+std::string
+xbase_(const std::string& nm)
+{
+  static const std::string kW = ".weight";
+  if (nm.size() > kW.size() &&
+      nm.compare(nm.size() - kW.size(), kW.size(), kW) == 0) {
+    return nm.substr(0, nm.size() - kW.size());
+  }
+  return nm;
+}
+
+// The same parts for `hn` of `heads` head groups (the slots' and the
+// staging set's unit): each part that share, from its own 256-byte
+// boundary.
+ExpertParts
+group_parts_(const ExpertParts& whole, int hn, int heads)
+{
+  ExpertParts e = whole;
+  std::uint64_t at = 0;
+  for (int i = 0; i < e.n; ++i) {
+    e.at[i] = at;
+    e.len[i] = whole.whole[i] ? whole.len[i]
+                              : whole.len[i] / (std::uint64_t)heads *
+                                    (std::uint64_t)hn;
+    at = (at + e.len[i] + 255) / 256 * 256;
+  }
+  e.total = e.n > 0 ? e.at[e.n - 1] + e.len[e.n - 1] : 0;
+  return e;
+}
 
 // ...as a RANK holds them: `keep` of every `of` experts (its run of each
 // head's), each part that share of the whole, from its own 256-byte
@@ -87,18 +147,47 @@ expert_parts_(const MetalLlamaWeights& src, const std::string& nm,
   if (ti == nullptr) { return false; }
   e.name[0] = nm;
   e.n = 1;
+  const std::string b = xbase_(nm);
   if (ti->dtype == "U32") {
+    e.kind = ExpertParts::kPack;
     e.name[1] = magi2::pack_part(nm, "scales");
     e.name[2] = magi2::pack_part(nm, "biases");
     e.n = 3;
+  } else if (src.info(b + ".weight_s_rel") != nullptr) {
+    // W4A8: codes, a row's scale, the relative scales, the codebook.
+    e.kind = ExpertParts::kW4A8;
+    e.name[1] = b + ".weight_s_channel";
+    e.name[2] = b + ".weight_s_rel";
+    e.name[3] = b + ".weight_codebook";
+    e.whole[3] = true;
+    e.n = 4;
+  } else if (src.info(b + ".weight_scale_2") != nullptr) {
+    // NVFP4: codes, the block scales, an expert's scale_2.
+    e.kind = ExpertParts::kNvfp4;
+    e.name[1] = b + ".weight_scale";
+    e.name[2] = b + ".weight_scale_2";
+    e.n = 3;
+    // ModelOpt's scale_2 may be ONE for the stack: every share holds it.
+    const auto* s2 = src.info(e.name[2]);
+    e.whole[2] = s2 != nullptr && s2->nbytes == 4 && ti->shape.size() == 3 &&
+                 ti->shape[0] > 1;
+  } else if (ti->dtype == "I8") {
+    // An int8 ConvRot pack (or W4A4): its codes, then a row's f32 scale.
+    e.kind = ExpertParts::kScaled;
+    e.name[1] = b + ".weight_scale";
+    e.n = 2;
   }
   std::uint64_t at = 0;
   for (int i = 0; i < e.n; ++i) {
     const auto* pi = src.info(e.name[i]);
     if (pi == nullptr) { return false; }
-    if (of == 0 || pi->nbytes % of != 0) { return false; }
     e.at[i] = at;
-    e.len[i] = pi->nbytes / of * keep;
+    if (e.whole[i]) {
+      e.len[i] = pi->nbytes;
+    } else {
+      if (of == 0 || pi->nbytes % of != 0) { return false; }
+      e.len[i] = pi->nbytes / of * keep;
+    }
     at = (at + e.len[i] + 255) / 256 * 256;
   }
   e.total = e.at[e.n - 1] + e.len[e.n - 1];
@@ -107,18 +196,17 @@ expert_parts_(const MetalLlamaWeights& src, const std::string& nm,
 }
 
 // A tensor of every MoE head's experts as the model `c` holds it: whole,
-// or a rank's run `sh` of each head's.
+// or a rank's MoE heads' (c local: rank_local), every expert of each.
 bool
 expert_parts_for_(const MetalLlamaWeights& src, const std::string& nm,
-                  ExpertParts* out, const MetalMagi2Dit::Config& c,
-                  const MetalMagi2Dit::Share& sh)
+                  ExpertParts* out, const MetalMagi2Dit::Config& c)
 {
   const std::uint64_t n =
-      (std::uint64_t)c.moe_heads * (std::uint64_t)c.moe_experts;
-  if (!c.tp.active() || n == 0) { return expert_parts_(src, nm, out); }
+      (std::uint64_t)c.moe_heads_total() * (std::uint64_t)c.moe_experts;
+  if (c.moe_heads_all <= 0 || n == 0) { return expert_parts_(src, nm, out); }
   return expert_parts_(src, nm, out,
                        (std::uint64_t)c.moe_heads *
-                           (std::uint64_t)sh.experts(),
+                           (std::uint64_t)c.moe_experts,
                        n);
 }
 
@@ -132,17 +220,247 @@ env_switch_(const char* nm)
   return e[0] == '0' ? 0 : 1;
 }
 
+// A MoE layer's routed-expert tensors with the slot each fills (0 gate, 1
+// up, 2 down): the preview's three, or MAGI-2's fused gate | up and down.
+std::vector<std::pair<int, std::string>>
+expert_tensors_(const MetalLlamaWeights& src, int idx)
+{
+  const std::string p = fmt("block.layers.{}.mlp.moe_mlp.", idx)();
+  if (src.info(p + "W_gate_up") != nullptr) {
+    return {{0, p + "W_gate_up"}, {2, p + "W_down"}};
+  }
+  // A ComfyUI file's spelling.
+  if (src.info(p + "W_gate_up.weight") != nullptr) {
+    return {{0, p + "W_gate_up.weight"}, {2, p + "W_down.weight"}};
+  }
+  return {{0, p + "W_gate"}, {1, p + "W_up"}, {2, p + "W_down"}};
+}
+
+// A layer's expert tensors read AT ONCE, each on a thread of its own (each
+// read already four 1 MB pieces in flight): `f(slot, name)` for every
+// tensor, false if any read failed. VPIPE_MAGI2_SERIAL_READS=1 reads them
+// in turn (the A/B), read per call.
+template <class F>
+bool
+each_tensor_(const std::vector<std::pair<int, std::string>>& ts, F&& f)
+{
+  const char* e = std::getenv("VPIPE_MAGI2_SERIAL_READS");
+  if (ts.size() < 2 || (e != nullptr && *e != '\0' && *e != '0')) {
+    for (const auto& [slot, nm] : ts) {
+      if (!f(slot, nm)) { return false; }
+    }
+    return true;
+  }
+  std::vector<std::future<bool>> rest;
+  for (std::size_t i = 1; i < ts.size(); ++i) {
+    rest.push_back(std::async(std::launch::async, [&ts, &f, i]() {
+      return f(ts[i].first, ts[i].second);
+    }));
+  }
+  bool ok = f(ts[0].first, ts[0].second);
+  for (auto& r : rest) { ok = r.get() && ok; }
+  return ok;
+}
+
+// MAGI-2's routed-expert stack `nm` as stored. bf16 (*q kExpertBf16), or
+// a ComfyUI-quantized stack -- a comfy_quant record beside it -- in one of
+// the forms the port reads (*q, with *rot the ConvRot group and *qg W4A8's
+// relative-scale group): int8_tensorwise with convrot (magi2-quantize.h's
+// pack, and the community INT8 pack: I8 codes, an F32 scale a row),
+// convrot_w4a4 (I8 nibbles [.., K / 2], an F32 scale a row), asym_w4a8_int8
+// (I8 nibbles, F32 s_channel a row, E4M3 s_rel [.., K / qg], an F32[16]
+// codebook) or nvfp4 (U8 nibbles, E4M3 block scales [.., K / 16] in
+// cuBLAS's tiles, an F32 scale_2 an expert). *k the stored last axis
+// read at its logical width. Anything else refused, with *why.
+bool
+base_expert_format_(const MetalLlamaWeights& src, const std::string& nm,
+                    int* q, int* rot, int* qg, std::int64_t* k,
+                    std::string* why, int* nv = nullptr)
+{
+  using C = MetalMagi2Dit::Config;
+  if (nv != nullptr) { *nv = 0; }
+  const auto* ti = src.info(nm);
+  if (ti == nullptr) {
+    *why = "no " + nm;
+    return false;
+  }
+  *rot = 0;
+  *qg = 16;
+  *k = ti->shape.empty() ? 0 : ti->shape.back();
+  if (ti->dtype == "BF16") {
+    *q = C::kExpertBf16;
+    return true;
+  }
+  const std::string b = xbase_(nm);
+  const std::string cq = b + ".comfy_quant";
+  const auto* ri = src.info(cq);
+  // NVFP4 in MODELOPT's spelling: no record, the E4M3 block scales row by
+  // row and the low nibble first, an F32 scale_2 an expert or one for the
+  // stack.
+  if (ri == nullptr && ti->dtype == "U8" && ti->shape.size() == 3 &&
+      src.info(b + ".weight_scale_2") != nullptr) {
+    const auto* bs = src.info(b + ".weight_scale");
+    const auto* s2 = src.info(b + ".weight_scale_2");
+    const std::int64_t kk = *k * 2;
+    const bool per_x = s2->dtype == "F32" && s2->shape.size() == 1 &&
+                       s2->shape[0] == ti->shape[0];
+    const bool one = s2->dtype == "F32" &&
+                     (s2->shape.empty() ||
+                      (s2->shape.size() == 1 && s2->shape[0] == 1));
+    if (bs == nullptr || bs->dtype != "F8_E4M3" || kk % 16 != 0 ||
+        bs->shape != std::vector<std::int64_t>{ti->shape[0], ti->shape[1],
+                                               kk / 16} ||
+        (!per_x && !one)) {
+      *why = fmt("'{}': not an NVFP4 stack in ModelOpt's spelling this "
+                 "build reads (E4M3 block scales a 16 of each row, an F32 "
+                 "scale_2 an expert or one)", nm)();
+      return false;
+    }
+    if (src.info(b + ".pre_quant_scale") != nullptr) {
+      *why = fmt("'{}' carries an AWQ pre_quant_scale, which this build "
+                 "does not read for MAGI-2's experts", nm)();
+      return false;
+    }
+    *k = kk;
+    *q = C::kExpertNvfp4;
+    if (nv != nullptr) { *nv = one ? 2 : 1; }
+    return true;
+  }
+  if ((ti->dtype != "I8" && ti->dtype != "U8") || ri == nullptr ||
+      ti->shape.size() != 3) {
+    *why = fmt("'{}' is {}: bf16, or a ComfyUI-quantized stack (int8 "
+               "ConvRot or plain, convrot_w4a4, asym_w4a8_int8, nvfp4) "
+               "with its .comfy_quant record, or NVFP4 in ModelOpt's "
+               "spelling, is what this build reads",
+               nm, ti->dtype)();
+    return false;
+  }
+  std::string txt((std::size_t)ri->nbytes, '\0');
+  std::string f;
+  bool cr = false;
+  int g = 256;
+  if (src.read_into(cq, txt.data(), txt.size())) {
+    try {
+      const FlexData j = FlexData::from_json(txt);
+      auto o = j.as_object();
+      cr = o.contains("convrot") && o.at("convrot").as_bool(false);
+      if (o.contains("convrot_groupsize")) {
+        g = (int)o.at("convrot_groupsize").as_int(0);
+      }
+      if (o.contains("group_size")) {
+        *qg = (int)o.at("group_size").as_int(16);
+      }
+      f = o.contains("format") ? o.at("format").as_string("") : "";
+    } catch (...) {
+      f.clear();
+    }
+  }
+  const std::vector<std::int64_t> rows(ti->shape.begin(),
+                                       ti->shape.end() - 1);
+  auto shape_is = [&](const std::string& n, const char* dt,
+                      std::vector<std::int64_t> want) {
+    const auto* pi = src.info(n);
+    return pi != nullptr && pi->dtype == dt && pi->shape == want;
+  };
+  auto rows_plus = [&](std::int64_t last) {
+    std::vector<std::int64_t> w = rows;
+    w.push_back(last);
+    return w;
+  };
+  if (f == "int8_tensorwise" && ti->dtype == "I8") {
+    // ConvRot, or PLAIN W8A8 (no rotation: the widening's group of 1).
+    if ((cr && (!fp8::convrot_group_ok(g) || *k % g != 0)) ||
+        !shape_is(b + ".weight_scale", "F32", rows_plus(1))) {
+      *why = fmt("'{}': not an int8 pack this build reads (an F32 scale a "
+                 "row; ConvRot: a group dividing its {} inputs)", nm,
+                 *k)();
+      return false;
+    }
+    *q = C::kExpertI8;
+    *rot = cr ? g : 1;
+    return true;
+  }
+  *k *= 2;   // the nibble forms
+  if (f == "convrot_w4a4" && ti->dtype == "I8") {
+    if (!cr || !fp8::convrot_group_ok(g) || *k % g != 0 ||
+        !shape_is(b + ".weight_scale", "F32", rows)) {
+      *why = fmt("'{}': not a ConvRot W4A4 stack (convrot, a group "
+                 "dividing its {} inputs, an F32 scale a row)", nm, *k)();
+      return false;
+    }
+    *q = C::kExpertW4A4;
+    *rot = g;
+    return true;
+  }
+  if (f == "asym_w4a8_int8" && ti->dtype == "I8") {
+    if (src.info(b + ".weight_correction") != nullptr) {
+      *why = fmt("'{}' carries a weight_correction (the asymmetric W4A8 "
+                 "form), which this build does not read", nm)();
+      return false;
+    }
+    if (*qg < 4 || *k % *qg != 0 || (cr && (!fp8::convrot_group_ok(g) ||
+                                            *k % g != 0)) ||
+        !shape_is(b + ".weight_s_channel", "F32", rows) ||
+        !shape_is(b + ".weight_s_rel", "F8_E4M3", rows_plus(*k / *qg)) ||
+        !shape_is(b + ".weight_codebook", "F32", {16})) {
+      *why = fmt("'{}': not a W4A8 stack this build reads (s_channel a "
+                 "row, E4M3 s_rel a group of {}, a codebook of 16)", nm,
+                 *qg)();
+      return false;
+    }
+    *q = C::kExpertW4A8;
+    *rot = cr ? g : 0;
+    return true;
+  }
+  if (f == "nvfp4" && ti->dtype == "U8") {
+    const std::int64_t per = rows.size() >= 2 ? rows.back() : 0;
+    if (*k % 64 != 0 || per % 128 != 0 ||
+        !shape_is(b + ".weight_scale", "F8_E4M3", rows_plus(*k / 16)) ||
+        !shape_is(b + ".weight_scale_2", "F32", {rows[0]})) {
+      *why = fmt("'{}': not an NVFP4 stack this build reads (E4M3 block "
+                 "scales in whole 128-row tiles, an F32 scale_2 an "
+                 "expert)", nm)();
+      return false;
+    }
+    *q = C::kExpertNvfp4;
+    return true;
+  }
+  *why = fmt("'{}' is stored as '{}' ({}), which this build does not read "
+             "for MAGI-2's experts", nm, f.empty() ? "?" : f, ti->dtype)();
+  return false;
+}
+
 }  // namespace
 
 struct MetalMagi2Dit::Kernels {
   ComputeLibrary lib, elt, attn, nax, moe_nax, lib_q;
+  // A norm / the gate fused into the int8 quantizer (magi2.metal's
+  // magi2_nq_* / magi2_gq32_* / magi2_gq_*): [0] the rotated token tier,
+  // [1] token_plain, [2..4] the fast tier at 256 / 512 / 1024.
+  ComputeFunction fq_norm[5], fq_gate32[5], fq_gate[5];
   ComputeFunction g32a16, g32a32, g3, embed_finish, mhc_pre, mhc_post, rms1,
-      inv_rms, qk_rope, gate, swiglu7, topk, invert, expert, combine, add,
-      drop_bin;
+      inv_rms, qk_rope, gate, swiglu7, topk, invert, expert, combine, add;
+  // An int8 ConvRot pack's widening (affine_dequant), and a 4-bit pack's.
+  ComputeLibrary dq;
+  ComputeFunction i8cr;
+  fp8::Expander f8x;
+  // A 4-bit pack's codes into the int8 layout (W4A4, W4A8: w4a8_to_i8,
+  // the int8 code its arithmetic is; W4A4 through the two's-complement
+  // table and a unit relative scale), and the row scales beside them.
+  ComputeFunction w4i8, cpu32;
+  SharedBuffer w4a4_cb, unit_srel;
+  // MAGI-2: the gate read f32, and the output-major experts.
+  ComputeFunction gate_f32, expert_om;
+  ComputeLibrary moe_om_nax;
+  ComputeFunction expert_om_nax;
+  ComputeLibrary moe_om_i8;
+  ComputeFunction expert_om_i8, om_x_i8, om_w_i8cr;
+  ComputeFunction om_gu_i8, om_h_i8, om_down_i8, om_guh_i8;
+  ComputeFunction om_w_i8cr64, om_guh64_i8, om_down64_i8;
   ComputeFunction ifill, hist, sort_setup, scatter;
   // [A, B, D] -> [B, A, D]: the fused q|k|v to head-major for Sol, and
   // its output back.
-  ComputeFunction tr;
+  ComputeFunction tr, head_repeat;
   // The routed experts on the matrix cores, over 64-row work items; and
   // without them, the staged simdgroup kernel.
   ComputeFunction expert_nax, expert_tg;
@@ -184,7 +502,7 @@ struct MetalMagi2Dit::Scratch {
   SharedBuffer sin, cos, emb, in;
   SharedBuffer split, logits, eid, prob, hist, boff, tile2e, cursor, nt,
       srow, sdst, pos, yexp, comb, merge, x1, x2, a1, a2, y1, y2, items,
-      x8, xs;
+      x8, xs, hmid;
   SharedBuffer rs, vel;
   // A batch's samples after the first: their residual streams and rope
   // tables (the first uses S / sin / cos), kept for the next call.
@@ -307,7 +625,367 @@ MetalMagi2Dit::layout(const Sample& s, const std::vector<float>& bands)
   return L;
 }
 
+std::vector<float>
+MetalMagi2Dit::base_bands(const Config& c)
+{
+  const int B = c.hidden / c.n_q / 8;
+  std::vector<float> b((std::size_t)B);
+  // As torch does it: arange(B).float() / B, then 1 / 10000 ** that, f32.
+  for (int i = 0; i < B; ++i) {
+    const float e = (float)i / (float)B;
+    b[(std::size_t)i] = 1.0f / std::pow(10000.0f, e);
+  }
+  return b;
+}
+
+MetalMagi2Dit::Layout
+MetalMagi2Dit::layout_base(const Sample& s, const Config& c,
+                           const std::vector<float>& bands)
+{
+  // numpy's roundings, each product and sum its own (no fused multiply-add).
+#pragma clang fp contract(off)
+  Layout L;
+  L.cdim = 10;
+  const int B = (int)bands.size();
+  const int R = 4 * B;
+  const int T = s.T, A = s.audio_len, Lt = s.text_len;
+  const int nvg = T * s.H * s.W;
+  L.nv = nvg + s.ref_video_rows();
+  L.na = A + s.ref_audio_rows();
+  L.nt = Lt;
+  L.n = L.nv + L.na + L.nt;
+  L.coords.assign((std::size_t)L.n * 10, 0.0f);
+  // The clock (data_proxy.py _Clock): the first latent is the first frame
+  // alone, at 0; the others at the centres of equal shares of the rest;
+  // audio rows at the centres of equal shares of the clip; time_pos_fps
+  // units a second. f32 throughout, as torch's tensors run it (a Python
+  // float meeting a tensor rounded to f32 first).
+  const float tpf = c.time_pos_fps;
+  auto vseconds = [&](int t, double fps) {
+    return t > 0 ? (1.0 + (double)(t - 1) * s.stride) / fps : 0.0;
+  };
+  auto aseconds = [&](int n) { return n > 0 ? (double)n / c.audio_fps : 0.0; };
+  // video_positions(t, fps, seconds), plus `t0` (an f32 add).
+  auto vpos = [&](int t, double fps, double secs, float t0) {
+    std::vector<float> vt((std::size_t)std::max(t, 0), 0.0f);
+    if (t > 1) {
+      const float chunk = (float)((secs - 1.0 / fps) / (double)(t - 1));
+      const float f0 = (float)(1.0 / fps);
+      for (int i = 1; i < t; ++i) {
+        vt[(std::size_t)i] = (f0 + chunk * ((float)(i - 1) + 0.5f)) * tpf;
+      }
+    }
+    for (float& v : vt) { v = t0 + v; }
+    return vt;
+  };
+  const double secs = std::max(vseconds(T, s.fps), aseconds(A));
+  int r = 0;
+  auto put = [&](float axis, float t, float h, float w, float sT, float sH,
+                 float sW, float rT, float rH, float rW) {
+    float* q = &L.coords[(std::size_t)r * 10];
+    q[0] = axis; q[1] = t; q[2] = h; q[3] = w;
+    q[4] = sT; q[5] = sH; q[6] = sW; q[7] = rT; q[8] = rH; q[9] = rW;
+    ++r;
+  };
+  auto grid = [&](float axis, const std::vector<float>& tp, int h, int w) {
+    const int t = (int)tp.size();
+    for (int i = 0; i < t; ++i) {
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          put(axis, tp[(std::size_t)i], (float)y, (float)x, (float)t,
+              (float)h, (float)w, (float)t, (float)h, (float)w);
+        }
+      }
+    }
+  };
+  // audio_positions(n, start, seconds): `step` seconds / n, or
+  // 1 / audio_latent_fps when no seconds are given.
+  auto apos = [&](int n, float start, float step) {
+    std::vector<float> at((std::size_t)n);
+    for (int i = 0; i < n; ++i) {
+      at[(std::size_t)i] = start + ((float)i + 0.5f) * step * tpf;
+    }
+    return at;
+  };
+  // The reference slots (_coords): standalone soundtracks, pictures, then
+  // clips (a clip's own track sharing its slot, the longer of the two
+  // spans), each `cursor` one text-axis position and the time axis a
+  // second past the slot before; the first a second past the clip.
+  const int nimg = (int)s.ref_images.size();
+  const int nvid = (int)s.ref_videos.size();
+  const int naud = (int)s.ref_audios.size();
+  std::vector<int> paired((std::size_t)nvid, -1);
+  for (int k = 0; k < naud; ++k) {
+    const int p = s.ref_audios[(std::size_t)k].parent;
+    if (p >= 0 && p < nvid) { paired[(std::size_t)p] = k; }
+  }
+  std::vector<int> aud_axis((std::size_t)naud, 0), img_axis(
+      (std::size_t)nimg, 0), vid_axis((std::size_t)nvid, 0);
+  std::vector<double> aud_t0((std::size_t)naud, 0.0), img_t0(
+      (std::size_t)nimg, 0.0), vid_t0((std::size_t)nvid, 0.0);
+  // The text axis: the video, the audio and every slot one position each,
+  // the text one a token and one past it.
+  int cursor = 1 + (A > 0 ? 1 : 0) + (Lt > 0 ? Lt + 1 : 0);
+  {
+    double start = (secs + 1.0) * tpf;
+    auto slot = [&](int* axis, double* t0, double span) {
+      *axis = cursor++;
+      *t0 = start;
+      start += (span + 1.0) * tpf;
+    };
+    for (int k = 0; k < naud; ++k) {
+      if (s.ref_audios[(std::size_t)k].parent >= 0) { continue; }
+      slot(&aud_axis[(std::size_t)k], &aud_t0[(std::size_t)k],
+           aseconds(s.ref_audios[(std::size_t)k].n));
+    }
+    for (int k = 0; k < nimg; ++k) {
+      slot(&img_axis[(std::size_t)k], &img_t0[(std::size_t)k], 0.0);
+    }
+    for (int k = 0; k < nvid; ++k) {
+      double span = vseconds(s.ref_videos[(std::size_t)k].t, kRefVideoFps);
+      if (paired[(std::size_t)k] >= 0) {
+        span = std::max(
+            span, aseconds(s.ref_audios[(std::size_t)paired[(std::size_t)k]]
+                               .n));
+      }
+      slot(&vid_axis[(std::size_t)k], &vid_t0[(std::size_t)k], span);
+    }
+    for (int k = 0; k < naud; ++k) {
+      const int p = s.ref_audios[(std::size_t)k].parent;
+      if (p < 0) { continue; }
+      aud_axis[(std::size_t)k] = vid_axis[(std::size_t)p];
+      aud_t0[(std::size_t)k] = vid_t0[(std::size_t)p];
+    }
+  }
+  // The video span: the clip, then the pictures and clips.
+  grid(0.0f, vpos(T, s.fps, secs, 0.0f), s.H, s.W);
+  for (int k = 0; k < nimg; ++k) {
+    const Sample::RefLatent& v = s.ref_images[(std::size_t)k];
+    grid((float)img_axis[(std::size_t)k],
+         std::vector<float>((std::size_t)v.t, (float)img_t0[(std::size_t)k]),
+         v.h, v.w);
+  }
+  for (int k = 0; k < nvid; ++k) {
+    const Sample::RefLatent& v = s.ref_videos[(std::size_t)k];
+    grid((float)vid_axis[(std::size_t)k],
+         vpos(v.t, kRefVideoFps, vseconds(v.t, kRefVideoFps),
+              (float)vid_t0[(std::size_t)k]),
+         v.h, v.w);
+  }
+  // The audio span: the clip's soundtrack, then the references'.
+  if (A > 0) {
+    const std::vector<float> at = apos(A, 0.0f, (float)(secs / (double)A));
+    for (int i = 0; i < A; ++i) {
+      put(1.0f, at[(std::size_t)i], 0, 0, (float)A, 1, 1, (float)A, 1, 1);
+    }
+  }
+  for (int k = 0; k < naud; ++k) {
+    const Sample::RefAudio& a = s.ref_audios[(std::size_t)k];
+    const std::vector<float> at = apos(a.n, (float)aud_t0[(std::size_t)k],
+                                       (float)(1.0 / c.audio_fps));
+    for (int i = 0; i < a.n; ++i) {
+      put((float)aud_axis[(std::size_t)k], at[(std::size_t)i], 0, 0,
+          (float)a.n, 1, 1, (float)a.n, 1, 1);
+    }
+  }
+  const int tc = 1 + (A > 0 ? 1 : 0);
+  for (int i = 0; i < Lt; ++i) {
+    put((float)(tc + i), 0, 0, 0, (float)Lt, 1, 1, 1, 1, 1);
+  }
+  L.sin.assign((std::size_t)L.n * R, 0.0f);
+  L.cos.assign((std::size_t)L.n * R, 0.0f);
+  for (int i = 0; i < L.n; ++i) {
+    const float* q = &L.coords[(std::size_t)i * 10];
+    float pos[4];
+    pos[0] = q[0];
+    for (int a = 0; a < 3; ++a) {
+      const float size = q[4 + a], ref = q[7 + a];
+      float scale = (ref - 1.0f) / (size - 1.0f);
+      if (ref == 1.0f && size == 1.0f) { scale = 1.0f; }
+      const float centre = a == 0 ? 0.0f : (size - 1.0f) / 2.0f;
+      pos[1 + a] = (q[1 + a] - centre) * scale;
+    }
+    for (int a = 0; a < 4; ++a) {
+      for (int b = 0; b < B; ++b) {
+        const float p = pos[a] * bands[(std::size_t)b];
+        L.sin[(std::size_t)i * R + a * B + b] = std::sin(p);
+        L.cos[(std::size_t)i * R + a * B + b] = std::cos(p);
+      }
+    }
+  }
+  return L;
+}
+
 // ---- the configuration ------------------------------------------------------
+
+// MAGI-2's checkpoint (sand-ai/MAGI-2): every width off its tensors; top_k
+// and the route scale are its config's (8, 5.16), not in the file.
+bool
+MetalMagi2Dit::config_from_base_(WeightSet& ws, Config c, Config* out,
+                                 std::string* err,
+                                 const std::vector<int>& subset)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = "MAGI-2 DiT: " + m; }
+    return false;
+  };
+  const MetalLlamaWeights& src = ws.src();
+  // A tensor's shape at its LOGICAL width (a ComfyUI nibble tensor's last
+  // axis is stored at half of it).
+  auto shape = [&](const std::string& n) -> std::vector<int64_t> {
+    const auto* ti = src.info(n);
+    if (ti == nullptr) { return {}; }
+    std::vector<int64_t> s = ti->shape;
+    if (s.size() == 2 && (ti->dtype == "I8" || ti->dtype == "U8")) {
+      s.back() = magi2::logical_cols(src, n);
+    }
+    return s;
+  };
+  c.base = true;
+  c.top_k = 8;
+  c.route_scale = 5.16f;
+  // What the weights do not say, from a config.json beside them: the
+  // golden's flat keys, or the release's configs/magi2.json shape.
+  {
+    // (A DiT given as one file: the config.json beside it, if any; else
+    // the release's values below.)
+    std::filesystem::path cd(ws.dir());
+    std::error_code fec;
+    if (std::filesystem::is_regular_file(cd, fec)) { cd = cd.parent_path(); }
+    std::ifstream in(cd / "config.json");
+    const FlexData j = in ? FlexData::from_json(in) : FlexData();
+    // A key's value, or nothing where an object lacks it.
+    auto get = [](const FlexData& f, const char* k) -> FlexData {
+      if (!f.is_object()) { return FlexData(); }
+      auto o = f.as_object();
+      return o.contains(k) ? FlexData(o.at(k)) : FlexData();
+    };
+    auto num = [](const FlexData& f, double d) {
+      return (f.is_real() || f.is_int()) ? f.as_real(d) : d;
+    };
+    if (j.is_object()) {
+      const FlexData moe = get(get(j, "arch_config"), "moe_config");
+      const FlexData dp =
+          get(get(j, "evaluation_config"), "data_proxy_config");
+      const FlexData& mo = moe.is_object() ? moe : j;
+      c.top_k = (int)num(get(mo, "top_k"), c.top_k);
+      c.route_scale = (float)num(get(mo, "route_scale"), c.route_scale);
+      c.audio_fps = num(get(j, "audio_fps"), c.audio_fps);
+      c.audio_fps = num(get(dp, "audio_latent_fps"), c.audio_fps);
+      c.time_pos_fps =
+          (float)num(get(dp, "time_pos_fps"), c.time_pos_fps);
+      c.time_pos_fps = (float)num(get(j, "time_pos_fps"), c.time_pos_fps);
+    }
+  }
+  if (c.top_k <= 0) { return fail("top_k"); }
+  std::vector<int> all;
+  for (int i = 0;; ++i) {
+    if (!ws.has(fmt("block.layers.{}.attention.linear_qkv.weight", i)())) {
+      break;
+    }
+    all.push_back(i);
+  }
+  if (all.empty() && subset.empty()) { return fail("no block.layers"); }
+  c.layers = subset.empty() ? all : subset;
+  int xrot = -1;   // the experts' ConvRot group, 0 bf16 (every layer's)
+  int xnv = -1;    // their NVFP4 spelling (base_expert_format_'s nv)
+  int xq_all = -1;  // ...and their form (Config::kExpert*)
+  for (int li : c.layers) {
+    const std::string p = fmt("block.layers.{}.", li)();
+    const auto pn = shape(p + "attention.pre_norm.weight");
+    const auto qkv = shape(p + "attention.linear_qkv.weight");
+    const auto g = shape(p + "attention.linear_g.weight");
+    const auto pr = shape(p + "attention.linear_proj.weight");
+    if (pn.size() != 1 || qkv.size() != 2 || g.size() != 2 ||
+        pr.size() != 2) {
+      return fail(fmt("layer {} is missing its attention", li)());
+    }
+    const int m = (int)(pn[0] / c.hidden);
+    if (m != 1 && m != 3) {
+      return fail(fmt("layer {}: a norm of {} modalities", li, m)());
+    }
+    c.mm.push_back(m == 3 ? 1 : 0);
+    c.n_q = (int)(g[0] / m);
+    c.head_dim = (int)(pr[1] / c.n_q);
+    c.n_kv = ((int)(qkv[0] / m) / c.head_dim - c.n_q) / 2;
+    const bool moe = ws.has(p + "mlp.moe_mlp.router.weight");
+    c.moe.push_back(moe ? 1 : 0);
+    if (moe) {
+      const auto sp = shape(p + "mlp.split_linear.weight");
+      // The experts' stacks, in the release's spelling or a ComfyUI
+      // file's, each read at its logical width.
+      std::string xn[2];
+      int xq[2] = {0, 0};
+      for (int t = 0; t < 2; ++t) {
+        const std::string w = p + (t == 0 ? "mlp.moe_mlp.W_gate_up"
+                                          : "mlp.moe_mlp.W_down");
+        xn[t] = src.info(w) != nullptr ? w : w + ".weight";
+      }
+      auto gu = shape(xn[0]);
+      auto wd = shape(xn[1]);
+      for (int t = 0; t < 2; ++t) {
+        int rot = 0, qg = 16, nv = 0;
+        std::int64_t k = 0;
+        std::string why;
+        if (!base_expert_format_(src, xn[t], &xq[t], &rot, &qg, &k, &why,
+                                 &nv)) {
+          return fail(fmt("layer {}: {}", li, why)());
+        }
+        if ((xrot >= 0 && rot != xrot) || (xq_all >= 0 && xq[t] != xq_all) ||
+            (xnv >= 0 && nv != xnv)) {
+          return fail(fmt("layer {}: experts stored two ways", li)());
+        }
+        xrot = rot;
+        xq_all = xq[t];
+        xnv = nv;
+        c.expert_qgroup = qg;
+        auto& sh_ = t == 0 ? gu : wd;
+        if (!sh_.empty()) { sh_.back() = k; }
+      }
+      c.expert_q = xq_all;
+      c.expert_convrot = xrot;
+      c.expert_nv_modelopt = xnv >= 1;
+      c.expert_nv_scale1 = xnv == 2;
+      const auto rt = shape(p + "mlp.moe_mlp.router.weight");
+      const auto s1 = shape(p + "mlp.shared_gate_up_proj.weight");
+      const auto m1 = shape(p + "mlp.modality_gate_up_proj.weight");
+      if (sp.size() != 2 || gu.size() != 3 || wd.size() != 3 ||
+          rt.size() != 2 || s1.size() != 2 || m1.size() != 2) {
+        return fail(fmt("layer {}: an incomplete MoE", li)());
+      }
+      c.mid = (int)sp[0];
+      const int dh = (int)gu[2];
+      if (dh <= 0 || c.mid % dh != 0) {
+        return fail(fmt("layer {}: MoE heads of {} do not tile {}", li, dh,
+                        c.mid)());
+      }
+      c.moe_heads = c.mid / dh;
+      c.moe_experts = (int)(gu[0] / c.moe_heads);
+      c.expert_inter = (int)(gu[1] / 2);
+      if (wd[1] != dh || wd[2] != c.expert_inter || rt[1] != dh ||
+          rt[0] != gu[0]) {
+        return fail(fmt("layer {}: the experts' shapes", li)());
+      }
+      c.shared_inter = (int)(s1[0] / 2);
+      c.ms_inter = (int)(m1[0] / 6);
+      if (dh % 64 != 0 || dh > 512) {
+        return fail("the MoE's heads are not whole 64s up to 512");
+      }
+      if (c.moe_experts > 512) { return fail("more than 512 experts a head"); }
+    } else {
+      const auto up = shape(p + "mlp.gate_up_proj.weight");
+      if (up.size() != 2) { return fail(fmt("layer {}: no MLP", li)()); }
+      c.mlp_inter = (int)(up[0] / m / 2);
+    }
+  }
+  if (c.n_q % c.n_kv != 0) { return fail("query heads not a multiple"); }
+  if (c.hidden % c.n_q != 0 || (c.hidden / c.n_q) % 8 != 0 ||
+      2 * c.rope_r() > c.head_dim) {
+    return fail("the rope's width does not fit a head");
+  }
+  *out = c;
+  return true;
+}
 
 bool
 MetalMagi2Dit::config_from_weights(WeightSet& ws, Config* out,
@@ -334,6 +1012,11 @@ MetalMagi2Dit::config_from_weights(WeightSet& ws, Config* out,
   c.video_c = (int)ve[1];
   c.audio_c = (int)ae[1];
   c.text_c = (int)te[1];
+  if (ws.has("block.layers.0.mhc_attn.proj.weight") ||
+      ws.has(fmt("block.layers.{}.mhc_attn.proj.weight",
+                 subset.empty() ? 0 : subset[0])())) {
+    return config_from_base_(ws, c, out, err, subset);
+  }
   const auto bands = shape("pre_adapter.rope.bands");
   if (bands.size() != 1 || bands[0] * 8 != c.head_dim) {
     return fail("the rope's bands are not head_dim / 8");
@@ -431,11 +1114,12 @@ MetalMagi2Dit::share_of(const Config& c, Share* out, std::string* err)
     return false;
   };
   Share z;
-  const int E = c.moe_experts;
+  // The checkpoint's MoE heads (a local config's from its own record).
+  const int Hm = c.moe_heads_total();
   if (!c.tp.active()) {
     z.h1 = c.n_q;
     z.kv1 = c.n_kv;
-    z.e1 = E;
+    z.mh1 = Hm;
     z.sh1 = c.shared_inter;
     z.ms1 = c.ms_inter;
     z.mlp1 = c.mlp_inter;
@@ -443,17 +1127,18 @@ MetalMagi2Dit::share_of(const Config& c, Share* out, std::string* err)
     return true;
   }
   const TpShare& t = c.tp;
-  if (t.n_heads != c.n_q || t.n_ffn != E) {
-    return fail(fmt("the share counts {} heads and {} feed-forward rows "
-                    "where this model has {} heads and {} experts a MoE "
-                    "head (its feed-forward rows count experts)",
-                    t.n_heads, t.n_ffn, c.n_q, E)());
+  if (t.n_heads != c.n_q || t.n_ffn != Hm) {
+    return fail(fmt("the share counts {} heads and {} feed-forward units "
+                    "where this model has {} heads and {} MoE heads (its "
+                    "feed-forward is cut by MoE head: a peer cutting by "
+                    "experts -- an older build -- does not pair with it)",
+                    t.n_heads, t.n_ffn, c.n_q, Hm)());
   }
   if (t.head0 < 0 || t.head1 > c.n_q || t.head0 >= t.head1) {
     return fail(fmt("heads [{}, {}) of {}", t.head0, t.head1, c.n_q)());
   }
-  if (t.ffn0 < 0 || t.ffn1 > E || t.ffn0 >= t.ffn1) {
-    return fail(fmt("experts [{}, {}) of {}", t.ffn0, t.ffn1, E)());
+  if (t.ffn0 < 0 || t.ffn1 > Hm || t.ffn0 >= t.ffn1) {
+    return fail(fmt("MoE heads [{}, {}) of {}", t.ffn0, t.ffn1, Hm)());
   }
   const int g = c.n_q / std::max(1, c.n_kv);
   if (t.head0 % g != 0 || t.head1 % g != 0) {
@@ -464,12 +1149,12 @@ MetalMagi2Dit::share_of(const Config& c, Share* out, std::string* err)
   z.h1 = t.head1;
   z.kv0 = t.head0 / g;
   z.kv1 = t.head1 / g;
-  z.e0 = t.ffn0;
-  z.e1 = t.ffn1;
-  // The dense widths at the experts' fraction: every boundary a function
-  // of the boundary alone, so the ranks' shares tile each width.
+  z.mh0 = t.ffn0;
+  z.mh1 = t.ffn1;
+  // The dense widths at the MoE heads' fraction: every boundary a
+  // function of the boundary alone, so the ranks' shares tile each width.
   auto at = [&](int f, int W) {
-    return (int)((std::int64_t)f * W / std::max(1, E));
+    return (int)((std::int64_t)f * W / std::max(1, Hm));
   };
   z.sh0 = at(t.ffn0, c.shared_inter);
   z.sh1 = at(t.ffn1, c.shared_inter);
@@ -478,11 +1163,28 @@ MetalMagi2Dit::share_of(const Config& c, Share* out, std::string* err)
   z.mlp0 = at(t.ffn0, c.mlp_inter);
   z.mlp1 = at(t.ffn1, c.mlp_inter);
   if (z.shared() <= 0 || z.ms() <= 0 || z.mlp() <= 0) {
-    return fail(fmt("experts [{}, {}) leave a dense MLP's share empty",
+    return fail(fmt("MoE heads [{}, {}) leave a dense MLP's share empty",
                     t.ffn0, t.ffn1)());
   }
   *out = z;
   return true;
+}
+
+MetalMagi2Dit::Config
+MetalMagi2Dit::rank_local(const Config& c)
+{
+  if (!c.tp.active() || c.moe_heads_all > 0 || c.moe_heads <= 0) {
+    return c;
+  }
+  Share sh;
+  if (!share_of(c, &sh, nullptr)) { return c; }
+  Config l = c;
+  const int dh = c.moe_dh();
+  l.moe_heads_all = c.moe_heads;
+  l.moe_head0 = sh.mh0;
+  l.moe_heads = sh.moe_heads();
+  l.mid = dh * l.moe_heads;
+  return l;
 }
 
 bool
@@ -490,53 +1192,115 @@ MetalMagi2Dit::read_experts_(int idx, SharedBuffer dst[3]) const
 {
   const MetalLlamaWeights& src = _ws->src();
   const std::uint64_t n =
-      (std::uint64_t)_cfg.moe_heads * (std::uint64_t)_cfg.moe_experts;
-  int i = 0;
-  for (const char* w : {"W_gate", "W_up", "W_down"}) {
-    const std::string nm = fmt("block.layers.{}.mlp.moe_mlp.{}", idx, w)();
-    SharedBuffer& b = dst[i++];
-    if (!_cfg.tp.active()) {
-      // Each part where the buffer keeps it: the codes (or the bf16
-      // values), a pack's scales and biases after them.
-      ExpertParts xp;
-      if (!expert_parts_(src, nm, &xp) || b.byte_size() < xp.total) {
-        return false;
-      }
-      auto* d = static_cast<std::uint8_t*>(b.contents());
-      for (int j = 0; j < xp.n; ++j) {
-        if (!_ws->stream_into(xp.name[j], d + xp.at[j],
-                              (std::size_t)xp.len[j])) {
+      (std::uint64_t)_cfg.moe_heads_total() * (std::uint64_t)_cfg.moe_experts;
+  return each_tensor_(
+      expert_tensors_(src, idx),
+      [&](int slot, const std::string& nm) -> bool {
+        SharedBuffer& b = dst[slot];
+        if (_cfg.moe_heads_all <= 0) {
+          // Each part where the buffer keeps it: the codes (or the bf16
+          // values), a pack's scales and biases after them.
+          ExpertParts xp;
+          if (!expert_parts_(src, nm, &xp) || b.byte_size() < xp.total) {
+            return false;
+          }
+          auto* d = static_cast<std::uint8_t*>(b.contents());
+          for (int j = 0; j < xp.n; ++j) {
+            if (!_ws->stream_into(xp.name[j], d + xp.at[j],
+                                  (std::size_t)xp.len[j])) {
+              return false;
+            }
+          }
+          return true;
+        }
+        // A rank's experts: its MoE heads' rows of each part (the codes,
+        // a pack's scales and biases), one ranged read a part, uncached,
+        // as the slots read a whole layer.
+        ExpertParts whole, share;
+        if (n == 0 || !expert_parts_(src, nm, &whole) ||
+            !expert_parts_for_(src, nm, &share, _cfg) ||
+            b.byte_size() < share.total) {
           return false;
         }
-      }
-      continue;
-    }
-    // A rank's experts: each MoE head's run [e0, e1) of each part (the
-    // codes, a pack's scales and biases), uncached, as the slots read a
-    // whole layer -- each part at the share's own offset.
-    ExpertParts whole, share;
-    if (n == 0 || !expert_parts_(src, nm, &whole) ||
-        !expert_parts_for_(src, nm, &share, _cfg, _sh) ||
-        b.byte_size() < share.total) {
-      return false;
-    }
-    auto* d = static_cast<std::uint8_t*>(b.contents());
-    for (int j = 0; j < whole.n; ++j) {
-      const std::uint64_t per = whole.len[j] / n;
-      const std::uint64_t run = per * (std::uint64_t)_sh.experts();
-      for (int h = 0; h < _cfg.moe_heads; ++h) {
-        const std::uint64_t at =
-            ((std::uint64_t)h * _cfg.moe_experts + (std::uint64_t)_sh.e0) *
-            per;
-        if (!src.pread_range_into(whole.name[j], at, (std::size_t)run,
-                                  d + share.at[j] +
-                                      (std::uint64_t)h * run)) {
-          return false;
+        auto* d = static_cast<std::uint8_t*>(b.contents());
+        for (int j = 0; j < whole.n; ++j) {
+          const std::uint64_t per = whole.whole[j] ? 0 : whole.len[j] / n;
+          const std::uint64_t at =
+              (std::uint64_t)_cfg.moe_head0 * _cfg.moe_experts * per;
+          if (!src.pread_range_into(whole.name[j], at,
+                                    (std::size_t)share.len[j],
+                                    d + share.at[j])) {
+            return false;
+          }
         }
-      }
+        return true;
+      });
+}
+
+int
+MetalMagi2Dit::stream_heads(const Config& c_in, std::uint64_t layer_bytes)
+{
+  const Config c = rank_local(c_in);
+  const int H = std::max(1, c.moe_heads);
+  if (!c.base) { return H; }
+  // Nibble codes widen to bf16 at four times their bytes: the groups as
+  // an int8 pack's, so the staging set stays the int8 pack's size.
+  if (c.expert_nibbles()) { layer_bytes *= 2; }
+  if (const char* e = std::getenv("VPIPE_MAGI2_HEAD_GROUP")) {
+    const int g = std::atoi(e);
+    if (g > 0 && g <= H && H % g == 0) { return g; }
+  }
+  // A slot pair of whole layers while it stays under 8 GB; else the most
+  // heads a slot of up to 2 GB holds (a whole number of groups a layer).
+  if (2 * layer_bytes <= ((std::uint64_t)8 << 30)) { return H; }
+  const std::uint64_t per = layer_bytes / (std::uint64_t)H;
+  int best = 1;
+  for (int g = 1; g <= H; ++g) {
+    if (H % g == 0 && (std::uint64_t)g * per <= ((std::uint64_t)2 << 30)) {
+      best = g;
     }
   }
-  return true;
+  return best;
+}
+
+bool
+MetalMagi2Dit::read_experts_heads_(int idx, int h0, int hn,
+                                   SharedBuffer dst[3]) const
+{
+  // Heads [h0, h0 + hn) -- of a rank's own, from its first MoE head in
+  // the checkpoint -- rows [h0 E, (h0 + hn) E) of each expert tensor's
+  // parts (bf16: the values; an int8 ConvRot pack: its codes and its
+  // scales), one ranged read a part, each laid out as the group's parts
+  // (group_parts_).
+  const MetalLlamaWeights& src = _ws->src();
+  const std::uint64_t n =
+      (std::uint64_t)_cfg.moe_heads_total() * (std::uint64_t)_cfg.moe_experts;
+  const std::uint64_t E = (std::uint64_t)_cfg.moe_experts;
+  const std::uint64_t hc = (std::uint64_t)(_cfg.moe_head0 + h0);
+  return each_tensor_(
+      expert_tensors_(src, idx),
+      [&](int slot, const std::string& nm) -> bool {
+        ExpertParts whole, held;
+        if (n == 0 || !expert_parts_(src, nm, &whole) ||
+            !expert_parts_for_(src, nm, &held, _cfg)) {
+          return false;
+        }
+        const ExpertParts g = group_parts_(held, hn, _cfg.moe_heads);
+        SharedBuffer& b = dst[slot];
+        if (b.byte_size() < g.total) { return false; }
+        auto* d = static_cast<std::uint8_t*>(b.contents());
+        for (int j = 0; j < whole.n; ++j) {
+          const std::uint64_t per = whole.len[j] / n;
+          const bool all = whole.whole[j];
+          if (!src.pread_range_into(whole.name[j], all ? 0 : hc * E * per,
+                                    (std::size_t)(all ? whole.len[j]
+                                                      : hn * E * per),
+                                    d + g.at[j])) {
+            return false;
+          }
+        }
+        return true;
+      });
 }
 
 bool
@@ -633,7 +1397,8 @@ MetalMagi2Dit::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
   std::unique_ptr<MetalMagi2Dit> m(new MetalMagi2Dit());
   m->_ws = std::move(ws);
   m->_mc = mc;
-  m->_cfg = cfg;
+  // A rank runs its MoE heads as a whole model's (rank_local).
+  m->_cfg = rank_local(cfg);
   if (!m->load_(err)) { return nullptr; }
   return m;
 }
@@ -665,13 +1430,14 @@ MetalMagi2Dit::load_(std::string* err)
       {&k.inv_rms, &k.lib, "magi2_inv_rms"},
       {&k.qk_rope, &k.lib, "magi2_qk_rope"},
       {&k.gate, &k.lib, "magi2_gate"},
+      {&k.gate_f32, &k.lib, "magi2_gate_f32"},
       {&k.swiglu7, &k.lib, "magi2_swiglu7"},
       {&k.topk, &k.lib, "magi2_moe_topk"},
       {&k.tr, &k.elt, "transpose_abd_f16"},
+      {&k.head_repeat, &k.lib, "magi2_head_repeat"},
       {&k.invert, &k.lib, "magi2_moe_invert"},
       {&k.expert, &k.lib, "magi2_moe_expert"},
       {&k.combine, &k.lib, "magi2_moe_combine"},
-      {&k.drop_bin, &k.lib, "magi2_moe_drop_bin"},
       {&k.add, &k.lib, "magi2_add"},
       {&k.ifill, &k.elt, "moe_ifill_i32"},
       {&k.hist, &k.elt, "moe_hist_i32"},
@@ -682,6 +1448,17 @@ MetalMagi2Dit::load_(std::string* err)
     *n.fn = n.lib->function(n.name);
     if (!n.fn->valid()) {
       return fail(fmt("kernel '{}' did not load", n.name)());
+    }
+  }
+  // The fused quantizers: optional (a missing one runs the passes apart).
+  {
+    static const char* kV[5] = {"tok_r", "tok", "gc256", "gc512",
+                                "gc1024"};
+    for (int i = 0; i < 5; ++i) {
+      k.fq_norm[i] = k.lib.function(fmt("magi2_nq_{}", kV[i])().c_str());
+      k.fq_gate32[i] =
+          k.lib.function(fmt("magi2_gq32_{}", kV[i])().c_str());
+      k.fq_gate[i] = k.lib.function(fmt("magi2_gq_{}", kV[i])().c_str());
     }
   }
   // The sort setup's prefix sums are over exactly 32 simdgroups of 32.
@@ -740,8 +1517,110 @@ MetalMagi2Dit::load_(std::string* err)
   // simdgroup kernel reads bf16 alone.
   const int xb = _cfg.expert_bits;
   const std::string xs = xb != 0 ? fmt("_q{}", xb)() : std::string();
-  if (_mc->supports_matrix_cores() && !env_on("VPIPE_MAGI2_NO_NAX_MOE") &&
-      _cfg.expert_inter % 64 == 0) {
+  // MAGI-2's experts are output-major: the staged kernel of their layout
+  // (magi2_experts_om.h) on every GPU, for now.
+  if (_cfg.base) {
+    if (xb != 0) { return fail("a MAGI-2 pack's experts are not read yet"); }
+    if (_cfg.expert_inter % 64 != 0 ||
+        (_cfg.moe_dh() != 256 && _cfg.moe_dh() != 512)) {
+      return fail(fmt("MAGI-2's experts at width {} / head {}: the kernel "
+                      "takes whole 64s and heads of 256 or 512",
+                      _cfg.expert_inter, _cfg.moe_dh())());
+    }
+    k.expert_om =
+        k.lib.function(fmt("magi2_moe_expert_om{}", _cfg.moe_dh())());
+    if (!k.expert_om.valid()) {
+      return fail("the MAGI-2 expert kernel did not load");
+    }
+    // ...on the matrix cores where the GPU has them (magi2_nax_om.metal):
+    // the staged kernel's products at the matrix units' rate.
+    // VPIPE_MAGI2_NO_NAX_MOE=1 the A/B.
+    if (_mc->supports_matrix_cores() && !env_on("VPIPE_MAGI2_NO_NAX_MOE")) {
+      k.moe_om_nax = _mc->load_library("magi2_nax_om_bf16");
+      k.expert_om_nax = k.moe_om_nax.function(
+          fmt("magi2_moe_expert_om_nax{}", _cfg.moe_dh())());
+      if (!k.expert_om_nax.valid()) {
+        return fail("the MAGI-2 matrix-core expert kernel did not load");
+      }
+      _nax_moe = true;
+      // ...IN INT8 on the lossy tiers (om_i8_experts): an int8 ConvRot
+      // pack's codes as they are, a bf16 checkpoint's converted.
+      if (om_i8_experts(_cfg, true)) {
+        k.moe_om_i8 = _mc->load_library("magi2_nax_om_i8_bf16");
+        k.expert_om_i8 = k.moe_om_i8.function(
+            fmt("magi2_moe_expert_om_i8_{}", _cfg.moe_dh())());
+        k.om_x_i8 = k.moe_om_i8.function("magi2_om_x_i8");
+        k.om_w_i8cr = k.moe_om_i8.function("magi2_om_w_i8cr");
+        k.om_h_i8 = k.moe_om_i8.function("magi2_om_h_i8");
+        k.om_gu_i8 = k.moe_om_i8.function(
+            fmt("magi2_om_gu_i8_{}", _cfg.moe_dh())());
+        k.om_down_i8 = k.moe_om_i8.function(
+            fmt("magi2_om_down_i8_{}", _cfg.moe_dh())());
+        k.om_guh_i8 = k.moe_om_i8.function(
+            fmt("magi2_om_guh_i8_{}", _cfg.moe_dh())());
+        if (!k.expert_om_i8.valid() || !k.om_x_i8.valid() ||
+            !k.om_w_i8cr.valid() || !k.om_h_i8.valid() ||
+            !k.om_gu_i8.valid() || !k.om_down_i8.valid() ||
+            !k.om_guh_i8.valid()) {
+          return fail("the MAGI-2 int8 expert kernels did not load");
+        }
+        if (k.om_gu_i8.max_total_threads_per_threadgroup() < 512 ||
+            k.om_guh_i8.max_total_threads_per_threadgroup() < 512 ||
+            k.om_down_i8.max_total_threads_per_threadgroup() < 512) {
+          return fail(fmt("the MAGI-2 int8 expert GEMMs take {} / {} "
+                          "threads a threadgroup, not 512",
+                          k.om_gu_i8.max_total_threads_per_threadgroup(),
+                          k.om_down_i8.max_total_threads_per_threadgroup())());
+        }
+        _om_i8 = true;
+        // The 64-column tiles' experiment (om_down64_).
+        if (om_down64_() && _cfg.expert_q == Config::kExpertBf16 &&
+            _cfg.expert_inter % 64 == 0 && !om_h_pass_()) {
+          k.om_w_i8cr64 = k.moe_om_i8.function("magi2_om_w_i8cr64");
+          k.om_guh64_i8 = k.moe_om_i8.function(
+              fmt("magi2_om_guh64_i8_{}", _cfg.moe_dh())());
+          k.om_down64_i8 = k.moe_om_i8.function(
+              fmt("magi2_om_down64_i8_{}", _cfg.moe_dh())());
+          _down64 = k.om_w_i8cr64.valid() && k.om_guh64_i8.valid() &&
+                    k.om_down64_i8.valid();
+          if (!_down64) {
+            return fail("the MAGI-2 64-column int8 kernels did not load");
+          }
+        }
+        // A 4-bit pack's groups into the int8 layout.
+        if (_cfg.expert_nibbles()) {
+          k.cpu32 = k.lib.function("magi2_copy_u32");
+          if (_cfg.expert_q != Config::kExpertNvfp4) {
+            k.dq = _mc->load_library("affine_dequant_bf16");
+            k.w4i8 = k.dq.function("w4a8_to_i8");
+            k.w4a4_cb = _mc->make_shared_buffer(16 * sizeof(float));
+            k.unit_srel = _mc->make_shared_buffer(16);
+            if (k.w4a4_cb.empty() || k.unit_srel.empty()) {
+              return fail("the 4-bit experts' int8 tables");
+            }
+            auto* t = static_cast<float*>(k.w4a4_cb.contents());
+            for (int i = 0; i < 16; ++i) {
+              t[i] = (float)(i < 8 ? i : i - 16);
+            }
+            std::memset(k.unit_srel.contents(), 0x38, 16);   // E4M3 1.0
+          }
+          if (!k.cpu32.valid() ||
+              (_cfg.expert_q != Config::kExpertNvfp4 && !k.w4i8.valid())) {
+            return fail("the 4-bit experts' int8 conversion did not load");
+          }
+        }
+      }
+    }
+    if ((int)k.expert_om.max_total_threads_per_threadgroup() <
+        _cfg.moe_dh()) {
+      return fail(fmt("the MAGI-2 expert kernel runs {} threads a "
+                      "threadgroup where it needs {}",
+                      k.expert_om.max_total_threads_per_threadgroup(),
+                      _cfg.moe_dh())());
+    }
+  }
+  if (!_cfg.base && _mc->supports_matrix_cores() &&
+      !env_on("VPIPE_MAGI2_NO_NAX_MOE") && _cfg.expert_inter % 64 == 0) {
     k.moe_nax = _mc->load_library(xb != 0 ? "magi2_nax_q_bf16"
                                           : "magi2_nax_bf16");
     k.expert_nax = k.moe_nax.function("magi2_moe_expert_nax" + xs);
@@ -753,9 +1632,9 @@ MetalMagi2Dit::load_(std::string* err)
   // (fast, token, token_plain), as lossy as they are: on the small golden
   // 2.3x the bf16 reference's distance from fp32 (bf16 experts 0.92x; the
   // int8 GEMM tiers 3.3-3.9x on the refiner). VPIPE_MAGI2_I8_EXPERTS=0 /
-  // 1 the A/B. Not a 4-bit pack (int8 twice its bytes, unbooked), nor on
-  // a rank (its share's layout is the bf16 kernels').
-  if (i8_experts(_cfg, _mc->supports_matrix_cores())) {
+  // 1 the A/B. Not a 4-bit pack (int8 twice its bytes, unbooked). A rank
+  // takes it too: it holds whole MoE heads.
+  if (!_cfg.base && i8_experts(_cfg, _mc->supports_matrix_cores())) {
     // The plan booked the experts in int8: a model that cannot hold them
     // so fails, never holds twice what was booked.
     if (!_nax_moe) {
@@ -778,21 +1657,45 @@ MetalMagi2Dit::load_(std::string* err)
   // ...and elsewhere the STAGED simdgroup kernel (weights through
   // threadgroup memory), where the width is whole chunks of 64.
   // VPIPE_MAGI2_MOE_SG=1 keeps the first simdgroup kernel (the A/B).
-  if (!_nax_moe && (xb != 0 || !env_on("VPIPE_MAGI2_MOE_SG")) &&
+  if (!_cfg.base && !_nax_moe &&
+      (xb != 0 || !env_on("VPIPE_MAGI2_MOE_SG")) &&
       _cfg.expert_inter % 64 == 0) {
     if (xb != 0) { k.lib_q = _mc->load_library("magi2_q_bf16"); }
     k.expert_tg =
         (xb != 0 ? k.lib_q : k.lib).function("magi2_moe_expert_tg" + xs);
     _tg_moe = k.expert_tg.valid();
   }
-  if (xb != 0 && !_nax_moe && !_tg_moe) {
+  if (!_cfg.base && xb != 0 && !_nax_moe && !_tg_moe) {
     return fail(fmt("the {}-bit experts' kernels did not load (their "
                     "width {} must be whole 64s)", xb,
                     _cfg.expert_inter)());
   }
+  // AN INT8 CONVROT PACK's experts, widened to bf16 a head group at a
+  // time (the kernel is an optional host entry: an older host refuses the
+  // pack by name).
+  if (_cfg.expert_q == Config::kExpertI8) {
+    k.dq = _mc->load_library("affine_dequant_bf16");
+    k.i8cr = k.dq.function("i8_convrot_dequant");
+    if (!k.i8cr.valid()) {
+      return fail("this host has no i8_convrot_dequant: the experts' "
+                  "int8 ConvRot pack cannot be widened");
+    }
+  }
+  if (_cfg.expert_nibbles()) {
+    const bool nv = _cfg.expert_q == Config::kExpertNvfp4;
+    if (!k.f8x.load(_mc) ||
+        !(nv ? k.f8x.nvfp4_valid() : k.f8x.w4a8_valid())) {
+      return fail(fmt("this host has no {} widening: the experts' 4-bit "
+                      "pack cannot be read", nv ? "nvfp4_dequant"
+                                                : "w4a8_convrot_dequant")());
+    }
+  }
   // THE INT8 TIER, before the projections load: a holding tier converts
   // each one as it loads.
   if (_cfg.i8_tier >= 0) { _g->set_i8(_cfg.i8_tier, _cfg.autotune); }
+  // The prompt's and soundtrack's rows in 16 bits (Config::i8_all_rows):
+  // on a holding tier the widening is made as the projections load.
+  _g->set_keep16(_g->i8_tier() >= 1 && !_cfg.i8_all_rows);
   // SAGEATTENTION, on the matrix-core attention alone.
   _sage_wanted =
       magi2::sage_runs(_cfg.sage, _mc->supports_matrix_cores()) && _nax;
@@ -817,6 +1720,19 @@ MetalMagi2Dit::load_(std::string* err)
                       _sol->query_block(), _sol->key_block_unit(),
                       MetalSageAttention::nax_query_block(),
                       MetalSageAttention::nax_key_block())());
+    }
+  }
+  // SPARK-ATTN, Sol's alternative.
+  if (_cfg.spark.enabled) {
+    if (_cfg.sol.enabled) {
+      return fail("Spark-Attn and Sol-Attn are one or the other");
+    }
+    std::string se;
+    _spark = MetalSparkAttention::load(_mc, /*bf16=*/true, &se);
+    if (!_spark) { return fail("Spark-Attn did not load: " + se); }
+    if (!_spark->sinks_available()) {
+      return fail("Spark-Attn: this host has no sink merge for MAGI-2's "
+                  "sinks");
     }
   }
   if (_sage) {
@@ -891,7 +1807,11 @@ MetalMagi2Dit::load_(std::string* err)
     return ti != nullptr && ti->dtype == dt;
   };
 
-  _bands = f32_host("pre_adapter.rope.bands");
+  _bands = _cfg.base ? base_bands(_cfg)
+                     : f32_host("pre_adapter.rope.bands");
+  if ((int)_bands.size() * (_cfg.base ? 4 : 3) != _cfg.rope_r()) {
+    return fail("the rope's bands");
+  }
   const char* names[3] = {"video", "audio", "text"};
   for (int i = 0; i < 3; ++i) {
     const std::string w = fmt("pre_adapter.{}_embedder.weight", names[i])();
@@ -907,22 +1827,39 @@ MetalMagi2Dit::load_(std::string* err)
   // normalize-then-project.
   const int W4 = _cfg.hidden * _cfg.streams;
   for (int i = 0; i < 2; ++i) {
+    // MAGI-2's norm has no weight: the linear as stored.
     const std::vector<float> nw =
-        f32_host(fmt("post_adapter.final_norm_{}.weight", names[i])());
+        _cfg.base ? std::vector<float>((std::size_t)W4, 0.0f)
+                  : f32_host(fmt("post_adapter.final_norm_{}.weight",
+                                 names[i])());
     std::vector<float> lw =
         f32_host(fmt("post_adapter.final_linear_{}.weight", names[i])());
     if ((int)nw.size() != W4 || lw.size() % (std::size_t)W4 != 0) {
       return fail("the post-adapter's shapes");
     }
     const std::size_t rows = lw.size() / (std::size_t)W4;
-    for (std::size_t r = 0; r < rows; ++r) {
-      for (int c = 0; c < W4; ++c) {
-        lw[r * W4 + (std::size_t)c] *= nw[(std::size_t)c] + 1.0f;
+    if (!_cfg.base) {
+      for (std::size_t r = 0; r < rows; ++r) {
+        for (int c = 0; c < W4; ++c) {
+          lw[r * W4 + (std::size_t)c] *= nw[(std::size_t)c] + 1.0f;
+        }
       }
     }
     _out_w[i] = upload(lw);
   }
 
+  // WHICH MoE LAYERS ARE HELD: `resident_moe` of them SPREAD through the
+  // stack (MoE layer j held where j R mod M < R -- the first, then every
+  // M / R-th), not the first R. A held layer runs with no read behind it,
+  // so the drive reads the ring ahead under it; held first, they gave the
+  // ring that slack once, at the top, and every streamed layer after ran
+  // back to back with its reads. VPIPE_MAGI2_SPREAD_HELD=0: the first R.
+  int moe_total = 0;
+  for (std::size_t li = 0; li < _cfg.layers.size(); ++li) {
+    moe_total += _cfg.moe[li] != 0 ? 1 : 0;
+  }
+  const std::vector<bool> pick = held_moe_pick(moe_total, _cfg.resident_moe);
+  int moe_seen = 0;
   const int n = _cfg.streams;
   for (std::size_t li = 0; li < _cfg.layers.size(); ++li) {
     Layer L;
@@ -946,8 +1883,8 @@ MetalMagi2Dit::load_(std::string* err)
       for (int i = 0; i < L.m; ++i) {
         gr.emplace_back(i * _cfg.n_q + sh.h0, i * _cfg.n_q + sh.h1);
       }
-      L.g = tp_read_rows(_mc, src, p + "attention.linear_g.weight", "BF16",
-                         L.m * _cfg.n_q, gr);
+      L.g = tp_read_rows(_mc, src, p + "attention.linear_g.weight",
+                         _cfg.base ? "F32" : "BF16", L.m * _cfg.n_q, gr);
       if (L.g.empty()) {
         SharedBuffer f = ws.read(p + "attention.linear_g.weight", _mc,
                                  WeightSet::Residency::Copied);
@@ -958,10 +1895,11 @@ MetalMagi2Dit::load_(std::string* err)
       }
     }
     auto stacked = [&](const char* name, int m, int N, int K,
-                       std::vector<magi2::Proj>* out) {
+                       std::vector<magi2::Proj>* out, bool i8 = true) {
       std::string pe;
-      if (!_g->load_stacked(ws, p + name, m, N, K, "magi2-preview/", out,
-                            &pe)) {
+      if (!_g->load_stacked(ws, p + name, m, N, K,
+                            _cfg.base ? "magi2/" : "magi2-preview/", out,
+                            &pe, i8)) {
         if (err != nullptr) { *err = "MAGI-2 DiT: " + pe; }
         return false;
       }
@@ -971,10 +1909,11 @@ MetalMagi2Dit::load_(std::string* err)
     // cut) or its columns (an input cut); the whole model's, the tensor.
     auto rows_of = [&](const char* name, int m, int N, int K,
                        const std::vector<std::pair<int, int>>& rows,
-                       std::vector<magi2::Proj>* out) {
-      if (!rank) { return stacked(name, m, N, K, out); }
+                       std::vector<magi2::Proj>* out, bool i8 = true) {
+      if (!rank) { return stacked(name, m, N, K, out, i8); }
       std::string pe;
-      if (!_g->load_cut(ws, p + name, m, N, K, rows, 0, 0, out, &pe)) {
+      if (!_g->load_cut(ws, p + name, m, N, K, rows, 0, 0, out, &pe,
+                        i8)) {
         if (err != nullptr) { *err = "MAGI-2 DiT: " + pe; }
         return false;
       }
@@ -1012,26 +1951,56 @@ MetalMagi2Dit::load_(std::string* err)
     }
     L.mlp_norm = t(p + "mlp.pre_norm.weight");
     if (L.moe) {
-      if (!stacked("mlp.split_linear.weight", 1, Hd, Hd, &L.split) ||
-          !stacked("mlp.merge_linear.weight", 1, Hd, Hd, &L.merge)) {
+      // A RANK's MoE heads: split_linear's rows and merge_linear's
+      // columns of them, the router's rows and bias of their experts.
+      const int Md = _cfg.moe_mid(), MdA = _cfg.moe_mid_total();
+      const int DHm = _cfg.moe_dh();
+      const int mr0 = _cfg.moe_head0 * DHm, mr1 = mr0 + Md;
+      // 16-bit whatever the tier (split_i8_): the router picks from it.
+      if (!rows_of("mlp.split_linear.weight", 1, MdA, Hd, {{mr0, mr1}},
+                   &L.split, split_i8_()) ||
+          !cols_of("mlp.merge_linear.weight", 1, Hd, MdA, mr0, mr1,
+                   &L.merge)) {
         return false;
       }
-      L.rgate = t(p + "mlp.moe_mlp.gate");
+      const char* gname = _cfg.base ? "mlp.moe_mlp.router.weight"
+                                    : "mlp.moe_mlp.gate";
       // The release routes with the EMA bias (its loader copies it over
-      // expert_bias): the weights are the EMA model's.
-      L.rbias = t(p + "mlp.moe_mlp.router.expert_bias_ema");
+      // expert_bias): the preview's weights are the EMA model's.
+      const char* bname = _cfg.base ? "mlp.moe_mlp.router.expert_bias"
+                                    : "mlp.moe_mlp.router.expert_bias_ema";
+      if (!rank) {
+        L.rgate = t(p + gname);
+        L.rbias = t(p + bname);
+      } else {
+        const int E = _cfg.moe_experts;
+        const int NE = _cfg.moe_heads_total() * E;
+        const std::vector<std::pair<int, int>> er = {
+            {_cfg.moe_head0 * E, (_cfg.moe_head0 + _cfg.moe_heads) * E}};
+        for (int k = 0; k < 2; ++k) {
+          const std::string nm = p + (k == 0 ? gname : bname);
+          const auto* ti = src.info(nm);
+          SharedBuffer b;
+          if (ti != nullptr) {
+            b = tp_read_rows(_mc, src, nm, ti->dtype.c_str(), NE, er);
+            if (b.empty()) {
+              b = tp_cut(_mc, ws.read(nm, _mc, WeightSet::Residency::Copied),
+                         NE, er, 0, 0);
+            }
+          }
+          if (b.empty()) {
+            return fail(fmt("layer {}: the router's share", L.idx)());
+          }
+          (k == 0 ? L.rgate : L.rbias) = std::move(b);
+        }
+      }
       std::uint64_t eb = 0;
       ExpertParts xp[3];
-      {
-        int i = 0;
-        for (const char* w : {"W_gate", "W_up", "W_down"}) {
-          if (!expert_parts_for_(src, p + "mlp.moe_mlp." + w, &xp[i], _cfg,
-                                 _sh)) {
-            return fail("an expert tensor is missing");
-          }
-          eb += xp[i].total;
-          ++i;
+      for (const auto& [slot, nm] : expert_tensors_(src, L.idx)) {
+        if (!expert_parts_for_(src, nm, &xp[slot], _cfg)) {
+          return fail("an expert tensor is missing");
         }
+        eb += xp[slot].total;
       }
       if (_expert_bytes != 0 && eb != _expert_bytes) {
         return fail("MoE layers of different expert sizes");
@@ -1040,6 +2009,36 @@ MetalMagi2Dit::load_(std::string* err)
         for (int i = 0; i < 3; ++i) {
           _x_sc[i] = xp[i].n == 3 ? xp[i].at[1] : 0;
           _x_bi[i] = xp[i].n == 3 ? xp[i].at[2] : 0;
+          // A ComfyUI pack (int8 ConvRot, W4A4, W4A8, NVFP4): the
+          // codes' bytes and the scale's place, and every part's.
+          const bool cq = xp[i].n >= 2 && xp[i].kind != ExpertParts::kPack;
+          _xc_len[i] = cq ? xp[i].len[0] : 0;
+          _xs_at[i] = cq ? xp[i].at[1] : 0;
+          _xp_n[i] = cq ? xp[i].n : 0;
+          for (int k2 = 0; cq && k2 < xp[i].n; ++k2) {
+            _xp_at[i][k2] = xp[i].at[k2];
+            _xp_whole[i][k2] = xp[i].whole[k2];
+            _xp_head[i][k2] = xp[i].whole[k2]
+                                  ? xp[i].len[k2]
+                                  : xp[i].len[k2] /
+                                        (std::uint64_t)_cfg.moe_heads;
+          }
+          // ...and in MAGI-2's int8 layout: a pack's codes, a bf16 tensor
+          // a byte a weight.
+          _oc_len[i] = _cfg.expert_nibbles() && cq ? xp[i].len[0] * 2
+                       : xp[i].n == 2               ? xp[i].len[0]
+                       : xp[i].n == 1               ? xp[i].len[0] / 2
+                                                    : 0;
+        }
+      }
+      // The int8 kernel finds a tensor's row scales after its codes, from
+      // the next 256-byte boundary: a pack laid out otherwise is refused.
+      if (_om_i8 && _cfg.expert_q == Config::kExpertI8) {
+        for (int i = 0; i < 3; i += 2) {
+          if (_xs_at[i] != (_oc_len[i] + 255) / 256 * 256) {
+            return fail("the int8 pack's scales are not where its codes "
+                        "end");
+          }
         }
       }
       _expert_bytes = eb;
@@ -1048,13 +2047,19 @@ MetalMagi2Dit::load_(std::string* err)
       // compressor to take (WiredPool::wirable), so it streams instead,
       // and every MoE layer after the first refusal with it.
       // (A layer held in int8 is wired at its int8 bytes.)
-      const std::uint64_t hb =
-          _i8_moe ? i8_expert_layer_bytes(_cfg) : eb;
-      L.streamed = (_cfg.resident_moe >= 0 &&
-                    _moe_held >= _cfg.resident_moe) ||
-                   !_admit || (_wire->on() && !_wire->wirable(hb));
+      // (MAGI-2's bf16 experts held in int8 at its int8 layout's.)
+      const bool om_conv = _om_i8 && _cfg.expert_q == Config::kExpertBf16;
+      const std::uint64_t hb = _i8_moe ? i8_expert_layer_bytes(_cfg)
+                               : om_conv ? om_i8_layer_bytes(ws, L.idx, _cfg)
+                                         : eb;
+      const int j = moe_seen++;
+      const bool asked = pick[(std::size_t)j];
+      const bool refused = !_admit || (_wire->on() && !_wire->wirable(hb));
+      L.streamed = !asked || refused;
       if (L.streamed) {
-        _admit = false;
+        // Past the pool's refusal every later layer streams; one left
+        // out by the count does not stop the next held one.
+        if (refused) { _admit = false; }
         ++_moe_streamed;
       } else {
         // Held: read once, UNCACHED (pread, F_NOCACHE -- the slots'
@@ -1062,32 +2067,61 @@ MetalMagi2Dit::load_(std::string* err)
         // shard's mapping it would pass every byte through the page
         // cache -- the whole expert stack on a box that holds it -- and a
         // mapped tensor would fault its pages per use.
-        // A rank reads its run of each head's experts alone.
+        // A rank reads its own MoE heads' experts alone.
         // In int8 the bf16 (or the pack) is read into ONE staging set,
         // made at the first held layer and reused by each (gone before
         // the slots are made): never two layers' reads at once.
-        SharedBuffer* rd = _i8_moe ? _xstage : L.wx;
+        SharedBuffer* rd = _i8_moe || om_conv ? _xstage : L.wx;
         for (int i = 0; i < 3; ++i) {
-          if (!_i8_moe || rd[i].empty()) {
+          if (xp[i].total == 0) { continue; }   // MAGI-2's slot 1
+          if (!(_i8_moe || om_conv) || rd[i].empty()) {
             rd[i] = _mc->make_shared_buffer(xp[i].total);
           }
         }
-        const bool got = !rd[0].empty() && !rd[1].empty() &&
-                         !rd[2].empty() && read_experts_(L.idx, rd);
-        if (!got && (rank || _cfg.expert_bits != 0)) {
+        const bool got = !rd[0].empty() && !rd[2].empty() &&
+                         (_cfg.base || !rd[1].empty()) &&
+                         read_experts_(L.idx, rd);
+        if (!got &&
+            (rank || _cfg.expert_bits != 0 ||
+             _cfg.expert_q != Config::kExpertBf16)) {
           return fail(fmt("layer {}: the {} experts did not read", L.idx,
                           rank ? "share's" : "pack's")());
         }
         if (!got) {
           // The whole tensors, through the set's read.
-          int i = 0;
-          for (const char* w : {"W_gate", "W_up", "W_down"}) {
-            rd[i++] = ws.read(p + "mlp.moe_mlp." + w, _mc,
-                              WeightSet::Residency::Copied);
+          for (const auto& [slot, nm] : expert_tensors_(src, L.idx)) {
+            rd[slot] = ws.read(nm, _mc, WeightSet::Residency::Copied);
           }
         }
-        if (rd[0].empty() || rd[1].empty() || rd[2].empty()) {
+        if (rd[0].empty() || (!_cfg.base && rd[1].empty()) ||
+            rd[2].empty()) {
           return fail(fmt("layer {}: the experts did not read", L.idx)());
+        }
+        // MAGI-2'S bf16 experts IN INT8: each tensor converted on the GPU
+        // into its int8 ConvRot layout (codes, then a float a row from a
+        // 256-byte boundary), what was read reused by the next layer.
+        if (om_conv) {
+          if (!_xcs) { _xcs = _mc->make_command_stream(); }
+          ComputeEncoder enc = _xcs->begin_compute();
+          for (int j = 0; j < 3; j += 2) {
+            const std::uint64_t codes = _oc_len[j];
+            const int K = j == 0 ? _cfg.moe_dh() : _cfg.expert_inter;
+            const std::uint64_t rows = codes / (std::uint64_t)K;
+            const std::uint64_t at = (codes + 255) / 256 * 256;
+            L.wx[j] = _mc->make_shared_buffer((std::size_t)(at + rows * 4));
+            if (L.wx[j].empty()) {
+              enc.end();
+              return fail(fmt("layer {}: the int8 experts", L.idx)());
+            }
+            encode_om_convert_(enc, rd[j], 0, L.wx[j], 0, at, rows, K,
+                               j == 2 && _down64);
+          }
+          enc.end();
+          std::string ge;
+          if (!_xcs->commit().wait_ok(&ge)) {
+            return fail(fmt("layer {}: the int8 conversion: {}", L.idx,
+                            ge)());
+          }
         }
         // IN INT8: each weight converted on the GPU -- transposed, a
         // scale an output column -- in place of what was read.
@@ -1153,33 +2187,88 @@ MetalMagi2Dit::load_(std::string* err)
       // interleaved (swiglu7 reads x[2 j], x[2 j + 1]): a share of the
       // width is one run of rows.
       const int sw = _cfg.shared_inter, ms = _cfg.ms_inter;
-      if (!rows_of("mlp.shared_expert_fc1.weight", 1, 2 * sw, Hd,
+      // MAGI-2's fused gate | up are halves: a share is a run of each.
+      if (_cfg.base &&
+          (!rows_of("mlp.shared_gate_up_proj.weight", 1, 2 * sw, Hd,
+                    {{sh.sh0, sh.sh1}, {sw + sh.sh0, sw + sh.sh1}},
+                    &L.sh1) ||
+           !cols_of("mlp.shared_down_proj.weight", 1, Hd, sw, sh.sh0,
+                    sh.sh1, &L.sh2) ||
+           !rows_of("mlp.modality_gate_up_proj.weight", 3, 2 * ms, Hd,
+                    {{sh.ms0, sh.ms1}, {ms + sh.ms0, ms + sh.ms1}},
+                    &L.ms1) ||
+           !cols_of("mlp.modality_down_proj.weight", 3, Hd, ms, sh.ms0,
+                    sh.ms1, &L.ms2))) {
+        return false;
+      }
+      if (!_cfg.base &&
+          (!rows_of("mlp.shared_expert_fc1.weight", 1, 2 * sw, Hd,
                    {{2 * sh.sh0, 2 * sh.sh1}}, &L.sh1) ||
           !cols_of("mlp.shared_expert_fc2.weight", 1, Hd, sw, sh.sh0,
                    sh.sh1, &L.sh2) ||
           !rows_of("mlp.modality_specific_shared_expert_fc1.weight", 3,
                    2 * ms, Hd, {{2 * sh.ms0, 2 * sh.ms1}}, &L.ms1) ||
           !cols_of("mlp.modality_specific_shared_expert_fc2.weight", 3, Hd,
-                   ms, sh.ms0, sh.ms1, &L.ms2)) {
+                   ms, sh.ms0, sh.ms1, &L.ms2))) {
         return false;
       }
-      const char* xdt = _cfg.expert_bits != 0 ? "U32" : "BF16";
-      if (!need_dtype(p + "mlp.moe_mlp.gate", "F32") ||
-          !need_dtype(p + "mlp.moe_mlp.W_gate", xdt) ||
-          !need_dtype(p + "mlp.moe_mlp.W_up", xdt) ||
-          !need_dtype(p + "mlp.moe_mlp.W_down", xdt)) {
+      const char* xdt = _cfg.expert_bits != 0 ? "U32"
+                        : _cfg.expert_q == Config::kExpertNvfp4 ? "U8"
+                        : _cfg.expert_q != Config::kExpertBf16  ? "I8"
+                                                                : "BF16";
+      bool dt_ok = need_dtype(p + (_cfg.base ? "mlp.moe_mlp.router.weight"
+                                             : "mlp.moe_mlp.gate"),
+                              "F32");
+      for (const auto& [slot, nm] : expert_tensors_(src, L.idx)) {
+        (void)slot;
+        dt_ok = dt_ok && need_dtype(nm, xdt);
+      }
+      if (!dt_ok) {
         return fail(fmt("layer {}: the MoE's dtypes", L.idx)());
       }
     } else {
       const int I = _cfg.mlp_inter;
-      if (!rows_of("mlp.up_gate_proj.weight", L.m, 2 * I, Hd,
+      if (_cfg.base) {
+        if (!rows_of("mlp.gate_up_proj.weight", L.m, 2 * I, Hd,
+                     {{sh.mlp0, sh.mlp1}, {I + sh.mlp0, I + sh.mlp1}},
+                     &L.up) ||
+            !cols_of("mlp.down_proj.weight", L.m, Hd, I, sh.mlp0, sh.mlp1,
+                     &L.down)) {
+          return false;
+        }
+      } else if (!rows_of("mlp.up_gate_proj.weight", L.m, 2 * I, Hd,
                    {{2 * sh.mlp0, 2 * sh.mlp1}}, &L.up) ||
           !cols_of("mlp.down_proj.weight", L.m, Hd, I, sh.mlp0, sh.mlp1,
                    &L.down)) {
         return false;
       }
     }
-    // Hyper-connections.
+    // Hyper-connections. MAGI-2's: an unweighted norm, one f32 projection
+    // [m * (2n + n n), n H] -- the fold's own layout -- and its bias; a = 1
+    // (magi2_mhc_pre's mode 1 drops the 1 / sqrt(n H)).
+    if (_cfg.base) {
+      const int nh = 2 * n + n * n;
+      for (int part = 0; part < 2; ++part) {
+        const std::string pp = p + (part == 0 ? "mhc_attn" : "mhc_mlp");
+        std::vector<float> phi = f32_host(pp + ".proj.weight");
+        const std::vector<float> bias = f32_host(pp + ".bias");
+        const std::size_t per = (std::size_t)nh * W4;
+        if (phi.empty() || phi.size() % per != 0 ||
+            (int)bias.size() != nh) {
+          return fail(fmt("layer {}: {}'s shapes", L.idx, pp)());
+        }
+        L.mhc_m = (int)(phi.size() / per);
+        std::vector<float> ab = {1.0f, 1.0f, 1.0f};
+        ab.insert(ab.end(), bias.begin(), bias.end());
+        (part == 0 ? L.phi_attn : L.phi_mlp) = upload(phi);
+        (part == 0 ? L.ab_attn : L.ab_mlp) = upload(ab);
+      }
+      if (L.mhc_m != 1 && L.mhc_m != 3) {
+        return fail(fmt("layer {}: the mHC's modalities", L.idx)());
+      }
+      _layers.push_back(std::move(L));
+      continue;
+    }
     const std::vector<float> nw = f32_host(p + "mhc_norm.weight");
     L.mhc_m = (int)(nw.size() / (std::size_t)W4);
     if (L.mhc_m != 1 && L.mhc_m != 3) {
@@ -1222,25 +2311,67 @@ MetalMagi2Dit::load_(std::string* err)
   // The int8 conversion's staging and stream let go before the slots.
   for (SharedBuffer& b : _xstage) { b = SharedBuffer{}; }
   _xcs.reset();
+  _hg = _cfg.moe_heads;
+  if ((_moe_streamed > 0 || _cfg.expert_q != Config::kExpertBf16) &&
+      _cfg.base) {
+    _hg = stream_heads(_cfg, _expert_bytes);
+  }
+  // An int8 ConvRot pack's STAGING SET: a head group's experts widened to
+  // bf16, read by the bf16 expert kernels (held layers widen a group at a
+  // time too).
+  if (_om_i8) {
+    // A bf16 group converted to int8 as it is read (a pack's slot is read
+    // as it is).
+    if ((_cfg.expert_q == Config::kExpertBf16 && _moe_streamed > 0) ||
+        (_cfg.expert_nibbles() && (_moe_held > 0 || _moe_streamed > 0))) {
+      for (int i = 0; i < 3; i += 2) {
+        const int K = i == 0 ? _cfg.moe_dh() : _cfg.expert_inter;
+        const std::uint64_t codes =
+            _oc_len[i] / (std::uint64_t)_cfg.moe_heads * (std::uint64_t)_hg;
+        const std::uint64_t at = (codes + 255) / 256 * 256;
+        _xi8[i] = _mc->make_shared_buffer(
+            (std::size_t)(at + codes / (std::uint64_t)K * 4));
+        if (_xi8[i].empty()) { return fail("the experts' int8 staging"); }
+      }
+    }
+  }
+  // The bf16 STAGING SET a pack's group is widened into: off the int8
+  // experts any pack's, on them NVFP4's alone (widened, then converted
+  // into int8 -- it has no int8 form of its own).
+  if (_cfg.expert_q != Config::kExpertBf16 &&
+      (!_om_i8 || _cfg.expert_q == Config::kExpertNvfp4) &&
+      (_moe_held > 0 || _moe_streamed > 0)) {
+    // A head group's codes at bf16: two bytes a code, four a nibble pair.
+    const std::uint64_t per = _cfg.expert_nibbles() ? 4 : 2;
+    for (int i = 0; i < 3; ++i) {
+      if (_xc_len[i] == 0) { continue; }
+      _xwide[i] = _mc->make_shared_buffer(
+          (std::size_t)(_xc_len[i] / (std::uint64_t)_cfg.moe_heads *
+                        (std::uint64_t)_hg * per));
+      if (_xwide[i].empty()) { return fail("the experts' staging set"); }
+    }
+  }
   if (_moe_streamed > 0) {
-    // Two slots, each a layer's three expert tensors (every MoE layer's
-    // are the same shapes: checked above).
+    // The ring's slots (Config::stream_slots), each a layer's three expert
+    // tensors (every MoE layer's are the same shapes: checked above) -- or
+    // MAGI-2's, a group of heads' share of them.
+    _slot.clear();
+    _slot.resize((std::size_t)std::max(2, _cfg.stream_slots));
     int first = -1;
     for (const Layer& ly : _layers) {
       if (ly.moe) { first = ly.idx; break; }
     }
     for (auto& sl : _slot) {
-      int i = 0;
-      for (const char* w : {"W_gate", "W_up", "W_down"}) {
+      for (const auto& [slot, nm] : expert_tensors_(src, first)) {
         ExpertParts xp;
-        if (!expert_parts_for_(
-                src, fmt("block.layers.{}.mlp.moe_mlp.{}", first, w)(),
-                &xp, _cfg, _sh)) {
+        if (!expert_parts_for_(src, nm, &xp, _cfg)) {
           return fail("the expert slots");
         }
-        sl[i] = _mc->make_shared_buffer(xp.total);
-        if (sl[i].empty()) { return fail("the expert slots"); }
-        ++i;
+        if (_hg < _cfg.moe_heads) {
+          xp = group_parts_(xp, _hg, _cfg.moe_heads);
+        }
+        sl[slot] = _mc->make_shared_buffer(xp.total);
+        if (sl[slot].empty()) { return fail("the expert slots"); }
       }
     }
   }
@@ -1252,20 +2383,47 @@ MetalMagi2Dit::load_(std::string* err)
 
 namespace {
 
+// MAGI-2's int8 experts in ONE fused kernel (VPIPE_MAGI2_OM_FUSED=1, the
+// A/B) rather than the split GEMMs.
+bool
+om_fused_experts_()
+{
+  const char* e = std::getenv("VPIPE_MAGI2_OM_FUSED");
+  return e != nullptr && e[0] == '1';
+}
+
+// ...and h quantized in a pass of its own (VPIPE_MAGI2_OM_H_PASS=1, the
+// A/B) rather than in gate|up's epilogue.
+bool
+om_h_pass_()
+{
+  const char* e = std::getenv("VPIPE_MAGI2_OM_H_PASS");
+  return e != nullptr && e[0] == '1';
+}
+
+// ...W_down rotated over every 64 and gate|up in 64-column tiles
+// (VPIPE_MAGI2_OM_DOWN64=1, the experiment): h's scales a 64.
+bool
+om_down64_()
+{
+  const char* e = std::getenv("VPIPE_MAGI2_OM_DOWN64");
+  return e != nullptr && e[0] == '1';
+}
+
 // THE SCRATCH, one list: what ensure_scratch_ allocates for n tokens, in
 // the order it does, so the plan's figure is the allocation's.
 struct ScratchSizes {
   std::size_t S, D, coef, Y, A, qkv, g, O, P, U, act, sin, cos, emb;
   std::size_t split, logits, eid, prob, hist, boff, cursor, tile2e, nt,
       srow, sdst, pos, yexp, comb, merge, x1, x2, a1, a2, y1, y2, rs, vel,
-      items, x8, xs;
+      items, x8, xs, hmid;
   int chunk;
   std::size_t total() const
   {
     return S + D + coef + Y + A + qkv + g + O + P + U + act + sin + cos +
            emb + split + logits + eid + prob + hist + boff + cursor +
            tile2e + nt + srow + sdst + pos + yexp + comb + merge + x1 + x2 +
-           a1 + a2 + y1 + y2 + rs + vel + items + x8 + xs;
+           a1 + a2 + y1 + y2 + rs + vel + items + x8 + xs + hmid;
   }
 };
 
@@ -1303,7 +2461,8 @@ scratch_sizes_(const MetalMagi2Dit::Config& c, int n, int maxm)
   z.Y = b(N * H * 2);
   z.A = b(N * H * 2);
   z.qkv = b(N * (qs + 2 * kvs) * 2);
-  z.g = b(N * w.heads() * 2);
+  // MAGI-2's gate is f32.
+  z.g = b(N * w.heads() * (c.base ? 4 : 2));
   z.O = b(N * qs * 2);
   z.P = b(N * H * 2);
   const std::size_t I = std::max((std::size_t)w.mlp(), H);
@@ -1315,7 +2474,7 @@ scratch_sizes_(const MetalMagi2Dit::Config& c, int n, int maxm)
     z.U = std::max(z.U, b(N * (qs + 2 * kvs) * 2));
     z.act = std::max(z.act, b(N * qs * 2));
   }
-  const int R = 3 * c.head_dim / 8;
+  const int R = c.rope_r();
   z.sin = b(N * R * 4);
   z.cos = b(N * R * 4);
   // The embedders run a span at a time in chunks of rows.
@@ -1323,22 +2482,42 @@ scratch_sizes_(const MetalMagi2Dit::Config& c, int n, int maxm)
   // The MoE runs a chunk of tokens at a time: its expert outputs are f32
   // [pairs, 256], kept under ~512 MB (VPIPE_MAGI2_MOE_CHUNK_MB the A/B).
   const int per_tok = c.moe_heads * c.top_k;
-  std::size_t budget = (std::size_t)512 << 20;
+  // MAGI-2's split int8 experts take 2 GB: an expert's rows then fill the
+  // GEMMs' 128-row items (MEASURED, 896x512x250, M5 Ultra: gate|up 1365 ->
+  // 1293 ms, h 660 -> 520, down 925 -> 752 for three layers).
+  const bool om_split = c.base && MetalMagi2Dit::om_i8_experts(c, true) &&
+                        !om_fused_experts_();
+  std::size_t budget = (std::size_t)(om_split ? 2048 : 512) << 20;
   if (const char* e = std::getenv("VPIPE_MAGI2_MOE_CHUNK_MB")) {
     if (std::atoi(e) > 0) { budget = (std::size_t)std::atoi(e) << 20; }
   }
+  const std::size_t dh = (std::size_t)c.moe_dh();
+  const std::size_t Md = (std::size_t)c.moe_mid();
   z.chunk = std::max(1, (int)std::min<std::size_t>(
                             (std::size_t)n,
-                            budget / (256 * 4) / (std::size_t)per_tok));
+                            budget / (dh * 4) / (std::size_t)per_tok));
   const std::size_t np = (std::size_t)z.chunk * per_tok;
   const int E = c.moe_heads * c.moe_experts;
   const std::size_t maxtiles = (np + maxm - 1) / maxm + (std::size_t)E;
   const std::size_t npad = maxtiles * maxm;
-  z.split = b(N * H * 2);
+  z.split = b(N * Md * 2);
   z.logits = b((std::size_t)z.chunk * E * 4);
   // The int8 experts' rows of a chunk, int8, and a scale a row.
-  z.x8 = b((std::size_t)z.chunk * H);
-  z.xs = b((std::size_t)z.chunk * c.moe_heads * 4);
+  z.x8 = b((std::size_t)z.chunk * Md);
+  // (MAGI-2's: a scale a 256 of a row.)
+  z.xs = b((std::size_t)z.chunk *
+           std::max<std::size_t>((std::size_t)c.moe_heads, Md / 256) * 4);
+  // MAGI-2's split int8 experts: h [npad, I] (half), its codes and a
+  // scale a 256 of a row, between the two GEMMs.
+  z.hmid = 0;
+  if (c.base && MetalMagi2Dit::om_i8_experts(c, true) &&
+      !om_fused_experts_()) {
+    // h's codes and a scale a 256 of a row (and with the pass apart, h
+    // itself, half, ahead of them).
+    const std::size_t I = (std::size_t)c.expert_inter;
+    z.hmid = b(npad * ((om_h_pass_() ? I * 3 : I) +
+                       I / (om_down64_() ? 64 : 256) * 4));
+  }
   z.eid = b(np * 4);
   z.prob = b(np * 4);
   z.hist = b((std::size_t)E * 4);
@@ -1350,8 +2529,8 @@ scratch_sizes_(const MetalMagi2Dit::Config& c, int n, int maxm)
   z.srow = b(npad * 4);
   z.sdst = b(npad * 4);
   z.pos = b(np * 4);
-  z.yexp = b(npad * 256 * 4);
-  z.comb = b(N * H * 2);
+  z.yexp = b(npad * dh * 4);
+  z.comb = b(N * Md * 2);
   z.merge = b(N * H * 2);
   z.x1 = b(N * 2 * w.shared() * 2);
   z.x2 = b(N * 2 * w.ms() * 2);
@@ -1372,23 +2551,29 @@ i8_shapes_(const MetalMagi2Dit::Config& c)
   const int H = c.hidden;
   const int qs = w.heads() * c.head_dim;
   const int ldqkv = qs + 2 * w.kv() * c.head_dim;
-  return {{ldqkv, H, 0},       {H, qs, 0},
-          {2 * w.mlp(), H, 0}, {H, w.mlp(), 0},
-          {H, H, 0},           {2 * w.shared(), H, 0},
-          {H, w.shared(), 0},  {2 * w.ms(), H, 0},
-          {H, w.ms(), 0}};
+  const int Md = c.moe_mid();
+  std::vector<magi2::Gemms::Shape> v = {
+      {ldqkv, H, 0},       {H, qs, 0},
+      {2 * w.mlp(), H, 0}, {H, w.mlp(), 0},
+      {H, Md, 0},          {2 * w.shared(), H, 0},
+      {H, w.shared(), 0},  {2 * w.ms(), H, 0},
+      {H, w.ms(), 0}};
+  // split_linear runs dense (split_i8_).
+  if (split_i8_()) { v.push_back({Md, H, 0}); }
+  return v;
 }
 
 }  // namespace
 
 std::size_t
-MetalMagi2Dit::scratch_bytes(const Config& c, int n, int batch, int inputs,
+MetalMagi2Dit::scratch_bytes(const Config& c_in, int n, int batch, int inputs,
                              bool matrix_cores)
 {
+  const Config c = rank_local(c_in);
   if (n <= 0) { return 0; }
   const ScratchSizes z = scratch_sizes_(c, n, kMaxm);
   const std::size_t W4 = (std::size_t)c.hidden * c.streams;
-  const int R = 3 * c.head_dim / 8;
+  const int R = c.rope_r();
   // Each sample past the first: its residual stream and rope tables; and
   // every sample's input rows (`inputs` elements a sample, f32).
   auto paged = [](std::size_t b) { return (b + 16383) / 16384 * 16384; };
@@ -1422,11 +2607,27 @@ MetalMagi2Dit::scratch_bytes(const Config& c, int n, int batch, int inputs,
         w.heads(), w.kv(), n, c.head_dim, c.sol.key_block, matrix_cores,
         z.yexp, z.comb);
   }
+  // Spark-Attn's call scratch (its segment the video rows, at most the
+  // sequence; the dense rows' share the larger the shorter the segment,
+  // so the two ends) and K / V repeated to the query heads.
+  std::size_t sp = 0;
+  if (c.spark.enabled) {
+    const Share w = widths_(c);
+    const int lo = std::max(2 * spark::kBlock, n - 8192);
+    sp = std::max(MetalSparkAttention::scratch_bytes(w.heads(), n, n,
+                                                     c.head_dim,
+                                                     matrix_cores),
+                  MetalSparkAttention::scratch_bytes(w.heads(), n,
+                                                     std::min(lo, n),
+                                                     c.head_dim,
+                                                     matrix_cores)) +
+         paged((std::size_t)2 * w.heads() * n * c.head_dim * 2);
+  }
   // A rank's exchange buffers, and each sample's hyper-connection
   // coefficients past the first (kept to its post step).
   const std::size_t coef =
       (std::size_t)std::max(0, batch - 1) * paged(z.coef);
-  return z.total() + extra + i8 + sg + so + coef +
+  return z.total() + extra + i8 + sg + so + sp + coef +
          tp_exchange_bytes(c, n, batch);
 }
 
@@ -1456,6 +2657,7 @@ MetalMagi2Dit::ensure_scratch_(int n, std::string* err)
   s.srow = mk(z.srow); s.sdst = mk(z.sdst); s.pos = mk(z.pos);
   s.items = mk(z.items);
   s.x8 = mk(z.x8); s.xs = mk(z.xs);
+  if (z.hmid != 0) { s.hmid = mk(z.hmid); }
   s.yexp = mk(z.yexp); s.comb = mk(z.comb); s.merge = mk(z.merge);
   s.x1 = mk(z.x1); s.x2 = mk(z.x2); s.a1 = mk(z.a1); s.a2 = mk(z.a2);
   s.y1 = mk(z.y1); s.y2 = mk(z.y2); s.rs = mk(z.rs); s.vel = mk(z.vel);
@@ -1547,31 +2749,79 @@ MetalMagi2Dit::resident_bytes() const
   for (const auto& sl : _slot) {
     for (const SharedBuffer& b : sl) { add(b); }
   }
+  for (const SharedBuffer& b : _xwide) { add(b); }
+  for (const SharedBuffer& b : _xi8) { add(b); }
   // A pack's per-call widening, made at load and kept with the model.
   if (_g) { t += (std::size_t)_g->pack_scratch_bytes(); }
   return t;
 }
 
-std::size_t
-MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c)
+std::vector<int>
+MetalMagi2Dit::held_moe_layers() const
 {
+  std::vector<int> v;
+  for (const Layer& ly : _layers) {
+    if (ly.moe && !ly.streamed) { v.push_back(ly.idx); }
+  }
+  return v;
+}
+
+std::vector<bool>
+MetalMagi2Dit::held_moe_pick(int moe_layers, int resident)
+{
+  std::vector<bool> v((std::size_t)std::max(0, moe_layers), false);
+  const char* e = std::getenv("VPIPE_MAGI2_SPREAD_HELD");
+  const bool spread = e == nullptr || *e == '\0' || std::atoi(e) != 0;
+  for (int j = 0; j < moe_layers; ++j) {
+    v[(std::size_t)j] =
+        resident < 0 || resident >= moe_layers ||
+        (spread ? (long)j * resident % moe_layers < resident : j < resident);
+  }
+  return v;
+}
+
+std::size_t
+MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c_in)
+{
+  const Config c = rank_local(c_in);
   // Every tensor the load keeps but the routed experts, as stored --
   // plus what it builds wider: the per-modality hyper-connection folds
   // ([m][24, 4H] f32 against the stored [4H, 24] once) and the heads'
   // folded linears (f32, as stored).
   const MetalLlamaWeights& src = ws.src();
   std::size_t t = 0;
+  // The configured layers' alone (a subset loads those).
+  std::set<int> want(c.layers.begin(), c.layers.end());
   for (const std::string& nm : src.tensor_names()) {
+    if (nm.rfind("block.layers.", 0) == 0) {
+      const int li = std::atoi(nm.c_str() + 13);
+      if (want.count(li) == 0) { continue; }
+    }
     if (nm.find(".moe_mlp.W_") != std::string::npos ||
         nm.find("expert_bias") != std::string::npos ||
         nm.find("mhc_alpha_") != std::string::npos ||
         nm.find("mhc_bias_") != std::string::npos ||
         nm.find("mhc_norm.") != std::string::npos ||
         nm.find("final_norm_") != std::string::npos ||
-        nm.find("rope.bands") != std::string::npos) {
+        nm.find("rope.bands") != std::string::npos ||
+        nm.ends_with(".comfy_quant")) {   // a record: read, never held
       continue;
     }
     if (const auto* ti = src.info(nm)) { t += ti->nbytes; }
+  }
+  // A rank's router: its MoE heads' rows of each layer's (the bias is
+  // counted below, at the rank's experts).
+  if (c.moe_heads_all > 0) {
+    for (std::size_t i = 0; i < c.layers.size(); ++i) {
+      if (!c.moe[i]) { continue; }
+      const auto* ti = src.info(fmt(
+          c.base ? "block.layers.{}.mlp.moe_mlp.router.weight"
+                 : "block.layers.{}.mlp.moe_mlp.gate", c.layers[i])());
+      if (ti == nullptr) { continue; }
+      t -= ti->nbytes;
+      t += ti->nbytes / (std::size_t)c.moe_heads_all *
+           (std::size_t)c.moe_heads;
+    }
   }
   // The EMA bias is the one kept (a copy of each MoE layer's).
   const std::size_t E = (std::size_t)c.moe_heads * c.moe_experts;
@@ -1585,9 +2835,14 @@ MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c)
   const std::size_t nh = 2 * (std::size_t)c.streams +
                          (std::size_t)c.streams * c.streams;
   // A layer's two folds: m copies of [24, 4H] where the file holds one;
-  // the alpha | bias vectors beside them.
-  t += (std::size_t)nmm * 2 * 2 * nh * W4 * 4;
-  t += c.layers.size() * 2 * (3 + nh) * 4;
+  // the alpha | bias vectors beside them. MAGI-2 stores its projections
+  // as the load holds them, and its biases: the alphas alone are added.
+  if (c.base) {
+    t += c.layers.size() * 2 * 3 * 4;
+  } else {
+    t += (std::size_t)nmm * 2 * 2 * nh * W4 * 4;
+    t += c.layers.size() * 2 * (3 + nh) * 4;
+  }
   // The block projections as the load holds them: a rank's share of each
   // (Share), at the layout the tier holds them in where it holds one --
   // the bf16 as stored out, what is held in. And a rank's heads of the
@@ -1599,10 +2854,21 @@ MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c)
   // one scratch at the widest, made at load and kept.
   std::uint64_t widen = 0;
   bool packs = false;
+  // (Any projection: a pack may leave some as stored -- one whose inputs
+  // are no multiple of the ConvRot group.)
+  static const char* kProj[] = {
+      "attention.linear_qkv", "attention.linear_proj", "mlp.split_linear",
+      "mlp.merge_linear", "mlp.shared_gate_up_proj", "mlp.shared_down_proj",
+      "mlp.modality_gate_up_proj", "mlp.modality_down_proj",
+      "mlp.gate_up_proj", "mlp.down_proj"};
   for (std::size_t i = 0; i < c.layers.size() && !packs; ++i) {
-    const auto* ti = src.info(
-        fmt("block.layers.{}.attention.linear_qkv.weight", c.layers[i])());
-    packs = ti != nullptr && ti->dtype == "U32";
+    for (const char* pj : kProj) {
+      const auto* ti = src.info(
+          fmt("block.layers.{}.{}.weight", c.layers[i], pj)());
+      packs = packs || (ti != nullptr &&
+                        (ti->dtype == "U32" || ti->dtype == "I8" ||
+                         ti->dtype == "U8"));
+    }
   }
   if (c.i8_tier >= 1 || c.tp.active() || packs) {
     const int Hd = c.hidden, D = c.head_dim;
@@ -1610,23 +2876,33 @@ MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c)
     const int ldqkv = qs + 2 * c.n_kv * D;
     const int ldl = qsl + 2 * w.kv() * D;
     std::size_t bf = 0, held = 0;
+    // The 16-bit rows' widening (Config::i8_all_rows): one scratch at
+    // the widest projection held in the layout.
+    const bool keep16 = c.i8_tier >= 1 && !c.i8_all_rows;
     auto proj = [&](const std::string& nm, int m, int N, int K, int Nl,
-                    int Kl) {
+                    int Kl, bool i8 = true) {
+      const int tier = i8 ? c.i8_tier : -1;
       magi2::PackInfo pk;
       if (!magi2::pack_of(src, nm, K, &pk, nullptr)) { pk = {}; }
+      const bool lay = magi2::held_group(Kl, tier) != 0;
+      if (keep16 && lay) {
+        widen = std::max<std::uint64_t>(widen, (std::uint64_t)Nl * Kl * 2);
+      }
       if (pk.bits == 0) {
         bf += (std::size_t)m * magi2::proj_bytes(N, K, -1);
-        held += (std::size_t)m * magi2::proj_bytes(Nl, Kl, c.i8_tier);
+        held += (std::size_t)m * magi2::proj_bytes(Nl, Kl, tier);
         return;
       }
       bf += (std::size_t)pk.bytes;
       if (c.tp.active()) {
         // A rank's share of a pack: widened and cut, held as bf16's is.
-        held += (std::size_t)m * magi2::proj_bytes(Nl, Kl, c.i8_tier);
+        held += (std::size_t)m * magi2::proj_bytes(Nl, Kl, tier);
         return;
       }
-      held += (std::size_t)m * magi2::proj_bytes(N, K, c.i8_tier, pk.bits);
-      if (magi2::held_group(K, c.i8_tier) == 0) {
+      held += pk.comfy ? (std::size_t)magi2::stack_bytes(m, N, K, tier, pk)
+                       : (std::size_t)m * magi2::proj_bytes(N, K, tier,
+                                                            pk.bits);
+      if (magi2::held_group(K, tier) == 0) {
         widen = std::max<std::uint64_t>(widen, (std::uint64_t)N * K * 2);
       }
     };
@@ -1635,12 +2911,30 @@ MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c)
       const std::string p = fmt("block.layers.{}.", c.layers[i])();
       proj(p + "attention.linear_qkv.weight", m, ldqkv, Hd, ldl, Hd);
       proj(p + "attention.linear_proj.weight", m, Hd, qs, Hd, qsl);
-      bf += (std::size_t)m * c.n_q * Hd * 2 + (std::size_t)c.n_q * 4;
-      held += (std::size_t)m * w.heads() * Hd * 2 +
+      // The gate (MAGI-2's f32) and the sinks: a rank's heads of each.
+      const std::size_t ge = c.base ? 4 : 2;
+      bf += (std::size_t)m * c.n_q * Hd * ge + (std::size_t)c.n_q * 4;
+      held += (std::size_t)m * w.heads() * Hd * ge +
               (std::size_t)w.heads() * 4;
-      if (c.moe[i]) {
-        proj(p + "mlp.split_linear.weight", 1, Hd, Hd, Hd, Hd);
-        proj(p + "mlp.merge_linear.weight", 1, Hd, Hd, Hd, Hd);
+      if (c.moe[i] && c.base) {
+        // A rank's MoE heads' rows of the split, columns of the merge.
+        const int Md = c.moe_mid(), MdA = c.moe_mid_total();
+        proj(p + "mlp.split_linear.weight", 1, MdA, Hd, Md, Hd,
+             split_i8_());
+        proj(p + "mlp.merge_linear.weight", 1, Hd, MdA, Hd, Md);
+        proj(p + "mlp.shared_gate_up_proj.weight", 1, 2 * c.shared_inter,
+             Hd, 2 * w.shared(), Hd);
+        proj(p + "mlp.shared_down_proj.weight", 1, Hd, c.shared_inter, Hd,
+             w.shared());
+        proj(p + "mlp.modality_gate_up_proj.weight", 3, 2 * c.ms_inter, Hd,
+             2 * w.ms(), Hd);
+        proj(p + "mlp.modality_down_proj.weight", 3, Hd, c.ms_inter, Hd,
+             w.ms());
+      } else if (c.moe[i]) {
+        const int Md = c.moe_mid();
+        proj(p + "mlp.split_linear.weight", 1, Hd, Hd, Md, Hd,
+             split_i8_());
+        proj(p + "mlp.merge_linear.weight", 1, Hd, Hd, Hd, Md);
         proj(p + "mlp.shared_expert_fc1.weight", 1, 2 * c.shared_inter, Hd,
              2 * w.shared(), Hd);
         proj(p + "mlp.shared_expert_fc2.weight", 1, Hd, c.shared_inter, Hd,
@@ -1650,8 +2944,9 @@ MetalMagi2Dit::trunk_bytes(WeightSet& ws, const Config& c)
         proj(p + "mlp.modality_specific_shared_expert_fc2.weight", 3, Hd,
              c.ms_inter, Hd, w.ms());
       } else {
-        proj(p + "mlp.up_gate_proj.weight", m, 2 * c.mlp_inter, Hd,
-             2 * w.mlp(), Hd);
+        proj(p + (c.base ? "mlp.gate_up_proj.weight"
+                         : "mlp.up_gate_proj.weight"),
+             m, 2 * c.mlp_inter, Hd, 2 * w.mlp(), Hd);
         proj(p + "mlp.down_proj.weight", m, Hd, c.mlp_inter, Hd, w.mlp());
       }
     }
@@ -1685,31 +2980,152 @@ MetalMagi2Dit::expert_layer_bytes(WeightSet& ws, int idx)
 }
 
 std::uint64_t
-MetalMagi2Dit::expert_layer_bytes(WeightSet& ws, int idx, const Config& c)
+MetalMagi2Dit::slot_bytes(WeightSet& ws, int idx, const Config& c_in, int hg)
 {
-  std::uint64_t keep = 1, of = 1;
-  if (c.tp.active()) {
-    Share sh;
-    if (!share_of(c, &sh, nullptr)) { return 0; }
-    of = (std::uint64_t)c.moe_heads * (std::uint64_t)c.moe_experts;
-    keep = (std::uint64_t)c.moe_heads * (std::uint64_t)sh.experts();
-  }
+  const Config c = rank_local(c_in);
   std::uint64_t t = 0;
-  for (const char* w : {"W_gate", "W_up", "W_down"}) {
+  for (const auto& [slot, nm] : expert_tensors_(ws.src(), idx)) {
+    (void)slot;
     ExpertParts xp;
-    if (!expert_parts_(ws.src(),
-                       fmt("block.layers.{}.mlp.moe_mlp.{}", idx, w)(),
-                       &xp, keep, of)) {
-      return 0;
-    }
+    if (!expert_parts_for_(ws.src(), nm, &xp, c)) { return 0; }
+    if (hg < c.moe_heads) { xp = group_parts_(xp, hg, c.moe_heads); }
     t += xp.total;
   }
   return t;
 }
 
-bool
-MetalMagi2Dit::i8_experts(const Config& c, bool matrix_cores)
+std::uint64_t
+MetalMagi2Dit::expert_layer_bytes(WeightSet& ws, int idx, const Config& c_in)
 {
+  const Config c = rank_local(c_in);
+  std::uint64_t t = 0;
+  for (const auto& [slot, nm] : expert_tensors_(ws.src(), idx)) {
+    (void)slot;
+    ExpertParts xp;
+    if (!expert_parts_for_(ws.src(), nm, &xp, c)) { return 0; }
+    t += xp.total;
+  }
+  return t;
+}
+
+std::uint64_t
+MetalMagi2Dit::staging_bytes(WeightSet& ws, int idx, const Config& c_in)
+{
+  const Config c = rank_local(c_in);
+  if (c.moe_heads <= 0) { return 0; }
+  if (om_i8_experts(c, c.i8_tier >= 0)) {
+    // A pack's slot is read as it is; a bf16 group converted into int8.
+    if (c.expert_q == Config::kExpertI8) { return 0; }
+    const int hg = stream_heads(c, expert_layer_bytes(ws, idx, c));
+    std::uint64_t t = 0;
+    for (const auto& [slot, nm] : expert_tensors_(ws.src(), idx)) {
+      (void)slot;
+      ExpertParts xp;
+      const auto* ti = ws.src().info(nm);
+      if (!expert_parts_(ws.src(), nm, &xp, 1, 1) || ti == nullptr) {
+        return 0;
+      }
+      // An element a byte in int8: a bf16's half, a nibble pair's twice.
+      const bool nib = c.expert_nibbles();
+      const std::uint64_t codes = (nib ? xp.len[0] * 2 : xp.len[0] / 2) /
+                                  (std::uint64_t)c.moe_heads_total() *
+                                  (std::uint64_t)hg;
+      const std::uint64_t K = (std::uint64_t)ti->shape.back() * (nib ? 2 : 1);
+      const std::uint64_t rows = codes / K;
+      t += (codes + 255) / 256 * 256 + rows * 4;
+      // NVFP4 is widened to bf16 first (a group's bf16 set too).
+      if (c.expert_q == Config::kExpertNvfp4) { t += codes * 2; }
+    }
+    return t;
+  }
+  if (c.expert_q == Config::kExpertBf16) { return 0; }
+  const int hg = stream_heads(c, expert_layer_bytes(ws, idx, c));
+  std::uint64_t t = 0;
+  for (const auto& [slot, nm] : expert_tensors_(ws.src(), idx)) {
+    (void)slot;
+    ExpertParts xp;
+    if (!expert_parts_for_(ws.src(), nm, &xp, c) || xp.n < 2) {
+      return 0;
+    }
+    // A group's codes at bf16, as the load sizes its buffer.
+    const std::uint64_t b = xp.len[0] / (std::uint64_t)c.moe_heads *
+                            (std::uint64_t)hg *
+                            (c.expert_nibbles() ? 4 : 2);
+    t += b;
+  }
+  return t;
+}
+
+void
+MetalMagi2Dit::encode_om_convert_(ComputeEncoder& enc,
+                                  const SharedBuffer& src,
+                                  std::size_t src_off,
+                                  const SharedBuffer& dst,
+                                  std::size_t dst_off,
+                                  std::uint64_t scale_at,
+                                  std::uint64_t rows, int K, bool r64) const
+{
+  // A threadgroup a row: at most 2^22 rows a dispatch (the grid's
+  // threads under 2^32).
+  constexpr std::uint64_t kPiece = 1ull << 22;
+  enc.set_function(r64 ? _k->om_w_i8cr64 : _k->om_w_i8cr);
+  for (std::uint64_t r0 = 0; r0 < rows; r0 += kPiece) {
+    const std::uint64_t rn = std::min(kPiece, rows - r0);
+    enc.set_buffer(0, src, src_off + (std::size_t)(r0 * K * 2));
+    enc.set_buffer(1, dst, dst_off + (std::size_t)(r0 * K));
+    enc.set_buffer(2, dst, (std::size_t)(scale_at + r0 * 4));
+    enc.set_constant(3, K);
+    enc.set_constant(4, (int)rn);
+    enc.dispatch({(unsigned)(rn * 256), 1, 1}, {256, 1, 1});
+  }
+}
+
+bool
+MetalMagi2Dit::om_i8_experts(const Config& c_in, bool matrix_cores)
+{
+  const Config c = rank_local(c_in);
+  // The lossy tiers, as the preview's int8 experts; the A/B forces it
+  // either way (on only with matrix cores), as the load reads its
+  // matrix-core expert switch.
+  const int ab = env_switch_("VPIPE_MAGI2_I8_EXPERTS");
+  const bool on = ab < 0 ? c.i8_tier >= 1 && matrix_cores
+                         : ab == 1 && matrix_cores;
+  const bool nax = env_switch_("VPIPE_MAGI2_NO_NAX_MOE") != 1;
+  return on && nax && c.base &&
+         (c.expert_q == Config::kExpertBf16 ||
+          c.expert_q == Config::kExpertNvfp4 ||
+          (c.expert_q != Config::kExpertBf16 &&
+           c.expert_convrot == 256)) &&
+         c.expert_inter % 256 == 0 && c.moe_dh() % 256 == 0 &&
+         c.moe_heads > 0;
+}
+
+std::uint64_t
+MetalMagi2Dit::om_i8_layer_bytes(WeightSet& ws, int idx, const Config& c_in)
+{
+  const Config c = rank_local(c_in);
+  if (c.expert_q != Config::kExpertBf16) {
+    return expert_layer_bytes(ws, idx, c);
+  }
+  std::uint64_t t = 0;
+  for (const auto& [slot, nm] : expert_tensors_(ws.src(), idx)) {
+    (void)slot;
+    ExpertParts xp;
+    if (!expert_parts_for_(ws.src(), nm, &xp, c)) { return 0; }
+    // bf16: a byte a weight in int8, and a float a row.
+    const std::uint64_t codes = xp.len[0] / 2;
+    const auto* ti = ws.src().info(nm);
+    if (ti == nullptr || ti->shape.empty()) { return 0; }
+    const std::uint64_t rows = codes / (std::uint64_t)ti->shape.back();
+    t += (codes + 255) / 256 * 256 + rows * 4;
+  }
+  return t;
+}
+
+bool
+MetalMagi2Dit::i8_experts(const Config& c_in, bool matrix_cores)
+{
+  const Config c = rank_local(c_in);
   // A tier past accurate runs on matrix cores alone (effective_i8_tier).
   // The A/B forces it either way -- on only with matrix cores. A PLAN
   // passes tier >= 0 for them: forced on at tier -1 it books the experts
@@ -1718,7 +3134,8 @@ MetalMagi2Dit::i8_experts(const Config& c, bool matrix_cores)
   const bool on = ab < 0 ? c.i8_tier >= 1 : ab == 1 && matrix_cores;
   // ...as the load reads its matrix-core expert switch.
   const bool nax = env_switch_("VPIPE_MAGI2_NO_NAX_MOE") != 1;
-  return on && nax && !c.tp.active() &&
+  // (The preview's: MAGI-2's own experts keep their kernels.)
+  return on && nax && !c.base &&
          (c.expert_bits == 0 || c.expert_bits == 8) &&
          c.expert_inter % 128 == 0 && c.expert_inter > 0;
 }
@@ -1734,8 +3151,9 @@ MetalMagi2Dit::i8_rotated(const Config& c)
 }
 
 std::uint64_t
-MetalMagi2Dit::i8_expert_layer_bytes(const Config& c)
+MetalMagi2Dit::i8_expert_layer_bytes(const Config& c_in)
 {
+  const Config c = rank_local(c_in);
   const std::uint64_t E = (std::uint64_t)c.moe_heads * c.moe_experts;
   const std::uint64_t I = (std::uint64_t)c.expert_inter;
   return E * 3 * 256 * I + E * (2 * I + 256) * 4;
@@ -1794,7 +3212,7 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
   std::vector<Layout> Ls;
   int nmax = 0;
   for (const Sample* p : batch) {
-    Ls.push_back(layout(*p, _bands));
+    Ls.push_back(c.base ? layout_base(*p, c, _bands) : layout(*p, _bands));
     if (Ls.back().n <= 0) { return fail("an empty sequence"); }
     nmax = std::max(nmax, Ls.back().n);
   }
@@ -1823,8 +3241,12 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
   const int nq = sh.heads(), nkv = sh.kv();
   const int qs = nq * c.head_dim, kvs = nkv * c.head_dim;
   const int ldqkv = qs + 2 * kvs;
-  const int R = 3 * c.head_dim / 8;
+  const int R = c.rope_r();
   const int nh = 2 * c.streams + c.streams * c.streams;
+  // MAGI-2: the MoE's split width and head; the norms' weight as stored;
+  // swiglu7 over halves; the hyper-connections' mode.
+  const int Md = c.moe_mid(), DH = c.moe_dh();
+  const float woff = c.base ? 0.0f : 1.0f;
   // THE BATCH. Each sample keeps its own residual stream and rope table;
   // sample b > 0's are swapped into the scratch's S / sin / cos while it
   // runs (enter / leave), so every encoder below binds the sample's own.
@@ -1913,22 +3335,56 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
   for (std::size_t i = 0; i < _layers.size(); ++i) {
     if (_layers[i].streamed) { streamed.push_back((int)i); }
   }
-  std::future<bool> reads[2];
+  // MAGI-2 streams a layer's experts a GROUP OF HEADS at a time (_hg of
+  // them): the unit read into a slot is then (layer, group), the groups of
+  // a layer in order. The preview: a unit is a layer.
+  const bool hgm = c.base && _hg > 0 && _hg < c.moe_heads;
+  auto hg_layer = [&](const Layer& ly) {
+    return hgm && ly.moe && ly.streamed;
+  };
+  const int groups = hgm ? c.moe_heads / _hg : 1;
+  const int n_units = (int)streamed.size() * groups;
+  if (hgm && !streamed.empty() && nb > 1) {
+    return fail("experts streamed by head group run one sample");
+  }
+  // THE RING: unit q into slot q % K once unit q - K has run on the GPU.
+  // A read starts once the one two before it is in, so the drive sees two
+  // at a time, in the order the GPU takes them, however far ahead the
+  // ring lets it run.
+  const int K = (int)_slot.size();
+  constexpr int kOnDrive = 2;
+  std::vector<std::shared_future<bool>> reads((std::size_t)K);
   auto read_into = [&](int q) {
-    const Layer& ly = _layers[(std::size_t)streamed[(std::size_t)q]];
-    const int slot = q % 2;
-    reads[slot] = std::async(std::launch::async, [this, &ly, slot]() {
-      return read_experts_(ly.idx, _slot[slot]);
-    });
+    const Layer& ly =
+        _layers[(std::size_t)streamed[(std::size_t)(q / groups)]];
+    const int slot = q % K;
+    const int h0 = (q % groups) * _hg;
+    std::shared_future<bool> before;
+    if (q >= kOnDrive) {
+      before = reads[(std::size_t)((q - kOnDrive) % K)];
+    }
+    reads[(std::size_t)slot] =
+        std::async(std::launch::async, [this, &ly, slot, h0, hgm,
+                                        before]() {
+          if (before.valid()) { before.wait(); }
+          if (_read_delay_ms > 0) {   // tests: a drive slower than the GPU
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(_read_delay_ms));
+          }
+          auto& d = _slot[(std::size_t)slot];
+          return hgm ? read_experts_heads_(ly.idx, h0, _hg, d.data())
+                     : read_experts_(ly.idx, d.data());
+        }).share();
   };
   auto join_reads = [&]() {
     for (auto& r : reads) {
       if (r.valid()) { r.wait(); }
     }
   };
-  for (int q = 0; q < (int)streamed.size() && q < 2; ++q) { read_into(q); }
-  int next_read = std::min<int>(2, (int)streamed.size());
+  for (int q = 0; q < n_units && q < K; ++q) { read_into(q); }
+  int next_read = std::min<int>(K, n_units);
   int streamed_seen = 0;
+  int unit_seen = 0;
   auto g32 = [&](bool a16, const SharedBuffer& A, std::size_t a_off, int lda,
                  const SharedBuffer& B, std::size_t b_off, int ldb,
                  const SharedBuffer* bias, const SharedBuffer* rs,
@@ -1988,24 +3444,51 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
   // A per-modality projection: one per modality, each over its span's
   // rows (m == 1: one over all of them), through its route -- int8 where
   // the tier takes it.
+  // THE 16-BIT ROWS (Config::i8_all_rows false): the audio's and the
+  // prompt's rows, [span0[1], n), take a projection's 16-bit route --
+  // a shared projection's rows past r16(), a per-modality one's audio and
+  // text slabs whole. `q0`: rows [0, q0) of the video slab (or the shared
+  // projection) were quantized already (a fused norm or gate) and run on
+  // those codes; 0 none.
+  auto r16 = [&]() { return c.i8_all_rows ? n : span0[1]; };
   auto mm_proj = [&](int m, const SharedBuffer& x,
                      const std::vector<magi2::Proj>& ps,
-                     const SharedBuffer& y) {
+                     const SharedBuffer& y, int q0 = 0) {
     if (m == 1) {
-      gm.proj(enc, x, 0, ps[0], y, 0, n);
+      if (q0 > 0) {
+        gm.proj_rows(enc, x, (std::size_t)q0 * ps[0].k * 2, ps[0], y,
+                     (std::size_t)q0 * ps[0].n * 2, n - q0, r16() - q0);
+        return;
+      }
+      gm.proj_rows(enc, x, 0, ps[0], y, 0, n, r16());
       return;
     }
     for (int i = 0; i < 3; ++i) {
       const magi2::Proj& pj = ps[(std::size_t)i];
-      gm.proj(enc, x, (std::size_t)span0[i] * pj.k * 2, pj, y,
-              (std::size_t)span0[i] * pj.n * 2, spann[i]);
+      const std::size_t xo = (std::size_t)span0[i] * pj.k * 2;
+      const std::size_t yo = (std::size_t)span0[i] * pj.n * 2;
+      if (i == 0 && q0 > 0) {
+        if (q0 < spann[0]) {
+          gm.proj(enc, x, xo + (std::size_t)q0 * pj.k * 2, pj, y,
+                  yo + (std::size_t)q0 * pj.n * 2, spann[0] - q0);
+        }
+      } else if (i > 0 && !c.i8_all_rows) {
+        gm.proj16(enc, x, xo, pj, y, yo, spann[i]);
+      } else {
+        gm.proj(enc, x, xo, pj, y, yo, spann[i]);
+      }
     }
   };
+  // ...rows [from, n) (the rest built by a fused quantizer).
   auto rms_rows = [&](int m, const SharedBuffer& x, const SharedBuffer& y,
-                      const SharedBuffer& w, int D) {
+                      const SharedBuffer& w, int D, int from = 0) {
     for (int i = 0; i < 3; ++i) {
-      const int r0 = m == 1 ? (i == 0 ? 0 : n) : span0[i];
-      const int rn = m == 1 ? (i == 0 ? n : 0) : spann[i];
+      int r0 = m == 1 ? (i == 0 ? 0 : n) : span0[i];
+      int rn = m == 1 ? (i == 0 ? n : 0) : spann[i];
+      if (r0 < from) {
+        rn -= from - r0;
+        r0 = from;
+      }
       if (rn <= 0) { continue; }
       enc.set_function(k.rms1);
       enc.set_buffer(0, x, (std::size_t)r0 * D * 2);
@@ -2013,8 +3496,90 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
       enc.set_buffer(2, w, (std::size_t)(m == 1 ? 0 : i) * D * 4);
       enc.set_constant(3, D);
       enc.set_constant(4, c.eps);
+      enc.set_constant(5, woff);
       enc.dispatch({(unsigned)(256 * rn), 1, 1}, {256, 1, 1});
     }
+  };
+  // THE NORM / THE GATE FUSED INTO THE QUANTIZER (magi2.metal's
+  // m2_fused_quant_): rows [0, rq) of a held int8 projection's input built
+  // (mode 0 the norm of X by its f32 weights `wg` -- slabs `wstride` apart,
+  // a row's by its span -- into Y; mode 1 X = O gated by s.g) and quantized
+  // in one pass, band by band into the int8 context's activation scratch,
+  // each output projection run on its codes. False, nothing encoded, where
+  // it does not apply (off, not one held layout shared by every output, a
+  // group or shape the kernels or the GEMM decline): the passes run apart.
+  // VPIPE_MAGI2_FUSE_QUANT=0 the A/B.
+  const bool fuse_quant = [] {
+    const char* e = std::getenv("VPIPE_MAGI2_FUSE_QUANT");
+    return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+  }();
+  struct FqOut {
+    const magi2::Proj* p;
+    const SharedBuffer* y;
+  };
+  auto fused_q = [&](int mode, int rq, const SharedBuffer& X,
+                     const SharedBuffer& Y, const SharedBuffer& wg,
+                     int wstride, std::initializer_list<FqOut> outs) {
+    if (!fuse_quant || rq <= 0 || outs.size() == 0) { return false; }
+    const magi2::Proj& p0 = *outs.begin()->p;
+    const int K = p0.k, gc = p0.gc;
+    for (const FqOut& o : outs) {
+      if (!o.p->held() || o.p->gc != gc || o.p->k != K ||
+          !gm.quantized_accepts(*o.p, rq)) {
+        return false;
+      }
+    }
+    int v = -1, chunk = 256;
+    if (gc == I8GemmContext::kTokenGroup) {
+      v = gm.act_rotated(gc) ? 0 : 1;
+    } else if (gc == 256 || gc == 512 || gc == 1024) {
+      v = gc == 256 ? 2 : gc == 512 ? 3 : 4;
+      chunk = gc;
+    }
+    if (v < 0 || K % chunk != 0 || K / chunk > 64) { return false; }
+    const ComputeFunction& fn = mode == 0     ? k.fq_norm[v]
+                                : c.base      ? k.fq_gate32[v]
+                                              : k.fq_gate[v];
+    if (!fn.valid()) { return false; }
+    int band = rq;
+    for (const FqOut& o : outs) {
+      band = std::min(band, magi2::Gemms::band_rows(o.p->n, o.p->k));
+    }
+    const int S = std::min(32, K / chunk);
+    const unsigned T = (unsigned)std::max(256, 32 * S);
+    const std::size_t gsz = c.base ? 4 : 2;
+    for (int r0 = 0; r0 < rq; r0 += band) {
+      const int rn = std::min(band, rq - r0);
+      SharedBuffer xq, as;
+      if (!gm.act_scratch(rn, K, gc, &xq, &as)) {
+        // Only the first band can fail (the later are no larger).
+        return false;
+      }
+      enc.set_function(fn);
+      enc.set_buffer(0, X, (std::size_t)r0 * K * 2);
+      enc.set_buffer(1, mode == 0 ? Y : X,
+                     mode == 0 ? (std::size_t)r0 * K * 2 : 0);
+      enc.set_buffer(2, wg, mode == 0 ? 0 : (std::size_t)r0 * nq * gsz);
+      enc.set_buffer(3, xq);
+      enc.set_buffer(4, as);
+      enc.set_constant(5, K);
+      enc.set_constant(6, c.eps);
+      enc.set_constant(7, woff);
+      enc.set_constant(8, r0);
+      enc.set_constant(9, span0[1]);
+      enc.set_constant(10, span0[2]);
+      enc.set_constant(11, wstride);
+      enc.set_constant(12, c.head_dim);
+      enc.set_constant(13, nq);
+      enc.set_constant(14, 0);
+      enc.dispatch({T, (unsigned)rn, 1}, {T, 1, 1});
+      for (const FqOut& o : outs) {
+        gm.proj_quantized(enc, *o.p, *o.y, (std::size_t)r0 * o.p->n * 2,
+                          rn);
+      }
+      ++_n_fq;
+    }
+    return true;
   };
   auto swiglu = [&](const SharedBuffer& x, const SharedBuffer& y, int I,
                     int rows) {
@@ -2022,6 +3587,7 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     enc.set_buffer(0, x);
     enc.set_buffer(1, y);
     enc.set_constant(2, I);
+    enc.set_constant(3, c.base ? 1 : 0);
     enc.dispatch({(unsigned)I, (unsigned)rows, 1}, {64, 1, 1});
   };
   auto add = [&](const SharedBuffer& a, const SharedBuffer& b,
@@ -2062,6 +3628,7 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     enc.set_constant(8, c.eps);
     enc.set_constant(9, c.sk_iters);
     enc.set_constant(10, c.sk_eps);
+    enc.set_constant(11, c.base ? 1 : 0);
     enc.dispatch({(unsigned)(256 * n), 1, 1}, {256, 1, 1});
   };
   auto mhc_post = [&](const SharedBuffer& out) {
@@ -2083,12 +3650,16 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     return e != nullptr && e[0] != '\0' && e[0] != '0';
   }();
   enum { kPEmbed, kPMhc, kPProj, kPAttn, kPMlp, kPRoute, kPExpert,
-         kPShared, kPN };
+         kPShared, kPXq, kPGu, kPHq, kPDown, kPN };
   static const char* const kPName[kPN] = {
       "embed", "hyper-connections", "attention projections", "attention",
-      "dense MLP", "MoE routing", "routed experts", "MoE shared + merge"};
+      "dense MLP", "MoE routing", "routed experts", "MoE shared + merge",
+      "int8 experts: x", "int8 experts: gate|up", "int8 experts: h",
+      "int8 experts: down"};
   double pt[kPN] = {};
+  double pf[kPN] = {};
   auto t_last = std::chrono::steady_clock::now();
+  std::uint64_t f_last = _flops.flushed();
   auto mark = [&](int bucket) {
     if (!prof) { return; }
     enc.end();
@@ -2097,6 +3668,8 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     const auto t = std::chrono::steady_clock::now();
     pt[bucket] += std::chrono::duration<double, std::milli>(t - t_last)
                       .count();
+    pf[bucket] += (double)(_flops.flushed() - f_last);
+    f_last = _flops.flushed();
     t_last = t;
     enc = _stream.begin_compute();
   };
@@ -2118,6 +3691,15 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     for (const Image& im : smp.images) {
       in_cap += (std::size_t)im.h * im.w * c.video_c * 4 + 256;
     }
+    // ...and every reference (MAGI-2), each its own span.
+    for (const auto* refs : {&smp.ref_images, &smp.ref_videos}) {
+      for (const Sample::RefLatent& v : *refs) {
+        in_cap += (std::size_t)v.t * v.h * v.w * c.video_c * 4 + 256;
+      }
+    }
+    for (const Sample::RefAudio& a : smp.ref_audios) {
+      in_cap += (std::size_t)a.n * c.audio_c * 4 + 256;
+    }
   }
   if (s.in.byte_size() < in_cap) {
     s.in = _mc->make_shared_buffer(in_cap);
@@ -2135,16 +3717,34 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     };
     std::vector<Span> spans;
     const int nvg = smp.T * smp.H * smp.W;
-    {
-      Span sp{0, 0, nvg, smp.t, {}};
-      sp.feat.resize((std::size_t)nvg * c.video_c);
-      for (int r = 0; r < nvg; ++r) {
+    if (!smp.frame_t.empty() && (int)smp.frame_t.size() != smp.T) {
+      leave(b);
+      enc.end();
+      _stream.commit().wait();
+      join_reads();
+      return fail("a frame time for every latent frame");
+    }
+    // A span a run of latent frames sharing a time (MAGI-2's image-to-
+    // video holds frame 0 at 0): one, where every frame has the step's.
+    for (int f0 = 0; f0 < smp.T;) {
+      const float ft = smp.frame_t.empty() ? smp.t : smp.frame_t[f0];
+      int f1 = f0 + 1;
+      while (f1 < smp.T &&
+             (smp.frame_t.empty() || smp.frame_t[f1] == ft)) {
+        ++f1;
+      }
+      const int hw = smp.H * smp.W;
+      const int r0 = f0 * hw, rn = (f1 - f0) * hw;
+      Span sp{0, r0, rn, ft, {}};
+      sp.feat.resize((std::size_t)rn * c.video_c);
+      for (int r = 0; r < rn; ++r) {
         for (int ch = 0; ch < c.video_c; ++ch) {
           sp.feat[(std::size_t)r * c.video_c + ch] =
-              smp.video[(std::size_t)ch * nvg + r];
+              smp.video[(std::size_t)ch * nvg + r0 + r];
         }
       }
       spans.push_back(std::move(sp));
+      f0 = f1;
     }
     int row = nvg;
     for (const Image& im : smp.images) {
@@ -2160,10 +3760,38 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
       row += hw;
       spans.push_back(std::move(sp));
     }
-    spans.push_back(Span{1, L.nv, smp.audio_len, smp.t,
+    // MAGI-2's references, clean at t 0 (layout_base's order): pictures
+    // and clips in the video span, soundtracks in the audio span.
+    for (const auto* refs : {&smp.ref_images, &smp.ref_videos}) {
+      for (const Sample::RefLatent& v : *refs) {
+        const int rn = v.t * v.h * v.w;
+        Span sp{0, row, rn, 0.0f, {}};
+        sp.feat.resize((std::size_t)rn * c.video_c);
+        for (int r = 0; r < rn; ++r) {
+          for (int ch = 0; ch < c.video_c; ++ch) {
+            sp.feat[(std::size_t)r * c.video_c + ch] =
+                v.latent[(std::size_t)ch * rn + r];
+          }
+        }
+        row += rn;
+        spans.push_back(std::move(sp));
+      }
+    }
+    spans.push_back(Span{1, L.nv, smp.audio_len,
+                         smp.t_audio >= 0.0f ? smp.t_audio : smp.t,
                          std::vector<float>(smp.audio,
                                             smp.audio + (std::size_t)
                                                 smp.audio_len * c.audio_c)});
+    {
+      int arow = L.nv + smp.audio_len;
+      for (const Sample::RefAudio& a : smp.ref_audios) {
+        spans.push_back(Span{1, arow, a.n, 0.0f,
+                             std::vector<float>(a.rows,
+                                                a.rows + (std::size_t)a.n *
+                                                             c.audio_c)});
+        arow += a.n;
+      }
+    }
     spans.push_back(Span{2, L.nv + L.na, smp.text_len, 0.0f,
                          std::vector<float>(smp.text,
                                             smp.text + (std::size_t)
@@ -2210,17 +3838,13 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
 
   mark(kPEmbed);
   // ---- the layers --------------------------------------------------------
-  const int E = c.moe_heads * c.moe_experts;
-  const int per_tok = c.moe_heads * c.top_k;
-  const std::uint64_t per_pick = 3 * gemm_flops(1, c.expert_inter, 256);
-  // A RANK's experts: El of each head's, Eloc in all, numbered head * El +
-  // e - e0 by the route; every other rank's pick goes to one DROPPED bin
-  // (Eloc), sorted with the rest and neither computed nor combined. The
-  // whole model: every pick its own, one bin an expert, as before.
-  const int El = sh.experts();
-  const int Eloc = rank ? c.moe_heads * El : E;
-  const int bins = rank ? Eloc + 1 : E;
-  const int drop = rank ? Eloc : -1;
+  const std::uint64_t per_pick = 3 * gemm_flops(1, c.expert_inter, DH);
+  // A RANK runs its own MoE heads (c local: rank_local) as the whole
+  // model runs all of them; forced picks (tests) are given for every head
+  // of the checkpoint, [tokens, moe_heads_total, k], this rank's from
+  // its first head.
+  const int fheads = c.moe_heads_total();
+  const int per_tok_f = fheads * c.top_k;
   // THE EXCHANGES (a rank): sample b's partials in lane b's buffers. A
   // handoff is encoded between encoders, into the open command buffer:
   // the lane's signal after the dispatch that wrote its partial, a wait
@@ -2303,21 +3927,60 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     add(_tp_part[lane], _tp_recv[lane], s.P, (std::size_t)n * H);
   };
   if (_keep_routes) { _kept.clear(); }
+  // LAYER TIMES (VPIPE_MAGI2_LAYER_TIMES=1): a commit and wait at each
+  // layer's end (cheap against seconds a layer), its wall time logged with
+  // the time the host spent waiting for its expert reads.
+  static const bool ltimes = [] {
+    const char* e = std::getenv("VPIPE_MAGI2_LAYER_TIMES");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  double rd_wait_ms = 0.0;
+  // Where the last early submit left the encoder: its count and the fresh
+  // buffer it went on in (split_encoder_ keeps the count) -- both the same
+  // again, nothing was encoded since.
+  std::pair<long, std::uint64_t> sent{-1, 0};
+  auto read_ok = [&](int slot) {
+    const auto t0 = std::chrono::steady_clock::now();
+    // A read not in yet: what is encoded so far goes to the GPU first, to
+    // run while the CPU waits -- at a whole streamed layer's top the held
+    // layers' tail since the last commit, in a head group's MLP its
+    // attention and routing (it sat in the open buffer until the read was
+    // in, the GPU idle; reported 2026-12-30 as the FLOP/s meter's spikes,
+    // dit-flops.h). Nothing encoded since the last commit or early submit:
+    // nothing to send.
+    if (enc.dispatch_count() > 0 &&
+        sent != std::make_pair(enc.dispatch_count(), _stream.open_buffer()) &&
+        reads[(std::size_t)slot].wait_for(std::chrono::seconds(0)) !=
+            std::future_status::ready) {
+      _flops.flush(_stream);
+      _stream.submit(enc);
+      sent = {enc.dispatch_count(), _stream.open_buffer()};
+      ++_early_submits;
+    }
+    const bool ok = reads[(std::size_t)slot].get();
+    rd_wait_ms += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+    return ok;
+  };
+  auto lt_last = std::chrono::steady_clock::now();
   int layer_pos = -1;
   for (const Layer& ly : _layers) {
     ++layer_pos;
     // The experts: held, or this layer's slot once its read is in -- one
     // read for the whole batch.
     const SharedBuffer* ex = nullptr;
-    if (ly.moe && ly.streamed) {
-      const int slot = streamed_seen % 2;
-      if (!reads[slot].get()) {
+    if (hg_layer(ly)) {
+      // (its groups' slots, taken in the MLP)
+    } else if (ly.moe && ly.streamed) {
+      const int slot = streamed_seen % K;
+      if (!read_ok(slot)) {
         join_reads();
         enc.end();
         _stream.commit().wait();
         return fail(fmt("layer {}: the experts' read failed", ly.idx)());
       }
-      ex = _slot[slot];
+      ex = _slot[(std::size_t)slot].data();
     } else if (ly.moe) {
       ex = ly.wx;
     }
@@ -2331,15 +3994,30 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
       // Attention.
       mhc_pre(ly, ly.phi_attn, ly.ab_attn);
       mark(kPMhc);
-      rms_rows(ly.m, s.Y, s.A, ly.attn_norm, H);
-      mm_proj(ly.m, s.A, ly.qkv, s.qkv);
-      // The per-head gate stays bf16: 24 outputs a row.
+      // The video's rows (every row of a shared q|k|v where all take int8)
+      // normed and quantized in one pass where the tier holds the layout.
+      const int rqa = ly.m == 1 ? r16() : spann[0];
+      const int qa =
+          fused_q(0, rqa, s.Y, s.A, ly.attn_norm, ly.m == 1 ? 0 : H,
+                  {{&ly.qkv[0], &s.qkv}})
+              ? rqa : 0;
+      rms_rows(ly.m, s.Y, s.A, ly.attn_norm, H, qa);
+      mm_proj(ly.m, s.A, ly.qkv, s.qkv, qa);
+      // The per-head gate stays bf16: 24 outputs a row. MAGI-2's is a
+      // f32 projection of the norm's output, read f32.
       for (int i = 0; i < (ly.m == 1 ? 1 : 3); ++i) {
         const int r0 = ly.m == 1 ? 0 : span0[i];
         const int rn = ly.m == 1 ? n : spann[i];
-        gm.dense(enc, s.A, (std::size_t)r0 * H * 2, ly.g,
-                 (std::size_t)(ly.m == 1 ? 0 : i) * nq * H * 2, s.g,
-                 (std::size_t)r0 * nq * 2, rn, nq, H);
+        if (rn <= 0) { continue; }
+        const std::size_t wo = (std::size_t)(ly.m == 1 ? 0 : i) * nq * H;
+        if (c.base) {
+          g32(true, s.A, (std::size_t)r0 * H * 2, H, ly.g, wo * 4, H,
+              nullptr, nullptr, 0, s.g, (std::size_t)r0 * nq * 4, nq, rn,
+              nq, H);
+        } else {
+          gm.dense(enc, s.A, (std::size_t)r0 * H * 2, ly.g, wo * 2, s.g,
+                   (std::size_t)r0 * nq * 2, rn, nq, H);
+        }
       }
       mark(kPProj);
       for (int i = 0; i < 3; ++i) {
@@ -2360,6 +4038,7 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
         enc.set_constant(8, R);
         enc.set_constant(9, c.eps);
         enc.set_constant(10, r0);
+        enc.set_constant(11, woff);
         enc.dispatch({(unsigned)(32 * (nq + nkv)), (unsigned)rn, 1},
                      {32, 1, 1});
       }
@@ -2466,12 +4145,88 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
               _sol->total_blocks()));
           _sol_routed += _sol->total_blocks();
         }
+        // SPARK-ATTN: q|k|v head-major in U as Sol's, K and V repeated to
+        // the query heads into _spark_kv, the video rows its segment, the
+        // output via the MLP's activation back to O.
+        const int nv_rows = span0[1];
+        const bool spark_here =
+            !sol_here && _spark != nullptr &&
+            layer_pos >= c.spark.dense_layers &&
+            (batch[0]->step < 0 || batch[0]->step >= c.sol_dense_steps) &&
+            n >= c.spark.min_tokens &&
+            MetalSparkAttention::supports(n, 0, nv_rows, HD) &&
+            s.U.byte_size() >= (std::size_t)(nq + 2 * nkv) * hm &&
+            s.act.byte_size() >= (std::size_t)nq * hm;
+        if (spark_here) {
+          const std::size_t want = (std::size_t)2 * nq * hm;
+          if (_spark_kv.byte_size() < want) {
+            _spark_kv = _mc->make_shared_buffer(want);
+            if (_spark_kv.empty()) {
+              perr = "Spark-Attn: no room for the repeated K / V";
+              return false;
+            }
+          }
+          enc.set_function(k.tr);
+          enc.set_buffer(0, s.qkv);
+          enc.set_buffer(1, s.U);
+          enc.set_constant(2, n);
+          enc.set_constant(3, nq + 2 * nkv);
+          enc.set_constant(4, HD);
+          enc.dispatch({(unsigned)HD, (unsigned)(nq + 2 * nkv), (unsigned)n},
+                       {(unsigned)HD, 1, 1});
+          const unsigned per = (unsigned)((std::size_t)n * HD / 4);
+          for (int kv = 0; kv < 2; ++kv) {
+            enc.set_function(k.head_repeat);
+            enc.set_buffer(0, s.U, (std::size_t)(nq + kv * nkv) * hm);
+            enc.set_buffer(1, _spark_kv, (std::size_t)kv * nq * hm);
+            enc.set_constant(2, per);
+            enc.set_constant(3, (unsigned)(nq / nkv));
+            enc.dispatch({per, (unsigned)nq, 1}, {256, 1, 1});
+          }
+          const SharedBuffer qh = s.U.subview(0, (std::size_t)nq * hm);
+          const SharedBuffer kh = _spark_kv.subview(0, (std::size_t)nq * hm);
+          const SharedBuffer vh =
+              _spark_kv.subview((std::size_t)nq * hm, (std::size_t)nq * hm);
+          SharedBuffer oh = s.act.subview(0, (std::size_t)nq * hm);
+          if (_sage != nullptr && layer_pos >= c.sage.dense_layers) {
+            sage::Config sgc = c.sage;
+            sgc.pv8 = pv8_step;
+            _spark->set_sage(_sage.get(), sgc);
+          } else {
+            _spark->set_sage(nullptr, c.sage);
+          }
+          _spark->set_sinks(&ly.sinks);
+          std::string se;
+          const bool ok = _spark->encode(enc, qh, kh, vh, oh, nq, n, HD, 0,
+                                         nv_rows, pp.scale, c.spark, &se);
+          _spark->set_sinks(nullptr);
+          if (!ok) {
+            perr = "Spark-Attn: " + se;
+            return false;
+          }
+          if (_spark->sage_engaged()) {
+            ++_n_sage;
+            if (pv8_step) { ++_n_sage_pv8; }
+          }
+          _spark->set_sage(nullptr, c.sage);
+          ++_n_spark;
+          enc.set_function(k.tr);
+          enc.set_buffer(0, oh);
+          enc.set_buffer(1, s.O);
+          enc.set_constant(2, nq);
+          enc.set_constant(3, n);
+          enc.set_constant(4, HD);
+          enc.dispatch({(unsigned)HD, (unsigned)n, (unsigned)nq},
+                       {(unsigned)HD, 1, 1});
+          // Counted dense (the meter's figure is the attention asked for).
+          _flops.attention(nq, (long long)n * n, HD);
+        }
         // SageAttention: Q and K (and V) quantized into its scratch, then
         // the attention's int8 twin over them.
-        const bool sage = !sol_here && _sage != nullptr &&
+        const bool sage = !sol_here && !spark_here && _sage != nullptr &&
                           layer_pos >= c.sage.dense_layers;
         const bool pv8 = sage && pv8_step;
-        if (sol_here) {
+        if (sol_here || spark_here) {
           // (the attention ran routed above)
         } else {
         if (sage) {
@@ -2507,16 +4262,24 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
         _flops.attention(nq, (long long)n * n, HD);
         }
       }
-      enc.set_function(k.gate);
-      enc.set_buffer(0, s.O);
-      enc.set_buffer(1, s.g);
-      enc.set_constant(2, nq);
-      enc.set_constant(3, c.head_dim);
-      enc.set_constant(4, nq);
-      enc.set_constant(5, 0);
-      enc.dispatch({(unsigned)qs, (unsigned)n, 1}, {128, 1, 1});
+      // The gate: fused into the output projection's quantizer over the
+      // rows it takes in int8, a pass of its own over the rest.
+      const int rqo = ly.m == 1 ? r16() : spann[0];
+      const int qo =
+          fused_q(1, rqo, s.O, s.O, s.g, 0, {{&ly.proj[0], &out}}) ? rqo
+                                                                   : 0;
+      if (qo < n) {
+        enc.set_function(c.base ? k.gate_f32 : k.gate);
+        enc.set_buffer(0, s.O, (std::size_t)qo * qs * 2);
+        enc.set_buffer(1, s.g, (std::size_t)qo * nq * (c.base ? 4 : 2));
+        enc.set_constant(2, nq);
+        enc.set_constant(3, c.head_dim);
+        enc.set_constant(4, nq);
+        enc.set_constant(5, 0);
+        enc.dispatch({(unsigned)qs, (unsigned)(n - qo), 1}, {128, 1, 1});
+      }
       mark(kPAttn);
-      mm_proj(ly.m, s.O, ly.proj, out);
+      mm_proj(ly.m, s.O, ly.proj, out, qo);
       mark(kPProj);
       return true;
     };
@@ -2532,33 +4295,54 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
         mark(kPMlp);
         return true;
       }
-      rms_rows(3, s.Y, s.A, ly.mlp_norm, H);
+      // The norm fused into the shared experts' quantizer (and the video
+      // slab of the modality experts', where the two take the same rows):
+      // both run here, on its codes, ahead of the routed experts.
+      const int rqm = r16();
+      const bool ms_too = rqm == spann[0];
+      int mq = 0;
+      if (ms_too ? fused_q(0, rqm, s.Y, s.A, ly.mlp_norm, H,
+                           {{&ly.sh1[0], &s.x1}, {&ly.ms1[0], &s.x2}})
+                 : fused_q(0, rqm, s.Y, s.A, ly.mlp_norm, H,
+                           {{&ly.sh1[0], &s.x1}})) {
+        mq = rqm;
+      }
+      rms_rows(3, s.Y, s.A, ly.mlp_norm, H, mq);
       gm.proj(enc, s.A, 0, ly.split[0], s.split, 0, n);
+      // The routed experts of heads [h0, h0 + hn) over every token, a
+      // chunk at a time, their weights `ex` (the heads' experts only:
+      // expert e of head h0 + hl at hl * E + e). A whole layer is one call.
+      auto run_heads = [&](const SharedBuffer* ex, int h0, int hn) {
+      const int Eg = hn * c.moe_experts;
+      const int gbins = Eg;
+      const std::size_t hd0 = (std::size_t)h0 * DH;
       for (int t0 = 0; t0 < n; t0 += s.chunk) {
         const int tn = std::min(s.chunk, n - t0);
-        const int np = tn * per_tok;
-        const int maxtiles = (np + kMaxm - 1) / kMaxm + bins;
+        const int np = tn * hn * c.top_k;
+        const int maxtiles = (np + kMaxm - 1) / kMaxm + gbins;
         const int npad = maxtiles * kMaxm;
-        // Router logits per head: [tn, 256] x gate_h [E_h, 256]^T, f32.
+        // Router logits per head: [tn, DH] x gate_h [E_h, DH]^T, f32.
+        const std::size_t aoff = ((std::size_t)t0 * Md + hd0) * 2;
+        const std::size_t boff = (std::size_t)h0 * c.moe_experts * DH * 4;
         if (_g3) {
-          g3(s.split, (std::size_t)t0 * H * 2, H, ly.rgate, 0, 256,
-             s.logits, 0, E, tn, c.moe_experts, 256, c.moe_heads, 256,
-             (long)c.moe_experts * 256, c.moe_experts);
+          g3(s.split, aoff, Md, ly.rgate, boff, DH, s.logits, 0, Eg, tn,
+             c.moe_experts, DH, hn, DH, (long)c.moe_experts * DH,
+             c.moe_experts);
         } else {
-          g32(true, s.split, (std::size_t)t0 * H * 2, H, ly.rgate, 0, 256,
-              nullptr, nullptr, 0, s.logits, 0, E, tn, c.moe_experts, 256,
-              c.moe_heads, 256, (long)c.moe_experts * 256, c.moe_experts);
+          g32(true, s.split, aoff, Md, ly.rgate, boff, DH, nullptr, nullptr,
+              0, s.logits, 0, Eg, tn, c.moe_experts, DH, hn, DH,
+              (long)c.moe_experts * DH, c.moe_experts);
         }
         enc.set_function(k.topk);
         enc.set_buffer(0, s.logits);
-        enc.set_buffer(1, ly.rbias);
+        enc.set_buffer(1, ly.rbias, (std::size_t)h0 * c.moe_experts * 4);
         enc.set_buffer(2, s.eid);
         enc.set_buffer(3, s.prob);
-        enc.set_constant(4, c.moe_heads);
+        enc.set_constant(4, hn);
         enc.set_constant(5, c.moe_experts);
         enc.set_constant(6, c.top_k);
         enc.set_constant(7, c.route_scale);
-        enc.set_constant(8, E);
+        enc.set_constant(8, Eg);
         {
           const SharedBuffer* fb = nullptr;
           for (const auto& f : _forced) {
@@ -2566,13 +4350,13 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
           }
           enc.set_buffer(9, fb != nullptr ? *fb : s.eid,
                          fb != nullptr
-                             ? (std::size_t)t0 * per_tok * 4 : 0);
+                             ? (std::size_t)t0 * per_tok_f * 4 : 0);
           enc.set_constant(10, fb != nullptr ? 1 : 0);
         }
-        enc.set_constant(11, sh.e0);
-        enc.set_constant(12, sh.e1);
         enc.set_constant(13, tn);
-        enc.dispatch({(unsigned)(32 * c.moe_heads),
+        enc.set_constant(14, fheads);
+        enc.set_constant(15, c.moe_head0 + h0);
+        enc.dispatch({(unsigned)(32 * hn),
                       (unsigned)((tn + 7) / 8 * 8), 1},
                      {32, 8, 1});
         if (_keep_routes) {
@@ -2589,10 +4373,14 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
             _kept.emplace_back(ly.idx, std::vector<int>());
             dst = &_kept.back().second;
           }
+          // [tokens, heads, k] of the checkpoint's heads, each pick at
+          // its token and head (a rank's: its own heads'; the others' -1).
+          dst->resize((std::size_t)n * per_tok_f, -1);
           for (int i = 0; i < np; ++i) {
-            // A rank's own picks back to the head's experts; the others'
-            // (its dropped bin) unknown here.
-            dst->push_back(e[i] == drop ? -1 : e[i] % El + sh.e0);
+            const int tok = i / (hn * c.top_k);
+            const int hl = i / c.top_k % hn, j = i % c.top_k;
+            (*dst)[((std::size_t)(t0 + tok) * fheads + c.moe_head0 + h0 +
+                    hl) * c.top_k + j] = e[i] % c.moe_experts;
           }
           enc = _stream.begin_compute();
         }
@@ -2603,7 +4391,7 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
           enc.set_constant(2, cnt);
           enc.dispatch({(unsigned)cnt, 1, 1}, {256, 1, 1});
         };
-        fill(s.hist, 0, bins);
+        fill(s.hist, 0, gbins);
         fill(s.tile2e, -1, maxtiles);
         fill(s.srow, -1, npad);
         fill(s.sdst, -1, npad);
@@ -2623,22 +4411,14 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
         enc.set_buffer(3, s.cursor);
         enc.set_buffer(4, s.nt);
         enc.set_buffer(5, s.items);
-        enc.set_constant(6, bins);
+        enc.set_constant(6, gbins);
         enc.set_constant(7, kMaxm);
         enc.set_constant(8, maxtiles);
         enc.set_constant(9, _nax_moe ? maxtiles : 0);
-        enc.set_constant(10, 2);
-        enc.set_constant(11, Eloc);
+        // (MAGI-2's split int8 experts take items of four tiles.)
+        enc.set_constant(10, !s.hmid.empty() ? 4 : 2);
+        enc.set_constant(11, Eg);
         enc.dispatch({1024, 1, 1}, {1024, 1, 1});
-        if (drop >= 0) {
-          // The other ranks' picks sorted into the dropped bin: its tiles
-          // off the expert kernels' grid.
-          enc.set_function(k.drop_bin);
-          enc.set_buffer(0, s.tile2e);
-          enc.set_constant(1, maxtiles);
-          enc.set_constant(2, drop);
-          enc.dispatch({(unsigned)maxtiles, 1, 1}, {256, 1, 1});
-        }
         enc.set_function(k.scatter);
         enc.set_buffer(0, s.eid);
         enc.set_buffer(1, s.boff);
@@ -2656,9 +4436,9 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
         mark(kPRoute);
         if (ly.i8) {
           // The chunk's head rows to int8, then the int8 experts.
-          const int xr = tn * c.moe_heads;
+          const int xr = tn * hn;
           enc.set_function(k.x_i8);
-          enc.set_buffer(0, s.split, (std::size_t)t0 * H * 2);
+          enc.set_buffer(0, s.split, (std::size_t)t0 * Md * 2);
           enc.set_buffer(1, s.x8);
           enc.set_buffer(2, s.xs);
           enc.set_constant(3, xr);
@@ -2682,11 +4462,136 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
           enc.set_buffer(14, ly.wqs[2]);
           enc.dispatch({(unsigned)(256 * maxtiles), 1, 1}, {256, 1, 1});
           ++_n_moe_i8;
+        } else if (c.base && _om_i8) {
+          // MAGI-2's experts IN INT8: the chunk's rows of these heads
+          // turned and quantized a scale a 256, then the W8A8 kernel over
+          // the int8 ConvRot codes -- each tensor's codes at 0, its row
+          // scales from the 256-byte boundary after hn heads' codes.
+          enc.set_function(k.om_x_i8);
+          enc.set_buffer(0, s.split, aoff);
+          enc.set_buffer(1, s.x8, hd0);
+          enc.set_buffer(2, s.xs, hd0 / 256 * 4);
+          const unsigned gpr = (unsigned)(hn * DH / 256);
+          enc.set_constant(3, gpr);
+          enc.set_constant(4, (unsigned)Md);
+          enc.set_constant(5, (unsigned)tn);
+          enc.dispatch({64u * gpr * (unsigned)tn, 1, 1}, {64, 1, 1});
+          std::size_t sat[3] = {0, 0, 0};
+          for (int j = 0; j < 3; j += 2) {
+            const std::uint64_t cb =
+                _oc_len[j] / (std::uint64_t)c.moe_heads * (std::uint64_t)hn;
+            sat[j] = (std::size_t)((cb + 255) / 256 * 256);
+          }
+          mark(kPXq);
+          if (!s.hmid.empty()) {
+            // SPLIT: gate|up + SwiGLU into h, h turned and quantized, down.
+            const unsigned I = (unsigned)c.expert_inter;
+            const bool hpass = om_h_pass_();
+            const std::size_t hq = hpass ? (std::size_t)npad * I * 2 : 0;
+            const std::size_t hsc = hq + (std::size_t)npad * I;
+            if (!hpass) {
+              // h turned and quantized in gate|up's epilogue.
+              enc.set_function(_down64 ? k.om_guh64_i8 : k.om_guh_i8);
+              enc.set_buffer(0, s.x8, hd0);
+              enc.set_buffer(1, s.xs, hd0 / 256 * 4);
+              enc.set_buffer(2, s.srow);
+              enc.set_buffer(3, s.tile2e);
+              enc.set_buffer(4, s.items);
+              enc.set_buffer(5, ex[0]);
+              enc.set_buffer(6, ex[0], sat[0]);
+              enc.set_buffer(7, s.hmid, hq);
+              enc.set_buffer(8, s.hmid, hsc);
+              enc.set_constant(9, (int)I);
+              enc.set_constant(10, hn);
+              enc.set_constant(11, hn == c.moe_heads ? 0 : c.moe_heads);
+              enc.dispatch({I / (_down64 ? 64 : 256) * 512,
+                            (unsigned)maxtiles, 1},
+                           {512, 1, 1});
+              mark(kPGu);
+            } else {
+            enc.set_function(k.om_gu_i8);
+            enc.set_buffer(0, s.x8, hd0);
+            enc.set_buffer(1, s.xs, hd0 / 256 * 4);
+            enc.set_buffer(2, s.srow);
+            enc.set_buffer(3, s.tile2e);
+            enc.set_buffer(4, s.items);
+            enc.set_buffer(5, ex[0]);
+            enc.set_buffer(6, ex[0], sat[0]);
+            enc.set_buffer(7, s.hmid);
+            enc.set_constant(8, (int)I);
+            enc.set_constant(9, hn);
+            enc.set_constant(10, hn == c.moe_heads ? 0 : c.moe_heads);
+            enc.dispatch({I / 64 * 512, (unsigned)maxtiles, 1},
+                         {512, 1, 1});
+            mark(kPGu);
+            enc.set_function(k.om_h_i8);
+            enc.set_buffer(0, s.hmid);
+            enc.set_buffer(1, s.hmid, hq);
+            enc.set_buffer(2, s.hmid, hsc);
+            enc.set_constant(3, I / 256);
+            enc.set_constant(4, I);
+            enc.set_constant(5, (unsigned)npad);
+            enc.set_buffer(6, s.tile2e);
+            enc.dispatch({64u * (I / 256) * (unsigned)npad, 1, 1},
+                         {64, 1, 1});
+            mark(kPHq);
+            }
+            enc.set_function(_down64 ? k.om_down64_i8 : k.om_down_i8);
+            enc.set_buffer(0, s.hmid, hq);
+            enc.set_buffer(1, s.hmid, hsc);
+            enc.set_buffer(2, s.sdst);
+            enc.set_buffer(3, s.prob);
+            enc.set_buffer(4, s.tile2e);
+            enc.set_buffer(5, s.items);
+            enc.set_buffer(6, ex[2]);
+            enc.set_buffer(7, ex[2], sat[2]);
+            enc.set_buffer(8, s.yexp);
+            enc.set_constant(9, (int)I);
+            enc.dispatch({(unsigned)DH / 128 * 512, (unsigned)maxtiles, 1},
+                         {512, 1, 1});
+            mark(kPDown);
+            ++_n_moe_i8;
+          } else {
+          enc.set_function(k.expert_om_i8);
+          enc.set_buffer(0, s.x8, hd0);
+          enc.set_buffer(1, s.srow);
+          enc.set_buffer(2, s.sdst);
+          enc.set_buffer(3, s.prob);
+          enc.set_buffer(4, s.tile2e);
+          enc.set_buffer(5, ex[0]);
+          enc.set_buffer(6, ex[0], sat[0]);
+          enc.set_buffer(7, ex[2]);
+          enc.set_buffer(8, s.yexp);
+          enc.set_constant(9, c.expert_inter);
+          enc.set_constant(10, hn);
+          enc.set_constant(11, hn == c.moe_heads ? 0 : c.moe_heads);
+          enc.set_buffer(12, s.xs, hd0 / 256 * 4);
+          enc.set_buffer(13, ex[2], sat[2]);
+          enc.dispatch({256u * (unsigned)maxtiles, 1, 1}, {256, 1, 1});
+          ++_n_moe_i8;
+          }
+        } else if (c.base) {
+          // MAGI-2's output-major experts: DH / 32 simdgroups a tile
+          // (8 on the matrix cores).
+          enc.set_function(_nax_moe ? k.expert_om_nax : k.expert_om);
+          enc.set_buffer(0, s.split, ((std::size_t)t0 * Md + hd0) * 2);
+          enc.set_buffer(1, s.srow);
+          enc.set_buffer(2, s.sdst);
+          enc.set_buffer(3, s.prob);
+          enc.set_buffer(4, s.tile2e);
+          enc.set_buffer(5, ex[0]);
+          enc.set_buffer(7, ex[2]);
+          enc.set_buffer(8, s.yexp);
+          enc.set_constant(9, c.expert_inter);
+          enc.set_constant(10, hn);
+          enc.set_constant(11, hn == c.moe_heads ? 0 : c.moe_heads);
+          const unsigned tg = _nax_moe ? 256u : (unsigned)DH;
+          enc.dispatch({tg * (unsigned)maxtiles, 1, 1}, {tg, 1, 1});
         } else {
           enc.set_function(_nax_moe  ? k.expert_nax
                            : _tg_moe ? k.expert_tg
                                      : k.expert);
-          enc.set_buffer(0, s.split, (std::size_t)t0 * H * 2);
+          enc.set_buffer(0, s.split, (std::size_t)t0 * Md * 2);
           enc.set_buffer(1, s.srow);
           enc.set_buffer(2, s.sdst);
           enc.set_buffer(3, s.prob);
@@ -2713,27 +4618,294 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
             enc.dispatch({(unsigned)(128 * maxtiles), 1, 1}, {128, 1, 1});
           }
         }
-        // Each pick: gate and up [256 -> I], down [I -> 256]. A rank's
-        // own picks are sorted out on the GPU; it counts its share.
-        _flops.add((std::uint64_t)np * per_pick * (std::uint64_t)El /
-                   (std::uint64_t)c.moe_experts);
+        // Each pick: gate and up [DH -> I], down [I -> DH].
+        _flops.add((std::uint64_t)np * per_pick);
         mark(kPExpert);
         enc.set_function(k.combine);
         enc.set_buffer(0, s.yexp);
         enc.set_buffer(1, s.pos);
-        enc.set_buffer(2, s.comb, (std::size_t)t0 * H * 2);
+        enc.set_buffer(2, s.comb, (std::size_t)t0 * Md * 2);
         enc.set_constant(3, c.top_k);
-        enc.set_buffer(4, s.eid);
-        enc.set_constant(5, drop);
-        enc.dispatch({256, (unsigned)(tn * c.moe_heads), 1}, {256, 1, 1});
+        enc.set_constant(6, DH);
+        enc.set_constant(7, hn);
+        enc.set_constant(8, hn == c.moe_heads ? 0 : c.moe_heads);
+        enc.set_constant(9, h0);
+        enc.dispatch({(unsigned)DH, (unsigned)(tn * hn), 1},
+                     {256, 1, 1});
         mark(kPRoute);
       }
-      gm.proj(enc, s.comb, 0, ly.merge[0], s.merge, 0, n);
-      gm.proj(enc, s.A, 0, ly.sh1[0], s.x1, 0, n);
-      mm_proj(3, s.A, ly.ms1, s.x2);
+      };
+      // AN INT8 CONVROT PACK: heads [hoff, hoff + hn) of `src` widened to
+      // bf16 into the staging set, which the bf16 kernels then read as a
+      // group's slot. `group`: `src` holds one group's parts (a slot),
+      // else a whole layer's (held, or a whole-layer slot -- the same
+      // layout). Elementwise: not metered.
+      // A 4-BIT PACK (W4A4, W4A8, NVFP4) the same way, through the
+      // fp8::Expander: each part of the group cut out of `src` (a group
+      // slot's parts each from a 256-byte boundary, a whole layer's where
+      // the load found them), a whole part (W4A8's codebook) whole.
+      auto widen4 = [&](const SharedBuffer* src, bool group, int hoff,
+                        int hn) -> bool {
+        const bool nv = c.expert_q == Config::kExpertNvfp4;
+        for (int j = 0; j < 3; ++j) {
+          if (_xc_len[j] == 0) { continue; }
+          const int np = _xp_n[j];
+          std::uint64_t at[4] = {0, 0, 0, 0};
+          if (group) {
+            std::uint64_t a = 0;
+            for (int t = 0; t < np; ++t) {
+              at[t] = a;
+              a = (a + (_xp_whole[j][t] ? _xp_head[j][t]
+                                        : _xp_head[j][t] * (std::uint64_t)_hg) +
+                   255) / 256 * 256;
+            }
+          } else {
+            for (int t = 0; t < np; ++t) { at[t] = _xp_at[j][t]; }
+          }
+          auto part = [&](int t) {
+            const std::uint64_t h = _xp_head[j][t];
+            return _xp_whole[j][t]
+                       ? src[j].subview((std::size_t)at[t], (std::size_t)h)
+                       : src[j].subview(
+                             (std::size_t)(at[t] + (std::uint64_t)hoff * h),
+                             (std::size_t)((std::uint64_t)hn * h));
+          };
+          const int kj = j == 0 ? DH : c.expert_inter;
+          const std::uint64_t rows =
+              _xp_head[j][0] * 2 / (std::uint64_t)kj * (std::uint64_t)hn;
+          const std::uint64_t ne = rows * (std::uint64_t)kj;
+          if (ne > 0xffffffffull || _xwide[j].byte_size() < ne * 2) {
+            return false;
+          }
+          const SharedBuffer cv = part(0);
+          const SharedBuffer p1 = part(1);
+          const SharedBuffer p2 = np > 2 ? part(2) : SharedBuffer{};
+          const SharedBuffer p3 = np > 3 ? part(3) : SharedBuffer{};
+          fp8::Codes cd;
+          cd.codes = &cv;
+          if (nv) {
+            cd.format = fp8::Format::kNVFP4;
+            cd.s_rel = &p1;                     // the block scales
+            cd.scale = &p2;                     // scale_2, an expert's
+            cd.scale_span =
+                (std::size_t)(rows / (std::uint64_t)hn /
+                              (std::uint64_t)c.moe_experts) *
+                (std::size_t)kj;
+            cd.qgroup = 16;
+            // ComfyUI's spelling, or ModelOpt's (expert_nv_modelopt);
+            // ModelOpt's scale_2 may be one for the stack.
+            cd.nibble_hi = !c.expert_nv_modelopt;
+            cd.swizzled = !c.expert_nv_modelopt;
+            if (c.expert_nv_scale1) { cd.scale_span = 0; }
+          } else {
+            cd.format = fp8::Format::kW4A8;
+            cd.scale = &p1;                     // a row's
+            cd.per_row = true;
+            cd.rot_group = c.expert_convrot;
+            if (c.expert_q == Config::kExpertW4A4) {
+              cd.w4a4 = true;
+            } else {
+              cd.s_rel = &p2;
+              cd.codebook = &p3;
+              cd.qgroup = c.expert_qgroup;
+            }
+          }
+          if (!k.f8x.encode(enc, cd, _xwide[j], (std::size_t)rows,
+                            (std::size_t)kj)) {
+            return false;
+          }
+        }
+        return true;
+      };
+      auto widen = [&](const SharedBuffer* src, bool group, int hoff,
+                       int hn) -> bool {
+        if (c.expert_nibbles()) { return widen4(src, group, hoff, hn); }
+        for (int j = 0; j < 3; ++j) {
+          if (_xc_len[j] == 0) { continue; }
+          const std::uint64_t ch =
+              _xc_len[j] / (std::uint64_t)c.moe_heads;   // a head's codes
+          const int kj = j == 0 ? DH : c.expert_inter;
+          const std::uint64_t sh_ = ch / (std::uint64_t)kj * 4;
+          const std::uint64_t sbase =
+              group ? ((std::uint64_t)_hg * ch + 255) / 256 * 256
+                    : _xs_at[j];
+          const std::uint64_t ne = (std::uint64_t)hn * ch;
+          if (ne > 0xffffffffull || _xwide[j].byte_size() < ne * 2) {
+            return false;
+          }
+          enc.set_function(k.i8cr);
+          enc.set_buffer(0, src[j], (std::size_t)((std::uint64_t)hoff * ch));
+          enc.set_buffer(1, _xwide[j]);
+          enc.set_constant(2, (unsigned)ne);
+          enc.set_buffer(3, src[j],
+                         (std::size_t)(sbase + (std::uint64_t)hoff * sh_));
+          enc.set_constant(4, (unsigned)kj);
+          enc.set_constant(5, (unsigned)c.expert_convrot);
+          enc.dispatch({(unsigned)((ne + 1023) / 1024 * 256), 1, 1},
+                       {256, 1, 1});
+        }
+        return true;
+      };
+      // A bf16 group (or whole layer) of hn heads in `src` converted into
+      // the int8 staging set (om_i8_experts).
+      auto om_convert = [&](const SharedBuffer* src, int hn) {
+        for (int j = 0; j < 3; j += 2) {
+          const int K = j == 0 ? DH : c.expert_inter;
+          const std::uint64_t cb =
+              _oc_len[j] / (std::uint64_t)c.moe_heads * (std::uint64_t)hn;
+          encode_om_convert_(enc, src[j], 0, _xi8[(std::size_t)j], 0,
+                             (cb + 255) / 256 * 256, cb / (std::uint64_t)K,
+                             K, j == 2 && _down64);
+        }
+      };
+      // A 4-BIT PACK's group of hn heads (from head hoff of `src`, laid
+      // out as widen4 reads it) into the int8 staging set, in the layout
+      // the int8 experts read: W4A4 / W4A8 each code its int8 code (the
+      // arithmetic the form is: exact) and the row scales copied beside
+      // them; NVFP4 (no int8 form) widened to bf16 and converted as a
+      // bf16 group is.
+      auto om_from4 = [&](const SharedBuffer* src, bool group, int hoff,
+                          int hn) -> bool {
+        if (c.expert_q == Config::kExpertNvfp4) {
+          if (!widen4(src, group, hoff, hn)) { return false; }
+          om_convert(_xwide.data(), hn);
+          return true;
+        }
+        for (int j = 0; j < 3; j += 2) {
+          if (_xc_len[j] == 0) { continue; }
+          const int np = _xp_n[j];
+          std::uint64_t at[4] = {0, 0, 0, 0};
+          if (group) {
+            std::uint64_t a = 0;
+            for (int t = 0; t < np; ++t) {
+              at[t] = a;
+              a = (a + (_xp_whole[j][t] ? _xp_head[j][t]
+                                        : _xp_head[j][t] * (std::uint64_t)_hg) +
+                   255) / 256 * 256;
+            }
+          } else {
+            for (int t = 0; t < np; ++t) { at[t] = _xp_at[j][t]; }
+          }
+          auto part = [&](int t) -> std::size_t {
+            return (std::size_t)(_xp_whole[j][t]
+                                     ? at[t]
+                                     : at[t] + (std::uint64_t)hoff *
+                                                   _xp_head[j][t]);
+          };
+          const int K = j == 0 ? DH : c.expert_inter;
+          const std::uint64_t ne =
+              _xp_head[j][0] * 2 * (std::uint64_t)hn;   // int8 codes
+          const std::uint64_t rows = ne / (std::uint64_t)K;
+          const std::uint64_t sat = (ne + 255) / 256 * 256;
+          if (ne > 0xffffffffull ||
+              _xi8[(std::size_t)j].byte_size() < sat + rows * 4) {
+            return false;
+          }
+          const bool w4 = c.expert_q == Config::kExpertW4A4;
+          enc.set_function(k.w4i8);
+          enc.set_buffer(0, src[j], part(0));
+          enc.set_buffer(1, _xi8[(std::size_t)j]);
+          enc.set_constant(2, (unsigned)ne);
+          if (w4) {
+            enc.set_buffer(3, k.unit_srel);
+            enc.set_buffer(4, k.w4a4_cb);
+            enc.set_constant(5, 0xFFFFFFFFu);
+          } else {
+            enc.set_buffer(3, src[j], part(2));
+            enc.set_buffer(4, src[j], part(3));
+            enc.set_constant(5, (unsigned)c.expert_qgroup);
+          }
+          enc.set_constant(6, 1u);
+          enc.dispatch({(unsigned)ne, 1, 1}, {256, 1, 1});
+          enc.set_function(k.cpu32);
+          enc.set_buffer(0, src[j], part(1));
+          enc.set_buffer(1, _xi8[(std::size_t)j], (std::size_t)sat);
+          enc.set_constant(2, (unsigned)rows);
+          enc.dispatch({(unsigned)rows, 1, 1}, {256, 1, 1});
+        }
+        return true;
+      };
+      if (_om_i8 && !hg_layer(ly) && c.expert_nibbles()) {
+        // Held, or a whole slot, a group of heads at a time.
+        for (int h0 = 0; h0 < c.moe_heads; h0 += _hg) {
+          if (!om_from4(ex, false, h0, _hg)) {
+            perr = fmt("layer {}: the experts' int8 conversion", ly.idx)();
+            return false;
+          }
+          run_heads(_xi8.data(), h0, _hg);
+        }
+      } else if (_om_i8 && !hg_layer(ly)) {
+        // Held (int8 already) or a pack's whole slot: read as it is; a
+        // bf16 whole slot converted first.
+        const SharedBuffer* src = ex;
+        if (ly.streamed && c.expert_q == Config::kExpertBf16) {
+          om_convert(ex, c.moe_heads);
+          src = _xi8.data();
+        }
+        run_heads(src, 0, c.moe_heads);
+      } else if (!hg_layer(ly) && c.expert_q != Config::kExpertBf16) {
+        for (int h0 = 0; h0 < c.moe_heads; h0 += _hg) {
+          if (!widen(ex, false, h0, _hg)) {
+            perr = fmt("layer {}: the experts' widening", ly.idx)();
+            return false;
+          }
+          run_heads(_xwide.data(), h0, _hg);
+        }
+      } else if (!hg_layer(ly)) {
+        run_heads(ex, 0, c.moe_heads);
+      } else {
+        // STREAMED A GROUP OF HEADS AT A TIME (MAGI-2: a layer's experts
+        // are tens of GB): each group's read into a slot under the work
+        // of the group before it, waited at the group's commit.
+        for (int h0 = 0; h0 < c.moe_heads; h0 += _hg) {
+          const int slot = unit_seen % K;
+          if (!read_ok(slot)) {
+            perr = fmt("layer {}: the experts' read failed", ly.idx)();
+            return false;
+          }
+          if (_om_i8 && c.expert_nibbles()) {
+            if (!om_from4(_slot[(std::size_t)slot].data(), true, 0, _hg)) {
+              perr = fmt("layer {}: the experts' int8 conversion",
+                         ly.idx)();
+              return false;
+            }
+            run_heads(_xi8.data(), h0, _hg);
+          } else if (_om_i8) {
+            const SharedBuffer* src = _slot[(std::size_t)slot].data();
+            if (c.expert_q == Config::kExpertBf16) {
+              om_convert(src, _hg);
+              src = _xi8.data();
+            }
+            run_heads(src, h0, _hg);
+          } else if (c.expert_q != Config::kExpertBf16) {
+            if (!widen(_slot[(std::size_t)slot].data(), true, 0, _hg)) {
+              perr = fmt("layer {}: the experts' widening", ly.idx)();
+              return false;
+            }
+            run_heads(_xwide.data(), h0, _hg);
+          } else {
+            run_heads(_slot[(std::size_t)slot].data(), h0, _hg);
+          }
+          enc.end();
+          _flops.flush(_stream);
+          auto fence = _stream.commit();
+          ++unit_seen;
+          std::string ge;
+          const bool ok = fence.wait_ok(&ge);
+          if (next_read < n_units) { read_into(next_read++); }
+          enc = _stream.begin_compute();
+          if (!ok) {
+            perr = fmt("layer {}: {}", ly.idx, ge)();
+            return false;
+          }
+        }
+      }
+      mm_proj(1, s.comb, ly.merge, s.merge);
+      mm_proj(1, s.A, ly.sh1, s.x1, mq);
+      mm_proj(3, s.A, ly.ms1, s.x2, ms_too ? mq : 0);
       swiglu(s.x1, s.a1, sh.shared(), n);
       swiglu(s.x2, s.a2, sh.ms(), n);
-      gm.proj(enc, s.a1, 0, ly.sh2[0], s.y1, 0, n);
+      mm_proj(1, s.a1, ly.sh2, s.y1);
       mm_proj(3, s.a2, ly.ms2, s.y2);
       add(s.y1, s.y2, s.y1, (std::size_t)n * H);
       add(s.merge, s.y1, out, (std::size_t)n * H);
@@ -2819,16 +4991,25 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     // nothing between layers; flushed a layer at a time, it is credited
     // as the stream's auto-split buffers retire, not all at the end.
     _flops.flush(_stream);
-    if (ly.streamed) {
+    if (ly.streamed && hg_layer(ly)) {
+      // Its groups committed and waited as they ran.
+      if (_block_cb && !_block_cb(layer_pos + 1, (int)_layers.size())) {
+        enc.end();
+        _stream.commit().wait();
+        join_reads();
+        if (err != nullptr) { err->clear(); }
+        return false;
+      }
+    } else if (ly.streamed) {
       // This layer's slot is free again once its work is done: commit,
-      // issue the read two streamed layers on into it under this layer's
+      // issue the read K streamed layers on into it under this layer's
       // GPU work, wait, and carry on in a fresh command buffer.
       enc.end();
       auto fence = _stream.commit();
       ++streamed_seen;
       std::string ge;
       const bool ok = fence.wait_ok(&ge);
-      if (next_read < (int)streamed.size()) { read_into(next_read++); }
+      if (next_read < n_units) { read_into(next_read++); }
       if (!ok) {
         join_reads();
         return fail(fmt("layer {}: {}", ly.idx, ge)());
@@ -2839,6 +5020,20 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
         return false;
       }
       enc = _stream.begin_compute();
+    }
+    if (ltimes) {
+      enc.end();
+      _stream.commit().wait();
+      enc = _stream.begin_compute();
+      const auto t = std::chrono::steady_clock::now();
+      std::fprintf(stderr, "[magi2] layer %d %s: %.0f ms, read wait %.0f ms\n",
+                   ly.idx, !ly.moe ? "dense" : ly.streamed ? "streamed"
+                                                         : "held",
+                   std::chrono::duration<double, std::milli>(t - lt_last)
+                       .count(),
+                   rd_wait_ms);
+      lt_last = t;
+      rd_wait_ms = 0.0;
     }
   }
 
@@ -2896,9 +5091,11 @@ MetalMagi2Dit::forward(const std::vector<const Sample*>& batch,
     std::string line = "[magi2] preview DiT profile (ms):";
     double all = 0.0;
     for (int i = 0; i < kPN; ++i) { all += pt[i]; }
+    _prof.clear();
     for (int i = 0; i < kPN; ++i) {
       line += fmt(" {} {:.0f} ({:.0f}%);", kPName[i], pt[i],
                   all > 0.0 ? 100.0 * pt[i] / all : 0.0)();
+      _prof.push_back({kPName[i], pt[i], pf[i]});
     }
     std::fprintf(stderr, "%s\n", line.c_str());
   }

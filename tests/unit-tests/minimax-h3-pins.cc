@@ -474,3 +474,92 @@ TEST(minimax_h3_pins, a_second_pass_is_the_rest_of_the_schedule)
     EXPECT_TRUE(ha == a2);
   }
 }
+
+// A PER-FRAME STRENGTH on a refine (DenoiseRequest::frame_strength,
+// generate-video iport 21): 1 everywhere is the plain refine bit for bit;
+// a frame at 0 comes back as its clean latent; at 0.5 between; a
+// re-noising update is refused.
+TEST(minimax_h3_pins, a_per_frame_strength_holds_its_frames)
+{
+  Rig r;
+  ASSERT_TRUE(r.load());
+  h3p::PackedLayout L;
+  ASSERT_TRUE(h3p::build_packed_sequence(
+      std::vector<int>(8, h3p::kTextTag), kLt, kLh, kLw, r.naud, 2, 2,
+      h3p::kAudioChannels, {}, &L));
+  const std::vector<double> sig = {0.8, 0.55, 0.3, 0.0};
+  const auto clean = noise_(r.vnoise.size(), 7);
+  std::vector<float> start(clean.size());
+  for (std::size_t k = 0; k < start.size(); ++k) {
+    start[k] = (float)(1.0 - sig[0]) * clean[k] +
+               (float)sig[0] * r.vnoise[k];
+  }
+  auto refine = [&](std::vector<float> strength, std::vector<float>* v,
+                    StepUpdate up = StepUpdate::kAuto,
+                    std::string* err = nullptr) {
+    std::vector<float> a = r.anoise;
+    DenoiseRequest q;
+    q.dit = r.model.get();
+    q.layout = &L;
+    q.text = &r.text;
+    q.video = v->data();
+    q.audio = a.data();
+    q.video_grid_h = kLh / 2;
+    q.video_grid_w = kLw / 2;
+    q.refine_sigmas = sig;
+    q.num_steps = (int)sig.size() - 1;
+    q.update = up;
+    q.frame_strength = std::move(strength);
+    q.refine_clean = clean.data();
+    q.refine_noise = r.vnoise.data();
+    std::string e;
+    const bool ok = denoise(q, &e);
+    if (err != nullptr) { *err = e; }
+    else if (!ok) { std::printf("  %s\n", e.c_str()); }
+    return ok;
+  };
+  const std::size_t f = (std::size_t)kRpf * r.cfg.video_patch_elems();
+  auto frame = [&](const std::vector<float>& v, int t) {
+    return std::vector<float>(v.begin() + (std::ptrdiff_t)(t * f),
+                              v.begin() + (std::ptrdiff_t)((t + 1) * f));
+  };
+  std::vector<float> plain = start;
+  ASSERT_TRUE(refine({}, &plain));
+  std::vector<float> ones = start;
+  ASSERT_TRUE(refine(std::vector<float>(kLt, 1.0f), &ones));
+  const bool same = std::memcmp(plain.data(), ones.data(),
+                                plain.size() * sizeof(float)) == 0;
+  std::vector<float> mixed = start;
+  std::vector<float> s(kLt, 1.0f);
+  s[0] = s[1] = 0.0f;
+  s[4] = 0.5f;
+  ASSERT_TRUE(refine(s, &mixed));
+  const double held0 = rel_l2_(frame(mixed, 0), frame(clean, 0));
+  const double held1 = rel_l2_(frame(mixed, 1), frame(clean, 1));
+  const double free5 = rel_l2_(frame(mixed, 5), frame(clean, 5));
+  const double half = rel_l2_(frame(mixed, 4), frame(clean, 4));
+  const double full4 = rel_l2_(frame(plain, 4), frame(clean, 4));
+  std::string why;
+  std::vector<float> rn = start;
+  const bool refused = !refine(s, &rn, StepUpdate::kRenoise, &why);
+  std::printf("[minimax_h3_pins] per-frame strength: ones == plain %s; "
+              "frames at 0 %.2e / %.2e from clean, at 0.5 %.3f, at 1 "
+              "%.3f (plain's frame 4 %.3f); renoise %s\n",
+              same ? "yes" : "NO", held0, held1, half, free5, full4,
+              refused ? why.c_str() : "ACCEPTED");
+  EXPECT_TRUE(same);
+  EXPECT_TRUE(held0 < 1e-5 && held1 < 1e-5);
+  EXPECT_TRUE(free5 > 0.05);
+  EXPECT_TRUE(half > 1e-3 && half < 0.8 * full4);
+  EXPECT_TRUE(refused);
+  // er_sde (the reference workflow's sampler): runs beside a strength,
+  // frames at 0 land on their clean latent, and it is not the Euler run.
+  std::vector<float> er = start;
+  ASSERT_TRUE(refine(s, &er, StepUpdate::kErSde));
+  const double er0 = rel_l2_(frame(er, 0), frame(clean, 0));
+  const double er_vs = rel_l2_(er, mixed);
+  std::printf("[minimax_h3_pins] er_sde with a strength: frame 0 %.2e "
+              "from clean, %.3f from the Euler run\n", er0, er_vs);
+  EXPECT_TRUE(er0 < 1e-5);
+  EXPECT_TRUE(er_vs > 1e-3);
+}

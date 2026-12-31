@@ -48,6 +48,9 @@
 #include "generative-models/minimax-h3/minimax-h3-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-reference-encoder.h"
 #include "generative-models/weight-set.h"
+#include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/shared/fp8-expand.h"
+#include "common/flex-data.h"
 
 #include <algorithm>
 #include <atomic>
@@ -57,6 +60,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -394,7 +398,10 @@ TEST(minimax_h3_vvae, each_half_loads_at_its_first_use)
               after_enc - at_load, enc, after_dec - after_enc, dec);
   EXPECT_TRUE(at_load == 0);
   EXPECT_TRUE(after_enc - at_load == enc);
-  EXPECT_TRUE(after_dec - after_enc == dec);
+  // The set holds the weights; an int8 decoder's widening scratch is the
+  // model's own buffer, booked beside them.
+  EXPECT_TRUE(after_dec - after_enc +
+                  MetalMiniMaxH3VideoVae::int8_widen_bytes(root) == dec);
 }
 
 // A SHARE OF THE DECODE (set_unit_range: a decode split between hosts)
@@ -2143,4 +2150,196 @@ TEST(minimax_h3_vvae, a_still_reports_its_own_tiles)
     EXPECT_TRUE(ended);
   }
   m->set_tile_progress(nullptr);
+}
+
+
+// COMFY-ORG's INT8 ConvRot VIDEO VAE (vae/minimax_h3_video_vae_int8_
+// convrot.safetensors: the decoder's 144 transformer linears int8 per row,
+// ConvRot g256, the rest F32 / F16) against its own DENSE TWIN -- the
+// same file with each int8 weight decoded on the host
+// (fp8::decode_tensor_bf16: un-rotated, scaled, one rounding) and stored
+// BF16. The decoder widens the codes per GEMM to the same values, so the
+// two decode BIT-IDENTICAL; the int8 file holds its booking, codes at a
+// byte. With VPIPE_MINIMAX_H3_TEST_MODEL_PATH (the released VAE) also
+// against the release: the int8 quantization's own distance.
+//
+// Env: VPIPE_MINIMAX_H3_VVAE_INT8 (the file).
+TEST(minimax_h3_vvae, an_int8_convrot_vae_decodes_as_its_dense_twin)
+{
+  namespace fs = std::filesystem;
+  const char* f8 = std::getenv("VPIPE_MINIMAX_H3_VVAE_INT8");
+  if (f8 == nullptr || !fs::is_regular_file(f8)) {
+    std::printf("[minimax_h3_vvae] VPIPE_MINIMAX_H3_VVAE_INT8 unset: "
+                "skipped\n");
+    return;
+  }
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr) { return; }
+  // ---- the twin ------------------------------------------------------
+  const fs::path twin = fs::temp_directory_path() /
+                        ("vpipe-h3-vvae-twin-" + std::to_string(std::rand()) +
+                         ".safetensors");
+  {
+    std::ifstream in(f8, std::ios::binary);
+    std::uint64_t n = 0;
+    in.read(reinterpret_cast<char*>(&n), 8);
+    std::string hdr(n, '\0');
+    in.read(hdr.data(), (std::streamsize)n);
+    ASSERT_TRUE(in.good());
+    if (!in.good()) { return; }
+    FlexData h = FlexData::from_json(hdr);
+    auto w = MetalLlamaWeights::open_model(f8);
+    ASSERT_TRUE(w.has_value());
+    if (!w.has_value()) { return; }
+    struct Out { std::string name, dtype; std::vector<std::int64_t> shape;
+                 std::vector<std::uint8_t> bytes; };
+    std::vector<Out> outs;
+    FlexData meta = FlexData::make_null();
+    int decoded = 0;
+    for (const auto& [kv, v] : h.as_object()) {
+      const std::string k(kv);
+      if (k == "__metadata__") { meta = v; continue; }
+      auto ends = [&](const char* x) {
+        const std::size_t L = std::strlen(x);
+        return k.size() > L && k.compare(k.size() - L, L, x) == 0;
+      };
+      if (ends(".comfy_quant") || ends(".weight_scale")) { continue; }
+      const auto* ti = w->info(k);
+      ASSERT_TRUE(ti != nullptr);
+      if (ti == nullptr) { return; }
+      Out o{k, ti->dtype, ti->shape, {}};
+      if (ti->dtype == "I8") {
+        std::size_t cnt = 1;
+        for (auto d : ti->shape) { cnt *= (std::size_t)d; }
+        o.dtype = "BF16";
+        o.bytes.resize(cnt * 2);
+        std::string err;
+        const bool ok = fp8::decode_tensor_bf16(
+            *w, k, reinterpret_cast<std::uint16_t*>(o.bytes.data()), cnt,
+            &err);
+        ASSERT_TRUE(ok);
+        if (!ok) {
+          std::printf("[minimax_h3_vvae] %s: %s\n", k.c_str(), err.c_str());
+          return;
+        }
+        ++decoded;
+      } else {
+        o.bytes.resize(ti->nbytes);
+        in.seekg((std::streamoff)(8 + n + ti->offset));
+        in.read(reinterpret_cast<char*>(o.bytes.data()),
+                (std::streamsize)ti->nbytes);
+      }
+      outs.push_back(std::move(o));
+    }
+    std::string js = "{";
+    if (!meta.is_null()) { js += "\"__metadata__\":" + meta.to_json(); }
+    std::uint64_t off = 0;
+    for (const Out& o : outs) {
+      if (js.size() > 1) { js += ","; }
+      js += "\"" + o.name + "\":{\"dtype\":\"" + o.dtype + "\",\"shape\":[";
+      for (std::size_t d = 0; d < o.shape.size(); ++d) {
+        js += (d > 0 ? "," : "") + std::to_string(o.shape[d]);
+      }
+      js += "],\"data_offsets\":[" + std::to_string(off) + "," +
+            std::to_string(off + o.bytes.size()) + "]}";
+      off += o.bytes.size();
+    }
+    js += "}";
+    while (js.size() % 8 != 0) { js += ' '; }
+    std::ofstream out(twin, std::ios::binary);
+    const std::uint64_t m = js.size();
+    out.write(reinterpret_cast<const char*>(&m), 8);
+    out.write(js.data(), (std::streamsize)js.size());
+    for (const Out& o : outs) {
+      out.write(reinterpret_cast<const char*>(o.bytes.data()),
+                (std::streamsize)o.bytes.size());
+    }
+    ASSERT_TRUE(out.good());
+    std::printf("[minimax_h3_vvae] twin: %d int8 weights decoded\n",
+                decoded);
+    EXPECT_TRUE(decoded == 144);
+  }
+  // ---- decodes --------------------------------------------------------
+  const int LT = 2, lh = 6, lw = 6;
+  auto decode = [&](const std::string& path, std::size_t* held,
+                    std::size_t* grown) -> std::vector<std::uint16_t> {
+    MetalMiniMaxH3VideoVae::Config c;
+    std::string err;
+    if (!MetalMiniMaxH3VideoVae::config_from_json(path, c, &err)) {
+      std::printf("[minimax_h3_vvae] %s: %s\n", path.c_str(), err.c_str());
+      return {};
+    }
+    auto ws = WeightSet::open(MetalMiniMaxH3VideoVae::resolve_vae_dir(path),
+                              nullptr);
+    if (!ws) { return {}; }
+    const std::size_t dev0 = mc->memory_budget().allocated;
+    auto m = MetalMiniMaxH3VideoVae::load(ws, mc, c);
+    if (!m) { return {}; }
+    const std::size_t lplane = (std::size_t)lh * lw;
+    std::vector<std::uint16_t> zv((std::size_t)c.z_channels * LT * lplane);
+    for (std::size_t i = 0; i < zv.size(); ++i) {
+      zv[i] = f32_to_bf16_(std::sin(0.37f * (float)i) * 0.9f);
+    }
+    SharedBuffer zb = mc->make_shared_buffer(zv.size() * 2);
+    std::memcpy(zb.contents(), zv.data(), zv.size() * 2);
+    SharedBuffer rgb = m->decode(zb, LT, lh, lw, &err);
+    if (rgb.empty()) {
+      std::printf("[minimax_h3_vvae] decode: %s\n", err.c_str());
+      return {};
+    }
+    if (held != nullptr) { *held = ws->stats().bytes; }
+    if (grown != nullptr) { *grown = mc->memory_budget().allocated - dev0; }
+    const auto* p = static_cast<const std::uint16_t*>(rgb.contents());
+    return std::vector<std::uint16_t>(p, p + rgb.byte_size() / 2);
+  };
+  std::size_t held8 = 0, grown8 = 0;
+  const auto a = decode(f8, &held8, &grown8);
+  const auto b = decode(twin.string(), nullptr, nullptr);
+  fs::remove(twin);
+  ASSERT_TRUE(!a.empty() && a.size() == b.size());
+  if (a.empty() || a.size() != b.size()) { return; }
+  std::size_t off = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) { off += a[i] != b[i]; }
+  using Half = MetalMiniMaxH3VideoVae::Half;
+  const std::size_t booked =
+      MetalMiniMaxH3VideoVae::held_bytes(f8, Half::kDecoder);
+  std::printf("[minimax_h3_vvae] int8 against its dense twin: %zu of %zu "
+              "off; decoder held %zu MB in the set + the widening scratch, "
+              "booked %zu MB (the device grew %zu MB over load + decode)\n",
+              off, a.size(), held8 >> 20, booked >> 20, grown8 >> 20);
+  EXPECT_TRUE(off == 0);
+  // The set holds the codes, row scales and the rest; the booking adds
+  // the one [16384, 2048] widening scratch.
+  EXPECT_TRUE(booked == held8 + (std::size_t)16384 * 2048 * 2 &&
+              MetalMiniMaxH3VideoVae::int8_widen_bytes(f8) ==
+                  (std::size_t)16384 * 2048 * 2);
+  // What the device grew over the load and the decode: the decoder half
+  // (booked above) and the decode's working set, which vae-decode books
+  // in its arena (decode_video_bytes).
+  {
+    MetalMiniMaxH3VideoVae::Config c8;
+    std::string e8;
+    const bool okc = MetalMiniMaxH3VideoVae::config_from_json(f8, c8, &e8);
+    const std::size_t arena =
+        okc ? MetalMiniMaxH3VideoVae::decode_video_bytes(c8, LT, lh, lw) : 0;
+    std::printf("[minimax_h3_vvae] grew %.1f MB against %.1f booked "
+                "(weights %.1f + decode %.1f)\n", grown8 / 1048576.0,
+                (booked + arena) / 1048576.0, booked / 1048576.0,
+                arena / 1048576.0);
+    EXPECT_TRUE(okc && grown8 <= booked + arena);
+  }
+  if (const char* rel = std::getenv("VPIPE_MINIMAX_H3_TEST_MODEL_PATH")) {
+    const auto r = decode(rel, nullptr, nullptr);
+    if (r.size() == a.size()) {
+      double d = 0, nn = 0;
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        const double x = bf16_to_f32_(a[i]), y = bf16_to_f32_(r[i]);
+        d += (x - y) * (x - y);
+        nn += y * y;
+      }
+      std::printf("[minimax_h3_vvae] int8 against the released VAE: rel-L2 "
+                  "%.4g\n", std::sqrt(d / std::max(nn, 1e-30)));
+    }
+  }
 }

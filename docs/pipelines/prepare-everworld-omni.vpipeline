@@ -1,0 +1,42 @@
+{
+  "id": "prepare-everworld-omni",
+  "stages": [
+    {
+      "id": "fetch-omni-turbo",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "EverWorld/EverWorld-Omni-1.0-ComfyUI",
+        "model_variant": "EverWorld/EverWorld-Omni-1.0-turbo-pruned-int8-convrot",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-omni-base",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "EverWorld/EverWorld-Omni-1.0-ComfyUI",
+        "model_variant": "EverWorld/EverWorld-Omni-1.0-pruned-int8-convrot",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "fetch-video-vae-int8",
+      "type": "model-fetch",
+      "config": {
+        "model_path": "Comfy-Org/MiniMax-H3",
+        "model_variant": "Comfy-Org/MiniMax-H3-video-vae-int8-convrot",
+        "hf_token": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

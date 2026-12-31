@@ -236,6 +236,8 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_HEADERS kandinsky-image-sr-stage.h)
   list(APPEND LOCAL_SOURCES esrgan-upscale-stage.cc)
   list(APPEND LOCAL_HEADERS esrgan-upscale-stage.h)
+  list(APPEND LOCAL_SOURCES magi2-references-stage.cc)
+  list(APPEND LOCAL_HEADERS magi2-references-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/audio-temporal-resample-stage.cc)
   list(APPEND LOCAL_HEADERS audio-video/audio-temporal-resample-stage.h)
   list(APPEND LOCAL_SOURCES audio-video/temporal-stack-stage.cc)
@@ -249,6 +251,12 @@ if(VPIPE_BUILD_APPLE_SILICON)
   list(APPEND LOCAL_HEADERS realtime-vqa-stage.h)
   list(APPEND LOCAL_SOURCES text-chat-stage.cc)
   list(APPEND LOCAL_HEADERS text-chat-stage.h)
+  list(APPEND LOCAL_SOURCES multi-chat-stage.cc)
+  list(APPEND LOCAL_SOURCES lm-media-encode.cc)
+  list(APPEND LOCAL_HEADERS lm-media-encode.h)
+  list(APPEND LOCAL_HEADERS multi-chat-stage.h)
+  list(APPEND LOCAL_SOURCES chat-context-tree.cc)
+  list(APPEND LOCAL_HEADERS chat-context-tree.h)
   list(APPEND LOCAL_SOURCES text-to-speech-stage.cc)
   list(APPEND LOCAL_HEADERS text-to-speech-stage.h)
   list(APPEND LOCAL_SOURCES generate-audio-stage.cc)
@@ -304,7 +312,16 @@ if(VPIPE_BUILD_APPLE_SILICON)
                             vision/canny-gpu.cc
                             vision/person-reid-stage.cc
                             vision/reid-family.cc
-                            vision/reid-gallery.cc)
+                            vision/reid-gallery.cc
+                            vision/shot-detect-stage.cc
+                            vision/shot-detect.cc
+                            vision/scene-cut.cc
+                            vision/camera-motion.cc
+                            vision/face-track.cc
+                            vision/face-track-stage.cc
+                            vision/apple-face-detect.mm
+                            vision/face-stitch.cc
+                            vision/face-stitch-stage.cc)
   list(APPEND LOCAL_HEADERS vision/yolo-detection-stage.h)
   list(APPEND LOCAL_HEADERS vision/depth-estimate-stage.h
                             vision/depth-pro2-model-config-stage.h
@@ -327,7 +344,16 @@ if(VPIPE_BUILD_APPLE_SILICON)
                             vision/canny-gpu.h
                             vision/person-reid-stage.h
                             vision/reid-family.h
-                            vision/reid-gallery.h)
+                            vision/reid-gallery.h
+                            vision/shot-detect-stage.h
+                            vision/shot-detect.h
+                            vision/scene-cut.h
+                            vision/camera-motion.h
+                            vision/face-track.h
+                            vision/face-track-stage.h
+                            vision/apple-face-detect.h
+                            vision/face-stitch.h
+                            vision/face-stitch-stage.h)
 endif()
 
 list(TRANSFORM LOCAL_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
@@ -336,3 +362,9 @@ list(APPEND VPIPE_SOURCES ${LOCAL_SOURCES})
 list(APPEND VPIPE_HEADERS ${LOCAL_HEADERS})
 set(VPIPE_SOURCES ${VPIPE_SOURCES} PARENT_SCOPE)
 set(VPIPE_HEADERS ${VPIPE_HEADERS} PARENT_SCOPE)
+
+# Apple Vision's face detector (face-track's fallback) is ARC.
+set_source_files_properties(
+  "${CMAKE_CURRENT_SOURCE_DIR}/vision/apple-face-detect.mm"
+  DIRECTORY ${PROJECT_SOURCE_DIR}
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

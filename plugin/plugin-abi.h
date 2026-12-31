@@ -155,6 +155,10 @@
 #define VPIPE_FEATURE_CONTENT_SCREEN    "content-screen/1"
 #define VPIPE_FEATURE_VIDEO_TURN        "video-turn/1"
 #define VPIPE_FEATURE_PERF_FLOPS        "perf-flops/1"
+// CommandStream::on_completion_timed / open_buffer (weak imports outside
+// libvpipe): a command buffer's GPU times and which buffer is open -- the
+// FLOP/s meter's per-buffer credits (generative-models/shared/dit-flops.h).
+#define VPIPE_FEATURE_COMMAND_STREAM_BUFFERS "command-stream-buffers/1"
 #define VPIPE_FEATURE_ANE_ADAPTERS      "ane-adapters/1"
 #define VPIPE_FEATURE_KERNEL_TUNING     "kernel-tuning/1"
 #define VPIPE_FEATURE_MODEL_SOURCES     "model-sources/1"
@@ -205,16 +209,24 @@
 // plugin's transport -- a Mixture of Experts' expert cache's far tier
 // (text-chat's `far_memory`).
 #define VPIPE_FEATURE_FAR_MEMORY "far-memory/1"
-// generate-video's `tensor_parallel` for MAGI-2-preview's preview DiT: a
-// share's heads its query heads, its feed-forward rows EXPERTS of each
-// MoE head's (the shared, modality and mm MLPs cut at the same fraction),
-// two partial sums a layer. A host states a rank only to a peer listing
-// this.
+// generate-video's `tensor_parallel` for MAGI-2-preview's preview DiT,
+// as an earlier build cut it: a share's feed-forward rows EXPERTS of each
+// MoE head's. RETIRED: no host lists it now (a rank cuts by MoE head,
+// below), so a host asking it finds no peer to split with -- and a share
+// cut one way is refused by name by a rank of the other.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_MAGI2 "tensor-parallel-magi2/1"
+// generate-video's `tensor_parallel` for MAGI-2-preview's preview DiT and
+// MAGI-2's (the base model's): a share's heads its query heads, its
+// feed-forward MoE HEADS (n_ffn the DiT's MoE heads), each held with
+// every one of its experts -- its rows of split_linear, its router and
+// its columns of merge_linear -- the shared, modality and mm MLPs cut at
+// the same fraction; two partial sums a layer. A host states a rank only
+// to a peer listing this.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_MAGI2_MOE_HEADS \
+  "tensor-parallel-magi2-moe-heads/1"
 // ...a rank of a MODEL-QUANTIZE PACK of it (an 8- or 4-bit compressed
-// copy): its projections widened and cut to the share, its experts the
-// share's run of each part. A pack's rank is stated only to a peer
-// listing this.
+// copy): its projections widened and cut to the share, its experts its
+// MoE heads' parts. A pack's rank is stated only to a peer listing this.
 #define VPIPE_FEATURE_TENSOR_PARALLEL_MAGI2_PACKS \
   "tensor-parallel-magi2-packs/1"
 // A MAGI-2 rank reads `checkpoint_id` (tp_extra::kCheckpointId): given,
@@ -275,6 +287,72 @@
 // where this is listed.
 #define VPIPE_FEATURE_DEPTH_ANYTHING3_PICTURE \
   "depth-anything3-picture/1"
+// MAGI-2's base model on a DiT GIVEN APART: the model config's `dit_dir`
+// (magi2-model-config's, or generate-video's own folded into it) -- a
+// .safetensors file or a folder of shards, a models-DB key too -- read in
+// place of the root's shards, the root's audio_latent_stats and parts
+// kept; claimed, planned, split (tensor-parallel-magi2-moe-heads/1) and
+// identified (tensor-parallel-checkpoint-id/1) off the given weights. An
+// older libvpipe ignores the key and reads the root's DiT -- or, on a
+// frame, finds none -- so an application names a DiT apart only where
+// this is listed.
+#define VPIPE_FEATURE_MAGI2_DIT_DIR "magi2-dit-dir/1"
+// MAGI-2 DiTs as ComfyUI and ModelOpt save them: every name under
+// `model.diffusion_model.` (single files and shards), int8_tensorwise
+// WITHOUT ConvRot (plain W8A8: a row's scale) beside the ConvRot,
+// convrot_w4a4, asym_w4a8_int8 and ComfyUI nvfp4 forms read before, and
+// NVFP4 in ModelOpt's spelling (no record, the low nibble first, block
+// scales row by row, scale_2 an expert or one) -- trunk projections and
+// expert stacks alike. Any other form refused at load by name. An older
+// libvpipe refuses these files, so an application offers them only where
+// this is listed.
+#define VPIPE_FEATURE_MAGI2_COMFY_FORMS "magi2-comfy-forms/1"
+// MAGI-2's FRAME: a root holding sand-ai/MAGI-2's README, LICENSE,
+// NOTICE, model.safetensors.index.json and audio_latent_stats.safetensors
+// and no shards (the catalogue's sand-ai/MAGI-2-frame) reads as the base
+// model's root when its DiT is given apart (magi2-dit-dir/1), and is
+// refused at load by name when it is not.
+#define VPIPE_FEATURE_MAGI2_FRAME "magi2-frame/1"
+// MAGI-2's base model with its PARTS GIVEN APART: where each part is when
+// it is not beside the checkpoint -- magi2-model-config's
+// text_encoder_dir, turbo_vae_dir, ear_vae, wan_vae, refiner_dir (the
+// family reads refiner_dir there), magi2-references' wan_vae / ear_vae,
+// the conditioner's text_encoder_dir (Qwen3.5-27B), vae-decode's
+// video_vae_dir (the turbo decoder), vae-encode's video_vae_dir (the
+// Wan2.2 VAE) and audio-vae-decode's audio_vae_dir (the EAR VAE). A part
+// named is read from there and never searched for; a path holding none
+// is refused by name, never answered from a copy beside the checkpoint.
+// An older libvpipe ignores the keys (the magi2-model-config and
+// magi2-references ones fail its config as unknown) and searches beside
+// the checkpoint only, so an application names parts apart only where
+// this is listed.
+#define VPIPE_FEATURE_MAGI2_PARTS "magi2-parts/1"
+// MiniMax-H3 reads a pruned DiT whose AdaLN curve is ANY width up to 32
+// (EverWorld-Omni's 12; Comfy-Org's 8), and its model config takes
+// `all_modes_trained` (auto | on | off): a DiT trained for every mode, on
+// which keyframes beside references (Compose2VA) default on. An older
+// libvpipe refuses a pruned file not 8 wide and ignores the key -- so on
+// a split clip a host asks it of every peer, or says
+// `keyframes_with_references` outright: a rank defaulting it off packs a
+// shorter sequence than one defaulting it on.
+#define VPIPE_FEATURE_MINIMAX_H3_EVERWORLD_OMNI "minimax-h3-everworld-omni/1"
+// MiniMax-H3's video VAE reads Comfy-Org's int8 ConvRot file (the
+// decoder's transformer projections int8 per row, widened per GEMM). An
+// older libvpipe refuses it.
+#define VPIPE_FEATURE_MINIMAX_H3_INT8_VIDEO_VAE "minimax-h3-int8-video-vae/1"
+// MiniMax-H3 Ref2VA with CodecOPSD's codec-pruned references: the
+// conditioning beat carries `row_keep` (per reference) and
+// `text_row_keep` (gen-input.h cond_sideband), and generate-video packs
+// the full layout with the dropped rows left out. An older libvpipe
+// ignores both keys and packs every row -- on a split clip every peer
+// must list this, or the ranks pack sequences of different lengths.
+#define VPIPE_FEATURE_MINIMAX_H3_CODEC_PRUNING "minimax-h3-codec-pruning/1"
+// A split MiniMax H3 clip whose share says `codec_pruning: true`
+// (tp_extra::kCodecPruning): every rank's first exchange is its pruned
+// references' keep masks, and ranks that cut different rows refuse the
+// clip. A host states the key only where every peer lists this.
+#define VPIPE_FEATURE_TENSOR_PARALLEL_CODEC_PRUNING \
+  "tensor-parallel-codec-pruning/1"
 // MiniMax-H3's keyframes and guide beside references: generate-video's
 // `keyframes_with_references` packs its first / last keyframe anchors and
 // its guide after the reference blocks of a request with references. An
@@ -376,6 +454,24 @@
 // generate-mesh, save-mesh and load-mesh. An older host refuses a U32
 // tensor, so a plugin emits one only where this is listed.
 #define VPIPE_FEATURE_MESH "mesh/1"
+// The host has the shot-detect stage (stages/vision/shot-detect-stage.h):
+// a clip's shots and their camera moves, no model. A plugin that carries
+// its own copy registers it only where this is not listed.
+#define VPIPE_FEATURE_SHOT_DETECT "shot-detect/1"
+// The host has the face-track and face-stitch stages (a face followed
+// through a clip from its pose records or the OS's face detector,
+// cropped for a refine -- each crop prompting SAM 3 for its mask -- and
+// put back through those masks), generate-video's `frame_strength`
+// (iport 21: a refine's strength a frame) and a soundtrack given (iport
+// 19) on a refine that holds its audio, in place of its silence.
+#define VPIPE_FEATURE_FACE_REFINE "face-refine/1"
+// The host's multi-chat stage serves a host's chat turns as text-chat
+// does: memory_limit_mb / expert_cache_mb / far_memory / wire_weights /
+// mtp_model / vision_model; per request stream_speed,
+// stream_answer_only, disable_thinking and reasoning_effort; the `save`
+// and `restore` commands; its holdings counted in other launches' plans
+// while its graph runs.
+#define VPIPE_FEATURE_MULTI_CHAT_HOST "multi-chat-host/1"
 
 #ifdef __cplusplus
 namespace vpipe { class VpipePluginContext; }

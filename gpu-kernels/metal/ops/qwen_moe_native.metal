@@ -341,6 +341,7 @@ kernel void qwen_native_moe_up_fused(
     const device T* gb [[buffer(20)]],
     device T* gout [[buffer(21)]],            // [M]
     constant int& M [[buffer(22)]], constant int& G [[buffer(23)]],
+    constant int& grp [[buffer(24)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -348,6 +349,61 @@ kernel void qwen_native_moe_up_fused(
   const int np = M * topk;
   const int z = (int)tg.x;
   const int f0 = ((int)tg.y * 4 + (int)sg) * 2;
+  if (z < np && grp != 0) {
+    // BY EXPERT: the first pair of an expert runs every pair of it, up to
+    // 8 at a time, each sub-block's weights read once for them (the later
+    // pairs' columns exit) -- each pair's sums the ones above: the same
+    // loads and adds in the same order.
+    if (f0 >= I) { return; }
+    const long e = slot[z];
+    for (int q = 0; q < z; ++q) {
+      if (slot[q] == e) { return; }
+    }
+    const uint tG = kXgSet ? kXg : tg_, tU = kXuSet ? kXu : tu_;
+    const long rg = row_bytes(tG, H), ru = row_bytes(tU, H);
+    int q = z;
+    while (q < np) {
+      int ps[8];
+      int k = 0;
+      for (; q < np && k < 8; ++q) {
+        if (slot[q] == e) { ps[k++] = q; }
+      }
+      float g[8][2], u[8][2];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        g[i][0] = g[i][1] = u[i][0] = u[i][1] = 0.0f;
+      }
+      for (int sb = (int)lane; sb < H / 32; sb += 32) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (i >= k) { break; }
+          const device T* xr = x + (long)(ps[i] / topk) * H;
+          float4 xv[8];
+          const float xs = qn_load_x32(xr + sb * 32, xv);
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            const int f = f0 + r;
+            if (f >= I) { break; }
+            g[i][r] += qn_ndot32(tG, wg + e * cwg + f * rg, sb, tab, xv, xs);
+            u[i][r] += qn_ndot32(tU, wu + e * cwu + f * ru, sb, tab, xv, xs);
+          }
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (i >= k) { break; }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          const float gg = simd_sum(g[i][r]), uu = simd_sum(u[i][r]);
+          const int f = f0 + r;
+          if (lane == 0 && f < I) {
+            act[(long)ps[i] * I + f] = (T)((gg / (1.0f + exp(-gg))) * uu);
+          }
+        }
+      }
+    }
+    return;
+  }
   if (z < np) {
     if (f0 >= I) { return; }
     const uint tG = kXgSet ? kXg : tg_, tU = kXuSet ? kXu : tu_;

@@ -55,6 +55,9 @@ were handed on as probabilities.
 | `max_instances` | 16 | a prompted model: at most this many instances a picture, the best by score (1-200). The plan books this many masks |
 | `i8_gemm`, `i8_gemm_tier` | off, accurate | the backbone's projections on the int8 tiers (matrix cores only) |
 | `sage_attn`, `sage_pv8` | off | the backbone's attention in int8 (matrix cores only) |
+| `ane_ffn`, `ane_qkv` | off | SAM 3: the ViT's feed-forward (and with `ane_qkv` its q / k / v) split by rows between the GPU and the Neural Engine. For an M4-class Mac |
+| `ane_rows` | 0 | the ANE's share of each split's rows, in whole 2048-row chunks; 0 balances from measured times |
+| `ane_int8`, `ane_int8_tier` | off, token | with both ANE keys: the q / k / v module in int8 (lossy; macOS 26) |
 | `autotune` | true | false: the int8 accurate tier times nothing, so a run repeats bit for bit |
 
 ## Sapiens 2 matting
@@ -155,8 +158,16 @@ reference: 0.10).
 On a base M6 (matrix cores) every figure is the same to within a few
 hundredths.
 
-**Speed and memory.** About 1.0 s a picture on the M4 Pro (6.1 TFLOP at
-~6 TFLOP/s; most of it is the ViT), 0.57 s on a base M6. 1.6 GB of weights (f16). The working set is about 0.75 GB
+**Speed and memory.** About 0.9 s a picture on the M4 Pro (5.6 TFLOP at
+~6.5 TFLOP/s), 0.57 s on a base M6, 0.10 s on an M5 Ultra. Whatever the
+picture's size it is resized to 1008 x 1008, so a 512-pixel crop costs
+what a whole frame does. The ViT is ~96% of the work: on the M4 Pro its
+MLP is 46% of a picture, its q / k / v and output projections 21%, its
+attention 13%, all at the GPU's GEMM rate (`VPIPE_SAM3_PROFILE=1` prints
+the sections; each is a commit and wait, so the total runs ~10% long).
+Each fc1 runs with its exact GELU in the GEMM's own pass, and each
+residual add with the LayerNorm after it (`VPIPE_SAM3_NO_FUSE=1` the
+A/B: 5% on the M4 Pro, within noise on the Ultra). 1.6 GB of weights (f16). The working set is about 0.75 GB
 plus the masks at the picture's size: `max_instances` x H x W x 4
 bytes. A 42 MP photo at the default 16 is ~2.7 GB of masks; it ran in
 1.5 s with an 8.4 GB peak.
@@ -175,6 +186,23 @@ the ViT's block projections on the int8 tiers; `sage_attn` / `sage_pv8`
 its attention and the DETR encoder's. On a base M6 every tier stays
 inside the reference's bf16 distance on every stage, and a picture took
 559 ms in f16, 409 ms on `token` with SageAttention and its int8 P*V.
+On an M5 Ultra: 102 ms in f16, 90 on `token`, 89 adding SageAttention
+(its attention is already fast there at 5,184 tokens); `token` with
+SageAttention and P*V reads 0.84-0.93x the reference's bf16 distance.
+
+**The Neural Engine** (`ane_ffn`, `ane_qkv`; an M4-class Mac). Each ViT
+layer's feed-forward -- one module with the exact GELU and its biases --
+and its fused q / k / v -- a matmul module, the biases added on the GPU --
+are split by rows: the ANE takes the tail rows while the GPU runs the
+rest, the next layer's q / k / v weights staged under this layer's
+attention. Both modules are one CoreML claim (~200 MB at 2048-row
+chunks), granted at load. On the M4 Pro the balancer settles at 2048 of
+5,184 rows a layer; 39 face crops took 33.9 s on the GPU alone, 27.8-28.8
+with the feed-forward split, 25.3-27.0 with q / k / v too (0.65-0.69 s a
+crop, 1.31-1.40x the GPU before the fusions); the ViT 0.35-0.39x the
+reference's bf16 distance as on the GPU, the same instances. On an M5 it
+is a loss -- pinned at half, a forward 347-423 ms against 102 -- and left
+on auto the balancer keeps the GPU there.
 
 ### Tracking objects
 

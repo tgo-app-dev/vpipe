@@ -20,6 +20,7 @@
 #include "generative-models/magi2/magi2-family.h"
 #include "generative-models/magi2/magi2-layout.h"
 #include "generative-models/magi2/magi2-text.h"
+#include "generative-models/magi2/magi2-references.h"
 #include "common/perf-scope.h"
 #include "common/vpipe-format.h"
 #include "interfaces/session-context-intf.h"
@@ -989,6 +990,12 @@ encoder_config_moss_image_(const SessionContextIntf* s,
   return c;
 }
 
+// MAGI-2 (the base model): the chat turn around the prompt -- the rules,
+// the labels, the template's markers -- at most this many tokens. MEASURED
+// 63 with no references (a 12-token prompt makes a 75-token turn); the
+// rest is room for reference labels.
+constexpr int kMagi2BaseTurnTokens = 512;
+
 // MAGI-2-preview: Qwen3.5-27B, the VL model's text stack (weights under
 // `model.language_model.`, the vision tower beside it unread), read
 // through the LM's own config mapping as MOSS-Image's hybrid is; tapped,
@@ -1040,6 +1047,18 @@ magi2_encoder_resident_bytes_(const std::string& enc_dir,
     if (const auto* ti = w->info(nm)) { t += (std::size_t)ti->nbytes; }
   }
   return t;
+}
+
+// MAGI-2 (the base model): the same encoder as the preview's
+// (Qwen3.5-27B, hidden_states[-3]), its prompt one chat turn of up to
+// 16384 prompt tokens behind the release's fixed rules and labels.
+genai::MetalQwenModel::Config
+encoder_config_magi2_base_(const SessionContextIntf* s,
+                           const std::string& enc_dir)
+{
+  genai::MetalQwenModel::Config c = encoder_config_magi2_(s, enc_dir);
+  c.max_seq = genai::magi2::kBaseMaxPromptTokens + kMagi2BaseTurnTokens;
+  return c;
 }
 
 genai::MetalQwenModel::Config encoder_config_qie_()
@@ -1465,6 +1484,18 @@ DiffusionConditionerStage::load_dinov2_(metal_compute::MetalCompute* mc,
   return true;
 }
 
+genai::magi2::BaseParts
+DiffusionConditionerStage::magi2_parts_(const std::string& root) const
+{
+  genai::magi2::BaseParts p;
+  if (_h3_parts.text_encoder.empty() || !genai::magi2::is_base_root(root)) {
+    return p;
+  }
+  const std::string r = resolve_model_dir(session(), _h3_parts.text_encoder);
+  p.text_encoder = r.empty() ? _h3_parts.text_encoder : r;
+  return p;
+}
+
 bool
 DiffusionConditionerStage::load_encoder_(metal_compute::MetalCompute* mc)
 {
@@ -1609,6 +1640,8 @@ DiffusionConditionerStage::load_encoder_(metal_compute::MetalCompute* mc)
           ? encoder_config_moss_image_(session(), _enc_cfg_dir)
       : _family == "magi2"
           ? encoder_config_magi2_(session(), _enc_cfg_dir)
+      : _family == "magi2-base"
+          ? encoder_config_magi2_base_(session(), _enc_cfg_dir)
       : _profile != nullptr ? encoder_config_profile_(_profile)
       : encoder_config_krea2_();
   // A family with a content screen GENERATES on these weights, so the
@@ -1718,7 +1751,7 @@ DiffusionConditionerStage::load_encoder_(metal_compute::MetalCompute* mc)
       // text_encoder): the slots serve no pack of a hybrid, and the
       // pinned prefix is retired, so the pack loads RESIDENT -- claimed
       // at what it holds (magi2_encoder_resident_bytes_).
-      if (_family == "magi2") {
+      if (_family == "magi2" || _family == "magi2-base") {
         ecfg.stream_layers = false;
         ecfg.pin_frac = 0.0;
         session()->info(fmt(
@@ -1879,6 +1912,7 @@ DiffusionConditionerStage::reset_run_state()
   // run's selection.
   _model_latched    = false;
   _model_cfg        = FlexData{};
+  _magi2_groups     = FlexData{};
   // Every generation input starts over, and so does what it held: a
   // relaunched graph with no negative wired must not inherit the last
   // run's negative prompt.
@@ -1937,6 +1971,14 @@ DiffusionConditionerStage::resolve_component_dirs_(std::string* enc_out,
     const std::string e =
         genai::MiniMaxH3TextEncoder::resolve_encoder_dir(root);
     if (!e.empty() && e != root) { enc = e; }
+  }
+  // MAGI-2's (the base model) is found beside its transformer or in the
+  // models directory.
+  if (genai::magi2::is_base_root(root)) {
+    genai::magi2::BaseLayout bl;
+    if (genai::magi2::resolve_base_layout(root, magi2_parts_(root), &bl)) {
+      enc = bl.text_encoder;
+    }
   }
   // MiniMax-H3-Image's is MiniMax-H3's, outside its root -- claimed where
   // it is, or the plan counts a 62 GB encoder as nothing.
@@ -2029,9 +2071,13 @@ DiffusionConditionerStage::declare_resources() const
   std::vector<ResourceClaim> out;
   // MAGI-2's encoder as a pack loads resident (see init): claimed at what
   // it holds, its floor the same.
-  const bool magi2_root =
+  const bool magi2_base =
       !enc.empty() &&
-      genai::magi2::is_root(resolve_model_dir(session(), _hf_dir));
+      genai::magi2::is_base_root(resolve_model_dir(session(), _hf_dir));
+  const bool magi2_root =
+      magi2_base ||
+      (!enc.empty() &&
+       genai::magi2::is_root(resolve_model_dir(session(), _hf_dir)));
   const std::size_t magi2_pack =
       magi2_root && magi2_encoder_packed_(enc)
           ? magi2_encoder_resident_bytes_(
@@ -2090,7 +2136,12 @@ DiffusionConditionerStage::declare_resources() const
     auto* svc = session() != nullptr ? session()->services() : nullptr;
     auto* mc = svc != nullptr ? svc->metal_compute() : nullptr;
     const bool mma = mc != nullptr && mc->supports_matrix_cores();
-    const std::int64_t n = genai::magi2::kMaxTextTokens;
+    // MAGI-2's turn (the base model): the prompt at its cap behind the
+    // rules; the preview's: its 7000 tokens.
+    const std::int64_t n =
+        magi2_base
+            ? genai::magi2::kBaseMaxPromptTokens + kMagi2BaseTurnTokens
+            : genai::magi2::kMaxTextTokens;
     const bool dense =
         w.has_value() && genai::MetalQwenModel::dense_checkpoint(
                              *w, ec.weight_prefix + "layers.");
@@ -2154,7 +2205,8 @@ DiffusionConditionerStage::declare_memory() const
   if (enc.empty()) { return m; }
   // MAGI-2's encoder as a pack: resident, at what it holds.
   const std::size_t magi2_pack =
-      genai::magi2::is_root(resolve_model_dir(session(), _hf_dir)) &&
+      (genai::magi2::is_root(resolve_model_dir(session(), _hf_dir)) ||
+       genai::magi2::is_base_root(resolve_model_dir(session(), _hf_dir))) &&
               magi2_encoder_packed_(enc)
           ? magi2_encoder_resident_bytes_(
                 enc, encoder_config_magi2_(session(), enc).weight_prefix)
@@ -2570,6 +2622,33 @@ DiffusionConditionerStage::ensure_loaded_()
         genai::MiniMaxH3TextEncoder::resolve_encoder_dir(from);
     if (!enc.empty() && enc != root) { _enc_dir = enc; }
   }
+  // MAGI-2 (the base model): its encoder is Qwen3.5-27B, beside the
+  // transformer's directory or in the models directory
+  // (magi2::resolve_base_layout); a tokenizer alone does not count.
+  if (_family == "magi2-base") {
+    genai::magi2::BaseLayout bl;
+    const genai::magi2::BaseParts given = magi2_parts_(root);
+    if (!given.text_encoder.empty() &&
+        (!genai::magi2::resolve_base_layout(root, given, &bl) ||
+         bl.text_encoder.empty())) {
+      session()->error(fmt(
+          "DiffusionConditionerStage('{}'): text_encoder_dir '{}' holds no "
+          "Qwen3.5-27B (a folder with model.safetensors.index.json); "
+          "inert", this->id(), given.text_encoder));
+      return;
+    }
+    if (!genai::magi2::resolve_base_layout(root, given, &bl) ||
+        bl.text_encoder.empty()) {
+      session()->error(fmt(
+          "DiffusionConditionerStage('{}'): MAGI-2 conditions on "
+          "Qwen3.5-27B, which is neither beside '{}' (text_encoder/) nor "
+          "in the models directory (Qwen/Qwen3.5-27B, with its weights); "
+          "fetch it or name its folder in text_encoder_dir; inert",
+          this->id(), root));
+      return;
+    }
+    _enc_dir = bl.text_encoder;
+  }
   // The config and tokenizer are the release's; the WEIGHTS may be named
   // apart (`encoder_dir`) -- a Draw Things .ckpt, presented under the
   // release's names by MetalLlamaWeights. Not VOSR's, whose encoder_dir
@@ -2665,6 +2744,8 @@ DiffusionConditionerStage::ensure_loaded_()
       : _family == "z-image" ? "Qwen3 dense"
       : _family == "moss-image" ? "Qwen3.5 hybrid, final norm"
       : _family == "magi2" ? "Qwen3.5 hybrid, hidden_states[-3]"
+      : _family == "magi2-base"
+          ? "Qwen3.5 hybrid, hidden_states[-3], the prompt's rows"
       : _family == "minimax-h3"
           ? (_h3_enc && _h3_enc->has_connector()
                  ? "Qwen3-VL, 5 taps through P-H3-Image's connector"
@@ -2951,7 +3032,94 @@ single_tap_(const std::string& family, const FlexData* profile)
          family == "boogu-image" || family == "wan" ||
          family == "minimax-h3" || family == "qwen-image-21" ||
          family == "z-image" || family == "moss-image" ||
-         family == "magi2";
+         family == "magi2" || family == "magi2-base";
+}
+
+// MAGI-2's references for the text encoder (magi2-references.h): every
+// visual group prepared as Qwen3.5's processor would and run through the
+// vision tower (loaded at the first reference, kept with the encoder).
+bool
+DiffusionConditionerStage::magi2_references_(
+    metal_compute::MetalCompute* mc,
+    std::vector<genai::magi2::BaseReference>* refs,
+    std::vector<genai::MetalQwenVisionEncoder::Result>* vis) const
+{
+  namespace R = genai::magi2::refs;
+  using K = genai::magi2::BaseReference::Kind;
+  if (_magi2_groups.is_null()) { return true; }
+  const FFmpegLibraries* libs = session()->services()->ffmpeg_libraries();
+  std::vector<R::Group> groups;
+  std::string err;
+  if (!R::parse_groups(libs, _magi2_groups, &groups, &err)) {
+    session()->warn(fmt("DiffusionConditionerStage('{}'): {}", this->id(),
+                        err));
+    return false;
+  }
+  if (groups.empty()) { return true; }
+  if (!_vision3) {
+    genai::ModelLoader loader(session());
+    const auto mcfg = loader.load_config(_enc_cfg_dir);
+    if (!mcfg.has_value()) {
+      session()->warn(fmt("DiffusionConditionerStage('{}'): MAGI-2's text "
+                          "encoder config did not parse; references need "
+                          "its vision tower", this->id()));
+      return false;
+    }
+    auto vcfg = genai::MetalQwenVisionEncoder::config_from(*mcfg);
+    vcfg.weight_prefix = "model.visual.";
+    vcfg.use_bf16 = true;    // the release runs the encoder bf16
+    _vision3 = genai::MetalQwenVisionEncoder::load(_enc_dir, mc, vcfg);
+    if (!_vision3) {
+      session()->warn(fmt("DiffusionConditionerStage('{}'): MAGI-2's "
+                          "vision tower failed to load", this->id()));
+      return false;
+    }
+    _vision3->set_session(session());
+  }
+  const auto& vc = _vision3->config();
+  const int factor = vc.patch_size * vc.spatial_merge;
+  vis->resize(groups.size());
+  for (std::size_t i = 0; i < groups.size(); ++i) {
+    const R::Group& g = groups[i];
+    genai::magi2::BaseReference b;
+    if (g.image.empty() && g.video.empty()) {
+      b.kind = K::kAudio;
+      refs->push_back(b);
+      continue;
+    }
+    std::vector<std::uint8_t> rgb;
+    int H = 0, W = 0, F = 1;
+    double fps = 0.0;
+    const bool ok =
+        !g.image.empty()
+            ? R::qwen_image(libs, g.image, factor, vc.min_pixels,
+                            vc.max_pixels, &rgb, &H, &W, &err)
+            : R::qwen_video_frames(libs, g.video, factor, vc.temporal_patch,
+                                   vc.video_min_pixels, vc.video_max_pixels,
+                                   &rgb, &F, &H, &W, &fps, &err);
+    if (!ok) {
+      session()->warn(fmt("DiffusionConditionerStage('{}'): reference {}: "
+                          "{}", this->id(), i + 1, err));
+      return false;
+    }
+    auto r = !g.image.empty() ? _vision3->encode(rgb.data(), H, W)
+                              : _vision3->encode_video(rgb.data(), F, H, W);
+    if (r.n_tokens <= 0) {
+      session()->warn(fmt("DiffusionConditionerStage('{}'): reference {} "
+                          "failed in the vision tower", this->id(), i + 1));
+      return false;
+    }
+    b.kind = !g.image.empty() ? K::kImage : K::kVideo;
+    b.mh = r.grid_h / vc.spatial_merge;     // the patches' grid, merged
+    b.mw = r.grid_w / vc.spatial_merge;
+    b.cells = r.grid_t;
+    if (b.kind == K::kVideo) {
+      b.cell_seconds = genai::magi2::base_cell_seconds(F, fps);
+    }
+    (*vis)[i] = std::move(r);
+    refs->push_back(b);
+  }
+  return true;
 }
 
 SharedBuffer
@@ -3965,7 +4133,85 @@ DiffusionConditionerStage::encode_(const std::string& text, const char* which,
     return taps;
   }
 
-  if (_family == "magi2") {
+  if (_family == "magi2-base" && !_magi2_refine_encode) {
+    // MAGI-2 (the release's inference/model/text_encoder.py, read): one
+    // user turn -- its fixed rules, then "User Prompt:\n" and the prompt
+    // tokenized apart -- through the whole stack, and the condition is
+    // hidden_states[-3] (the UN-NORMED output of the third-to-last
+    // layer) at the PROMPT's rows: from the token after the label's "\n"
+    // to the turn's end (<|im_end|>\n in).
+    // REFERENCES (R2V): each group named on the prompt object, in order
+    // -- a picture or a clip shown to Qwen3.5's vision tower as its
+    // processor would (a clip a block a pair of frames, each behind its
+    // timestamp), a soundtrack named only -- and the turn then runs with
+    // the 3-D rotary positions of get_rope_index.
+    const int NL = _encoder->config().n_layers;
+    std::vector<genai::magi2::BaseReference> refs;
+    std::vector<genai::MetalQwenVisionEncoder::Result> vis;
+    if (!magi2_references_(mc, &refs, &vis)) { return {}; }
+    genai::magi2::BasePrompt bp;
+    std::string perr;
+    if (!genai::magi2::base_prompt(*_tokenizer, text, refs, &bp, &perr)) {
+      session()->warn(fmt("DiffusionConditionerStage('{}'): {}", this->id(),
+                          perr));
+      return {};
+    }
+    const int n = (int)bp.ids.size();
+    const int p0 = bp.prompt_start;
+    if (p0 <= 0 || p0 >= n) { return {}; }
+    SharedBuffer x = embed_rows_(bp.ids);
+    if (x.empty()) { return {}; }
+    // Each cell's rows over its pads.
+    for (const auto& sl : bp.slots) {
+      const auto& r = vis[(std::size_t)sl.ref];
+      if (r.embeddings.empty() || r.out_hidden != EH) { return {}; }
+      const auto* vt = static_cast<const std::uint16_t*>(
+                           r.embeddings.contents()) +
+                       (std::size_t)sl.cell * sl.count * EH;
+      auto* xh = static_cast<std::uint16_t*>(x.contents()) +
+                 (std::size_t)sl.row0 * EH;
+      if (r.is_bf16) {
+        std::memcpy(xh, vt, (std::size_t)sl.count * EH * 2);
+      } else {
+        for (std::size_t k = 0; k < (std::size_t)sl.count * EH; ++k) {
+          _Float16 hf;
+          std::memcpy(&hf, &vt[k], 2);
+          xh[k] = f32_to_bf16_((float)hf);
+        }
+      }
+    }
+    vis.clear();
+    genai::ContextManager* cm = _encoder->context_manager();
+    const genai::ContextId cid = cm->acquire_root();
+    SharedBuffer taps;
+    {
+      PerfAuxScope _perf(session(), kPerfLaneLLM, kGvidLlmDitText,
+                         kPerfLlmDitTextBegin, (std::uint64_t)n);
+      const std::vector<int> tap{NL - genai::magi2::kBaseTapFromEnd};
+      taps = bp.slots.empty()
+                 ? _encoder->forward_embeddings_taps(cid, x, n, tap, 0,
+                                                     nullptr)
+                 : _encoder->forward_embeddings_taps_mrope(
+                       cid, x, n, bp.positions, tap, 0, nullptr);
+    }
+    cm->release(cid);
+    if (taps.empty()) { return {}; }
+    const int rows = n - p0;
+    SharedBuffer out = mc->make_shared_buffer((std::size_t)rows * EH * 2);
+    if (out.empty()) { return {}; }
+    std::memcpy(out.contents(),
+                static_cast<const std::uint8_t*>(taps.contents()) +
+                    (std::size_t)p0 * EH * 2,
+                (std::size_t)rows * EH * 2);
+    n_real_out = rows;
+    session()->log_debug(fmt(
+        "DiffusionConditionerStage('{}'): [{}] magi2-base -> [{}, {}] bf16 "
+        "(of a {}-token turn; layer {} of {}, un-normed)", this->id(), which,
+        rows, EH, n, NL - genai::magi2::kBaseTapFromEnd, NL));
+    return out;
+  }
+
+  if (_family == "magi2" || _magi2_refine_encode) {
     // MAGI-2-preview (the release's qwen35.py and inference_engine.py,
     // read): the RAW prompt -- a JSON caption turned into its compact
     // markdown -- every CJK character its own pre-token, at most 7000
@@ -5350,6 +5596,16 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
     if (took == Took::kFresh) {
       const auto* fp = dynamic_cast<const FlexDataPayload*>(pb.get());
       _prompt = fp != nullptr ? flex_text_(fp->data) : std::string();
+      // MAGI-2's reference groups ride the prompt object (magi2-references
+      // forwards them), read fresh every beat.
+      _magi2_groups = FlexData();
+      if (fp != nullptr && fp->data.is_object()) {
+        FlexData d = fp->data;
+        auto o = d.as_object();
+        if (o.contains(beat::kReferences)) {
+          _magi2_groups = o.at(beat::kReferences);
+        }
+      }
       _allow_empty =
           fp != nullptr && flex_flag_(fp->data, beat::kAllowEmpty);
       if (fp != nullptr && flex_flag_(fp->data, beat::kBatch)) {
@@ -5421,6 +5677,19 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
           "DiffusionConditionerStage('{}'): MAGI-2 takes one picture; the "
           "first of the {} wired is the clip's", this->id(), n_img));
       n_img = 1;
+    }
+  } else if (_family == "magi2-base") {
+    // MAGI-2's first frame goes to generate-video's ref port (through a
+    // vae-encode), never to the text encoder; its REFERENCES (pictures,
+    // clips, soundtracks) come as groups on the prompt object, from a
+    // magi2-references stage -- a picture on ref_image is not one.
+    if (_n_ref > 0 && !_said_magi2_refs) {
+      _said_magi2_refs = true;
+      session()->warn(fmt(
+          "DiffusionConditionerStage('{}'): MAGI-2 does not read pictures "
+          "on ref_image: a first frame goes through vae-encode to "
+          "generate-video's ref port, references through a "
+          "magi2-references stage", this->id()));
     }
   } else if (_family == "ideogram46") {
     // Ideogram 4.6 edits from the pictures' LATENTS (vae-encode ->
@@ -5515,15 +5784,24 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
   // it with no pictures).
   const bool ideo_neg = _family == "ideogram46" && ctx.num_oports() > 1 &&
                         ctx.has_consumers(1);
+  // MAGI-2 (the base): oport1 wired is a graph that may REFINE with the
+  // preview's refiner, whose conditioning is the preview's -- the raw
+  // prompt and the release's negative, encoded the preview's way -- and
+  // goes out as one beat, [prompt rows | negative rows]
+  // (magi2::kRefineRows on the base beat says where it splits).
+  const bool magi2_refine = _family == "magi2-base" &&
+                            ctx.num_oports() > 1 && ctx.has_consumers(1);
   const bool emit_neg =
       _family == "fibo2"
           ? fibo2_neg
       : _family == "ideogram46"
           ? ideo_neg
+      : _family == "magi2-base"
+          ? magi2_refine
           : !_negative_prompt.empty()
                 || (_grounded_negative && n_img > 0 && !vtok.empty())
                 || _family == "moss-image" || _family == "magi2";
-  size_encoder_residency_(emit_neg ? 2 : 1);
+  size_encoder_residency_(magi2_refine ? 3 : emit_neg ? 2 : 1);
 
   int n_real = 0;
   SharedBuffer cond = encode_(prompt, "prompt", n_real, vtok, n_img);
@@ -5555,7 +5833,40 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
   // encode_prompt(negative_prompt) is shown no pictures, even for an
   // edit, and cleans nothing -- and defaults to the null caption it was
   // trained with.
-  if (emit_neg) {
+  int magi2_refine_rows = 0;
+  if (emit_neg && magi2_refine) {
+    int n_pos = 0, n_neg = 0;
+    _magi2_refine_encode = true;
+    SharedBuffer pc = encode_(prompt, "refine prompt", n_pos,
+                              SharedBuffer{}, 0);
+    SharedBuffer nc =
+        pc.empty() ? SharedBuffer{}
+                   : encode_(_negative_prompt.empty()
+                                 ? genai::magi2::negative_prompt()
+                                 : _negative_prompt,
+                             "refine negative", n_neg, SharedBuffer{}, 0);
+    _magi2_refine_encode = false;
+    if (pc.empty() || nc.empty()) {
+      session()->warn(fmt("DiffusionConditionerStage('{}'): the refine's "
+                          "conditioning failed to encode; the clip cannot "
+                          "be refined", this->id()));
+    } else {
+      const std::size_t row = (std::size_t)_enc_hidden * 2;
+      SharedBuffer both =
+          mc->make_shared_buffer((std::size_t)(n_pos + n_neg) * row);
+      if (!both.empty()) {
+        std::memcpy(both.contents(), pc.contents(), (std::size_t)n_pos * row);
+        std::memcpy(static_cast<std::uint8_t*>(both.contents()) +
+                        (std::size_t)n_pos * row,
+                    nc.contents(), (std::size_t)n_neg * row);
+        pc = SharedBuffer{};          // only the joined rows go on
+        nc = SharedBuffer{};
+        auto nb = to_beat_(both, shape_for(n_pos + n_neg), cdt);
+        co_await ctx.write(1, std::move(nb));
+        magi2_refine_rows = n_pos;
+      }
+    }
+  } else if (emit_neg) {
     int n_neg = 0;
     SharedBuffer nc =
         _family == "fibo2"
@@ -5600,6 +5911,14 @@ DiffusionConditionerStage::process(RuntimeContext& ctx)
     // The TARGET image's slots are not included -- the consumer knows
     // that geometry and this stage does not.
     if (!cond_sb.is_null()) { beat->sideband = std::move(cond_sb); }
+    // MAGI-2 (the base): where oport1's refine beat splits.
+    if (magi2_refine_rows > 0) {
+      if (!beat->sideband.is_object()) {
+        beat->sideband = FlexData::make_object();
+      }
+      beat->sideband.as_object().insert_or_assign(
+          genai::magi2::kRefineRows, FlexData::make_int(magi2_refine_rows));
+    }
     // MAGI-2: the picture's special token is the beat's last row.
     if (_family == "magi2" && n_img > 0) {
       if (!beat->sideband.is_object()) {

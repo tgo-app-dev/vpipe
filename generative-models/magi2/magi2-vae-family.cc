@@ -31,7 +31,7 @@ namespace {
 std::string
 turbo_ckpt_(const std::string& dir)
 {
-  return (std::filesystem::path(dir) / "checkpoint.ckpt").string();
+  return MetalMagi2Turbo::weights_file(dir);
 }
 
 class Magi2VideoDecoder final : public VaeDecoder, public VaeWorkingBytes {

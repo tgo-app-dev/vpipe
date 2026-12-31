@@ -92,7 +92,8 @@ TEST(minimax_h3_sampler, a_spec_names_one_of_its_own_steps)
       {"dpmpp_sde", StepUpdate::kAuto, false},
       {"dpm++_sde", StepUpdate::kAuto, false},
       {"unipc", StepUpdate::kAuto, false},
-      {"er_sde", StepUpdate::kAuto, false},
+      {"er_sde", StepUpdate::kErSde, true},
+      {"sa_solver", StepUpdate::kAuto, false},
   };
   for (const Case& c : cases) {
     SamplerChoice ch;
@@ -150,6 +151,7 @@ TEST(minimax_h3_sampler, a_spec_names_one_of_its_own_steps)
       {"euler", StepUpdate::kEuler, true},
       {"dmd", StepUpdate::kRenoise, true},
       {"res_multistep", StepUpdate::kResMultistep, true},
+      {"er_sde", StepUpdate::kErSde, true},
       {"dpmpp_sde", StepUpdate::kAuto, false},
   };
   for (const StageCase& c : sc) {
@@ -164,7 +166,7 @@ TEST(minimax_h3_sampler, a_spec_names_one_of_its_own_steps)
   }
   {
     DiffusionSamplerSelectStage st(
-        &sess, "s", {}, config_of("method", FlexData::make_string("er_sde")));
+        &sess, "s", {}, config_of("method", FlexData::make_string("sa_solver")));
     EXPECT_FALSE(st.config_error().empty());
   }
 }
@@ -857,7 +859,10 @@ TEST(minimax_h3_sampler, the_loop_holds_on_the_host_what_it_states)
   q.video_grid_w = 80 / c.patch_w;
   q.num_steps = 3;
   q.seed = 7;
-  q.update = StepUpdate::kRenoise;
+  for (StepUpdate up : {StepUpdate::kRenoise, StepUpdate::kErSde}) {
+  for (float& x : v) { x = nd(g); }
+  for (float& x : a) { x = nd(g); }
+  q.update = up;
   auto in_use = []() {
     malloc_statistics_t st{};
     malloc_zone_statistics(nullptr, &st);
@@ -878,13 +883,15 @@ TEST(minimax_h3_sampler, the_loop_holds_on_the_host_what_it_states)
   done.store(true);
   sampler.join();
   ASSERT_TRUE(ok);
-  const std::size_t stated = denoise_host_bytes(br.L, c, false, false);
+  const std::size_t stated = denoise_host_bytes(br.L, c, false, false,
+                                                nullptr, up);
   const double grew = (double)(peak.load() - base);
-  std::printf("  %d generated video rows: the heap grew %.2f MB at its "
-              "peak, stated %.2f MB\n", br.L.num_video_rows, grew / 1048576.0,
+  std::printf("  %s, %d generated video rows: the heap grew %.2f MB at its "
+              "peak, stated %.2f MB\n", step_update_name(up), br.L.num_video_rows, grew / 1048576.0,
               (double)stated / 1048576.0);
   EXPECT_TRUE(br.L.num_video_rows >= 7000);
   // Covered, and not by a wide margin.
   EXPECT_TRUE(grew <= (double)stated * 1.05 + 1048576.0);
   EXPECT_TRUE(grew >= (double)stated * 0.5);
+  }
 }

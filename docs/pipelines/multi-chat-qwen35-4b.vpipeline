@@ -1,0 +1,22 @@
+{
+  "id": "multi-chat-qwen35-4b",
+  "stages": [
+    {
+      "id": "chat",
+      "type": "multi-chat",
+      "config": {
+        "hf_dir": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+        "compute_dtype": "f16",
+        "page_tokens": 64,
+        "max_pages": 2048,
+        "max_batch": 16,
+        "max_contexts": 64,
+        "max_new_tokens": 2048,
+        "system": "You are a helpful assistant.",
+        "sub_agents": true,
+        "max_agents": 4
+      }
+    }
+  ],
+  "subpipelines": []
+}

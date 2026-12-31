@@ -841,6 +841,184 @@ target_span(const Tokenizer& tok, const std::vector<std::int32_t>& ids,
   return out;
 }
 
+// ---- MAGI-2 (the base model) -----------------------------------------------
+
+const std::string&
+base_rules()
+{
+  // Verbatim: changing (or translating) it changes the features.
+  static const std::string r =
+      "以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"
+      "audio_N 是各模态内的槽位编号。同一行两个编号指同一个参考槽位。\n"
+      "请结合参考素材理解后面的 User Prompt。\n\n";
+  return r;
+}
+
+bool
+base_prompt(const Tokenizer& tok, const std::string& prompt,
+            const std::vector<BaseReference>& refs, BasePrompt* out,
+            std::string* err)
+{
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) { *err = "MAGI-2 prompt: " + m; }
+    return false;
+  };
+  using K = BaseReference::Kind;
+  const std::int32_t im_start = tok.special_token_id("<|im_start|>");
+  const std::int32_t im_end = tok.special_token_id("<|im_end|>");
+  const std::int32_t vs = tok.special_token_id("<|vision_start|>");
+  const std::int32_t ve = tok.special_token_id("<|vision_end|>");
+  const std::int32_t ipad = tok.special_token_id("<|image_pad|>");
+  const std::int32_t vpad = tok.special_token_id("<|video_pad|>");
+  if (im_start < 0 || im_end < 0 || vs < 0 || ve < 0 || ipad < 0 ||
+      vpad < 0) {
+    return fail("the tokenizer lacks Qwen's chat / vision tokens");
+  }
+  // The rendered message, cut at its special tokens (each text run
+  // pre-tokenized on its own, as the HF tokenizer splits them).
+  std::vector<std::int32_t> ids{im_start};
+  std::string text = "user\n" + base_rules();
+  BasePrompt bp;
+  auto flush = [&] {
+    if (!text.empty()) {
+      const auto t = tok.encode(text);
+      ids.insert(ids.end(), t.begin(), t.end());
+      text.clear();
+    }
+  };
+  int counts[3] = {0, 0, 0};
+  // A cell's pads behind its vision_start; a clip's cells each behind
+  // its timestamp, all inside the template's own vision_start /
+  // vision_end (Qwen3.5's processor replaces the template's <|video_pad|>
+  // with them, so the clip's markers nest).
+  auto cell = [&](K k, int ref, int c, int pads) {
+    flush();
+    ids.push_back(vs);
+    bp.slots.push_back({k, (int)ids.size(), pads, ref, c});
+    ids.insert(ids.end(), (std::size_t)pads, k == K::kImage ? ipad : vpad);
+    ids.push_back(ve);
+  };
+  for (std::size_t r = 0; r < refs.size(); ++r) {
+    const K k = refs[r].kind;
+    const char* name = k == K::kImage   ? "figure"
+                       : k == K::kVideo ? "video"
+                                        : "audio";
+    text += "ref_" + std::to_string(r + 1) + " / " + name + "_" +
+            std::to_string(++counts[(int)k]) + ": ";
+    if (k == K::kAudio) {
+      text += "[音频素材]";
+    } else {
+      const int pads = refs[r].mh * refs[r].mw;
+      if (pads <= 0) { return fail("a visual reference has no vision grid"); }
+      if (k == K::kImage) {
+        cell(k, (int)r, 0, pads);
+      } else {
+        if (refs[r].cells <= 0 ||
+            (int)refs[r].cell_seconds.size() != refs[r].cells) {
+          return fail("a clip's cells and timestamps disagree");
+        }
+        flush();
+        ids.push_back(vs);
+        for (int c = 0; c < refs[r].cells; ++c) {
+          char buf[48];
+          std::snprintf(buf, sizeof(buf), "<%.1f seconds>",
+                        refs[r].cell_seconds[(std::size_t)c]);
+          text += buf;
+          cell(k, (int)r, c, pads);
+        }
+        ids.push_back(ve);
+      }
+    }
+    text += "\n";
+  }
+  text += "User Prompt:\n" + prompt;
+  // Jinja's trim (Python's str.strip) of the whole content: the rules
+  // open it, so only its end can go -- the prompt's trailing whitespace,
+  // and with an empty prompt the label's newline.
+  while (!text.empty()) {
+    std::size_t start = text.size() - 1;
+    while (start > 0 && ((unsigned char)text[start] & 0xC0) == 0x80) {
+      --start;
+    }
+    int n = 0;
+    if (!py_space(cp_at(text, start, &n))) { break; }
+    text.resize(start);
+  }
+  flush();
+  ids.push_back(im_end);
+  const auto nl = tok.encode("\n");
+  ids.insert(ids.end(), nl.begin(), nl.end());
+  // The tail rebuilt: after the label's first occurrence, up to the
+  // <|im_end|> that closes the message.
+  const auto label = tok.encode("User Prompt:");
+  std::size_t sep = ids.size();
+  for (std::size_t i = 0; i + label.size() <= ids.size(); ++i) {
+    if (std::equal(label.begin(), label.end(), ids.begin() + (long)i)) {
+      sep = i + label.size();
+      break;
+    }
+  }
+  if (sep == ids.size()) { return fail("the label is missing"); }
+  // The LAST <|im_end|> after it, as the release takes it (max).
+  std::size_t pend = ids.size();
+  for (std::size_t i = sep; i < ids.size(); ++i) {
+    if (ids[i] == im_end) { pend = i; }
+  }
+  const auto pids = tok.encode(prompt);
+  if ((int)pids.size() > kBaseMaxPromptTokens) {
+    return fail("at most " + std::to_string(kBaseMaxPromptTokens) +
+                " prompt tokens are supported, got " +
+                std::to_string(pids.size()));
+  }
+  bp.ids.assign(ids.begin(), ids.begin() + (long)sep);
+  bp.ids.insert(bp.ids.end(), nl.begin(), nl.end());
+  bp.ids.insert(bp.ids.end(), pids.begin(), pids.end());
+  bp.ids.insert(bp.ids.end(), ids.begin() + (long)pend, ids.end());
+  bp.prompt_start = (int)(sep + nl.size());
+  // The rotary layout (the slots lie before the label, unmoved by the
+  // tail's rebuild).
+  const int n = (int)bp.ids.size();
+  bp.positions.assign((std::size_t)3 * n, 0);
+  {
+    int cur = 0;
+    std::size_t si = 0;
+    for (int i = 0; i < n;) {
+      if (si < bp.slots.size() && i == bp.slots[si].row0) {
+        const BaseReference& rf = refs[(std::size_t)bp.slots[si].ref];
+        for (int j = 0; j < bp.slots[si].count; ++j, ++i) {
+          bp.positions[(std::size_t)i] = cur;
+          bp.positions[(std::size_t)n + i] = cur + j / rf.mw;
+          bp.positions[(std::size_t)2 * n + i] = cur + j % rf.mw;
+        }
+        cur += std::max(rf.mh, rf.mw);
+        ++si;
+      } else {
+        for (int a = 0; a < 3; ++a) {
+          bp.positions[(std::size_t)a * n + i] = cur;
+        }
+        ++cur;
+        ++i;
+      }
+    }
+  }
+  *out = std::move(bp);
+  return true;
+}
+
+std::vector<double>
+base_cell_seconds(int frames, double fps)
+{
+  std::vector<double> out;
+  if (frames <= 0 || !(fps > 0.0)) { return out; }
+  const int padded = (frames + 1) / 2 * 2;
+  for (int i = 0; i < padded; i += 2) {
+    const double a = (double)std::min(i, frames - 1) / fps;
+    const double b = (double)std::min(i + 1, frames - 1) / fps;
+    out.push_back((a + b) / 2.0);
+  }
+  return out;
+}
+
 }  // namespace magi2
 }  // namespace genai
 }  // namespace vpipe

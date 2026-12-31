@@ -158,6 +158,8 @@ kernel void dflash_kv_store_f16(
 // block); out is [L, Hq * D].
 //   0:q 1:kb 2:vb 3:kc[Hkv,cap,D] 4:vc 5:tags[cap] 6:out
 //   7:L 8:Hq 9:Hkv 10:D 11:cap 12:p0 13:window 14:causal 15:scale 16:ld
+//   19:s0 20:ns -- the ring slots read: (s0 + j) % cap, j < ns (every slot
+//   a visible key can be in: s0 0, ns cap reads them all)
 //   threadgroups {L, Hkv}, tg {32, Hq/Hkv}          (D % 32 == 0, <= 256)
 kernel void dflash_attn_f16(
     const device VPIPE_ELT* q      [[buffer(0)]],
@@ -177,6 +179,8 @@ kernel void dflash_attn_f16(
     constant int&           causal [[buffer(14)]],
     constant float&         scale  [[buffer(15)]],
     constant int&           ld     [[buffer(16)]],
+    constant int&           s0     [[buffer(19)]],
+    constant int&           ns     [[buffer(20)]],
     uint2 tg   [[threadgroup_position_in_grid]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
@@ -195,7 +199,8 @@ kernel void dflash_attn_f16(
   }
   float m = -INFINITY, l = 0.0f;
   const int qpos = p0 + i;
-  for (int s = 0; s < cap; ++s) {
+  for (int j = 0; j < ns; ++j) {
+    const int s = (s0 + j) % cap;
     const int tag = tags[s];
     if (tag < 0 || tag >= p0) { continue; }
     if (window > 0 && qpos - tag >= window) { continue; }
@@ -243,7 +248,8 @@ kernel void dflash_attn_f16(
 // by 1 / l), then m, l -- f32.
 //   0:q 1:kb 2:vb 3:kc 4:vc 5:tags 6:part
 //   7:L 8:Hq 9:Hkv 10:D 11:cap 12:p0 13:window 14:causal 15:scale 16:ld
-//   17:C 18:P
+//   17:C 18:P 19:s0 20:ns (chunk c reads ring slots (s0 + j) % cap for
+//   j in [c * C, c * C + C) under ns)
 //   threadgroups {L * (P + 1), Hkv}, tg {32, Hq/Hkv}   (D % 32 == 0)
 kernel void dflash_attn_part_f16(
     const device VPIPE_ELT* q      [[buffer(0)]],
@@ -265,6 +271,8 @@ kernel void dflash_attn_part_f16(
     constant int&           ld     [[buffer(16)]],
     constant int&           C      [[buffer(17)]],
     constant int&           P      [[buffer(18)]],
+    constant int&           s0     [[buffer(19)]],
+    constant int&           ns     [[buffer(20)]],
     uint2 tg   [[threadgroup_position_in_grid]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
@@ -286,8 +294,9 @@ kernel void dflash_attn_part_f16(
   float m = -INFINITY, l = 0.0f;
   const int qpos = p0 + i;
   if (c < P) {
-    const int s1 = min(cap, c * C + C);
-    for (int s = c * C; s < s1; ++s) {
+    const int j1 = min(ns, c * C + C);
+    for (int j = c * C; j < j1; ++j) {
+      const int s = (s0 + j) % cap;
       const int tag = tags[s];
       if (tag < 0 || tag >= p0) { continue; }
       if (window > 0 && qpos - tag >= window) { continue; }

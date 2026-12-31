@@ -1,4 +1,6 @@
 #include "generative-models/sam3/metal-sam3.h"
+#include "generative-models/shared/ane-ffn.h"
+#include "interfaces/session-context-intf.h"
 #include "generative-models/sam3/metal-sam3-impl.h"
 
 #include "common/flex-data.h"
@@ -9,6 +11,7 @@
 #include "generative-models/weight-set.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -633,7 +636,167 @@ MetalSam3::i8_gemms() const noexcept
   return _vops ? _vops->i8_gemms() : 0;
 }
 
-MetalSam3::~MetalSam3() = default;
+MetalSam3::~MetalSam3()
+{
+  ane_join_();
+}
+
+// ---- the Neural Engine ------------------------------------------------------
+
+namespace {
+
+int
+sam3_ane_chunk()
+{
+  // 2048 (the ANE's rate saturates there) unless pinned: of 5184 rows the
+  // balancer may then give the ANE 0, 2048 or 4096;
+  // VPIPE_SAM3_ANE_CHUNK=1024 gives it more steps.
+  return AneFeedForward::chunk_rows("VPIPE_SAM3_ANE_CHUNK");
+}
+
+// A projection as the ANE stages it: its fp16 weight (and bias, read by
+// the GELU module, which takes them).
+AneFfnSource
+sam3_ane_src(const relayvsr::Proj& p)
+{
+  AneFfnSource s;
+  s.w = &p.w;
+  if (!p.b.empty()) { s.bias = &p.b; }
+  return s;
+}
+
+}  // namespace
+
+std::uint64_t
+MetalSam3::ane_runtime_bytes(const Config& cfg)
+{
+  if (!cfg.ane_ffn) { return 0; }
+  const int chunk = sam3_ane_chunk();
+  std::uint64_t b = 0;
+  // A held int8 layout the ANE cannot stage: the up and q/k/v
+  // projections are kD deep, the down one kF.
+  const bool held_d = relayvsr::held_group(kD, cfg.i8_tier) != 0;
+  const bool held_f = relayvsr::held_group(kF, cfg.i8_tier) != 0;
+  if (!held_d && !held_f) {
+    b += AneFeedForward::gelu_runtime_bytes(kD, kF, chunk);
+  }
+  if (cfg.ane_qkv && !held_d) {
+    b += AneFeedForward::matmul_runtime_bytes(kD, 3 * kD, kTok, chunk);
+  }
+  return b;
+}
+
+std::uint64_t
+MetalSam3::ane_held_bytes() const
+{
+  std::uint64_t b = 0;
+  if (_ane) {
+    b += AneFeedForward::gelu_runtime_bytes(kD, kF, _ane->chunk());
+  }
+  if (_ane_qkv) {
+    b += AneFeedForward::matmul_runtime_bytes(kD, 3 * kD, kTok,
+                                              _ane_qkv->chunk());
+  }
+  return b;
+}
+
+// Built at the first ViT pass: a GELU module (exact GELU, fp16 rows, its
+// biases) for the feed-forward, and with ane_qkv a matmul module 1024 ->
+// 3072. Either may decline (CoreML, a share under one chunk); the layer
+// then keeps the GPU for that sublayer.
+bool
+MetalSam3::ane_setup_()
+{
+  if (_ane_tried) { return _ane != nullptr || _ane_qkv != nullptr; }
+  _ane_tried = true;
+  if (_mc->session() == nullptr) { return false; }
+  const bool prof = std::getenv("VPIPE_SAM3_ANE_PROFILE") != nullptr;
+  bool any_ffn = false, any_qkv = false;
+  for (int i = 0; i < kLayers; ++i) {
+    any_ffn = any_ffn || ane_ffn_eligible_(i);
+    any_qkv = any_qkv || ane_qkv_eligible_(i);
+  }
+  if (_cfg.ane_ffn && any_ffn) {
+    AneFeedForward::Options o;
+    o.session    = _mc->session();
+    o.mc         = _mc;
+    o.tag        = "sam3";
+    o.hidden     = kD;
+    o.ffn        = kF;
+    o.seq        = kTok;
+    o.rows       = _cfg.ane_rows;
+    o.chunk      = sam3_ane_chunk();
+    o.gelu       = true;
+    o.gelu_exact = true;
+    o.biases     = true;
+    o.f16        = true;
+    o.profile    = prof;
+    _ane = AneFeedForward::create(o);
+  } else if (_cfg.ane_ffn) {
+    _mc->session()->info(
+        fmt("sam3: the int8 tier holds the ViT's feed-forward, which the "
+            "ANE cannot stage; it stays on the GPU"));
+  }
+  if (_cfg.ane_ffn && _cfg.ane_qkv && any_qkv) {
+    AneFeedForward::Options o;
+    o.session    = _mc->session();
+    o.mc         = _mc;
+    o.tag        = "sam3-qkv";
+    o.hidden     = kD;
+    o.ffn        = 3 * kD;            // the matmul's output width
+    o.seq        = kTok;
+    o.rows       = _cfg.ane_rows;
+    o.chunk      = sam3_ane_chunk();
+    o.matmul     = true;
+    o.f16        = true;
+    o.int8       = _cfg.ane_int8;
+    o.int8_plain = _cfg.ane_int8_plain;
+    o.profile    = prof;
+    _ane_qkv = AneFeedForward::create(o);
+  }
+  return _ane != nullptr || _ane_qkv != nullptr;
+}
+
+bool
+MetalSam3::ane_ffn_eligible_(int i) const
+{
+  const Layer& L = *_layers[(std::size_t)i];
+  return !L.fc1.held() && !L.fc2.held() && !L.fc1.stored() &&
+         !L.fc2.stored();
+}
+
+bool
+MetalSam3::ane_qkv_eligible_(int i) const
+{
+  const Layer& L = *_layers[(std::size_t)i];
+  return !L.qkv.held() && !L.qkv.stored();
+}
+
+void
+MetalSam3::ane_ffn_stage_(int i)
+{
+  const Layer& L = *_layers[(std::size_t)i];
+  _ane->stage(i,
+              std::vector<AneFfnSource>{sam3_ane_src(L.fc1),
+                                        sam3_ane_src(L.fc2)},
+              0);
+}
+
+void
+MetalSam3::ane_qkv_stage_(int i)
+{
+  const Layer& L = *_layers[(std::size_t)i];
+  AneFfnSource s;
+  s.w = &L.qkv.w;
+  _ane_qkv->stage(i, s, 0);
+}
+
+void
+MetalSam3::ane_join_()
+{
+  if (_ane) { _ane->join(); }
+  if (_ane_qkv) { _ane_qkv->join(); }
+}
 
 bool
 MetalSam3::uses_matrix_cores() const noexcept
@@ -691,6 +854,8 @@ MetalSam3::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
       {&m->_fn_widen, "sam3_widen"},
       {&m->_fn_copy32, "sam3_copy32"},
       {&m->_fn_act, "sam3_act"},
+      {&m->_fn_bias_rows, "sam3_bias_rows"},
+      {&m->_fn_add_ln, "sam3_add_ln"},
       {&m->_fn_raster, "sam3_raster"},
       {&m->_fn_deconv, "sam3_deconv"},
       {&m->_fn_text_embed, "sam3_text_embed"},
@@ -1316,10 +1481,10 @@ MetalSam3::add_(ComputeEncoder& enc, const SharedBuffer& x,
 
 void
 MetalSam3::act_(ComputeEncoder& enc, const SharedBuffer& x, std::size_t n,
-                int mode)
+                int mode, std::size_t x_off)
 {
   enc.set_function(_fn_act);
-  enc.set_buffer(0, x, 0);
+  enc.set_buffer(0, x, x_off);
   enc.set_constant(1, (unsigned)n);
   enc.set_constant(2, mode);
   enc.dispatch({(unsigned)n, 1, 1}, {256, 1, 1});
@@ -1506,10 +1671,159 @@ MetalSam3::vision_(ComputeEncoder& enc, int stop_after)
   enc.set_constant(3, kD);
   enc.dispatch({(unsigned)kD, (unsigned)T, 1}, {64, 4, 1});
   ln_(enc, s.x, true, _ln_pre_w, _ln_pre_b, s.x, true, T, kD, 1e-6f);
+  auto mark = [&](const char* c) {
+    if (_prof != nullptr) { _prof->mark(enc, c); }
+  };
+  mark("vit.embed");
+  // THE NEURAL ENGINE, where asked: built at the first pass; what is
+  // staged ahead is forgotten at every pass's start, and layer 0's
+  // q / k / v staged now.
+  bool ane_on = (_cfg.ane_ffn || _cfg.ane_qkv) && ane_setup_();
+  _ane_rows = _ane_qkv_rows = 0;
+  if (ane_on) {
+    if (_ane) { _ane->forget_staged(); }
+    if (_ane_qkv) {
+      _ane_qkv->forget_staged();
+      if (_ane_qkv->may_split_next() && ane_qkv_eligible_(0)) {
+        ane_qkv_stage_(0);
+      }
+    }
+  }
+  using Clk = std::chrono::steady_clock;
+  auto ms_since = [](Clk::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clk::now() - t0)
+        .count();
+  };
+  // Everything encoded so far run to its end (the ANE reads what the GPU
+  // wrote). A failure is the stream's to report at the next commit; the
+  // ANE is then left alone for the rest of the pass.
+  auto drain = [&]() {
+    _flops_total += _flops.pending();
+    _flops.flush(_stream);
+    if (!metal_compute::CommandStream::sync_and_reopen(enc)) {
+      ane_join_();
+      ane_on = false;
+      return false;
+    }
+    return true;
+  };
+  const std::size_t qkv_row = (std::size_t)3 * kD * 2;
+  const std::size_t d_row = (std::size_t)kD * 2, f_row = (std::size_t)kF * 2;
+  // The elementwise fusions (VPIPE_SAM3_NO_FUSE=1 the A/B): fc1's GELU in
+  // its GEMM's pass, and each residual add with the LayerNorm after it.
+  const bool no_fuse = std::getenv("VPIPE_SAM3_NO_FUSE") != nullptr;
+  const bool fuse_gelu = !no_fuse;
+  const bool fuse_ln = !no_fuse;
+  auto add_ln = [&](const SharedBuffer& lw, const SharedBuffer& lb) {
+    if (!fuse_ln) {
+      add_(enc, s.x, 0, s.y, 0, (std::size_t)T * kD);
+      ln_(enc, s.x, true, lw, lb, s.n, false, T, kD, 1e-6f);
+      return;
+    }
+    enc.set_function(_fn_add_ln);
+    enc.set_buffer(0, s.x, 0);
+    enc.set_buffer(1, s.y, 0);
+    enc.set_buffer(2, lw, 0);
+    enc.set_buffer(3, lb, 0);
+    enc.set_buffer(4, s.n, 0);
+    enc.set_constant(5, kD);
+    enc.set_constant(6, 1e-6f);
+    enc.dispatch({256, (unsigned)T, 1}, {256, 1, 1});
+  };
+  // The GPU's feed-forward of rows [r0, T) or [0, m): fc1, GELU, fc2.
+  auto gpu_ff = [&](const Layer& L, int r0, int m) {
+    if (m <= 0) { return; }
+    // The GELU in fc1's own pass where its route fuses it.
+    const bool fused = fuse_gelu &&
+                       op.proj(enc, s.n, (std::size_t)r0 * d_row, L.fc1,
+                               s.hid, (std::size_t)r0 * f_row, m, true);
+    if (!fuse_gelu) {
+      op.proj(enc, s.n, (std::size_t)r0 * d_row, L.fc1, s.hid,
+              (std::size_t)r0 * f_row, m);
+    }
+    mark("vit.fc1");
+    if (!fused) {
+      act_(enc, s.hid, (std::size_t)m * kF, 0, (std::size_t)r0 * f_row);
+      mark("vit.elementwise");
+    }
+    op.proj(enc, s.hid, (std::size_t)r0 * f_row, L.fc2, s.y,
+            (std::size_t)r0 * d_row, m);
+    mark("vit.fc2");
+  };
   for (int i = 0; i < kLayers; ++i) {
     const Layer& L = *_layers[(std::size_t)i];
-    ln_(enc, s.x, true, L.n1w, L.n1b, s.n, false, T, kD, 1e-6f);
-    op.proj(enc, s.n, 0, L.qkv, s.qkv, 0, T);
+    // Each sublayer's split, asked at the layer's start, before staging.
+    const AneFeedForward::Plan qp =
+        ane_on && _ane_qkv && ane_qkv_eligible_(i)
+            ? _ane_qkv->plan_block()
+            : AneFeedForward::Plan::kGpu;
+    const AneFeedForward::Plan fp =
+        ane_on && _ane && ane_ffn_eligible_(i) ? _ane->plan_block()
+                                               : AneFeedForward::Plan::kGpu;
+    if (qp == AneFeedForward::Plan::kSplit && !_ane_qkv->queued(i)) {
+      ane_qkv_stage_(i);
+    }
+    // The feed-forward's weights on their own queue, under the attention.
+    if (fp == AneFeedForward::Plan::kSplit) { ane_ffn_stage_(i); }
+    // Layer 0's first norm; every later one rides the add before it.
+    if (i == 0) {
+      ln_(enc, s.x, true, L.n1w, L.n1b, s.n, false, T, kD, 1e-6f);
+      mark("vit.elementwise");
+    }
+    // q / k / v. Split, the norm is drained, the ANE started on the tail
+    // rows, and only then the GPU's head rows encoded.
+    int q_rows = 0;
+    double q_drain = 0.0;
+    if (qp != AneFeedForward::Plan::kGpu) {
+      const auto t0 = Clk::now();
+      if (drain()) {
+        q_drain = ms_since(t0);
+        if (qp == AneFeedForward::Plan::kSplit && _ane_qkv->join_stage(i)) {
+          q_rows = _ane_qkv->begin(
+              s.n,
+              std::vector<AneFeedForward::OutSeg>{{&s.qkv, 3 * kD, 0}}, T);
+        }
+      }
+    }
+    const auto tq0 = Clk::now();
+    op.proj(enc, s.n, 0, L.qkv, s.qkv, 0, T - q_rows);
+    if (qp != AneFeedForward::Plan::kGpu && ane_on) {
+      if (drain()) {
+        const double gpu_ms = ms_since(tq0);
+        if (q_rows > 0) {
+          const bool ok = _ane_qkv->finish(i, T, gpu_ms, q_drain);
+          _ane_qkv_rows += q_rows;
+          _flops_total += 2ull * q_rows * (3ull * kD) * kD;
+          // Rows the ANE did not write are the GPU's again, biases in.
+          const int lost = ok ? -1 : _ane_qkv->lost_row0();
+          const int r1 = lost >= 0 && lost < T ? lost : T;
+          if (r1 > T - q_rows) {
+            enc.set_function(_fn_bias_rows);
+            enc.set_buffer(0, s.qkv, (std::size_t)(T - q_rows) * qkv_row);
+            enc.set_buffer(1, L.qkv.b, 0);
+            enc.set_constant(2, (unsigned)(3 * kD));
+            enc.set_constant(3, (unsigned)(r1 - (T - q_rows)));
+            enc.dispatch({(unsigned)(3 * kD),
+                          (unsigned)(r1 - (T - q_rows)), 1}, {256, 1, 1});
+          }
+          op.proj(enc, s.n, (std::size_t)r1 * d_row, L.qkv, s.qkv,
+                  (std::size_t)r1 * qkv_row, T - r1);
+        } else {
+          _ane_qkv->note_probe(q_drain, gpu_ms);
+        }
+      } else if (q_rows > 0) {
+        // The stream failed: its error comes at the next commit.
+        q_rows = 0;
+      }
+    }
+    // The NEXT layer's q / k / v staged ahead, under this layer's
+    // attention and feed-forward -- only after this layer's predict
+    // finished (stage() waits for a predict of its module in flight).
+    if (ane_on && _ane_qkv && i + 1 < kLayers &&
+        _ane_qkv->may_split_next() && ane_qkv_eligible_(i + 1)) {
+      ane_qkv_stage_(i + 1);
+    }
+    mark("vit.qkv");
     enc.set_function(_fn_rope);
     enc.set_buffer(0, s.qkv, 0);
     enc.set_buffer(1, L.global ? _rope_glob_c : _rope_win_c, 0);
@@ -1518,16 +1832,55 @@ MetalSam3::vision_(ComputeEncoder& enc, int stop_after)
     enc.set_constant(4, L.global ? 1 : 0);
     enc.dispatch({32u, 32u, (unsigned)T}, {32, 1, 1});
     const int B = L.global ? 1 : 9, len = L.global ? T : kWin * kWin;
+    mark("vit.elementwise");
     steel_(enc, s.qkv, 0, s.qkv, (std::size_t)kD * 2, s.qkv,
            (std::size_t)2 * kD * 2, 3 * kD, s.att, kD, B, len, kD / 64, 64);
+    mark(L.global ? "vit.attn-global" : "vit.attn-window");
     op.proj(enc, s.att, 0, L.o, s.y, 0, T);
-    add_(enc, s.x, 0, s.y, 0, (std::size_t)T * kD);
-    ln_(enc, s.x, true, L.n2w, L.n2b, s.n, false, T, kD, 1e-6f);
-    op.proj(enc, s.n, 0, L.fc1, s.hid, 0, T);
-    act_(enc, s.hid, (std::size_t)T * kF, 0);
-    op.proj(enc, s.hid, 0, L.fc2, s.y, 0, T);
-    add_(enc, s.x, 0, s.y, 0, (std::size_t)T * kD);
-    if (i == stop_after) { return; }
+    mark("vit.o");
+    add_ln(L.n2w, L.n2b);
+    mark("vit.elementwise");
+    // The feed-forward, the same way: the ANE takes the tail rows of n
+    // into the same rows of y.
+    int f_rows = 0;
+    double f_drain = 0.0;
+    if (fp != AneFeedForward::Plan::kGpu && ane_on) {
+      const auto t0 = Clk::now();
+      if (drain()) {
+        f_drain = ms_since(t0);
+        if (fp == AneFeedForward::Plan::kSplit && _ane->join_stage(i)) {
+          f_rows = _ane->begin(
+              s.n, std::vector<AneFeedForward::OutSeg>{{&s.y, kD, 0}}, T);
+        }
+      }
+    }
+    const auto tf0 = Clk::now();
+    gpu_ff(L, 0, T - f_rows);
+    if (fp != AneFeedForward::Plan::kGpu && ane_on) {
+      if (drain()) {
+        const double gpu_ms = ms_since(tf0);
+        if (f_rows > 0) {
+          const bool ok = _ane->finish(i, T, gpu_ms, f_drain);
+          _ane_rows += f_rows;
+          _flops_total += 4ull * f_rows * (std::uint64_t)kF * kD;
+          const int lost = ok ? -1 : _ane->lost_row0();
+          if (lost >= 0 && lost < T) { gpu_ff(L, lost, T - lost); }
+        } else {
+          _ane->note_probe(f_drain, gpu_ms);
+        }
+      }
+    }
+    if (i + 1 < kLayers && i != stop_after) {
+      const Layer& Ln = *_layers[(std::size_t)i + 1];
+      add_ln(Ln.n1w, Ln.n1b);
+    } else {
+      add_(enc, s.x, 0, s.y, 0, (std::size_t)T * kD);
+    }
+    mark("vit.elementwise");
+    if (i == stop_after) {
+      ane_join_();
+      return;
+    }
   }
   enc.set_function(_fn_raster);
   enc.set_buffer(0, s.x, 0);

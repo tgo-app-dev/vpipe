@@ -18,6 +18,7 @@
 #include "generative-models/qwen-image/metal-qwen-image-calibration.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/magi2/magi2-layout.h"
+#include "generative-models/magi2/magi2-quantize.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/quantize/arch-detect.h"
 #include "generative-models/quantize/calibration.h"
@@ -81,11 +82,13 @@ ModelQuantizeStage::ModelQuantizeStage(
   _bits          = static_cast<int>(attr_uint("bits"));
   _group_size    = static_cast<int>(attr_uint("group_size"));
   _run_dtype     = attr_str("run_dtype");
+  _format        = attr_str("format");
   _skip_existing = attr_bool("skip_existing");
   _awq           = attr_bool("awq");
   _awq_clip      = attr_bool("awq_clip");
   _calib_dir     = attr_str("calib_dir");
   _mixed         = attr_bool("mixed");
+  _quantize_trunk = attr_bool("quantize_trunk");
   _high_bits     = static_cast<int>(attr_uint("high_bits"));
   _mixed_frac    = static_cast<float>(attr_real("mixed_frac"));
   _layer_prefix  = attr_str("layer_prefix");
@@ -95,6 +98,15 @@ ModelQuantizeStage::ModelQuantizeStage(
   _klein_kv      = attr_bool("klein_kv");
   _n_layers      = static_cast<int>(attr_uint("n_layers"));
 
+  if (!_format.empty() && _format != "affine" &&
+      _format != "int8_convrot") {
+    fail_config(fmt("ModelQuantizeStage('{}'): format '{}' is not affine "
+                    "| int8_convrot", this->id(), _format));
+  }
+  if (_format == "int8_convrot" && _bits != 8) {
+    fail_config(fmt("ModelQuantizeStage('{}'): format int8_convrot is "
+                    "8-bit (bits {})", this->id(), _bits));
+  }
   if (_src_model.empty()) {
     fail_config(fmt("ModelQuantizeStage('{}'): config.src_model is required",
                     this->id()));
@@ -788,6 +800,15 @@ constexpr ConfigKey kAttrs[] = {
           "codes fit to the unrounded scale (MOSS-TTS: bf16), which a bf16 "
           "model rounds again at load",
    .def_str = ""},
+  {.key = "format", .type = ConfigType::String,
+   .doc = "the pack's layout: affine (MLX-style codes, scales and biases a "
+          "group) or int8_convrot (ComfyUI's int8_tensorwise with convrot: "
+          "int8 codes of W rotated by a regular Hadamard over each 256 "
+          "inputs, an f32 scale a row, a comfy_quant record a tensor; bits "
+          "8). Empty (default): what the model takes -- int8_convrot for "
+          "MAGI-2 (its routed experts; everything else copied), affine "
+          "elsewhere",
+   .def_str = ""},
   {.key = "arch", .type = ConfigType::String,
    .doc = "model family tag; empty => auto-detect from config.json model_type",
    .def_str = ""},
@@ -833,6 +854,14 @@ constexpr ConfigKey kAttrs[] = {
           "sensitive mixed_frac of layers to high_bits. Works for any "
           "standard-named family (skips non-matching layers). Requires "
           "bits=4, high_bits=8, group_size=64", .def_bool = false},
+  {.key = "quantize_trunk", .type = ConfigType::Bool,
+   .doc = "MAGI-2 (the base model) only: pack the block projections "
+          "(attention, split / merge, the shared, modality and dense "
+          "MLPs) to int8 ConvRot as well as the routed experts -- "
+          "ComfyUI's `.weight` spelling, the community INT8 pack's "
+          "layout; ~half the trunk's bytes for its int8 rounding. "
+          "Default false (the trunk copied as stored)",
+   .def_bool = false},
   {.key = "high_bits", .type = ConfigType::Uint,
    .doc = "promoted bit-width for mixed precision (8)", .def_uint = 8},
   {.key = "mixed_frac", .type = ConfigType::Real,
@@ -1017,7 +1046,17 @@ ModelQuantizeStage::quantize_once(const std::function<bool()>& stop)
     return quantize_registered_pipeline_(src_dir, *fam, out_dir, stop);
   }
 
-  // ---- MAGI-2-preview: named components, no class names to resolve ----
+  // ---- MAGI-2: the base model's root (its routed experts to int8
+  // ConvRot), then the preview's named components ----
+  if (genai::magi2::is_base_root(src_dir)) {
+    return quantize_magi2_base_(src_dir, out_dir, stop);
+  }
+  if (_format == "int8_convrot") {
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): format int8_convrot is written for "
+        "MAGI-2's base model; '{}' is not one", this->id(), src_dir));
+    return false;
+  }
   if (genai::magi2::is_root(src_dir)) {
     return quantize_magi2_pipeline_(src_dir, out_dir, stop);
   }
@@ -2430,6 +2469,59 @@ ModelQuantizeStage::quantize_magi2_pipeline_(
       _output_name.rfind("./", 0) == 0 || _output_name.rfind("../", 0) == 0;
   if (!explicit_path) {
     register_output_(_output_name, out_dir, "magi2", _bits);
+  }
+  return true;
+}
+
+bool
+ModelQuantizeStage::quantize_magi2_base_(const std::string& root,
+                                         const std::string& out_dir,
+                                         const std::function<bool()>& stop)
+{
+  if (_format == "affine" || _bits != 8 || _awq || _mixed) {
+    session()->warn(fmt(
+        "ModelQuantizeStage('{}'): MAGI-2's base model is packed as int8 "
+        "ConvRot alone (format int8_convrot, bits 8, no awq or mixed)",
+        this->id()));
+    return false;
+  }
+  session()->info(fmt(
+      "ModelQuantizeStage('{}'): MAGI-2 '{}' -> '{}' (its routed experts{} "
+      "to int8 ConvRot, g{}; the rest copied)", this->id(), root, out_dir,
+      _quantize_trunk ? " and block projections" : "",
+      genai::magi2::kConvrotGroup));
+  UiProgress bar = session()->open_progress("int8 convrot");
+  genai::magi2::BaseQuantizeReport rep;
+  std::string err;
+  const bool ok = genai::magi2::quantize_base_int8_convrot(
+      root, out_dir, &rep, &err, stop,
+      [&](std::uint64_t d, std::uint64_t t) {
+        bar.update((std::size_t)(d >> 20), (std::size_t)(t >> 20));
+      },
+      {}, _quantize_trunk);
+  bar.finish();
+  if (!ok) {
+    if (stop()) {
+      session()->info(fmt(
+          "ModelQuantizeStage('{}'): stopped; the shards written so far "
+          "stay in '{}' and a rerun resumes after them", this->id(),
+          out_dir));
+    } else {
+      session()->warn(fmt("ModelQuantizeStage('{}'): MAGI-2: {}",
+                          this->id(), err));
+    }
+    return false;
+  }
+  session()->log_normal(fmt(
+      "ModelQuantizeStage('{}'): MAGI-2 '{}' -> '{}': {} shard(s) written, "
+      "{} kept from an earlier run, {} tensors at int8; {} MB -> {} "
+      "MB", this->id(), root, out_dir, rep.shards, rep.shards_kept,
+      rep.tensors_quantized, rep.bytes_in >> 20, rep.bytes_out >> 20));
+  const bool explicit_path =
+      _output_name[0] == '/' ||
+      _output_name.rfind("./", 0) == 0 || _output_name.rfind("../", 0) == 0;
+  if (!explicit_path) {
+    register_output_(_output_name, out_dir, "magi2-base", 8);
   }
   return true;
 }

@@ -41,7 +41,7 @@ name. What is new is how it ships:
 | | |
 |---|---|
 | **Machine** | Apple Silicon Mac (M-series). |
-| **Memory** | 64 GB runs it; 128 GB or more holds every expert. The model need not hold all of itself: the n-gram table is read a row at a time from disk (or held in memory with `ngram_resident` where everything fits), and the routed experts (64 GB) live in a cache sized to the box -- the most-selected kept, the rest read from disk when a token picks them. Everything else is ~6 GB. |
+| **Memory** | 24 GB runs it (a GGUF or MLX's 4-bit pack, the experts cached and read from the SSD: unsloth's Q4_K_M decoded about 17 tok/s in text-chat on a 24 GB M6; multi-chat's figures are in [MULTI-CHAT.md](MULTI-CHAT.md#memory)); 64 GB runs it well; 128 GB or more holds every expert. The model need not hold all of itself: the n-gram table is read a row at a time from disk (or held in memory with `ngram_resident` where everything fits), and the routed experts (64 GB) live in a cache sized to the box -- the most-selected kept, the rest read from disk when a token picks them. Everything else is ~6 GB. |
 | **Disk** | **~115 GB** for the release, **57 GB** for its 8-bit pack, **34-60 GB** for a GGUF, **32 GB** for MLX's 4-bit pack -- on the internal SSD where it fits: a token that misses the expert cache reads from the drive, so the drive's speed is the decode's speed. |
 | **Hugging Face** | Nothing. The repo is public and needs no account or token. |
 
@@ -392,6 +392,13 @@ a check of eight rows costs about two decode steps here, so block 4 (or
 the adaptive size, which settles there) is the faster. The drafter's model
 card reports 4.8-4.9 tokens a round on HumanEval / MBPP under SGLang with
 thinking on; on this box's prompts it keeps fewer.
+
+unsloth's GGUF of a drafter (`MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf`) loads
+the same way. With several clients on `multi-chat`, one round of every
+client's turn is drafted in one drafter pass and checked in one forward
+(see [multi-chat](MULTI-CHAT.md#speculative-decoding)): on the Ultra,
+Q8_0, three clients asking coding questions decode 327-334 tok/s in all
+against the batched step's 271, every reply the one decoded alone.
 
 ## A verify's rows on the matrix units
 

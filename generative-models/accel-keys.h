@@ -43,6 +43,12 @@ inline constexpr std::string_view kI8TierFast = "fast";
 // requantizes them rotated).
 inline constexpr std::string_view kI8TierToken = "token";
 inline constexpr std::string_view kI8TierTokenPlain = "token_plain";
+// ...on EVERY row. Bool; default false: a family whose sequence carries
+// prompt and soundtrack rows beside the picture's (MAGI-2's) runs those
+// rows' block projections in 16 bits -- a few hundred of a clip's hundred
+// thousand -- and the picture's in int8, as kSagePv8AllRows keeps them off
+// the int8 P*V.
+inline constexpr std::string_view kI8GemmAllRows = "i8_gemm_all_rows";
 
 // SageAttention -- the QK^T product in int8. Bool; default false.
 inline constexpr std::string_view kSageAttn = "sage_attn";

@@ -34,6 +34,8 @@
 #include "apple-silicon/metal-compute/command-stream.h"
 #include "apple-silicon/metal-compute/compute-encoder.h"
 
+#include <array>
+#include <queue>
 #include <random>
 
 namespace {
@@ -1670,5 +1672,575 @@ TEST(muse_glimmer, the_plan_books_what_the_weights_hold)
     std::printf("[muse] drafter held %.1f MB, the plan %.1f MB\n",
                 d->resident_bytes() / 1048576.0, dbook / 1048576.0);
     EXPECT_TRUE(d->resident_bytes() <= dbook);
+  }
+}
+
+// Batched DFlash 2 rounds (spec_round_batch: every turn's drafts in one
+// drafter forward, every turn's rows in one verify of up to kVerifyRows
+// rows, context copy where a turn's tail occurred before) against each
+// context decoded alone: token for token. The prompts are random tokens
+// with a block repeated, so the model copies and the copy path runs.
+// VPIPE_MUSE_GLIMMER_BATCH_N contexts (3), _TOKENS (128).
+TEST(muse_glimmer, batched_rounds_keep_each_contexts_tokens)
+{
+  const char* mp = env_("VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH");
+  const char* dp = env_("VPIPE_MUSE_GLIMMER_DRAFTER");
+  if (!mp || !dp) { return; }
+  Session sess;
+  auto* mc = sess.services()->metal_compute();
+  ASSERT_TRUE(mc != nullptr && mc->valid());
+  if (!mc) { return; }
+  genai::MetalMuseGlimmerModelExec ex(mp, mc, 512, 0, &sess, dp);
+  ASSERT_TRUE(ex.valid());
+  if (!ex.valid()) { return; }
+  // a cache per conversation, as multi-chat keeps them: every turn's
+  // block then drafts in one forward (VPIPE_DFLASH_DRAFT_MANY=0 the A/B)
+  ex.set_drafter_contexts(8);
+  int B = 3, N = 128;
+  if (const char* e = env_("VPIPE_MUSE_GLIMMER_BATCH_N")) {
+    B = std::clamp(std::atoi(e), 1, 16);
+  }
+  if (const char* e = env_("VPIPE_MUSE_GLIMMER_BATCH_TOKENS")) {
+    N = std::max(8, std::atoi(e));
+  }
+  std::mt19937 rng(77);
+  std::uniform_int_distribution<int> tok(1000, 60000);
+  std::vector<std::vector<std::int32_t>> prompts((std::size_t)B);
+  for (int b = 0; b < B; ++b) {
+    std::vector<std::int32_t> blk(96 + 32 * b);
+    for (auto& v : blk) { v = tok(rng); }
+    auto& p = prompts[(std::size_t)b];
+    p = blk;
+    p.insert(p.end(), blk.begin(), blk.begin() + (std::ptrdiff_t)
+                                       (blk.size() / 2));
+  }
+  // each alone
+  std::vector<std::vector<std::int32_t>> plain((std::size_t)B);
+  for (int b = 0; b < B; ++b) {
+    const genai::ContextId c{300u + (unsigned)b};
+    std::int32_t t = ex.prefill(c, prompts[(std::size_t)b]);
+    ASSERT_TRUE(t >= 0);
+    auto& o = plain[(std::size_t)b];
+    o.push_back(t);
+    while ((int)o.size() < N) {
+      t = ex.decode_one(c, t);
+      o.push_back(t);
+    }
+    ex.release_context(c);
+  }
+  // together, in rounds
+  std::vector<genai::ContextId> cx((std::size_t)B);
+  std::vector<std::vector<std::int32_t>> got((std::size_t)B);
+  std::vector<std::vector<std::int32_t>> hist((std::size_t)B);
+  for (int b = 0; b < B; ++b) {
+    cx[(std::size_t)b] = genai::ContextId{400u + (unsigned)b};
+    const std::int32_t t = ex.prefill(cx[(std::size_t)b],
+                                      prompts[(std::size_t)b]);
+    ASSERT_TRUE(t >= 0);
+    got[(std::size_t)b].push_back(t);
+    hist[(std::size_t)b] = prompts[(std::size_t)b];
+  }
+  int rounds = 0;
+  long toks = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (;;) {
+    std::vector<genai::LmSpecTurn> turns;
+    std::vector<int> who;
+    for (int b = 0; b < B; ++b) {
+      const auto& o = got[(std::size_t)b];
+      if ((int)o.size() >= N) { continue; }
+      genai::LmSpecTurn u;
+      u.ctx = cx[(std::size_t)b];
+      u.anchor = o.back();
+      u.history = hist[(std::size_t)b];
+      u.max_tokens = N - (int)o.size() + 1;
+      turns.push_back(std::move(u));
+      who.push_back(b);
+    }
+    if (turns.empty()) { break; }
+    ASSERT_TRUE(ex.spec_round_batch(turns.data(), (int)turns.size(),
+                                    nullptr, 0));
+    ++rounds;
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+      const auto& u = turns[i];
+      auto& o = got[(std::size_t)who[i]];
+      auto& h = hist[(std::size_t)who[i]];
+      ASSERT_TRUE(u.ran && !u.kept.empty());
+      h.insert(h.end(), u.kept.begin(), u.kept.end());
+      o.insert(o.end(), u.kept.begin() + 1, u.kept.end());
+      o.push_back(u.next);
+      toks += (long)u.kept.size();
+    }
+  }
+  const double s = std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - t0).count();
+  int same = 0;
+  for (int b = 0; b < B; ++b) {
+    auto& o = got[(std::size_t)b];
+    o.resize((std::size_t)N);
+    const auto& p = plain[(std::size_t)b];
+    int k = 0;
+    while (k < N && o[(std::size_t)k] == p[(std::size_t)k]) { ++k; }
+    if (k == N) {
+      ++same;
+    } else {
+      std::printf("[muse] context %d differs at token %d\n", b, k);
+    }
+    ex.release_context(cx[(std::size_t)b]);
+  }
+  std::printf("[muse] %d contexts x %d tokens: %d rounds, %.2f tokens a "
+              "round, %.0f tok/s; %d of %d the plain decode's\n", B, N,
+              rounds, (double)toks / std::max(rounds, 1),
+              (double)toks / std::max(s, 1e-9), same, B);
+  EXPECT_TRUE(same == B);
+}
+
+// The Q6_K rows on the matrix units (qmv_nax_q6k_*: GGUF's blocks read in
+// place) against ggml's own dequant in f64, at every split and row count
+// a forward uses; every row the same bits alone as among 16, and the f32
+// head form's scale and cap. Rows of 5 blocks (1050 bytes) put every
+// other row 2 bytes off a word, as the 210-byte blocks do inside a row.
+TEST(muse_glimmer, q6k_rows_match_f64)
+{
+  Session sess;
+  auto* mc = sess.services()->metal_compute();
+  if (mc == nullptr || !mc->supports_matrix_cores()) { return; }
+  using metal_compute::CommandStream;
+  using metal_compute::ComputeEncoder;
+  using metal_compute::SharedBuffer;
+  auto lib = mc->load_library("qmv_nax_rows");
+  ASSERT_TRUE(lib.valid());
+  if (!lib.valid()) { return; }
+  CommandStream st = mc->make_command_stream();
+  std::mt19937 rng(5);
+  for (const int K : {1024, 1280}) {
+    const int N = 96, nb = K / 256;
+    std::vector<std::uint8_t> w((std::size_t)N * nb * 210);
+    for (auto& b : w) { b = (std::uint8_t)(rng() & 0xFF); }
+    for (int r = 0; r < N * nb; ++r) {   // d: a small positive f16
+      const _Float16 d = (_Float16)(0.0005f + 0.002f * (rng() % 1000) /
+                                                  1000.0f);
+      std::memcpy(&w[(std::size_t)r * 210 + 208], &d, 2);
+    }
+    std::vector<float> wd((std::size_t)N * K);
+    ASSERT_TRUE(genai::ggml::decode(genai::ggml::kQ6_K, w.data(),
+                                    (std::int64_t)N * K, wd.data()));
+    const int R = 16;
+    std::vector<_Float16> xh((std::size_t)R * K);
+    for (auto& v : xh) {
+      v = (_Float16)(((rng() >> 8) / 16777216.0 - 0.5) * 4.0);
+    }
+    SharedBuffer wb = mc->make_shared_buffer(w.size());
+    std::memcpy(wb.contents(), w.data(), w.size());
+    SharedBuffer x = mc->make_shared_buffer(xh.size() * 2);
+    std::memcpy(x.contents(), xh.data(), xh.size() * 2);
+    SharedBuffer y = mc->make_shared_buffer((std::size_t)R * N * 4);
+    SharedBuffer y1 = mc->make_shared_buffer((std::size_t)N * 4);
+    auto run = [&](const std::string& nm, const SharedBuffer& out,
+                   std::size_t xoff, int rows, float sc, float cap,
+                   int sk) {
+      auto fn = lib.function(nm);
+      ASSERT_TRUE(fn.valid());
+      if (!fn.valid()) { return; }
+      std::memset(out.contents(), 0xFF, out.byte_size());
+      {
+        ComputeEncoder enc = st.begin_compute();
+        enc.set_function(fn);
+        enc.set_buffer(0, wb);
+        enc.set_buffer(3, x, xoff);
+        enc.set_buffer(4, out);
+        enc.set_constant(5, K);
+        enc.set_constant(6, N);
+        enc.set_constant(7, rows);
+        enc.set_constant(8, sc);
+        enc.set_constant(9, cap);
+        const unsigned t = 32u * (unsigned)sk;
+        enc.dispatch({t, (unsigned)((N + 31) / 32), 1}, {t, 1, 1});
+      }
+      EXPECT_TRUE(st.commit().wait_ok());
+    };
+    for (const int sk : {1, 2, 4, 8, 16}) {
+      for (const bool f32 : {false, true}) {
+        const float sc = f32 ? 0.5f : 1.0f, cap = f32 ? 3.0f : 0.0f;
+        for (const int rows : {1, 3, 8, 9, 16}) {
+          const std::string nm = "qmv_nax_q6k_s" + std::to_string(sk) +
+                                 (rows > 8 ? "_r16" : "") +
+                                 (f32 ? "_f32" : "");
+          run(nm, y, 0, rows, sc, cap, sk);
+          double e2 = 0.0, r2 = 0.0;
+          int alone_off = 0;
+          for (int m = 0; m < rows; ++m) {
+            // the same row alone, at the one-row kernel
+            run("qmv_nax_q6k_s" + std::to_string(sk) + (f32 ? "_f32" : ""),
+                y1, (std::size_t)m * K * 2, 1, sc, cap, sk);
+            for (int n = 0; n < N; ++n) {
+              double ref = 0.0;
+              for (int k = 0; k < K; ++k) {
+                ref += (double)xh[(std::size_t)m * K + k] *
+                       (double)wd[(std::size_t)n * K + k];
+              }
+              if (f32) { ref = cap * std::tanh(ref * sc / cap); }
+              double got, one;
+              if (f32) {
+                got = ((const float*)y.contents())[(std::size_t)m * N + n];
+                one = ((const float*)y1.contents())[n];
+              } else {
+                got = (double)((const _Float16*)
+                                   y.contents())[(std::size_t)m * N + n];
+                one = (double)((const _Float16*)y1.contents())[n];
+              }
+              alone_off += got != one;
+              e2 += (got - ref) * (got - ref);
+              r2 += ref * ref;
+            }
+          }
+          const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
+          if (rel > 2e-3 || alone_off != 0) {
+            std::printf("[q6k] K %d sk %d rows %d f32 %d: rel %.2e, %d "
+                        "differ alone\n", K, sk, rows, (int)f32, rel,
+                        alone_off);
+          }
+          EXPECT_TRUE(rel < 2e-3);
+          EXPECT_TRUE(alone_off == 0);
+        }
+      }
+    }
+  }
+}
+
+// WOULD A DRAFT TREE KEEP MORE? (a study, VPIPE_MUSE_GLIMMER_TREE_SIM=1)
+// At every position of a greedy decode the drafter drafts a block of 16;
+// its 16 candidates a position and selector inputs are read back, and
+// against the true continuation (the greedy decode itself) two drafts
+// are scored: the CHAIN the selector walks (what a round verifies now)
+// and a TREE grown best first by path probability -- each child's share
+// the softmax of its position's 16 selector scores given ITS parent --
+// to a budget of rows. A round keeps the drafts the truth walks into it,
+// plus the target's own next token. _TREE_SIM_TOKENS a prompt (192).
+TEST(muse_glimmer, draft_tree_study)
+{
+  const char* mp = env_("VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH");
+  const char* dp = env_("VPIPE_MUSE_GLIMMER_DRAFTER");
+  if (!mp || !dp || !env_("VPIPE_MUSE_GLIMMER_TREE_SIM")) { return; }
+  int N = 192;
+  if (const char* e = env_("VPIPE_MUSE_GLIMMER_TREE_SIM_TOKENS")) {
+    N = std::max(32, std::atoi(e));
+  }
+  const std::vector<std::string> asks = {
+      "Write a Python class LRUCache with O(1) get and put, using a "
+      "dict and a doubly linked list. Include type hints, docstrings and "
+      "a few unit tests with unittest.",
+      "Implement an iterative quicksort in C++17 over std::vector<int> "
+      "with median-of-three pivots and an insertion sort for small "
+      "ranges, and a main() that checks it against std::sort on random "
+      "input.",
+      "Explain in a few paragraphs how a hash map handles collisions, "
+      "comparing chaining with open addressing.",
+  };
+  std::vector<std::vector<std::int32_t>> prompts;
+  {
+    Session s0;
+    genai::LoadSpec spec;
+    spec.hf_dir = mp;
+    auto lm = s0.generative_model_manager()->load(spec);
+    ASSERT_TRUE(lm != nullptr && lm->valid());
+    if (!lm) { return; }
+    const auto tpl = genai::make_chat_template(
+        lm->config(), lm->tokenizer(), std::nullopt, std::string_view());
+    for (const auto& a : asks) {
+      std::vector<std::int32_t> ids;
+      (void)tpl->render_reasoning_system_turn(&ids);
+      tpl->render_user_turn(a, true, &ids);
+      (void)tpl->render_generation_prompt(&ids);
+      prompts.push_back(std::move(ids));
+    }
+  }
+  Session sess;
+  auto* mc = sess.services()->metal_compute();
+  genai::MetalMuseGlimmerModelExec ex(mp, mc, 512, 0, &sess, dp);
+  ASSERT_TRUE(ex.valid());
+  if (!ex.valid()) { return; }
+  auto* model = ex.model();
+  auto* dfl = model->drafter();
+  ASSERT_TRUE(dfl != nullptr && dfl->config().v2());
+  if (dfl == nullptr || !dfl->config().v2()) { return; }
+  const int L = std::min(16, dfl->config().block_size), R = L - 1;
+  const int rank = dfl->config().selector_rank;
+  const int K = 16;
+  auto bf = [](std::uint16_t u) {
+    const std::uint32_t w = (std::uint32_t)u << 16;
+    float f;
+    std::memcpy(&f, &w, 4);
+    return f;
+  };
+  const auto* pred = (const std::uint16_t*)
+      dfl->predecessor_codebook().contents();
+  const auto* succ = (const std::uint16_t*)
+      dfl->successor_codebook().contents();
+  const std::vector<int> chains = {7, 15};
+  const std::vector<int> budgets = {7, 15, 23, 31};
+  std::vector<double> chain_kept(chains.size()), tree_kept(budgets.size());
+  // rounds as decoding takes them: from the first position, each round
+  // advancing by what it kept -- [config][rounds, tokens]
+  std::vector<std::array<long, 2>> chain_walk(chains.size(), {0, 0}),
+      tree_walk(budgets.size(), {0, 0});
+  long evals = 0, sel_same = 0;
+  for (std::size_t pi = 0; pi < prompts.size(); ++pi) {
+    const genai::ContextId c{600u + (unsigned)pi};
+    std::vector<std::int32_t> T;
+    std::int32_t t = ex.prefill(c, prompts[pi]);
+    ASSERT_TRUE(t >= 0);
+    const genai::ContextId mcid = ex.model_context(c);
+    struct Cand { std::vector<float> val; std::vector<int> idx, draft;
+                  std::vector<float> hp; };
+    std::vector<Cand> at;
+    T.push_back(t);
+    while ((int)T.size() < N + R + 1) {
+      Cand cd;
+      std::vector<std::int32_t> d;
+      ASSERT_TRUE(model->draft(mcid, T.back(), L, &d));
+      const auto* cv = (const float*)dfl->last_cand_val().contents();
+      const auto* ci = (const int*)dfl->last_cand_idx().contents();
+      const auto* hh = (const std::uint16_t*)
+          dfl->last_selector_hidden().contents();
+      cd.val.assign(cv, cv + R * K);
+      cd.idx.assign(ci, ci + R * K);
+      cd.hp.resize((std::size_t)R * rank);
+      for (int i = 0; i < R * rank; ++i) { cd.hp[(std::size_t)i] = bf(hh[i]); }
+      cd.draft.assign(d.begin(), d.end());
+      at.push_back(std::move(cd));
+      T.push_back(ex.decode_one(c, T.back()));
+    }
+    ex.release_context(c);
+    // children of parent token a at position p: shares over the 16
+    auto shares = [&](const Cand& cd, int p, int a, float* sh) {
+      float sc[16];
+      float mx = -INFINITY;
+      for (int k = 0; k < K; ++k) {
+        const int b = cd.idx[(std::size_t)(p * K + k)];
+        if (b < 0) { sc[k] = -INFINITY; continue; }
+        float s = 0.0f;
+        for (int r = 0; r < rank; ++r) {
+          s += bf(pred[(std::size_t)a * rank + r]) *
+               cd.hp[(std::size_t)p * rank + r] *
+               bf(succ[(std::size_t)b * rank + r]);
+        }
+        sc[k] = cd.val[(std::size_t)(p * K + k)] + s;
+        mx = std::max(mx, sc[k]);
+      }
+      float z = 0.0f;
+      for (int k = 0; k < K; ++k) {
+        sh[k] = std::isfinite(sc[k]) ? std::exp(sc[k] - mx) : 0.0f;
+        z += sh[k];
+      }
+      for (int k = 0; k < K; ++k) { sh[k] /= z; }
+    };
+    // kept[config][s]: what a round anchored at position s keeps
+    const int S = std::min(N, (int)T.size() - R);
+    std::vector<std::vector<int>> ck(chains.size(), std::vector<int>(S)),
+        tk(budgets.size(), std::vector<int>(S));
+    for (int s = 0; s < S; ++s) {
+      const Cand& cd = at[(std::size_t)s];
+      const std::int32_t* truth = T.data() + s + 1;
+      ++evals;
+      // the selector's path, recomputed (a check of the scoring)
+      {
+        int a = T[(std::size_t)s], same = 1;
+        for (int p = 0; p < R; ++p) {
+          float sh[16];
+          shares(cd, p, a, sh);
+          const int k = (int)(std::max_element(sh, sh + K) - sh);
+          a = cd.idx[(std::size_t)(p * K + k)];
+          same = same && a == cd.draft[(std::size_t)p];
+        }
+        sel_same += same;
+      }
+      for (std::size_t ci = 0; ci < chains.size(); ++ci) {
+        int k = 0;
+        while (k < chains[ci] && cd.draft[(std::size_t)k] == truth[k]) { ++k; }
+        chain_kept[ci] += k + 1;
+        ck[ci][(std::size_t)s] = k + 1;
+      }
+      for (std::size_t bi = 0; bi < budgets.size(); ++bi) {
+        struct Node { int tok, depth, parent; double prob; };
+        std::vector<Node> tree;   // [0] the anchor
+        tree.push_back({T[(std::size_t)s], -1, -1, 1.0});
+        struct Pend { double prob; int tok, depth, parent; };
+        auto cmp = [](const Pend& x, const Pend& y) { return x.prob < y.prob; };
+        std::priority_queue<Pend, std::vector<Pend>, decltype(cmp)> q(cmp);
+        auto expand = [&](int ni) {
+          const Node& n = tree[(std::size_t)ni];
+          const int p = n.depth + 1;
+          if (p >= R) { return; }
+          float sh[16];
+          shares(cd, p, n.tok, sh);
+          for (int k = 0; k < K; ++k) {
+            const int b = cd.idx[(std::size_t)(p * K + k)];
+            if (b >= 0) { q.push({n.prob * sh[k], b, p, ni}); }
+          }
+        };
+        expand(0);
+        while ((int)tree.size() - 1 < budgets[bi] && !q.empty()) {
+          const Pend e = q.top();
+          q.pop();
+          tree.push_back({e.tok, e.depth, e.parent, e.prob});
+          expand((int)tree.size() - 1);
+        }
+        int cur = 0, kept = 0;
+        for (;;) {
+          int nx = -1;
+          for (std::size_t i = 1; i < tree.size(); ++i) {
+            if (tree[i].parent == cur && tree[i].tok == truth[kept]) {
+              nx = (int)i;
+              break;
+            }
+          }
+          if (nx < 0) { break; }
+          cur = nx;
+          ++kept;
+        }
+        tree_kept[bi] += kept + 1;
+        tk[bi][(std::size_t)s] = kept + 1;
+      }
+    }
+    auto walk = [&](const std::vector<int>& k, std::array<long, 2>& w) {
+      for (int pos = 0; pos < S; pos += k[(std::size_t)pos]) {
+        ++w[0];
+        w[1] += std::min(k[(std::size_t)pos], S - pos);
+      }
+    };
+    for (std::size_t ci = 0; ci < chains.size(); ++ci) {
+      walk(ck[ci], chain_walk[ci]);
+    }
+    for (std::size_t bi = 0; bi < budgets.size(); ++bi) {
+      walk(tk[bi], tree_walk[bi]);
+    }
+  }
+  std::printf("[tree] %ld positions; the selector's path recomputed on the "
+              "host %ld of %ld\n", evals, sel_same, evals);
+  for (std::size_t ci = 0; ci < chains.size(); ++ci) {
+    std::printf("[tree] chain of %2d drafts (%2d rows): %.3f tokens a "
+                "round at every position, %.3f as decoding walks\n",
+                chains[ci], chains[ci] + 1,
+                chain_kept[ci] / std::max(evals, 1L),
+                (double)chain_walk[ci][1] / std::max(chain_walk[ci][0], 1L));
+  }
+  for (std::size_t bi = 0; bi < budgets.size(); ++bi) {
+    std::printf("[tree] tree of %2d nodes  (%2d rows): %.3f tokens a "
+                "round at every position, %.3f as decoding walks\n",
+                budgets[bi], budgets[bi] + 1,
+                tree_kept[bi] / std::max(evals, 1L),
+                (double)tree_walk[bi][1] / std::max(tree_walk[bi][0], 1L));
+  }
+  EXPECT_TRUE(evals > 0);
+}
+
+// DRAFT TREES keep the plain decode's tokens: a request spec-decoded in
+// tree rounds (set_tree_rows) against the same request with no drafts
+// (block 1: each round a plain step), greedy and sampled (the draws in
+// the plain decode's order), on a code and a prose prompt, at 16 and 7
+// rows. Env _TEST_MODEL_PATH + _DRAFTER; _TREE_TOKENS (160).
+TEST(muse_glimmer, tree_rounds_keep_the_plain_tokens)
+{
+  const char* mp = env_("VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH");
+  const char* dp = env_("VPIPE_MUSE_GLIMMER_DRAFTER");
+  if (!mp || !dp) { return; }
+  int N = 160;
+  if (const char* e = env_("VPIPE_MUSE_GLIMMER_TREE_TOKENS")) {
+    N = std::max(16, std::atoi(e));
+  }
+  const std::vector<std::string> asks = {
+      "Write a Python function that merges two sorted lists, with a "
+      "docstring and three doctests.",
+      "Describe a walk through a pine forest in early autumn, in two "
+      "paragraphs.",
+  };
+  std::vector<std::vector<std::int32_t>> prompts;
+  std::vector<std::int32_t> stops;
+  {
+    Session s0;
+    genai::LoadSpec spec;
+    spec.hf_dir = mp;
+    auto lm = s0.generative_model_manager()->load(spec);
+    ASSERT_TRUE(lm != nullptr && lm->valid());
+    if (!lm) { return; }
+    const auto tpl = genai::make_chat_template(
+        lm->config(), lm->tokenizer(), std::nullopt, std::string_view());
+    for (const auto& a : asks) {
+      std::vector<std::int32_t> ids;
+      (void)tpl->render_reasoning_system_turn(&ids);
+      tpl->render_user_turn(a, true, &ids);
+      (void)tpl->render_generation_prompt(&ids);
+      prompts.push_back(std::move(ids));
+    }
+    for (std::int32_t t = 0; t < lm->config().vocab_size; ++t) {
+      if (tpl->is_stop_token(t)) { stops.push_back(t); }
+    }
+  }
+  Session sess;
+  auto* mc = sess.services()->metal_compute();
+  genai::MetalMuseGlimmerModelExec ex(mp, mc, 512, 0, &sess, dp);
+  ASSERT_TRUE(ex.valid());
+  if (!ex.valid()) { return; }
+  ASSERT_TRUE(ex.model()->drafter() != nullptr &&
+              ex.model()->drafter()->config().v2());
+  const std::function<bool(std::int32_t)> is_stop = [&](std::int32_t t) {
+    return std::find(stops.begin(), stops.end(), t) != stops.end();
+  };
+  unsigned next_ctx = 700;
+  auto run = [&](const std::vector<std::int32_t>& p, bool greedy, int block,
+                 long* rounds) {
+    const genai::ContextId c{next_ctx++};
+    std::vector<std::int32_t> got;
+    const std::int32_t first = ex.prefill(c, p);
+    if (first < 0) { return got; }
+    const std::function<bool(std::span<const std::int32_t>)> on =
+        [&](std::span<const std::int32_t> t) {
+          got.insert(got.end(), t.begin(), t.end());
+          return true;
+        };
+    genai::SpecDecodeRequest rq;
+    rq.ctx = c;
+    rq.first_token = first;
+    rq.max_tokens = N;
+    rq.sampler.greedy = greedy;
+    rq.sampler.temperature = 0.8f;
+    rq.sampler.top_p = 0.95f;
+    rq.sampler.seed = 7;
+    rq.prime = p;
+    rq.is_stop = &is_stop;
+    rq.on_tokens = &on;
+    rq.block = block;
+    genai::SpecDecodeResult r;
+    if (!ex.generate(rq, &r)) { got.clear(); }
+    if (rounds != nullptr) { *rounds = r.rounds; }
+    ex.release_context(c);
+    return got;
+  };
+  for (std::size_t pi = 0; pi < prompts.size(); ++pi) {
+    for (bool greedy : {true, false}) {
+      const std::vector<std::int32_t> want =
+          run(prompts[pi], greedy, 1, nullptr);
+      ASSERT_TRUE(!want.empty());
+      for (int rows : {16, 7}) {
+        ex.set_tree_rows(rows);
+        long rounds = 0;
+        const std::vector<std::int32_t> got =
+            run(prompts[pi], greedy, 0, &rounds);
+        std::size_t same = 0;
+        while (same < std::min(got.size(), want.size()) &&
+               got[same] == want[same]) {
+          ++same;
+        }
+        std::printf("[muse.tree] prompt %zu %s, %2d rows: %zu tokens in "
+                    "%ld rounds (%.2f a round); %zu of %zu the plain "
+                    "decode's\n", pi, greedy ? "greedy " : "sampled", rows,
+                    got.size(), rounds,
+                    rounds > 0 ? (double)got.size() / rounds : 0.0, same,
+                    want.size());
+        EXPECT_TRUE(got == want);
+        EXPECT_TRUE(rounds > 0 && rounds < (long)got.size());
+      }
+    }
   }
 }

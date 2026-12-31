@@ -719,6 +719,31 @@ public:
   // Drop every scratch declaration, at the start of each launch.
   void clear_scratch();
 
+  // STANDING HOLDINGS: what a graph that keeps running across other
+  // launches holds -- a chat server on a lane of its own beside a
+  // picture's graph on another. A launch's plan begins by dropping every
+  // declaration (clear_declarations / clear_scratch); a standing
+  // holding is declared again there, unphased, so the running graph's
+  // weights and arenas count in every later launch's plan (and in what
+  // a model kept warm is weighed beside), as a model kept warm's do.
+  // `owner` names the holder (its stage's label); a second call
+  // replaces its holdings, drop_standing withdraws them (its graph
+  // stopped). Weights by checkpoint dir, arenas by label, each at its
+  // bytes. Host-only (hidden).
+  struct StandingHolding {
+    std::string name;    // a checkpoint dir, or an arena's label
+    std::size_t bytes = 0;
+  };
+  __attribute__((visibility("hidden"))) void
+  hold_standing(const std::string& owner,
+                std::vector<StandingHolding> weights,
+                std::vector<StandingHolding> arenas);
+  __attribute__((visibility("hidden"))) void
+  drop_standing(const std::string& owner);
+  // Every standing holding's bytes together (0: none).
+  __attribute__((visibility("hidden"))) std::size_t
+  standing_bytes() const;
+
   // A stage reporting that it has actually let go of `dir` -- the
   // release its phase declaration promised.
   //
@@ -1413,6 +1438,13 @@ private:
 
   // launch_epoch(): bumped by clear_declarations(). Last, as above.
   std::atomic<std::uint64_t> _launch_epoch{0};
+
+  // hold_standing: owner -> {weights, arenas}, under _ws_mu. Last, as
+  // above.
+  struct Standing {
+    std::vector<StandingHolding> weights, arenas;
+  };
+  std::unordered_map<std::string, Standing> _standing;
 };
 
 }

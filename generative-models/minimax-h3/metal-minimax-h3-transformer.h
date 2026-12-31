@@ -431,6 +431,15 @@ class MetalMiniMaxH3Transformer {
     // MiniMax-H3-Image only: the smallest area a picture is GENERATED
     // at (`min_generation_area`), 0 the model's own (minimax-h3-image.h).
     std::int64_t min_generation_area = 0;
+    // `all_modes_trained`: a DiT trained on every mode in one checkpoint
+    // (EverWorld-Omni) -- 1 on, 0 off, -1 not said (the stage decides,
+    // by the DiT's file name).
+    int all_modes_trained = -1;
+    // `audio: silent`: the generated audio rows held at ZERO in the
+    // DiT's whitened space, clean (condition_audio_timestep), never
+    // stepped -- CodecOPSD's Ref2VA recipe (its student was trained with
+    // them so). False: the soundtrack is generated.
+    bool silent_audio = false;
     // The VIDEO TOKEN ATTENTION MAP (`video_attention`): which generated
     // frames attend which (minimax-h3-video-attention.h). Inactive: the
     // model's dense attention.
@@ -602,9 +611,15 @@ class MetalMiniMaxH3Transformer {
   // An AdaLN curve branch's input (see CurveSet) for each timestep, as
   // the reference reads it: pos = t * (knots - 1), lo = floor(pos)
   // clamped to knots - 2, torch.lerp(table[lo], table[lo + 1], pos - lo)
-  // -- its two-sided form, in f32. `table` is [knots, 8], `out` [t, 8].
+  // -- its two-sided form, in f32. `table` is [knots, width], `out`
+  // [t, width]: 8 for a curve branch and ComfyUI's pruned DiTs, the
+  // pruned DiT's own width otherwise (kMaxCurveDim at most).
   static void curve_coords(const std::vector<float>& table, int knots,
-                           const std::vector<float>& t, float* out);
+                           const std::vector<float>& t, float* out,
+                           int width = 8);
+  // The widest AdaLN curve a pruned DiT may read: ComfyUI's is 8,
+  // EverWorld-Omni's 12 (a rank-12 SVD of the released curve).
+  static constexpr int kMaxCurveDim = 32;
   // The same for ONE slot, so a caller can report which adapter took.
   int lora_modules(int slot) const;
   // Slots that bound. Indices below this are live; the rest are not.

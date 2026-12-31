@@ -50,6 +50,9 @@ constexpr SpecExtra kTrackChoices[] = {
 constexpr SpecExtra kI8TierChoices[] = {
   {spec_key::kChoices, "accurate,fast,token,token_plain"},
 };
+constexpr SpecExtra kAneInt8TierChoices[] = {
+  {spec_key::kChoices, "token,token_plain"},
+};
 constexpr ConfigKey kAttrs[] = {
   {.key = "hf_dir", .type = ConfigType::String, .required = true,
    .doc = "the segmentation model: a models-DB key or the path of its "
@@ -141,6 +144,35 @@ constexpr ConfigKey kAttrs[] = {
   {.key = "sage_pv8", .type = ConfigType::Bool, .required = false,
    .doc = "with sage_attn: the P*V in int8 too",
    .def_bool = false},
+  {.key = "ane_ffn", .type = ConfigType::Bool, .required = false,
+   .doc = "split the backbone's feed-forward by rows between the GPU and "
+          "the Apple Neural Engine, concurrently (SAM 3's ViT: fp16 on the "
+          "ANE, the exact GELU, its biases staged with it): one module, "
+          "claimed from the resource plan, its weights staged per layer "
+          "under the attention. The tier MEASURES both engines and keeps "
+          "the GPU alone where that is faster. For an M4-class Mac, whose "
+          "GPU has no int8 to offer; a layer an int8 tier holds keeps the "
+          "GPU. Other families: nothing",
+   .def_bool = false},
+  {.key = "ane_qkv", .type = ConfigType::Bool, .required = false,
+   .doc = "with ane_ffn: each layer's q, k and v too, as a second module "
+          "(one matmul; the biases added on the GPU), split the same way "
+          "and booked with it as one claim",
+   .def_bool = false},
+  {.key = "ane_rows", .type = ConfigType::Real, .required = false,
+   .doc = "the ANE's share of each split's rows, rounded down to whole "
+          "2048-row chunks; 0 (default) balances from the two engines' "
+          "measured times",
+   .def_real = 0.0},
+  {.key = "ane_int8", .type = ConfigType::Bool, .required = false,
+   .doc = "with ane_ffn and ane_qkv: the q / k / v module in INT8 (LOSSY, "
+          "W8A8), rotated by ane_int8_tier 'token' (default) or not "
+          "('token_plain'). The feed-forward keeps fp16. Needs macOS 26",
+   .def_bool = false},
+  {.key = "ane_int8_tier", .type = ConfigType::String, .required = false,
+   .doc = "which int8 ane_int8 runs: 'token' (default; Walsh-Hadamard "
+          "rotated per 256) or 'token_plain' (unrotated)",
+   .def_str = "token", .extra = kAneInt8TierChoices},
   {.key = "autotune", .type = ConfigType::Bool, .required = false,
    .doc = "whether the int8 accurate tier's split-K tuner MEASURES: false "
           "takes the choice believed fastest, timing nothing, so a run "
@@ -386,6 +418,18 @@ SegmentStage::SegmentStage(const SessionContextIntf* s, std::string id,
   _query.max_instances = (int)mi;
   _sage_attn = attr_bool("sage_attn");
   _sage_pv8 = _sage_attn && attr_bool("sage_pv8");
+  _ane_ffn = attr_bool("ane_ffn");
+  _ane_qkv = _ane_ffn && attr_bool("ane_qkv");
+  _ane_int8 = _ane_qkv && attr_bool("ane_int8");
+  _ane_rows = (float)std::clamp(attr_real("ane_rows"), 0.0, 1.0);
+  {
+    const std::string t = attr_str("ane_int8_tier");
+    if (!t.empty() && t != "token" && t != "token_plain") {
+      fail_config(fmt("SegmentStage('{}'): ane_int8_tier must be 'token' "
+                      "or 'token_plain'", this->id()));
+    }
+    _ane_int8_plain = _ane_int8 && t == "token_plain";
+  }
   _autotune = attr_bool("autotune");
   if (_hf_dir.empty()) {
     fail_config(fmt("SegmentStage('{}'): `hf_dir` must name the "
@@ -427,6 +471,11 @@ SegmentStage::accel_() const
   a.sage_attn = _sage_attn && mx;
   a.sage_pv8 = _sage_pv8 && mx;
   a.tracker = _query.track != segment::Track::kOff;
+  a.ane_ffn = _ane_ffn && !_ane_denied;
+  a.ane_qkv = a.ane_ffn && _ane_qkv;
+  a.ane_rows = _ane_rows;
+  a.ane_int8 = a.ane_qkv && _ane_int8;
+  a.ane_int8_plain = a.ane_int8 && _ane_int8_plain;
   return a;
 }
 
@@ -478,7 +527,35 @@ SegmentStage::declare_resources() const
            scratch_label_(), run_bytes(kPlanH, kPlanW), {})) {
     out.push_back(std::move(c));
   }
+  // The ANE's modules, as one unit: CoreML holds their bytes where no
+  // other ledger here can see them. Granted at load.
+  if (p.coreml > 0) {
+    for (auto& c : model_memory::coreml_claims(ane_label_(),
+                                               (std::size_t)p.coreml, 1,
+                                               {})) {
+      out.push_back(std::move(c));
+    }
+  }
   return out;
+}
+
+std::string
+SegmentStage::ane_label_() const
+{
+  return fmt("ane-ffn/{}", this->id())();
+}
+
+void
+SegmentStage::book_ane_()
+{
+  if (_ane_booked || !_runner || !_runner->ane_attempted()) { return; }
+  _ane_booked = true;
+  // What the modules hold at the chunk the first picture built them at, 0
+  // where both declined.
+  if (auto* mgr = session()->services()->generative_model_manager()) {
+    mgr->revise_scratch("coreml:" + ane_label_(),
+                        _runner->ane_held_bytes());
+  }
 }
 
 StageMemory
@@ -564,6 +641,30 @@ SegmentStage::load_()
                          "facebook/sam3)", this->id(), _hf_dir));
     return false;
   }
+  // THE ANE, as the plan granted it (the decision taken here, after
+  // every stage has claimed).
+  _ane_denied = false;
+  if (_ane_ffn && _family->takes_ane()) {
+    segment::Plan p;
+    const std::uint64_t bytes = plan_(&p, nullptr) ? p.coreml : 0;
+    const bool granted =
+        bytes > 0 && model_memory::coreml_grant(session(), ane_label_(),
+                                                (std::size_t)bytes, 1) > 0;
+    if (!granted) {
+      session()->info(fmt(
+          "SegmentStage('{}'): the ANE was asked for, but {}; the backbone "
+          "keeps the GPU", this->id(),
+          bytes == 0 ? "the int8 tier holds what it would stage"
+                     : fmt("the plan left its modules ({} MB) no room",
+                           bytes >> 20)()));
+      _ane_denied = true;
+    }
+  } else if (_ane_ffn) {
+    session()->info(fmt("SegmentStage('{}'): {} has no Neural Engine tier; "
+                        "ane_ffn does nothing", this->id(),
+                        _family->name()));
+    _ane_denied = true;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   std::string err;
   auto r = _family->load(session(), path, accel_(), &err);
@@ -627,6 +728,14 @@ SegmentStage::report_run_()
 {
   if (!_runner || _emitted == 0) { return; }
   const std::uint64_t f = _runner->flops_counted() - _run_flops0;
+  if (_ane_ffn && _runner->ane_attempted()) {
+    const double all = (double)std::max(_runner->ane_split_rows(), 1L);
+    session()->info(fmt(
+        "SegmentStage('{}'): the Neural Engine took {:.0f}% of the "
+        "backbone's q/k/v rows and {:.0f}% of its feed-forward rows in the "
+        "last picture", this->id(), 100.0 * _runner->ane_qkv_rows() / all,
+        100.0 * _runner->ane_ffn_rows() / all));
+  }
   if (f == 0) { return; }
   session()->info(fmt(
       "SegmentStage('{}'): {} picture(s) in {:.2f} s: {:.3f} TFLOP, "
@@ -646,7 +755,9 @@ SegmentStage::release_()
       mgr->revise_declaration(f, 0);
     }
     mgr->revise_scratch(scratch_label_(), 0);
+    if (_ane_ffn) { mgr->revise_scratch("coreml:" + ane_label_(), 0); }
   }
+  _ane_booked = false;
   _held.clear();
   _scratch_stated = 0;
   _stated_h = _stated_w = 0;
@@ -887,8 +998,10 @@ SegmentStage::process(RuntimeContext& ctx)
   segment::Result r;
   std::string err;
   const auto te = std::chrono::steady_clock::now();
-  if (!_runner->segment(bytes.data(), w, h, (std::size_t)w, q, &r,
-                        &err)) {
+  const bool seg_ok =
+      _runner->segment(bytes.data(), w, h, (std::size_t)w, q, &r, &err);
+  book_ane_();
+  if (!seg_ok) {
     if (!ctx.stop_requested()) {
       session()->warn(fmt("SegmentStage('{}'): {}; the picture is dropped",
                           this->id(), err));

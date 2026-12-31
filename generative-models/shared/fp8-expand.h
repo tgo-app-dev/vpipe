@@ -60,6 +60,14 @@ struct Codes {
   const metal_compute::SharedBuffer* s_rel    = nullptr;
   const metal_compute::SharedBuffer* codebook = nullptr;
   int                                qgroup   = 0;
+  // ConvRot W4A4 (Format::kW4A8, fp8-layout.h's Weight::w4a4): signed
+  // int4 codes, `scale` the row scale; s_rel / codebook / qgroup unread
+  // (the Expander binds the two's-complement table and a unit scale).
+  bool                               w4a4     = false;
+  // NVFP4: elements a scale_2 value covers when it is neither the
+  // tensor's one nor a row's (an expert's rows of a stacked tensor); 0
+  // reads `per_row`.
+  std::size_t                        scale_span = 0;
   // NVFP4 (Format::kNVFP4; `codes` [N, K / 2] nibbles, `s_rel` its E4M3
   // block scales, `scale` its weight_scale_2): the spelling (fp8.h), and
   // an AWQ pre_quant_scale as f32 [K] (null or empty: none).
@@ -105,6 +113,9 @@ class Expander {
   metal_compute::ComputeFunction _i8_s, _i8_rot;   // int8; and ConvRot
   metal_compute::ComputeFunction _w4a8;           // W4A8
   metal_compute::ComputeFunction _nvfp4;          // NVFP4
+  // ConvRot W4A4 through the W4A8 kernel: the two's-complement table
+  // (16 f32) and one E4M3 relative scale of 1 (a whole call's group).
+  metal_compute::SharedBuffer _w4a4_cb, _unit_srel;
 };
 
 // An NVFP4 weight's AWQ pre_quant_scale as the f32 buffer Codes::pre_quant

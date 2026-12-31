@@ -311,6 +311,105 @@ TEST(spark_attention, the_gpu_is_the_oracle)
   ::unsetenv("VPIPE_SPARK_NO_NAX");
 }
 
+// PER-HEAD SINKS (MAGI-2's attention): with every key block kept, Spark
+// with sinks is dense attention whose softmax carries exp(sink) besides --
+// the sink in the merge of the two halves and in the dense rows' kernel
+// (rows [0, seg0) and the remainder outside the segment). Both arms.
+TEST(spark_attention, sinks_join_the_softmax)
+{
+  Session sess;
+  MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  const int H = 4, T = 1200, D = 128, seg0 = 150, n = 1020;  // rem 60
+  std::vector<float> q, k, v;
+  clustered_(q, k, v, H, T, D, 12, 0.5f, 0x5ba7c0a1u);
+  round_f16_(q); round_f16_(k); round_f16_(v);
+  const float scale = 1.0f / std::sqrt((float)D);
+  std::vector<float> sinks = {3.0f, 6.0f, 1.0f, 9.0f};
+  round_f16_(sinks);
+  // f64 reference.
+  std::vector<float> ref((std::size_t)H * T * D);
+  std::vector<double> sc(T), acc(D);
+  for (int h = 0; h < H; ++h) {
+    for (int i = 0; i < T; ++i) {
+      const float* qi = q.data() + ((std::size_t)h * T + i) * D;
+      double m = sinks[h];
+      for (int j = 0; j < T; ++j) {
+        const float* kj = k.data() + ((std::size_t)h * T + j) * D;
+        double d = 0;
+        for (int c = 0; c < D; ++c) { d += (double)qi[c] * kj[c]; }
+        sc[j] = d * scale;
+        m = std::max(m, sc[j]);
+      }
+      double l = std::exp((double)sinks[h] - m);
+      std::fill(acc.begin(), acc.end(), 0.0);
+      for (int j = 0; j < T; ++j) {
+        const double p = std::exp(sc[j] - m);
+        l += p;
+        const float* vj = v.data() + ((std::size_t)h * T + j) * D;
+        for (int c = 0; c < D; ++c) { acc[c] += p * vj[c]; }
+      }
+      float* o = ref.data() + ((std::size_t)h * T + i) * D;
+      for (int c = 0; c < D; ++c) { o[c] = (float)(acc[c] / l); }
+    }
+  }
+  std::vector<float> plain((std::size_t)H * T * D);
+  spark::dense(q.data(), k.data(), v.data(), H, T, D, scale, plain.data());
+  for (int arm = 0; arm < 2; ++arm) {
+    const bool want_nax = arm == 1;
+    if (want_nax && !mc->supports_matrix_cores()) { break; }
+    if (!want_nax) { ::setenv("VPIPE_SPARK_NO_NAX", "1", 1); }
+    else           { ::unsetenv("VPIPE_SPARK_NO_NAX"); }
+    std::string err;
+    auto sp = MetalSparkAttention::load(mc, /*bf16=*/false, &err);
+    ASSERT_TRUE(sp != nullptr);
+    if (!sp) { return; }
+    if (!sp->sinks_available()) {
+      std::printf("[spark] no sink merge on this host -- SKIPPED\n");
+      break;
+    }
+    SharedBuffer bq = up_(mc, q), bk = up_(mc, k), bv = up_(mc, v);
+    SharedBuffer bs = up_(mc, sinks);
+    SharedBuffer out = mc->make_shared_buffer(q.size() * 2);
+    spark::Config cfg;
+    cfg.enabled = true;
+    cfg.topk_ratio = 1.0f;
+    sp->set_sinks(&bs);
+    {
+      CommandStream st = mc->make_command_stream();
+      {
+        ComputeEncoder e = st.begin_compute();
+        ASSERT_TRUE(sp->encode(e, bq, bk, bv, out, H, T, D, seg0, n, scale,
+                               cfg, &err));
+      }
+      ASSERT_TRUE(st.commit().wait_ok(&err));
+    }
+    sp->set_sinks(nullptr);
+    const std::vector<float> got = down_(out, q.size());
+    // The rows outside the segment (dense kernel) and inside it (merge)
+    // apart, so a sink missing from either shows.
+    std::vector<float> go, gi, ro, ri;
+    for (int h = 0; h < H; ++h) {
+      for (int t = 0; t < T; ++t) {
+        const bool in = t >= seg0 && t < seg0 + n - (n % 64);
+        for (int c = 0; c < D; ++c) {
+          const std::size_t x = ((std::size_t)h * T + t) * D + c;
+          (in ? gi : go).push_back(got[x]);
+          (in ? ri : ro).push_back(ref[x]);
+        }
+      }
+    }
+    const double e_in = rel_(gi, ri), e_out = rel_(go, ro);
+    const double moved = rel_(plain, ref);
+    std::printf("[spark] %s sinks: segment %.2e, dense rows %.2e (the sinks "
+                "move the attention %.3f)\n", want_nax ? "nax" : "alu",
+                e_in, e_out, moved);
+    EXPECT_TRUE(moved > 0.05);
+    EXPECT_TRUE(e_in < 3e-3 && e_out < 3e-3);
+  }
+  ::unsetenv("VPIPE_SPARK_NO_NAX");
+}
+
 // A RECTANGULAR CALL: queries that are not its keys (MiniMax-H3's video
 // attention map runs one per run of frames). The GPU against the
 // rectangular oracle on the GPU's own orders; the square call is the

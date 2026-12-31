@@ -112,6 +112,8 @@ private:
   std::vector<double> _controlnet_scales;
   std::vector<int> _controlnet_places;
   bool             _controlnet_audio = false;
+  std::string      _all_modes;   // all_modes_trained: "", auto, on, off
+  std::string      _audio_mode = "generate";   // audio: generate, silent
   // A two-stage adapter's mode (fast / cinema / draft); empty: its own.
   std::string _two_stage_mode;
   // The runtime-LoRA slots, `lora` .. `lora8` (stages/lora-slots.h).

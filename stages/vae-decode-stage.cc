@@ -583,8 +583,11 @@ VaeDecodeStage::declare_resources() const
   const std::string vae_dir = resolve_vae_dir(root);
   // The registry, not `_vae_family`: this runs BEFORE ensure_loaded_ has
   // latched anything, and it is const.
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
-          session(), root, vae_dir, resolve_model(session(), _hf_dir).model_type)) {
+  if (const auto f = genai::claim_with_parts(
+          session(), root, vae_dir,
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleVideo,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     return f->declare_resources(root, vae_dir);
   }
   // PHASED to the decode. A VAE is loaded when a latent arrives and
@@ -925,9 +928,11 @@ VaeDecodeStage::declare_memory() const
   // named by the path IT owns, which on a single-file pack is the file
   // rather than the root.
   const std::string root = resolve_model_dir(session(), _hf_dir);
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+  if (const auto f = genai::claim_with_parts(
           session(), root, resolve_vae_dir(root),
-          resolve_model(session(), _hf_dir).model_type)) {
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleVideo,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     m.holdings = f->declare_holdings(root,
                                      genai::VaeModelFamily::kRoleVideo);
     if (!m.holdings.empty()) {
@@ -1089,9 +1094,11 @@ VaeDecodeStage::vae_dir_for_release_() const
   // weights sit in a pack with no vae/config.json. Without it every
   // release, pool and phase-release this stage performs names the ROOT,
   // and a plugin VAE credits itself with the DiT beside it.
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
-          session(), root, generic, resolve_model(session(), _hf_dir)
-                                        .model_type)) {
+  if (const auto f = genai::claim_with_parts(
+          session(), root, generic,
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleVideo,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     const std::string p =
         f->vae_path(root, genai::VaeModelFamily::kRoleVideo);
     if (!p.empty()) { return p; }
@@ -1404,8 +1411,14 @@ VaeDecodeStage::ensure_loaded_()
   const std::string probe_vae_dir = resolve_vae_dir(root);
   if (!_family_probed) {
     _family_probed = true;
-    _vae_family = genai::VaeModelRegistry::get().claim_for(
-        session(), root, probe_vae_dir, resolve_model(session(), _hf_dir).model_type);
+    // Through the stage's part keys where the family reads its parts
+    // apart (MAGI-2's turbo decoder: video_vae_dir).
+    _vae_family_ref = genai::claim_with_parts(
+        session(), root, probe_vae_dir,
+        resolve_model(session(), _hf_dir).model_type,
+        genai::VaeModelFamily::kRoleVideo,
+        minimax_h3_parts::resolved_bag(session(), _h3_parts));
+    _vae_family = _vae_family_ref.get();
   }
   // `vae/` for every diffusers checkpoint, `video_vae/source/` for
   // MiniMax-H3 -- or the H3 video VAE `video_vae_dir` names, never for a

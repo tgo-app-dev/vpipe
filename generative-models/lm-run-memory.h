@@ -60,6 +60,14 @@ struct LmRunShape {
   // The whole prompt in one forward: a Qwen MTP head's prefix seed, a
   // DFlash drafter's taps.
   bool one_pass = false;
+  // > 0: the most rows a prefill hands the model at once (a stage that
+  // cuts prompts itself, multi-chat's prefill_chunk): one_pass's forward
+  // is then at most this, not the whole prompt.
+  std::int64_t prompt_rows = 0;
+  // >= 0: of `contexts`, how many hold a speculative decode's state at
+  // once (a stage that gives it back when a turn ends: the turns that
+  // decode together); < 0: every context.
+  int spec_contexts = -1;
   // A model's own draft head loaded: DeepSeek-V4.1's DSpark (mtp.*),
   // Inkling 2's (the dspark-*.gguf beside it).
   bool draft_head = false;

@@ -251,7 +251,7 @@ add_vpipe_metal_kernel(personvit SRC ops/personvit.metal)
 # bf16 only: the model runs in bf16.
 add_vpipe_metal_kernel(magi2_bf16 SRC ops/magi2.metal
                        DEFINES VPIPE_ELT=bfloat
-                       DEPENDS ops/magi2_experts.h)
+                       DEPENDS ops/magi2_experts.h ops/magi2_experts_om.h)
 # ...its routed experts over a model-quantize pack (the staged kernel's
 # packed twins): a library of their own, loaded only where a pack runs.
 add_vpipe_metal_kernel(magi2_q_bf16 SRC ops/magi2_q.metal
@@ -531,6 +531,18 @@ add_vpipe_metal_kernel(magi2_nax_bf16 SRC ops/magi2_nax.metal
                        STD metal4.0 DEFINES VPIPE_ELT=bfloat
                        FLAGS ${VPIPE_NAX_MIN_OS}
                        DEPENDS ${GROUPED_NAX_HDRS} ops/magi2_nax_experts.h)
+# MAGI-2's (the base model's) output-major experts on the matrix cores,
+# a library of their own (the preview never loads it).
+add_vpipe_metal_kernel(magi2_nax_om_bf16 SRC ops/magi2_nax_om.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS})
+# ...in INT8 (W8A8 over int8 ConvRot weights) with their converters, a
+# library of their own.
+add_vpipe_metal_kernel(magi2_nax_om_i8_bf16 SRC ops/magi2_nax_om_i8.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS}
+                       DEPENDS ${GROUPED_NAX_HDRS})
 # ...and its f32 GEMMs (phi, the router's gate) on the matrix cores, a
 # library of their own: a pack runs them without the bf16 experts.
 add_vpipe_metal_kernel(magi2_g32_nax_bf16 SRC ops/magi2_g32_nax.metal
@@ -562,6 +574,14 @@ add_vpipe_metal_kernel(sdpa_mma_bf16 SRC attention/sdpa_mma.metal
                        FLAGS ${VPIPE_NAX_MIN_OS})
 # Matrix-core (M5+) batched matmul2d primitives for the Qwen3.5 GDN
 # chunkwise prefill path (kkT/qkT/w@S/q@S/P@delta/delta^T@k). Capability-gated.
+# The prefill's DeltaNet recurrence in 16-row chunks on the matrix cores
+# (MLX's gated_delta_fused_nax, inference half). A library of its own: only
+# a prefill on an M5+ loads it. Capability-gated.
+add_vpipe_metal_kernel(gdn_chunk_nax SRC gated-delta/gdn_chunk_nax.metal
+                       STD metal4.0 FLAGS ${VPIPE_NAX_MIN_OS})
+add_vpipe_metal_kernel(gdn_chunk_nax_bf16 SRC gated-delta/gdn_chunk_nax.metal
+                       STD metal4.0 DEFINES VPIPE_ELT=bfloat
+                       FLAGS ${VPIPE_NAX_MIN_OS})
 add_vpipe_metal_kernel(gdn_mma SRC gated-delta/gdn_mma.metal STD metal4.0
                        FLAGS ${VPIPE_NAX_MIN_OS})
 add_vpipe_metal_kernel(gdn_mma_bf16 SRC gated-delta/gdn_mma.metal
@@ -673,6 +693,8 @@ add_vpipe_metal_kernel(motion_diff_u8
                        SRC image-processing/motion_diff_u8.metal)
 add_vpipe_metal_kernel(canny_u8
                        SRC image-processing/canny_u8.metal)
+add_vpipe_metal_kernel(codecopsd_estimate
+                       SRC image-processing/codecopsd_estimate.metal)
 
 set(VPIPE_SOURCES ${VPIPE_SOURCES} PARENT_SCOPE)
 set(VPIPE_HEADERS ${VPIPE_HEADERS} PARENT_SCOPE)

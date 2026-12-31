@@ -12,7 +12,12 @@
 // the interface has no way to say what the decoder holds while it runs.
 // An in-tree family that knows answers here, and the stage adds it.
 
+#include "common/flex-data.h"
+#include "generative-models/vae-model-registry.h"
+
 #include <cstddef>
+#include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -68,6 +73,53 @@ public:
   virtual bool stream_open() const = 0;
   virtual void set_pieces(bool pieces) = 0;
 };
+
+// THE PARTS A STAGE NAMES APART, through VaeModelFamily::query_extension
+// -- a family whose parts need not sit beside its checkpoint (MAGI-2's
+// base model, feature magi2-parts/1: turbo decoder, EAR VAE and Wan2.2
+// encoder are each another repository) reads them where the stage's own
+// keys say. `parts` is an object of the stage's part keys, a models-DB
+// key already resolved to its path (video_vae_dir, audio_vae_dir,
+// text_encoder_dir -- the keys of stages/minimax-h3-parts.h); `role`
+// (kRoleVideo, kRoleAudio, kRoleVideoEncode) says which one the stage's
+// `video_vae_dir` / `audio_vae_dir` names. The answer is THIS family
+// reading its parts there -- claims, holdings, paths and loads alike --
+// or null when no key speaks for `root`, and the family is used as is.
+// A named path that holds no such part is never answered from a copy
+// beside the root: the part is then absent (claimed nothing, refused at
+// load by name).
+inline constexpr std::string_view kVaeFamilyPartsExt =
+    "vpipe.vae-family-parts/1";
+
+class VaeFamilyParts {
+public:
+  virtual ~VaeFamilyParts() = default;
+  virtual std::shared_ptr<VaeModelFamily>
+  with_parts(const std::string& root, std::string_view role,
+             const FlexData& parts) const = 0;
+};
+
+// The family the registry claims for `root`, reading the parts `parts`
+// names where it takes them (above); null when none claims it. A family
+// without the extension, or with no key speaking for `root`, comes back
+// as the registry's own (not owned: registered families live as long as
+// the process).
+inline std::shared_ptr<VaeModelFamily>
+claim_with_parts(const SessionContextIntf* session, const std::string& root,
+                 const std::string& vae_dir, const std::string& model_type,
+                 std::string_view role, const FlexData& parts)
+{
+  VaeModelFamily* f =
+      VaeModelRegistry::get().claim_for(session, root, vae_dir, model_type);
+  if (f == nullptr) { return {}; }
+  if (parts.is_object()) {
+    if (auto* x = static_cast<VaeFamilyParts*>(
+            f->query_extension(kVaeFamilyPartsExt))) {
+      if (auto bound = x->with_parts(root, role, parts)) { return bound; }
+    }
+  }
+  return std::shared_ptr<VaeModelFamily>(f, [](VaeModelFamily*) {});
+}
 
 }  // namespace vpipe::genai
 

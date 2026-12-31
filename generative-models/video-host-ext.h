@@ -48,6 +48,12 @@ struct VideoPlanContext {
   // A RANK's share (generate-video's `tensor_parallel`; VideoTensorParallel
   // below): the figures are the share's. Null: the whole model.
   const TpShare* tp = nullptr;
+  // The REFERENCES a clip carries (iport 20), as DiT rows: every
+  // picture's and clip's latent cells, every soundtrack's frames. 0 at
+  // the launch (none known yet); a clip that brings some is re-booked at
+  // its own.
+  int ref_video_rows = 0;
+  int ref_audio_rows = 0;
 };
 
 class VideoConfigPlan {
@@ -76,8 +82,11 @@ class VideoConfigPlan {
                            double* out_fps) const = 0;
 
   // What the VAE holds decoding that clip beside the clip itself (the
-  // decode arena's model term). 0: cannot say.
+  // decode arena's model term). 0: cannot say. `model_config` the
+  // family's own, or null: a decoder it names apart (MAGI-2's base,
+  // magi2-parts/1: `turbo_vae_dir`) is the one sized.
   virtual std::size_t decode_working_bytes(const std::string& root,
+                                           const FlexData* model_config,
                                            int width, int height,
                                            int frames) const = 0;
 };
@@ -115,9 +124,12 @@ class VideoTensorParallel {
   virtual ~VideoTensorParallel() = default;
   // The widths a share of `root`'s DiT counts: TpShare::from_flex's
   // n_heads and ffn (an even split of each where the stage's bag gives
-  // none). False, with `err`, where this checkpoint cannot be split.
-  virtual bool tp_widths(const std::string& root, int* n_heads, int* n_ffn,
-                         std::string* err) const = 0;
+  // none). `model_config` the family's own (a DiT it names apart, MAGI-2's
+  // `dit_dir`), or null. False, with `err`, where this checkpoint cannot
+  // be split.
+  virtual bool tp_widths(const std::string& root,
+                         const FlexData* model_config, int* n_heads,
+                         int* n_ffn, std::string* err) const = 0;
   // A RANK's generator: the share's weights alone, booked as the plan
   // booked them (VideoPlanContext::tp). Null on failure, said.
   virtual std::unique_ptr<VideoGenerator>

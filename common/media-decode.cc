@@ -1,9 +1,12 @@
 #include "common/media-decode.h"
 
+#include "common/av-filter-graph.h"
 #include "common/ffmpeg-libraries.h"
 #include "common/ffmpeg-log-tap.h"
 
 #include <algorithm>
+#include <cmath>
+#include <numeric>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -819,7 +822,571 @@ decode_video_impl_(const FFmpegLibraries* libs,
   return out;
 }
 
+// ---- ffmpeg's own timestamp arithmetic (libavutil/mathematics.c) ----
+
+enum class Rnd { kZero = 0, kInf = 1, kDown = 2, kUp = 3, kNearInf = 5 };
+
+int64_t
+rescale_rnd_(int64_t a, int64_t b, int64_t c, Rnd rnd)
+{
+  if (c <= 0 || b < 0) { return INT64_MIN; }
+  if (a < 0) {
+    const int r = (int)rnd;
+    return -rescale_rnd_(-std::max(a, -INT64_MAX), b, c,
+                         (Rnd)(r ^ ((r >> 1) & 1)));
+  }
+  __int128 r = 0;
+  if (rnd == Rnd::kNearInf) {
+    r = c / 2;
+  } else if (((int)rnd & 1) != 0) {
+    r = c - 1;
+  }
+  return (int64_t)(((__int128)a * b + r) / c);
+}
+
+int64_t
+rescale_q_rnd_(int64_t a, AVRational bq, AVRational cq, Rnd rnd)
+{
+  return rescale_rnd_(a, (int64_t)bq.num * cq.den, (int64_t)cq.num * bq.den,
+                      rnd);
+}
+
+int64_t
+rescale_q_(int64_t a, AVRational bq, AVRational cq)
+{
+  return rescale_q_rnd_(a, bq, cq, Rnd::kNearInf);
+}
+
+// av_rescale_delta: a timestamp kept contiguous with the last one where
+// the rescale's rounding allows.
+int64_t
+rescale_delta_(AVRational in_tb, int64_t in_ts, AVRational fs_tb,
+               int duration, int64_t* last, AVRational out_tb)
+{
+  if (*last == AV_NOPTS_VALUE || duration == 0 ||
+      (int64_t)in_tb.num * out_tb.den <= (int64_t)out_tb.num * in_tb.den) {
+    *last = rescale_q_(in_ts, in_tb, fs_tb) + duration;
+    return rescale_q_(in_ts, in_tb, out_tb);
+  }
+  const int64_t a = rescale_q_rnd_(2 * in_ts - 1, in_tb, fs_tb, Rnd::kDown) >>
+                    1;
+  const int64_t b =
+      (rescale_q_rnd_(2 * in_ts + 1, in_tb, fs_tb, Rnd::kUp) + 1) >> 1;
+  if (*last < 2 * a - b || *last > 2 * b - a) {
+    *last = rescale_q_(in_ts, in_tb, fs_tb) + duration;
+    return rescale_q_(in_ts, in_tb, out_tb);
+  }
+  const int64_t t = std::min(std::max(*last, a), b);
+  *last = t + duration;
+  return rescale_q_(t, fs_tb, out_tb);
+}
+
+// av_display_rotation_get (libavutil/display.c).
+double
+display_rotation_(const int32_t m[9])
+{
+  auto fp = [](int32_t x) { return (double)x / (1 << 16); };
+  const double s0 = std::hypot(fp(m[0]), fp(m[3]));
+  const double s1 = std::hypot(fp(m[1]), fp(m[4]));
+  if (s0 == 0.0 || s1 == 0.0) { return NAN; }
+  return -(std::atan2(fp(m[1]) / s1, fp(m[0]) / s0) * 180.0 / M_PI);
+}
+
+// The filters `ffmpeg` puts ahead of a chain to turn a stream upright
+// (fftools/ffmpeg_filter.c, its get_rotation from cmdutils.c), from its
+// first frame's display matrix; empty when it is upright.
+string
+autorotate_chain_(const AVFrame* f)
+{
+  const int32_t* m = nullptr;
+  for (int i = 0; i < f->nb_side_data; ++i) {
+    const AVFrameSideData* sd = f->side_data[i];
+    if (sd != nullptr && sd->type == AV_FRAME_DATA_DISPLAYMATRIX &&
+        sd->size >= 9 * sizeof(int32_t)) {
+      m = reinterpret_cast<const int32_t*>(sd->data);
+      break;
+    }
+  }
+  if (m == nullptr) { return {}; }
+  double theta = -std::round(display_rotation_(m));
+  theta -= 360.0 * std::floor(theta / 360.0 + 0.9 / 360.0);
+  if (std::fabs(theta - 90.0) < 1.0) {
+    return m[3] > 0 ? "transpose=cclock_flip" : "transpose=clock";
+  }
+  if (std::fabs(theta - 180.0) < 1.0) {
+    string c;
+    if (m[0] < 0) { c = "hflip"; }
+    if (m[4] < 0) { c += c.empty() ? "vflip" : ",vflip"; }
+    return c;
+  }
+  if (std::fabs(theta - 270.0) < 1.0) {
+    return m[3] < 0 ? "transpose=clock_flip" : "transpose=cclock";
+  }
+  if (std::fabs(theta) > 1.0) {
+    char b[64];
+    std::snprintf(b, sizeof b, "rotate=%f*PI/180", theta);
+    return b;
+  }
+  return m[4] < 0 ? "vflip" : "";
+}
+
+optional<DecodedVideo>
+decode_video_filtered_impl_(const FFmpegLibraries* libs, const string& path,
+                            double max_seconds, const string& chain,
+                            int max_frames, string* error)
+{
+  if (!libs || !libs->valid()) {
+    set_err_(error, "FFmpeg libraries unavailable");
+    return nullopt;
+  }
+  OpenedInput in;
+  if (!open_input_(libs, &path, {}, &in, error)) { return nullopt; }
+  // The first video stream that is not cover art (ffmpeg's 0:V:0).
+  int v_idx = -1;
+  for (unsigned i = 0; i < in.fctx->nb_streams; ++i) {
+    const AVStream* st = in.fctx->streams[i];
+    if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+        (st->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0) {
+      v_idx = (int)i;
+      break;
+    }
+  }
+  if (v_idx < 0) {
+    set_err_(error, "no video stream");
+    return nullopt;
+  }
+  AVStream* vs = in.fctx->streams[v_idx];
+  CctxPtr cctx = open_decoder_(libs, vs, error);
+  if (!cctx) { return nullopt; }
+  DecodedVideo out;
+  const AVRational fr = (vs->avg_frame_rate.num > 0 &&
+                         vs->avg_frame_rate.den > 0)
+                            ? vs->avg_frame_rate
+                            : vs->r_frame_rate;
+  if (fr.num <= 0 || fr.den <= 0) {
+    set_err_(error, "the container reports no frame rate");
+    return nullopt;
+  }
+  out.fps = (double)fr.num / (double)fr.den;
+  const AVRational tb = vs->time_base;
+  // ffmpeg shifts a file's timestamps to start at 0 (its input's
+  // start_time), and -t cuts at that much from there.
+  const int64_t start =
+      in.fctx->start_time != AV_NOPTS_VALUE
+          ? (int64_t)((double)in.fctx->start_time * tb.den /
+                      ((double)AV_TIME_BASE * tb.num))
+          : (vs->start_time != AV_NOPTS_VALUE ? vs->start_time : 0);
+  // -t is a `trim` of that long from the stream's FIRST frame, ahead
+  // of the chain (and behind the autorotation).
+  const double cut = max_seconds > 0.0 ? max_seconds * tb.den / tb.num
+                                       : -1.0;
+  int64_t first = AV_NOPTS_VALUE;
+  PktPtr pkt(libs->avcodec().api.packet_alloc(), PktDeleter{libs});
+  FramePtr frame(libs->avutil().api.frame_alloc(), FrameDeleter{libs});
+  FramePtr got(libs->avutil().api.frame_alloc(), FrameDeleter{libs});
+  if (!pkt || !frame || !got) {
+    set_err_(error, "packet/frame alloc failed");
+    return nullopt;
+  }
+  AvFilterGraph graph;
+  bool done = false;
+  bool past_cut = false;
+  auto take = [&](const AVFrame* f) -> bool {
+    const int W = f->width, H = f->height;
+    if (out.num_frames == 0) {
+      out.width = W;
+      out.height = H;
+    } else if (W != out.width || H != out.height) {
+      set_err_(error, "the chain's frames change size");
+      return false;
+    }
+    const size_t plane = (size_t)3 * H * W;
+    out.rgb.resize(plane * (size_t)(out.num_frames + 1));
+    uint8_t* base = out.rgb.data() + plane * (size_t)out.num_frames;
+    for (int y = 0; y < H; ++y) {
+      const uint8_t* row = f->data[0] + (size_t)y * f->linesize[0];
+      for (int x = 0; x < W; ++x) {
+        for (int c = 0; c < 3; ++c) {
+          base[(size_t)c * H * W + (size_t)y * W + x] = row[3 * x + c];
+        }
+      }
+    }
+    ++out.num_frames;
+    if (max_frames > 0 && out.num_frames >= max_frames) { done = true; }
+    return true;
+  };
+  auto drain = [&]() -> bool {
+    while (!done) {
+      string perr;
+      const AvFilterGraph::Pull p = graph.pull(got.get(), &perr);
+      if (p == AvFilterGraph::Pull::kAgain ||
+          p == AvFilterGraph::Pull::kEof) {
+        return true;
+      }
+      if (p == AvFilterGraph::Pull::kError) {
+        set_err_(error, perr);
+        return false;
+      }
+      if (!take(got.get())) { return false; }
+    }
+    return true;
+  };
+  auto feed = [&](AVFrame* f) -> bool {
+    int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE
+                      ? f->best_effort_timestamp
+                      : f->pts;
+    if (pts == AV_NOPTS_VALUE) { pts = 0; }
+    pts -= start;
+    if (first == AV_NOPTS_VALUE) { first = pts; }
+    if (cut >= 0.0 && (double)(pts - first) >= cut) {         // past -t
+      past_cut = true;
+      return true;
+    }
+    if (!graph.is_open()) {
+      AvFilterGraph::VideoIn vin;
+      vin.width = f->width;
+      vin.height = f->height;
+      vin.pix_fmt = f->format;
+      vin.frame_rate = fr;
+      vin.time_base = tb;
+      vin.out_pix_fmt = AV_PIX_FMT_RGB24;
+      const string rot = autorotate_chain_(f);
+      const string full =
+          rot.empty() ? chain : (chain.empty() ? rot : rot + "," + chain);
+      string gerr;
+      if (!graph.open(libs, vin, full, &gerr)) {
+        set_err_(error, gerr);
+        return false;
+      }
+    }
+    f->pts = pts;
+    string perr;
+    if (!graph.push(f, &perr)) {
+      set_err_(error, perr);
+      return false;
+    }
+    return drain();
+  };
+  bool eof = false;
+  while (!eof && !done) {
+    const int rc = past_cut ? AVERROR_EOF
+                            : libs->avformat().api.read_frame(in.fctx,
+                                                              pkt.get());
+    if (rc < 0) {
+      libs->avcodec().api.send_packet(cctx.get(), nullptr);
+      eof = true;
+    } else {
+      if (pkt->stream_index != v_idx) {
+        libs->avcodec().api.packet_unref(pkt.get());
+        continue;
+      }
+      const int srp = libs->avcodec().api.send_packet(cctx.get(), pkt.get());
+      libs->avcodec().api.packet_unref(pkt.get());
+      if (srp < 0 && srp != AVERROR(EAGAIN)) {
+        set_err_(error, "send_packet failed: " + av_err_(libs, srp));
+        return nullopt;
+      }
+    }
+    while (!done) {
+      const int rrf = libs->avcodec().api.receive_frame(cctx.get(),
+                                                        frame.get());
+      if (rrf == AVERROR(EAGAIN) || rrf == AVERROR_EOF) { break; }
+      if (rrf < 0) {
+        set_err_(error, "receive_frame failed: " + av_err_(libs, rrf));
+        return nullopt;
+      }
+      const bool ok = feed(frame.get());
+      libs->avutil().api.frame_unref(frame.get());
+      if (!ok) { return nullopt; }
+    }
+  }
+  if (graph.is_open() && !done) {
+    string perr;
+    if (!graph.push(nullptr, &perr) || !drain()) {
+      if (!perr.empty()) { set_err_(error, perr); }
+      return nullopt;
+    }
+  }
+  if (out.num_frames == 0) {
+    set_err_(error, "no frames came through the chain");
+    return nullopt;
+  }
+  return out;
+}
+
+optional<DecodedAudio>
+decode_audio_filtered_impl_(const FFmpegLibraries* libs, const string& path,
+                            double max_seconds, const string& chain,
+                            int out_rate, int out_channels, string* error)
+{
+  if (!libs || !libs->valid()) {
+    set_err_(error, "FFmpeg libraries unavailable");
+    return nullopt;
+  }
+  OpenedInput in;
+  if (!open_input_(libs, &path, {}, &in, error)) { return nullopt; }
+  const int a_idx = find_stream_(in.fctx, AVMEDIA_TYPE_AUDIO);
+  if (a_idx < 0) {
+    set_err_(error, "no audio stream");
+    return nullopt;
+  }
+  AVStream* as = in.fctx->streams[a_idx];
+  CctxPtr cctx = open_decoder_(libs, as, error);
+  if (!cctx) { return nullopt; }
+  const AVRational stb = as->time_base;
+  // ffmpeg's input offset: the file's start time, rescaled into each
+  // packet's time base (fftools/ffmpeg_demux.c).
+  const int64_t offset =
+      in.fctx->start_time != AV_NOPTS_VALUE
+          ? rescale_q_(in.fctx->start_time, AVRational{1, AV_TIME_BASE}, stb)
+          : 0;
+  PktPtr pkt(libs->avcodec().api.packet_alloc(), PktDeleter{libs});
+  FramePtr frame(libs->avutil().api.frame_alloc(), FrameDeleter{libs});
+  FramePtr got(libs->avutil().api.frame_alloc(), FrameDeleter{libs});
+  if (!pkt || !frame || !got) {
+    set_err_(error, "packet/frame alloc failed");
+    return nullopt;
+  }
+  DecodedAudio out;
+  out.channels = out_channels;
+  std::vector<float> inter;          // interleaved, as the sink gives it
+  AvFilterGraph graph;
+  // The decoder's timestamp bookkeeping (fftools/ffmpeg_dec.c's
+  // audio_ts_process, one sample rate): a frame's pts kept contiguous
+  // with the last where rounding allows, then in 1 / sample_rate.
+  AVRational tb{1, 1};
+  int last_rate = 0;
+  int64_t last_pts = AV_NOPTS_VALUE, last_dur = 0;
+  int64_t delta = AV_NOPTS_VALUE;
+  int64_t first = AV_NOPTS_VALUE;
+  bool past_cut = false;
+  auto drain = [&]() -> bool {
+    for (;;) {
+      string perr;
+      const AvFilterGraph::Pull p = graph.pull(got.get(), &perr);
+      if (p == AvFilterGraph::Pull::kAgain ||
+          p == AvFilterGraph::Pull::kEof) {
+        return true;
+      }
+      if (p == AvFilterGraph::Pull::kError) {
+        set_err_(error, perr);
+        return false;
+      }
+      const size_t n = (size_t)got->nb_samples * out_channels;
+      const float* d = reinterpret_cast<const float*>(got->data[0]);
+      inter.insert(inter.end(), d, d + n);
+    }
+  };
+  auto feed = [&](AVFrame* f) -> bool {
+    const int sr = f->sample_rate;
+    if (sr <= 0) { return true; }
+    if (sr != last_rate) {
+      const int prev = tb.den;
+      const int64_t g = std::gcd((int64_t)prev, (int64_t)sr);
+      AVRational nt{1, (int)(prev / g * sr)};
+      if (stb.num == 1 && stb.den > nt.den && stb.den % nt.den == 0) {
+        nt = stb;
+      }
+      if (last_pts != AV_NOPTS_VALUE) {
+        last_pts = rescale_q_(last_pts, tb, nt);
+      }
+      last_dur = rescale_q_(last_dur, tb, nt);
+      tb = nt;
+      last_rate = sr;
+    }
+    const AVRational tbf{1, sr};
+    const int64_t pred =
+        last_pts == AV_NOPTS_VALUE ? 0 : last_pts + last_dur;
+    int64_t pts = f->pts;
+    AVRational ftb = stb;
+    if (pts == AV_NOPTS_VALUE) {
+      pts = pred;
+      ftb = tb;
+    } else {
+      pts -= offset;
+      if (last_pts != AV_NOPTS_VALUE &&
+          pts > rescale_q_rnd_(pred, tb, ftb, Rnd::kUp)) {
+        delta = AV_NOPTS_VALUE;      // a gap: start the rounding over
+      }
+    }
+    pts = rescale_delta_(ftb, pts, tb, f->nb_samples, &delta, tb);
+    last_pts = pts;
+    last_dur = rescale_q_(f->nb_samples, tbf, tb);
+    pts = rescale_q_(pts, tb, tbf);
+    // -t: an `atrim` of that long from the first sample, ahead of the
+    // chain. A frame starting at or past its end is one atrim drops --
+    // and once it has, its graph refuses more -- so it is not fed, and
+    // reading stops.
+    if (first == AV_NOPTS_VALUE) { first = pts; }
+    if (max_seconds > 0.0 &&
+        (double)(pts - first) >= max_seconds * sr) {
+      past_cut = true;
+      return true;
+    }
+    if (!graph.is_open()) {
+      AvFilterGraph::AudioIn ain;
+      ain.sample_rate = sr;
+      ain.channels = f->ch_layout.nb_channels;
+      ain.sample_fmt = f->format;
+      ain.mask = f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE
+                     ? f->ch_layout.u.mask
+                     : 0;
+      ain.out_sample_rate = out_rate;
+      ain.out_channels = out_channels;
+      ain.out_sample_fmt = AV_SAMPLE_FMT_FLT;
+      string full;
+      if (max_seconds > 0.0) {
+        // (A duration STRING: a bare number would read as seconds --
+        // ffmpeg sets the same option as an integer of microseconds.)
+        full = "atrim=durationi=" +
+               std::to_string((long long)std::llround(max_seconds * 1e6)) +
+               "us";
+      }
+      if (!chain.empty()) { full += (full.empty() ? "" : ",") + chain; }
+      string gerr;
+      if (!graph.open(libs, ain, full, &gerr)) {
+        set_err_(error, gerr);
+        return false;
+      }
+    }
+    f->pts = pts;
+    string perr;
+    if (!graph.push(f, &perr)) {
+      set_err_(error, perr);
+      return false;
+    }
+    return drain();
+  };
+  bool eof = false;
+  while (!eof) {
+    const int rc = past_cut ? AVERROR_EOF
+                            : libs->avformat().api.read_frame(in.fctx,
+                                                              pkt.get());
+    if (rc < 0) {
+      libs->avcodec().api.send_packet(cctx.get(), nullptr);
+      eof = true;
+    } else {
+      if (pkt->stream_index != a_idx) {
+        libs->avcodec().api.packet_unref(pkt.get());
+        continue;
+      }
+      const int srp = libs->avcodec().api.send_packet(cctx.get(), pkt.get());
+      libs->avcodec().api.packet_unref(pkt.get());
+      if (srp < 0 && srp != AVERROR(EAGAIN) && srp != AVERROR_INVALIDDATA) {
+        set_err_(error, "send_packet failed: " + av_err_(libs, srp));
+        return nullopt;
+      }
+    }
+    for (;;) {
+      const int rrf = libs->avcodec().api.receive_frame(cctx.get(),
+                                                        frame.get());
+      if (rrf == AVERROR(EAGAIN) || rrf == AVERROR_EOF) { break; }
+      if (rrf < 0) {
+        set_err_(error, "receive_frame failed: " + av_err_(libs, rrf));
+        return nullopt;
+      }
+      const bool ok = feed(frame.get());
+      libs->avutil().api.frame_unref(frame.get());
+      if (!ok) { return nullopt; }
+    }
+  }
+  if (graph.is_open()) {
+    string perr;
+    if (!graph.push(nullptr, &perr) || !drain()) {
+      if (!perr.empty()) { set_err_(error, perr); }
+      return nullopt;
+    }
+  }
+  const size_t S = inter.size() / (size_t)out_channels;
+  if (S == 0) {
+    set_err_(error, "no audio samples came through the chain");
+    return nullopt;
+  }
+  out.sample_rate = out_rate;
+  out.pcm.resize(inter.size());
+  for (size_t i = 0; i < S; ++i) {
+    for (int c = 0; c < out_channels; ++c) {
+      out.pcm[(size_t)c * S + i] = inter[i * (size_t)out_channels + c];
+    }
+  }
+  return out;
+}
+
+bool
+video_display_size_impl_(const FFmpegLibraries* libs, const string& path,
+                         int* width, int* height, string* error)
+{
+  if (!libs || !libs->valid()) {
+    set_err_(error, "FFmpeg libraries unavailable");
+    return false;
+  }
+  OpenedInput in;
+  if (!open_input_(libs, &path, {}, &in, error)) { return false; }
+  for (unsigned i = 0; i < in.fctx->nb_streams; ++i) {
+    const AVStream* st = in.fctx->streams[i];
+    const AVCodecParameters* cp = st->codecpar;
+    if (cp->codec_type != AVMEDIA_TYPE_VIDEO ||
+        (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
+      continue;
+    }
+    int w = cp->width, h = cp->height;
+    if (w <= 0 || h <= 0) { break; }
+    // `ffmpeg -i`'s report: the SAR (the stream's, else the codec's)...
+    AVRational sar = st->sample_aspect_ratio.num > 0
+                         ? st->sample_aspect_ratio
+                         : cp->sample_aspect_ratio;
+    if (sar.num > 0 && sar.den > 0) {
+      // Python's round(): half to even.
+      w = (int)std::nearbyint((double)w * sar.num / sar.den);
+    }
+    // ...and the display matrix's rotation.
+    for (int k = 0; k < cp->nb_coded_side_data; ++k) {
+      const AVPacketSideData& sd = cp->coded_side_data[k];
+      if (sd.type == AV_PKT_DATA_DISPLAYMATRIX &&
+          sd.size >= 9 * sizeof(int32_t)) {
+        const double rot =
+            display_rotation_(reinterpret_cast<const int32_t*>(sd.data));
+        if (std::isfinite(rot) &&
+            ((long long)std::nearbyint(rot)) % 180 != 0) {
+          std::swap(w, h);
+        }
+        break;
+      }
+    }
+    *width = w;
+    *height = h;
+    return true;
+  }
+  set_err_(error, "cannot find the video size of " + path);
+  return false;
+}
+
 }  // namespace
+
+optional<DecodedVideo>
+decode_video_filtered(const FFmpegLibraries* libs, const string& path,
+                      double max_seconds, const string& chain,
+                      int max_frames, string* error)
+{
+  return decode_video_filtered_impl_(libs, path, max_seconds, chain,
+                                     max_frames, error);
+}
+
+optional<DecodedAudio>
+decode_audio_filtered(const FFmpegLibraries* libs, const string& path,
+                      double max_seconds, const string& chain, int out_rate,
+                      int out_channels, string* error)
+{
+  return decode_audio_filtered_impl_(libs, path, max_seconds, chain,
+                                     out_rate, out_channels, error);
+}
+
+bool
+video_display_size(const FFmpegLibraries* libs, const string& path,
+                   int* width, int* height, string* error)
+{
+  return video_display_size_impl_(libs, path, width, height, error);
+}
 
 string_view
 media_kind_name(MediaKind k) noexcept

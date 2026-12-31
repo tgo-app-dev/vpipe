@@ -20,6 +20,9 @@
 #include "interfaces/session-context-intf.h"
 #include "interfaces/session-services-intf.h"
 #include "stages/model-config-source.h"
+#ifdef VPIPE_BUILD_APPLE_SILICON
+#include "stages/magi2-references-stage.h"
+#endif
 #include "stages/model-memory-host.h"
 #include "stages/model-registry.h"
 #include "stages/denoise-progress.h"
@@ -44,6 +47,8 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <exception>
 #include <climits>
 #include <cmath>
@@ -166,7 +171,10 @@ constexpr ConfigKey kAttrs[] = {
           "Flash needs (its AdaLN overwrites are the pruned form's). Only "
           "those tensors are read. Empty: Flash as released."},
   {.key = "dit_dir", .type = ConfigType::String, .required = false,
-   .doc = "MiniMax-H3 only: a DiT checkpoint to run in place of the one "
+   .doc = "MiniMax-H3, and MAGI-2's base (folded into its model config "
+          "where magi2-model-config names none: a .safetensors or a folder "
+          "of shards, its hf_dir possibly MAGI-2's frame). For H3: a DiT "
+          "checkpoint to run in place of the one "
           "under hf_dir, whose text encoder and VAEs are still used -- a "
           "single .safetensors (a Comfy-Org repack, or the diffusers "
           "naming, e.g. lightx2v's FP8 turbo DiT, read as it is with FP8 "
@@ -174,7 +182,8 @@ constexpr ConfigKey kAttrs[] = {
           "i8_gemm_tier token_plain) or a transformer directory. Empty: "
           "the one hf_dir holds",
    .suggest_db = kModelRegistryDb,
-   .suggest_db_type = "minimax-h3-dit,minimax-h3-fl2va,minimax-h3-ref2va",
+   .suggest_db_type =
+       "minimax-h3-dit,minimax-h3-fl2va,minimax-h3-ref2va,magi2-base",
    .is_path = true, .path_filter = "*.safetensors,*.ckpt"},
   {.key = "height", .type = ConfigType::Int, .required = false,
    .doc = "video height in pixels. ROUNDED UP to the resident family's VAE "
@@ -226,6 +235,14 @@ constexpr ConfigKey kAttrs[] = {
           "accurate. "
           "Env VPIPE_I8_TIER overrides",
    .def_str = "accurate", .extra = kI8TierChoices},
+  {.key = "i8_gemm_all_rows", .type = ConfigType::Bool, .required = false,
+   .doc = "i8_gemm on every row. Off -- the default -- the prompt's and "
+          "the soundtrack's rows run their block projections in 16 bits "
+          "(a few hundred of a clip's hundred thousand; on a held tier "
+          "the weight widened back) and the video's in int8, as "
+          "sage_pv8_all_rows keeps them off the int8 P*V. Taken by magi2; "
+          "minimax-h3 runs every row",
+   .def_bool = false},
   {.key = "tensor_parallel", .type = ConfigType::Object, .required = false,
    .doc = "this stage as one RANK of a MiniMax H3 or MAGI-2 DiT split "
           "across hosts "
@@ -240,7 +257,12 @@ constexpr ConfigKey kAttrs[] = {
           "checkpoint_id: true makes a MAGI-2 rank's first exchange its "
           "checkpoint's identity, ranks of different checkpoints failing, "
           "stated alike to every rank and only to peers listing "
-          "tensor-parallel-checkpoint-id/1}. The "
+          "tensor-parallel-checkpoint-id/1; "
+          "codec_pruning: true makes a MiniMax H3 rank's first exchange "
+          "its codec-pruned references' keep masks, ranks that pruned "
+          "differently failing (unsaid, a pruned clip is refused), stated "
+          "alike to every rank and only to peers listing "
+          "tensor-parallel-codec-pruning/1}. The "
           "rank holds its share of every block's projections -- streamed, "
           "then kept as the box allows -- and adds the other ranks' "
           "partial sums through the transport twice a block, a long "
@@ -671,12 +693,15 @@ constexpr ConfigKey kAttrs[] = {
           "first and last keyframes (ports 5 / 6) and its guide (ports "
           "12 / 13) too, packed after the references' blocks on the clip's "
           "own grid and clock -- the layout the keyframe request packs "
-          "them in, laid beside the references'. Neither partition was "
-          "trained on it: a last frame and a guide of several frames hold "
-          "as they do alone, a first frame alone keeps its subject but not "
-          "always its scene. Off (the default), a request with references "
-          "drops them, said. MiniMax-H3-Image takes none either way. On a "
-          "split clip every rank sets it alike",
+          "them in, laid beside the references'. Neither released "
+          "partition was trained on it: a last frame and a guide of several "
+          "frames hold as they do alone, a first frame alone keeps its "
+          "subject but not always its scene. EverWorld-Omni was "
+          "(Compose2VA; its positions are ComfyUI's), so on a DiT the model "
+          "config calls `all_modes_trained` it defaults on. Off (the "
+          "default elsewhere), a request with references drops them, said. "
+          "MiniMax-H3-Image takes none either way. On a split clip every "
+          "rank sets it alike",
    .def_bool = false},
   {.key = "pin_frames", .type = ConfigType::String, .required = false,
    .doc = "MiniMax-H3: where each picture of iport `pin_latents` lies in "
@@ -742,7 +767,8 @@ const PortSpec kIports[] = {
           "ships. minimax-h3 carries its own sampler and maps the spec's "
           "method onto it: euler (its default; MiniMax-H3-Image's velocity "
           "form), dmd / lcm (x0 at each sigma, then fresh noise to the "
-          "next) and res_multistep, one forward a step each; any other "
+          "next), res_multistep and er_sde, one forward a step each; any "
+          "other "
           "method is warned about and its default runs. Its grid is not "
           "the spec's: see the scheduler port",
    .type = &typeid(FlexDataPayload), .clock_group = 0},
@@ -925,10 +951,32 @@ const PortSpec kIports[] = {
           "picture is made -- to it -- where a guide's audio "
           "(`guide_audio_latent`) is laid beside a soundtrack still being "
           "made. Cut to the clip; a shorter one goes on in silence. "
-          "`audio_latent` writes it back as it came. Not with TaoMate's "
-          "streaming, a refine or a picture model",
+          "`audio_latent` writes it back as it came. On a refine that "
+          "holds its audio it takes the place of the silence (lipsync to "
+          "the clip's own sound beside a face refine). Not with TaoMate's "
+          "streaming or a picture model",
    .type = &typeid(TensorBeatPayload),
    .tags = "latent", .clock_group = 0},
+  {.name = "references",
+   .doc = "OPTIONAL (a registered family that takes them: MAGI-2) "
+          "REFERENCE latents, one list a clip: each item a latent as its "
+          "encoder writes it, at its own size, its sideband saying what it "
+          "is -- `reference_kind` image | video | audio and, for a clip's "
+          "own soundtrack, `reference_parent` (the clip's index among the "
+          "list's videos). A `magi2-references` stage writes it. Handed to "
+          "the family in list order (VideoGenRequest::references)",
+   .type = &typeid(TensorListPayload),
+   .tags = "latent-list", .clock_group = 0},
+  {.name = "frame_strength",
+   .doc = "OPTIONAL (MiniMax-H3, a refine) how hard each frame is "
+          "refined: f32 [F], one 0..1 a pixel frame of the clip (resampled "
+          "linearly onto its latent frames). At 1 a frame is refined at the "
+          "refine's full strength, at 0 it comes back as it went in, "
+          "between at that share -- ComfyUI's noise_mask along time, as "
+          "ComfyUI-H3-FaceRefine applies it. face-track's `strength` "
+          "output. Euler or er_sde steps (not a re-noising sampler, "
+          "res_multistep or a flow map)",
+   .type = &typeid(TensorBeatPayload), .clock_group = 0},
 };
 [[maybe_unused]] constexpr unsigned kModelPort   = 2;
 [[maybe_unused]] constexpr unsigned kSamplerPort = 3;
@@ -948,6 +996,8 @@ const PortSpec kIports[] = {
 [[maybe_unused]] constexpr unsigned kControlsPort     = 17;
 [[maybe_unused]] constexpr unsigned kPinsPort         = 18;
 [[maybe_unused]] constexpr unsigned kSoundtrackPort   = 19;
+[[maybe_unused]] constexpr unsigned kRefsPort         = 20;
+[[maybe_unused]] constexpr unsigned kStrengthPort     = 21;
 
 // The keys that MOVED to the per-family config stages. Named here so a
 // pipeline written against the old union says what to do instead of
@@ -1174,6 +1224,8 @@ GenerateVideoStage::GenerateVideoStage(const SessionContextIntf* s,
   // reach a different answer than the log line did.
   _accel = FlexData::make_object();
   genai::accel::set_flag(&_accel, genai::accel::kI8Gemm, _i8_gemm);
+  genai::accel::set_flag(&_accel, genai::accel::kI8GemmAllRows,
+                         attr_bool("i8_gemm_all_rows"));
   {
     const std::string t = attr_str("i8_gemm_tier");
     const bool known = t == genai::accel::kI8TierFast ||
@@ -1665,6 +1717,28 @@ GenerateVideoStage::h3_keyframes_beside_references(bool asked,
 
 // See the declaration. Outside the Apple-Silicon guard for the same
 // reason as h3_anchor_count.
+bool
+GenerateVideoStage::h3_all_modes_() const
+{
+  if (_h3_params.all_modes_trained >= 0) {
+    return _h3_params.all_modes_trained == 1;
+  }
+  std::string n = std::filesystem::path(_h3_dit_dir_).filename().string();
+  std::transform(n.begin(), n.end(), n.begin(),
+                 [](unsigned char c) { return (char)std::tolower(c); });
+  return n.rfind("everworld_omni", 0) == 0;
+}
+
+bool
+GenerateVideoStage::h3_kf_with_refs_() const
+{
+  const FlexData& c = this->config();
+  if (c.is_object() && c.as_object().contains("keyframes_with_references")) {
+    return _kf_with_refs;
+  }
+  return h3_all_modes_();
+}
+
 std::vector<GenerateVideoStage::H3AnchorEnd>
 GenerateVideoStage::h3_anchor_ends(bool have_references, int ref_frames,
                                    bool last_only, bool* ignored)
@@ -2445,17 +2519,74 @@ GenerateVideoStage::h3_dwd_plan_bytes_(const std::string& root,
 #endif
 }
 
+const FlexData*
+GenerateVideoStage::family_cfg_() const
+{
+  // A DiT GIVEN APART to a registered family (MAGI-2's base, feature
+  // magi2-dit-dir/1): the model config's own `dit_dir`, else this stage's
+  // (MiniMax-H3's key, which a registered family reads the same way),
+  // resolved: a models-DB key to its directory, a path as it is.
+  std::string d;
+  if (_model_cfg.is_object() &&
+      _model_cfg.as_object().contains("dit_dir") &&
+      _model_cfg.as_object().at("dit_dir").is_string()) {
+    d = std::string(_model_cfg.as_object().at("dit_dir").as_string());
+  }
+  if (d.empty()) { d = _dit_dir; }
+  // MAGI-2's parts given apart (magi2-parts/1), resolved alike.
+  static const char* const kParts[] = {"text_encoder_dir", "turbo_vae_dir",
+                                       "ear_vae", "wan_vae", "refiner_dir"};
+  bool parts = false;
+  if (_model_cfg.is_object()) {
+    for (const char* k : kParts) {
+      parts = parts || _model_cfg.as_object().contains(k);
+    }
+  }
+  if (d.empty() && !parts) {
+    return _model_cfg.is_object() ? &_model_cfg : nullptr;
+  }
+  _fam_cfg = _model_cfg.is_object() ? _model_cfg : FlexData::make_object();
+  auto o = _fam_cfg.as_object();
+  if (!d.empty()) {
+    const std::string r = resolve_model_dir(session(), d);
+    o.insert_or_assign("dit_dir", FlexData::make_string(r.empty() ? d : r));
+  }
+  for (const char* k : kParts) {
+    if (!o.contains(k) || !o.at(k).is_string()) { continue; }
+    const std::string v(o.at(k).as_string());
+    if (v.empty()) { continue; }
+    const std::string r = resolve_model_dir(session(), v);
+    o.insert_or_assign(k, FlexData::make_string(r.empty() ? v : r));
+  }
+  return &_fam_cfg;
+}
+
 genai::VideoPlanContext
 GenerateVideoStage::video_plan_context_(genai::VideoModelFamily* fam,
                                         const std::string& root) const
 {
   genai::VideoPlanContext c;
-  c.model_config = _model_cfg.is_object() ? &_model_cfg : nullptr;
+  c.model_config = family_cfg_();
   c.accel = &_accel;
 #ifdef VPIPE_BUILD_APPLE_SILICON
   auto* mc = session() != nullptr ? session()->services()->metal_compute()
                                   : nullptr;
   c.matrix_cores = mc != nullptr && mc->supports_matrix_cores();
+#endif
+  // References the launch can see: the stage on the `references` port
+  // asked for the rows its configured groups make (a prompt object's own
+  // groups re-book the denoise at the clip).
+#ifdef VPIPE_BUILD_APPLE_SILICON
+  if (iport_edges().size() > kRefsPort) {
+    if (const auto* rs = dynamic_cast<const Magi2ReferencesStage*>(
+            iport_edges()[kRefsPort].v)) {
+      int rv = 0, ra = 0;
+      if (rs->planned_rows(&rv, &ra)) {
+        c.ref_video_rows = rv;
+        c.ref_audio_rows = ra;
+      }
+    }
+  }
 #endif
   // A RANK books its share (a share that does not fit is refused at the
   // load; the plan books the whole model then).
@@ -2491,7 +2622,9 @@ GenerateVideoStage::plugin_tp_share_(genai::VideoModelFamily* fam,
   }
   int nh = 0, nf = 0;
   std::string werr;
-  if (!tpx->tp_widths(root, &nh, &nf, &werr)) { return fail(werr); }
+  if (!tpx->tp_widths(root, family_cfg_(), &nh, &nf, &werr)) {
+    return fail(werr);
+  }
   std::string terr;
   if (!genai::TpShare::from_flex(_tp_cfg, nh, nf, out, &terr)) {
     return fail(terr);
@@ -2871,7 +3004,8 @@ GenerateVideoStage::declare_resources() const
     // swap.
     std::size_t vae_work = 0;
     if (cplan != nullptr) {
-      vae_work = cplan->decode_working_bytes(root, ow, oh, of);
+      vae_work = cplan->decode_working_bytes(root, pctx.model_config, ow,
+                                             oh, of);
     }
     if (vae_work == 0) {
       vae_work = model_memory::video_vae_working_bytes(root, ow, oh);
@@ -3048,6 +3182,22 @@ GenerateVideoStage::declare_resources() const
         continue;
       }
       out.push_back(std::move(c));
+    }
+    // A family that books no weights here plans its DiT from a model
+    // config the plan has not seen: MAGI-2's frame, its `dit_dir` on a
+    // config beat that arrives at run time (a wired, triggered source).
+    // Said: the DiT is then booked only once it loads.
+    bool weights = false;
+    for (const auto& c : out) {
+      weights = weights || c.kind == model_memory::kWeightsKind;
+    }
+    if (!weights && session() != nullptr) {
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): family '{}' books no weights for '{}' "
+          "at the plan (a MAGI-2 frame whose dit_dir comes on a model "
+          "config beat at run time? name it on generate-video's dit_dir "
+          "or an untriggered magi2-model-config); its DiT is booked only "
+          "when it loads", this->id(), fam->tag(), root));
     }
     for (auto& c : arena) { out.push_back(std::move(c)); }
     return out;
@@ -3494,7 +3644,8 @@ GenerateVideoStage::reset_run_state()
                               &_guide_audio_in, &_init_audio_in,
                               &_control_in, &_inpaint_in,
                               &_controls_in, &_pins_in,
-                              &_soundtrack_in}) {
+                              &_soundtrack_in, &_refs_in,
+                              &_strength_in}) {
     in->reset();
   }
   _cond_beat.reset();
@@ -3513,6 +3664,8 @@ GenerateVideoStage::reset_run_state()
   _controls_beat.reset();
   _pins_beat.reset();
   _soundtrack_beat.reset();
+  _refs_beat.reset();
+  _strength_beat.reset();
   _h3_pins_now.clear();
   _h3_pin_items.clear();
   _h3_soundtrack.clear();
@@ -3625,10 +3778,23 @@ GenerateVideoStage::resolve_config_()
     // The family is only now known, so this is the first moment a config
     // beat that already arrived can be handed to it.
     apply_model_config_();
+    // `steps` has a default the family need not keep: unsaid, a family
+    // runs its own count (a distilled model's), so the line names the
+    // count only where the graph or the model config said one -- it had
+    // printed the key's default (40) for a family that ran 16.
+    const bool said =
+        this->config().is_object() &&
+        this->config().as_object().contains("steps");
+    const bool mc_said = _model_cfg.is_object() &&
+                         _model_cfg.as_object().contains("steps");
+    const std::string steps_txt =
+        mc_said ? std::string("steps from the model config")
+        : said  ? fmt("{} steps", _steps)()
+                : std::string("the family's own step count");
     session()->info(fmt(
         "GenerateVideoStage('{}'): plugin family '{}' at {}x{}x{} frames, "
-        "{} steps (checkpoint {})", this->id(), _family, _width, _height,
-        _frames, _steps, _root));
+        "{} (checkpoint {})", this->id(), _family, _width, _height,
+        _frames, steps_txt, _root));
     return;
   }
   // The DiT's own `_class_name` picks the family. Reading it here rather
@@ -4142,7 +4308,8 @@ GenerateVideoStage::run_plugin_family_(RuntimeContext& ctx,
                                        const TensorBeatPayload* ref_video_rows,
                                        const TensorBeatPayload* ref_audio_rows,
                                        const TensorBeatPayload* audio_cond,
-                                       genai::VideoGenResult* out)
+                                       genai::VideoGenResult* out,
+                                       const TensorListPayload* refs)
 {
   if (!_plugin_gen) { return false; }
   genai::VideoGenRequest req;
@@ -4152,6 +4319,14 @@ GenerateVideoStage::run_plugin_family_(RuntimeContext& ctx,
   req.fps    = _fps;
   req.steps  = _steps;
   req.seed   = _seed;
+  // Whether `steps` was said or is the key's default (a distilled family
+  // keeps its own count then).
+  FlexData req_extra = FlexData::make_object();
+  req_extra.as_object().insert_or_assign(
+      std::string(genai::gen_request::kStepsSaid),
+      FlexData::make_bool(this->config().is_object() &&
+                          this->config().as_object().contains("steps")));
+  req.borrowed_extra = &req_extra;
 
   req.accel = &_accel;
 
@@ -4188,8 +4363,78 @@ GenerateVideoStage::run_plugin_family_(RuntimeContext& ctx,
     req.n_ref_audio_rows = (int)ref_audio_rows->shape[0];
     req.ref_audio_dim    = (int)ref_audio_rows->shape[1];
   }
+  // The reference list (iport 20), each item lent as it came: its data,
+  // shape and dtype, its sideband as the entry's `extra`.
+  std::vector<genai::NamedTensor> ref_list;
+  if (refs != nullptr) {
+    ref_list.reserve(refs->items.size());
+    for (const TensorBeat& it : refs->items) {
+      genai::NamedTensor t;
+      t.extra = it.sideband.is_object() ? it.sideband
+                                        : FlexData::make_object();
+      // Lent in its own dtype (the list's rule: f32 unless `dtype` says
+      // otherwise), from its first element (storage offset and external
+      // storage read through the typed accessors). A strided item, or a
+      // type a NamedTensor cannot name, goes as nothing (no shape): the
+      // family refuses it by name rather than reading the wrong elements.
+      const void* p = nullptr;
+      switch (it.dtype) {
+        case TensorBeat::DType::F32:  p = it.as_f32();  break;
+        case TensorBeat::DType::F16:  p = it.as_f16();  break;
+        case TensorBeat::DType::Bf16: p = it.as_bf16(); break;
+        case TensorBeat::DType::U8:   p = it.as_u8();   break;
+        case TensorBeat::DType::I8:   p = it.as_i8();   break;
+        default: break;
+      }
+      if (it.strides.empty() && p != nullptr) {
+        t.data = p;
+        t.shape.assign(it.shape.begin(), it.shape.end());
+      }
+      t.set_dtype(it.dtype_name());
+      ref_list.push_back(std::move(t));
+    }
+    req.references = ref_list;
+    // The denoise re-booked at this clip's references (the launch knew
+    // none): a family that sizes its own forward says how much more.
+    int rv = 0, ra = 0;
+    for (const genai::NamedTensor& t : ref_list) {
+      FlexData ex = t.extra;                  // as_object() is a view
+      const bool audio =
+          ex.is_object() &&
+          ex.as_object().contains(genai::reference::kKind) &&
+          ex.as_object().at(genai::reference::kKind).as_string("") ==
+              genai::reference::kAudio;
+      if (t.shape.empty()) { continue; }
+      if (audio) {
+        ra += t.shape[0];
+      } else {
+        int cells = 1;
+        for (std::size_t d = 1; d < t.shape.size(); ++d) {
+          cells *= t.shape[d];
+        }
+        rv += cells;
+      }
+    }
+    auto* cplan = _plugin_family != nullptr
+                      ? static_cast<genai::VideoConfigPlan*>(
+                            _plugin_family->query_extension(
+                                genai::kVideoConfigPlanExt))
+                      : nullptr;
+    auto* mgr = session()->services()->generative_model_manager();
+    if (cplan != nullptr && mgr != nullptr && (rv > 0 || ra > 0)) {
+      genai::VideoPlanContext pctx =
+          video_plan_context_(_plugin_family, _root);
+      pctx.ref_video_rows = rv;
+      pctx.ref_audio_rows = ra;
+      const std::size_t den = cplan->config_denoise_scratch_bytes(
+          _root, _width, _height, _frames, pctx);
+      if (den > 0) {
+        mgr->revise_scratch(fmt("{}-denoise", this->id())(), den);
+      }
+    }
+  }
   // UNREAD, on purpose: see the note in apply_model_config_.
-  req.model_config = _model_cfg.is_object() ? &_model_cfg : nullptr;
+  req.model_config = family_cfg_();
 
   // THE SAME BAR THE BUILT-IN FAMILIES GET. This branch used to wire
   // `progress` as a bare stop check and open no bar at all, so a plugin
@@ -4298,8 +4543,31 @@ GenerateVideoStage::run_plugin_family_(RuntimeContext& ctx,
     }
   } tp_ended{tp_clip};
   try {
+    // THE ACHIEVED RATE (perf-flops) of a registered family's clip: what
+    // the process-wide meter was credited over the call (its denoise,
+    // its own decodes; a peer's GPU work too). The family's own count,
+    // where it keeps one, is its line to print.
+    const bool meter = perf_flops::available();
+    const perf_flops::Totals g0 =
+        meter ? perf_flops::totals(perf_flops::kGpu) : perf_flops::Totals{};
+    const perf_flops::Totals a0 =
+        meter ? perf_flops::totals(perf_flops::kAne) : perf_flops::Totals{};
+    const auto t0 = std::chrono::steady_clock::now();
     const bool ok = _plugin_gen->generate(req, out);
     bar.finish();
+    if (ok && meter) {
+      const double s = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - t0).count();
+      const double g = (double)(perf_flops::totals(perf_flops::kGpu).flops -
+                                g0.flops) * 1e-12;
+      const double a = (double)(perf_flops::totals(perf_flops::kAne).flops -
+                                a0.flops) * 1e-12;
+      session()->info(fmt(
+          "GenerateVideoStage('{}'): family '{}' generated in {:.1f} s; "
+          "the meter credited {:.1f} TFLOP to the GPU ({:.1f} TFLOP/s){}",
+          this->id(), _family, s, g, s > 0.0 ? g / s : 0.0,
+          a > 0.0 ? fmt(" and {:.1f} to the ANE", a)() : std::string()));
+    }
     // What the family holds NOW. After a clip a streaming family has
     // built its slot pair, and its resident set has grown or shed.
     correct_plugin_holding_("after a clip");
@@ -4439,7 +4707,7 @@ GenerateVideoStage::ensure_expert_(int which)
     // here because iport9 is read before iport0 and this load is driven
     // by iport0's conditioning -- so a config source that emitted once at
     // launch has already landed. Null when nothing was wired.
-    args.model_config = _model_cfg.is_object() ? &_model_cfg : nullptr;
+    args.model_config = family_cfg_();
     // What the graph asked for, so a plugin family can build the same
     // kernel variants the in-tree ones do. Nothing here is applied on
     // the family's behalf: these are what it was ASKED, not what it got.
@@ -6089,6 +6357,18 @@ GenerateVideoStage::parse_h3_references_(const FlexData& sideband,
     r.latent_width      = num(ck::kLatentWidth);
     r.num_audio_latents = num(ck::kAudioLatents);
     out->refs.push_back(r);
+    std::vector<std::uint8_t> rk;
+    if (eo.contains(ck::kRowKeep)) {
+      const FlexData k = eo.at(ck::kRowKeep);
+      if (k.is_array()) {
+        const auto ka = k.as_array();
+        rk.reserve(ka.size());
+        for (std::size_t j = 0; j < ka.size(); ++j) {
+          rk.push_back(ka[j].as_int() != 0 ? 1 : 0);
+        }
+      }
+    }
+    out->row_keep.push_back(std::move(rk));
     out->posterior_draws.push_back(
         eo.contains(ck::kPosteriorDraws)
             ? std::max<std::int64_t>(0, eo.at(ck::kPosteriorDraws).as_int())
@@ -6102,6 +6382,17 @@ GenerateVideoStage::parse_h3_references_(const FlexData& sideband,
       out->text_tags.reserve(ta.size());
       for (std::size_t i = 0; i < ta.size(); ++i) {
         out->text_tags.push_back((int)ta[i].as_int());
+      }
+    }
+  }
+
+  if (so.contains(ck::kTextRowKeep)) {
+    const FlexData k = so.at(ck::kTextRowKeep);
+    if (k.is_array()) {
+      const auto ka = k.as_array();
+      out->text_keep.reserve(ka.size());
+      for (std::size_t j = 0; j < ka.size(); ++j) {
+        out->text_keep.push_back(ka[j].as_int() != 0 ? 1 : 0);
       }
     }
   }
@@ -6749,7 +7040,23 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // and the conditioner is the only thing that knows where the blocks
   // landed -- which is why they travel with the conditioning.
   std::vector<int> tags((std::size_t)text_rows, h3::kTextTag);
-  if (r2v != nullptr && (int)r2v->text_tags.size() == text_rows) {
+  // CODEC PRUNING: the tags are the FULL presentation's, the rows sent
+  // the kept ones; the layout is built over the full tags and cut.
+  const bool r2v_pruned = r2v != nullptr && r2v->pruned();
+  if (r2v_pruned && !r2v->text_keep.empty()) {
+    const auto kept = std::count(r2v->text_keep.begin(),
+                                 r2v->text_keep.end(), (std::uint8_t)1);
+    if (r2v->text_keep.size() != r2v->text_tags.size() ||
+        kept != text_rows) {
+      session()->warn(fmt(
+          "GenerateVideoStage('{}'): the conditioning keeps {} of {} rows "
+          "and carries {} rows with {} tags: from different requests; "
+          "skipping", this->id(), (long long)kept, r2v->text_keep.size(),
+          text_rows, r2v->text_tags.size()));
+      return false;
+    }
+    tags = r2v->text_tags;
+  } else if (r2v != nullptr && (int)r2v->text_tags.size() == text_rows) {
     tags = r2v->text_tags;
   } else if (r2v == nullptr && !_h3_cond_tags.empty()) {
     // The FL2VA presentation of a keyframe: its vision block's rows.
@@ -6787,7 +7094,7 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // `keyframe_anchors` / `guides`). A layout neither partition was
   // trained on, so asked for, never assumed.
   const bool with_refs = h3_keyframes_beside_references(
-      _kf_with_refs, r2v != nullptr, _h3i);
+      h3_kf_with_refs_(), r2v != nullptr, _h3i);
   if ((refine == nullptr || refine->two_stage) && ref != nullptr && !_h3i) {
     for (H3AnchorEnd e : h3_anchor_ends(r2v != nullptr && !with_refs,
                                         ref_frames,
@@ -6843,17 +7150,43 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   // MiniMax-H3-Image packs [text | pictures | the picture] whether or
   // not it edits: the reference layout, with no soundtrack anywhere.
   const std::vector<h3::Reference> no_refs;
+  std::string prune_err;
   auto pack = [&](const std::vector<h3::Guide>& gs, h3::PackedLayout* to) {
-    return r2v != nullptr || _h3i
-               ? h3::build_ref2va_packed_sequence(
-                     tags, r2v != nullptr ? r2v->refs : no_refs, lt, lh, lw,
-                     alat, c.patch_h, c.patch_w, h3::kAudioChannels, to,
-                     with_refs ? anchors : std::vector<h3::Anchor>{}, gs)
-               : h3::build_packed_sequence(tags, lt, lh, lw, alat, c.patch_h,
-                                           c.patch_w, h3::kAudioChannels,
-                                           anchors, to, gs);
+    const bool ok =
+        r2v != nullptr || _h3i
+            ? h3::build_ref2va_packed_sequence(
+                  tags, r2v != nullptr ? r2v->refs : no_refs, lt, lh, lw,
+                  alat, c.patch_h, c.patch_w, h3::kAudioChannels, to,
+                  with_refs ? anchors : std::vector<h3::Anchor>{}, gs)
+            : h3::build_packed_sequence(tags, lt, lh, lw, alat, c.patch_h,
+                                        c.patch_w, h3::kAudioChannels,
+                                        anchors, to, gs);
+    if (!ok || !r2v_pruned) { return ok; }
+    // Codec pruning: the full layout with the dropped rows left out,
+    // every kept row at its own position.
+    std::vector<std::uint8_t> keep;
+    return h3::ref2va_row_keep(*to, r2v->refs, r2v->text_keep,
+                               r2v->row_keep, &keep, &prune_err) &&
+           h3::prune_packed_layout(*to, keep, to, &prune_err);
   };
   const bool packed = pack(guides, &L);
+  if (!packed && !prune_err.empty()) {
+    session()->warn(fmt("GenerateVideoStage('{}'): {}; skipping",
+                        this->id(), prune_err));
+    return false;
+  }
+  if (packed && r2v_pruned) {
+    long long full = 0;
+    for (const h3::Reference& rf : r2v->refs) {
+      if (rf.kind == h3::Reference::Kind::kAudio) { continue; }
+      full += (long long)rf.num_latent_frames *
+              (rf.latent_height / c.patch_h) * (rf.latent_width / c.patch_w);
+    }
+    session()->info(fmt(
+        "GenerateVideoStage('{}'): codec pruning: the DiT reads {} of {} "
+        "reference video rows and {} of {} conditioning rows", this->id(),
+        r2v->n_video_rows, full, text_rows, tags.size()));
+  }
   if (!packed) {
     session()->warn(fmt(
         "GenerateVideoStage('{}'): could not pack a {}x{}x{} latent with {} "
@@ -7016,7 +7349,14 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
           sizeof(float) +
       genai::denoise_host_bytes(
           L, c, genai::motion_cache::config_from_flex(&_accel).enabled,
-          _preview && _preview->active(), &dial_branches) +
+          _preview && _preview->active(), &dial_branches,
+          _h3_sampler.update) +
+      // A per-frame strength: the refine's clean latent and its noise for
+      // the generated rows, kept for the loop's blend.
+      (refine != nullptr && !refine->frame_strength.empty()
+           ? 2 * (std::size_t)L.num_video_rows * c.video_patch_elems() *
+                 sizeof(float)
+           : 0) +
       (ctl_on ? (1 + more_rows.size()) *
                     genai::MetalMiniMaxH3Transformer::control_host_bytes(
                         c, (int)L.video_indices.size(), ctl_cols)
@@ -7245,6 +7585,7 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
           ? _h3_dit->sampling_contract()
           : nullptr;
   if (draft_sc != nullptr && draft_sc->split <= 0) { draft_sc = nullptr; }
+  std::vector<float> fs_clean, fs_noise;  // a per-frame strength's
   std::vector<double> draft_sigmas;
   if (draft_sc != nullptr && h3_sched_sigmas_().empty()) {
 #pragma clang fp contract(off)
@@ -7269,6 +7610,13 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     const double s0 = refine->sigmas.front();
     const float ka = (float)(1.0 - s0), kb = (float)s0;
     const int gh0 = lh / c.patch_h, gw0 = lw / c.patch_w;
+    // A per-frame strength keeps the clean rows and the noise they were
+    // re-noised with: the loop pulls each frame back toward them.
+    const bool keep_fs = !refine->frame_strength.empty();
+    if (keep_fs) {
+      fs_clean.assign((std::size_t)lt * gh0 * gw0 * PE, 0.0f);
+      fs_noise.assign(vid.begin() + (std::ptrdiff_t)(ncv * PE), vid.end());
+    }
     const int cells = gh0 * gw0;
     const std::size_t rplane = (std::size_t)lh * lw;
     if (ncv + (std::size_t)lt * cells != (std::size_t)vrows) {
@@ -7293,6 +7641,10 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
               const float clean =
                   refine->latent[((std::size_t)ch * lt + t) * rplane +
                                  (std::size_t)(by + y) * lw + (bx + x)];
+              if (keep_fs) {
+                fs_clean[(std::size_t)(&v - vid.data()) - ncv * PE] =
+                    clean;
+              }
               const float p0 = ka * clean;
               const float p1 = kb * v;
               v = p0 + p1;
@@ -7511,9 +7863,26 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
 
   // The SOUNDTRACK GIVEN (iport 19): the generated audio rows are its own,
   // clean, over the noise drawn for them.
-  const bool given_sound = (refine == nullptr || refine->two_stage) &&
-                           !_h3_soundtrack.empty();
-  if (given_sound) {
+  // `audio: silent` (the model config): zeros held the same way.
+  const bool silent = (refine == nullptr || refine->two_stage) &&
+                      _h3_params.silent_audio && _h3_soundtrack.empty() &&
+                      !_h3i;
+  // A refine that holds its audio takes a soundtrack given in place of
+  // its silence.
+  const bool given_sound =
+      (refine == nullptr || refine->two_stage)
+          ? (!_h3_soundtrack.empty() || silent)
+          : !_h3_soundtrack.empty() && !refine->audio_stepped;
+  if (silent) {
+    std::fill(aud.begin() + (std::ptrdiff_t)(nca * AC), aud.end(), 0.0f);
+    if (!_silent_said) {
+      _silent_said = true;
+      session()->info(fmt(
+          "GenerateVideoStage('{}'): audio: silent -- the generated audio "
+          "rows are held at zero, t {:.4g}", this->id(),
+          _h3_params.condition_audio_timestep));
+    }
+  } else if (given_sound) {
     const std::size_t tail = aud.size() - nca * AC;
     if (_h3_soundtrack.size() != tail) {
       session()->warn(fmt(
@@ -7584,6 +7953,12 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
     req.num_steps = (int)refine->sigmas.size() - 1;
     req.schedule_step0 = refine->step0;
     req.schedule_steps = refine->schedule_steps;
+    if (!fs_clean.empty() &&
+        refine->frame_strength.size() == (std::size_t)refine->lt) {
+      req.frame_strength = refine->frame_strength;
+      req.refine_clean = fs_clean.data();
+      req.refine_noise = fs_noise.data();
+    }
   }
   // The model config's sigmas, the video's as run, in place of every
   // grid but a refine's (which took them already: see process()). The
@@ -7688,7 +8063,8 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   const bool basis = _h3_dit->anyflow2_live();
   if ((_h3_dit->two_time_active() || basis) &&
       (req.update == genai::StepUpdate::kRenoise ||
-       req.update == genai::StepUpdate::kResMultistep)) {
+       req.update == genai::StepUpdate::kResMultistep ||
+       req.update == genai::StepUpdate::kErSde)) {
     if (!_h3_sampler_flow_said) {
       _h3_sampler_flow_said = true;
       session()->warn(fmt(
@@ -7990,11 +8366,14 @@ GenerateVideoStage::run_h3_(const void* cond, int text_rows, const float* ref,
   }
   // Unpatchify the GENERATED video rows back to a [z, T, lh, lw] grid.
   // Each row is one (1, patch_h, patch_w) cell of z_channels, and the
-  // conditioning rows lead the block, so the generated ones start at
-  // num_condition_rows.
+  // conditioning rows lead the block (`vid` is in video_indices order),
+  // so the generated ones start at num_condition_video_rows -- not at
+  // num_condition_rows, which a pruned `ref2va` layout had counted over
+  // the sequence and so with a reference's soundtrack rows in it.
   const int ZC = c.video_channels;
   h3::unpatchify_latent_rows(
-      vid.data() + (std::size_t)L.num_condition_rows * PE, L.num_video_rows,
+      vid.data() + (std::size_t)L.num_condition_video_rows * PE,
+      L.num_video_rows,
       ZC, lt, lh, lw, c.patch_h, c.patch_w, video_out);
   *video_shape = {ZC, lt, lh, lw};
   // Diagnostic: the FINAL video latent, [z, T, lh, lw] f32, so it can be
@@ -8421,6 +8800,8 @@ GenerateVideoStage::process(RuntimeContext& ctx)
     {kControlsPort, &_controls_in, &_controls_beat},
     {kPinsPort, &_pins_in, &_pins_beat},
     {kSoundtrackPort, &_soundtrack_in, &_soundtrack_beat},
+    {kRefsPort, &_refs_in, &_refs_beat},
+    {kStrengthPort, &_strength_in, &_strength_beat},
   };
   for (const HeldInput& h : held) {
     if (ctx.num_iports() <= h.port || !ctx.iport_connected(h.port) ||
@@ -8480,7 +8861,9 @@ GenerateVideoStage::process(RuntimeContext& ctx)
                             (int)cond->shape[1], &cond->sideband,
                             neg ? neg->data.data() : nullptr,
                             neg ? (int)neg->shape[0] : 0,
-                            ref, ref1, rvt, rat, act, &res)) {
+                            ref, ref1, rvt, rat, act, &res,
+                            dynamic_cast<const TensorListPayload*>(
+                                _refs_beat.get()))) {
       if (ctx.stop_requested()) {
         session()->info(fmt(
             "GenerateVideoStage('{}'): stopped mid-denoise; dropping the "
@@ -8705,7 +9088,18 @@ GenerateVideoStage::process(RuntimeContext& ctx)
           "packed ahead of the generated one, the first the one edited",
           this->id(), r2v.refs.size(), r2v.refs.size() == 1 ? "" : "s"));
     }
-    if (!r2v.refs.empty() && _h3_partition == "fl2va" && !_ph3) {
+    if (!r2v.refs.empty() && h3_all_modes_() && !_all_modes_said) {
+      _all_modes_said = true;
+      session()->info(fmt(
+          "GenerateVideoStage('{}'): {} reference{} on a DiT trained for "
+          "every mode (EverWorld-Omni): Ref2VA{} is its own task",
+          this->id(), r2v.refs.size(), r2v.refs.size() == 1 ? "" : "s",
+          h3_kf_with_refs_() ? ", and keyframes / a guide beside the "
+                               "references Compose2VA,"
+                             : ""));
+    }
+    if (!r2v.refs.empty() && _h3_partition == "fl2va" && !_ph3 &&
+        !h3_all_modes_()) {
       if (!_ref2va_like_said) {
         _ref2va_like_said = true;
         session()->info(fmt(
@@ -8931,6 +9325,49 @@ GenerateVideoStage::process(RuntimeContext& ctx)
         co_return;
       }
       refine.two_stage = tsc != nullptr || ia != nullptr;
+      // A per-frame strength (iport 21): a pixel frame each, resampled
+      // onto the refine's latent frames as F.interpolate(linear,
+      // align_corners) does.
+      if (const auto* fs = tensor_of(_strength_beat);
+          fs != nullptr && fs->element_count() > 0) {
+        if (fs->dtype != TensorBeat::DType::F32 ||
+            fs->element_count() != (std::size_t)fs->shape.back()) {
+          session()->warn(fmt(
+              "GenerateVideoStage('{}'): frame_strength (iport{}) is not "
+              "f32 [F] -- left out", this->id(), kStrengthPort));
+        } else {
+          const std::size_t n = fs->element_count();
+          std::vector<float> src(n);
+          // One value a frame, read where it lies ([F], or a strided
+          // view of one).
+          const std::int64_t st =
+              fs->strides.empty() ? 1 : fs->strides.back();
+          for (std::size_t k = 0; k < n; ++k) {
+            src[k] = fs->as_f32()[(std::int64_t)k * st];
+          }
+          refine.frame_strength.resize((std::size_t)refine.lt);
+          for (int t = 0; t < refine.lt; ++t) {
+            const double pos =
+                refine.lt > 1 ? (double)t * (double)(n - 1) /
+                                    (double)(refine.lt - 1)
+                              : 0.0;
+            const std::size_t i0 = (std::size_t)pos;
+            const std::size_t i1 = std::min(i0 + 1, n - 1);
+            const double f = pos - (double)i0;
+            refine.frame_strength[(std::size_t)t] = std::clamp(
+                (float)((1.0 - f) * src[i0] + f * src[i1]), 0.0f, 1.0f);
+          }
+          float lo = 1, hi = 0;
+          for (float v : refine.frame_strength) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+          }
+          session()->info(fmt(
+              "GenerateVideoStage('{}'): per-frame strength over {} "
+              "latent frame(s) from {} pixel frame(s): {:.2f}..{:.2f}",
+              this->id(), refine.lt, n, lo, hi));
+        }
+      }
       using RefineContract = genai::DenoiseRequest::RefineContract;
       if (osc != nullptr && refine.two_stage) {
         refine.contract = _h3_params.sigmas.empty()
@@ -9103,8 +9540,10 @@ GenerateVideoStage::process(RuntimeContext& ctx)
           hc.video_channels, refine.lt, refine.lh, refine.lw, refine.frames,
           rfps, refine.sigmas.size() - 1, grid, sig_from,
           fmap != nullptr ? ", each step its flow-map jump" : "",
-          refine.audio_stepped ? "the draft's soundtrack" : "an encoded "
-                                                           "silence",
+          refine.audio_stepped ? "the draft's soundtrack"
+          : tensor_of(_soundtrack_beat) != nullptr
+              ? "the soundtrack given (iport 19)"
+              : "an encoded silence",
           salat,
           refine.audio_stepped ? " re-noised and stepped" : " held clean"));
       rp = &refine;
@@ -9159,7 +9598,7 @@ GenerateVideoStage::process(RuntimeContext& ctx)
           : tm_slot >= 0 ? "TaoMate-H3 streams from the prompt alone"
           : _h3i ? "MiniMax-H3-Image makes one picture, with no clip to "
                    "pin one in"
-          : have_r2v && !h3_keyframes_beside_references(_kf_with_refs,
+          : have_r2v && !h3_keyframes_beside_references(h3_kf_with_refs_(),
                                                         have_r2v, _h3i)
               ? "a request with references packs the reference layout, "
                 "which has no slot for one (keyframes_with_references "
@@ -9236,12 +9675,18 @@ GenerateVideoStage::process(RuntimeContext& ctx)
               port, what));
         }
       }
-      if (sound && why != nullptr) {
+      // A refine holds its audio clean whatever it is (the silence it
+      // encodes, else), so a soundtrack given takes the silence's place
+      // -- what ComfyUI's NativeAudioLock does beside a face refine.
+      const char* sound_why =
+          rp != nullptr && !rp->two_stage ? nullptr : why;
+      if (sound && sound_why != nullptr) {
         if (!_soundtrack_ignored_said) {
           _soundtrack_ignored_said = true;
           session()->warn(fmt(
               "GenerateVideoStage('{}'): a soundtrack is given on iport{} "
-              "but {} -- it is IGNORED", this->id(), kSoundtrackPort, why));
+              "but {} -- it is IGNORED", this->id(), kSoundtrackPort,
+              sound_why));
         }
       } else if (sound) {
         const int AC = _h3_cfg.audio_channels;
@@ -9359,6 +9804,52 @@ GenerateVideoStage::process(RuntimeContext& ctx)
       if (!ch || !_h3_dit->begin_tp_generation(std::move(ch), &terr)) {
         session()->warn(fmt("GenerateVideoStage('{}'): tensor_parallel: "
                             "{}; skipping", this->id(), terr));
+        co_return;
+      }
+      // CODEC PRUNING across ranks: each rank pruned its own references,
+      // so where the share says every rank checks (tp_extra::
+      // kCodecPruning) the generation's first exchange is the masks'
+      // record, pruned or not; unsaid, a pruned clip is refused -- after
+      // the channel opened, so the ranks stay paired clip for clip and a
+      // peer that ran it fails at its first exchange.
+      const bool pruned = have_r2v && r2v.pruned();
+      const genai::TpShare& tps = _h3_cfg.tp;
+      const bool agree =
+          tps.extra.is_object() &&
+          tps.extra.as_object().contains(genai::tp_extra::kCodecPruning) &&
+          tps.extra.as_object()
+              .at(genai::tp_extra::kCodecPruning)
+              .as_bool(false);
+      std::string why;
+      if (pruned && !agree) {
+        why = "codec-pruned references need every rank to check them "
+              "(tensor_parallel codec_pruning: true, on every rank, each "
+              "listing tensor-parallel-codec-pruning/1)";
+      } else if (agree) {
+        const std::vector<float> mine = h3::codec_pruning_record(
+            have_r2v ? r2v.row_keep
+                     : std::vector<std::vector<std::uint8_t>>{},
+            have_r2v ? r2v.text_keep : std::vector<std::uint8_t>{});
+        std::vector<float> theirs(mine.size(), 0.0f);
+        std::string xe;
+        if (!_h3_dit->tp_bulk(mine.data(), theirs.data(),
+                              mine.size() * sizeof(float),
+                              genai::TpDType::kF32, &xe)) {
+          why = xe;
+        } else if (!h3::codec_pruning_records_agree(mine, theirs,
+                                                    tps.ranks)) {
+          why = fmt("the ranks pruned their references differently (this "
+                    "one kept {} rows{}) -- each rank prunes its own: set "
+                    "codec_pruning to exact or estimate alike on every "
+                    "rank, not auto, and give each the same references",
+                    (long long)mine[4] + ((long long)mine[5] << 16),
+                    mine[7] != 0.0f ? "" : ", none dropped")();
+        }
+      }
+      if (!why.empty()) {
+        _h3_dit->end_tp_generation();
+        session()->warn(fmt("GenerateVideoStage('{}'): tensor_parallel: "
+                            "{}; skipping", this->id(), why));
         co_return;
       }
     }

@@ -229,9 +229,10 @@ now_ms_()
 
 }  // namespace
 
-Profile::Profile(const char* what) : _what(what)
+Profile::Profile(const char* what, const char* env, const char* model)
+  : _what(what), _model(model)
 {
-  const char* e = std::getenv("VPIPE_RELAYVSR_PROFILE");
+  const char* e = std::getenv(env);
   _on = e != nullptr && *e != '\0' && std::atoi(e) != 0;
   _t = now_ms_();
 }
@@ -272,7 +273,8 @@ Profile::report(MetalCompute* mc, const std::string& tail)
   if (!_on) { return; }
   double total = 0.0;
   for (const Bucket& b : _b) { total += b.ms; }
-  std::string line = fmt("RelayVSR profile, {}: {:.1f} ms", _what, total)();
+  std::string line =
+      fmt("{} profile, {}: {:.1f} ms", _model, _what, total)();
   for (const Bucket& b : _b) {
     line += fmt(" | {} {:.1f} ({:.0f}%, {})", b.name, b.ms,
                 total > 0.0 ? 100.0 * b.ms / total : 0.0, b.marks)();
@@ -756,12 +758,12 @@ Ops::count_gemm_(long long m, long long n, long long k) const
   if (_flops != nullptr) { _flops->gemm(m, n, k); }
 }
 
-void
+bool
 Ops::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
           const Proj& p, const SharedBuffer& y, std::size_t y_off,
-          int M) const
+          int M, bool gelu) const
 {
-  if (M <= 0) { return; }
+  if (M <= 0) { return true; }
   // Counted once, whatever route runs it: a dense route through gemm(),
   // which counts, an int8 one where it returns.
   const std::size_t xe = x_off / 2, ye = y_off / 2;
@@ -776,30 +778,29 @@ Ops::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
       ++_n_i8;
       if (p.cr) { ++_n_cr; }
       count_gemm_(M, p.n, p.k);
-      return;
+      return !gelu;
     }
     // Declined (the tier's row floor): widened back to the element type.
     if (p.cr) {
-      if (!widen_(enc, p)) { return; }
+      if (!widen_(enc, p)) { return !gelu; }
     } else {
       const std::size_t need = (std::size_t)p.n * p.k * 2;
       if (_wdeq.byte_size() < need) { _wdeq = _mc->make_shared_buffer(need); }
       if (_wdeq.empty() ||
           !_i8->encode_dequant_fast(enc, p.codes, p.scales, p.gc, _wdeq, p.n,
                                     p.k)) {
-        return;
+        return !gelu;
       }
     }
     ++_n_dense;
-    gemm(enc, x, x_off, _wdeq, p.b.empty() ? nullptr : &p.b, y, y_off, M,
-         p.n, p.k);
-    return;
+    return gemm(enc, x, x_off, _wdeq, p.b.empty() ? nullptr : &p.b, y,
+                y_off, M, p.n, p.k, gelu);
   }
   // A STORED int8 weight: widened, then whatever an element-type weight
   // takes -- the accurate tier's per-call quantization, else dense.
   const SharedBuffer* w = &p.w;
   if (p.stored()) {
-    if (!widen_(enc, p)) { return; }
+    if (!widen_(enc, p)) { return !gelu; }
     w = &_wdeq;
   }
   // The element-type weight: the int8 requant route where the context takes
@@ -808,11 +809,11 @@ Ops::proj(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
   if (_i8 && _i8->gemm(enc, x, xe, *w, p.b, y, ye, M, p.n, p.k)) {
     ++_n_i8;
     count_gemm_(M, p.n, p.k);
-    return;
+    return !gelu;
   }
   ++_n_dense;
-  gemm(enc, x, x_off, *w, p.b.empty() ? nullptr : &p.b, y, y_off, M, p.n,
-       p.k);
+  return gemm(enc, x, x_off, *w, p.b.empty() ? nullptr : &p.b, y, y_off, M,
+              p.n, p.k, gelu);
 }
 
 void
@@ -954,6 +955,12 @@ Ops::load(MetalCompute* mc, bool bf16, std::string* err)
   const std::string sfx = bf16 ? "_bf16" : "";
   _lib_rv   = mc->load_library("relayvsr" + sfx);
   _lib_gemm = mc->load_library("dense_gemm" + sfx);
+  // fc1 + the exact GELU in one pass (optional: gemm() reports whether it
+  // fused). VPIPE_GEMM_NO_GELU_EPI=1 the A/B.
+  if (std::getenv("VPIPE_GEMM_NO_GELU_EPI") == nullptr) {
+    _fn_gemm_gelu = _lib_gemm.function("dense_gemm_t_bm64_gelu_f16");
+    _fn_gemm_bn64_gelu = _lib_gemm.function("dense_gemm_t_bm64bn64_gelu_f16");
+  }
   _lib_elt  = mc->load_library("llm_elementwise" + sfx);
   _lib_rms  = mc->load_library("rms_norm" + sfx);
   _lib_lwa  = mc->load_library("local_window_attn");
@@ -1020,6 +1027,12 @@ Ops::load(MetalCompute* mc, bool bf16, std::string* err)
     _fn_gemm_mma_b = _lib_mma.function("dense_gemm_mma_t_n128_bias_f16");
     _fn_gemm_mma_wide_b =
         _lib_mma.function("dense_gemm_mma_t_n128x256_bias_f16");
+    if (std::getenv("VPIPE_GEMM_NO_GELU_EPI") == nullptr) {
+      _fn_gemm_mma_bg =
+          _lib_mma.function("dense_gemm_mma_t_n128_bias_gelu_f16");
+      _fn_gemm_mma_wide_bg =
+          _lib_mma.function("dense_gemm_mma_t_n128x256_bias_gelu_f16");
+    }
     _mma = _fn_gemm_mma.valid() && _fn_gemm_mma_wide.valid() &&
            _fn_bias_rows.valid();
     // The bias in the epilogue, one rounding (see the kernel); without it
@@ -1084,20 +1097,24 @@ Ops::load(MetalCompute* mc, bool bf16, std::string* err)
   return true;
 }
 
-void
+bool
 Ops::gemm(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
           const SharedBuffer& w, const SharedBuffer* b, const SharedBuffer& y,
-          std::size_t y_off, int M, int N, int K) const
+          std::size_t y_off, int M, int N, int K, bool gelu) const
 {
-  if (M <= 0) { return; }
+  if (M <= 0) { return true; }
   count_gemm_(M, N, K);
   const bool has_b = b != nullptr && !b->empty();
   if (_mma && M >= 64 && N >= 64 && K % 32 == 0) {
     const bool wide = mma_use_wide_tile(N, K);
     const bool fused = has_b && _mma_bias;
+    // GELU rides the bias tile (it needs the f32 destination).
+    const bool act = gelu && fused && _fn_gemm_mma_bg.valid() &&
+                     _fn_gemm_mma_wide_bg.valid();
     const ComputeFunction& fn =
-        fused ? (wide ? _fn_gemm_mma_wide_b : _fn_gemm_mma_b)
-              : (wide ? _fn_gemm_mma_wide : _fn_gemm_mma);
+        act ? (wide ? _fn_gemm_mma_wide_bg : _fn_gemm_mma_bg)
+            : fused ? (wide ? _fn_gemm_mma_wide_b : _fn_gemm_mma_b)
+                    : (wide ? _fn_gemm_mma_wide : _fn_gemm_mma);
     const int RN = wide ? 256 : 128;
     const int band = mma_row_band(N, K);
     for (int r0 = 0; r0 < M; r0 += band) {
@@ -1119,11 +1136,14 @@ Ops::gemm(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
       enc.set_constant(3, (unsigned)((std::size_t)M * N));
       enc.dispatch({(unsigned)N, (unsigned)M, 1}, {32, 8, 1});
     }
-    return;
+    return act || !gelu;
   }
   // The ALU tiles: BM 64 x BN 64 where N is wide, BN 32 otherwise.
   const bool bn64 = N >= 512;
-  enc.set_function(bn64 ? _fn_gemm_bn64 : _fn_gemm);
+  const bool act = gelu && (bn64 ? _fn_gemm_bn64_gelu.valid()
+                                 : _fn_gemm_gelu.valid());
+  enc.set_function(bn64 ? (act ? _fn_gemm_bn64_gelu : _fn_gemm_bn64)
+                        : (act ? _fn_gemm_gelu : _fn_gemm));
   enc.set_buffer(0, x, x_off); enc.set_buffer(1, w);
   enc.set_buffer(2, has_b ? *b : w);
   enc.set_buffer(3, y, y_off);
@@ -1136,6 +1156,7 @@ Ops::gemm(ComputeEncoder& enc, const SharedBuffer& x, std::size_t x_off,
     enc.dispatch({(unsigned)(((N + 31) / 32) * 32),
                   (unsigned)(((M + 63) / 64) * 2), 2}, {32, 2, 2});
   }
+  return act || !gelu;
 }
 
 void

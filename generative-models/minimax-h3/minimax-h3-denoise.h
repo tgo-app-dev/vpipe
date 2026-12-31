@@ -55,9 +55,14 @@ enum class StepUpdate : int {
   // float sigmas (MiniMaxH3Scheduler::step_velocity): what MiniMax-H3-
   // Image's heads were distilled with. Not a sampler-spec method.
   kVelocity,
+  // ComfyUI's `er_sde` (VP ER-SDE-Solver-3, genai::ErSdeStepper): up to
+  // third order off the last steps' x0, then fresh noise; each modality
+  // on its own sigmas. One forward a step.
+  kErSde,
 };
 
-// "euler" / "renoise" / "res_multistep" / "velocity"; "auto" for kAuto.
+// "euler" / "renoise" / "res_multistep" / "velocity" / "er_sde";
+// "auto" for kAuto.
 const char* step_update_name(StepUpdate u);
 
 // A `diffusion-sampler-select` spec, read for THIS model. H3 cannot run
@@ -139,7 +144,8 @@ std::size_t
 denoise_host_bytes(const minimax_h3::PackedLayout& L,
                    const MetalMiniMaxH3Transformer::Config& cfg,
                    bool motion_cache, bool preview,
-                   const std::vector<DialBranch>* dials = nullptr);
+                   const std::vector<DialBranch>* dials = nullptr,
+                   StepUpdate update = StepUpdate::kAuto);
 
 // What a denoise did, for a caller that wants to report or assert it.
 // `forwards` is the transformer calls that RAN; `reused` the steps
@@ -350,6 +356,23 @@ struct DenoiseRequest {
   // DiT's whitened rows) and come back as they went in. A refine holds
   // its audio so whatever this says, unless `refine_audio`.
   bool hold_audio = false;
+  // A per-latent-frame DENOISE STRENGTH on a refine -- ComfyUI's
+  // noise_mask along time, as ComfyUI-H3-FaceRefine's H3PerFrameDenoise
+  // applies it (its video mask kept out of the timesteps, the held part
+  // re-noised to the step's sigma): one value 0..1 a generated latent
+  // frame. Before each forward, frame f's rows become
+  //   m x + (1 - m) ((1 - sigma) clean + sigma noise),
+  // and the velocity predicted from them is blended as its clean estimate
+  // is, x0' = m x0 + (1 - m) clean -- so a frame at 0 comes back clean and
+  // one at 1 is refined fully. `refine_clean` / `refine_noise` are the
+  // generated rows' clean latent and the noise the caller re-noised them
+  // with, [num_video_rows, video_patch_elems] each, borrowed for the call.
+  // Empty: none. Euler only (a refine's plain step or the velocity form);
+  // refused beside a flow map, a re-noising update, res_multistep or a
+  // layout change.
+  std::vector<float> frame_strength;
+  const float* refine_clean = nullptr;
+  const float* refine_noise = nullptr;
   // The seed of the FRESH NOISE a re-noising sampler draws each step
   // (MetalMiniMaxH3Transformer::SamplingContract): the video's
   // generated rows, then the audio's, every step but the last. Its own

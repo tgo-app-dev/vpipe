@@ -41,6 +41,7 @@ accel_of(const FlexData* bag, bool matrix_cores)
 {
   Accel a;
   a.i8_tier = effective_i8_tier(asked_i8_tier(bag), matrix_cores);
+  a.i8_all_rows = accel::flag(bag, accel::kI8GemmAllRows, false);
   a.autotune = accel::flag(bag, accel::kAutotune, true);
   a.sage = sage::config_from_flex(bag);
   a.sage.enabled = sage_runs(a.sage, matrix_cores);
@@ -48,6 +49,7 @@ accel_of(const FlexData* bag, bool matrix_cores)
   a.sol_tau_steps = sol::tau_steps_from_flex(bag);
   a.sol_dense_steps =
       (int)accel::integer(bag, accel::kSolDenseSteps, 0);
+  a.spark = spark::config_from_flex(bag);
   return a;
 }
 
@@ -105,6 +107,19 @@ dit_plan(const std::string& preview_dir, DitPlan* out)
     p.expert_layer =
         MetalMagi2Dit::expert_layer_bytes(*ws, p.cfg.layers[i]);
     if (p.expert_layer == 0) { return false; }
+    p.staging = (std::size_t)MetalMagi2Dit::staging_bytes(
+        *ws, p.cfg.layers[i], p.cfg);
+    p.group_slot_heads = MetalMagi2Dit::stream_heads(p.cfg, p.expert_layer);
+    p.group_slot = (std::size_t)MetalMagi2Dit::slot_bytes(
+        *ws, p.cfg.layers[i], p.cfg, p.group_slot_heads);
+    if (p.cfg.base) {
+      MetalMagi2Dit::Config ci = p.cfg;
+      ci.i8_tier = 1;
+      p.staging_i8 = (std::size_t)MetalMagi2Dit::staging_bytes(
+          *ws, p.cfg.layers[i], ci);
+      p.om_layer = (std::size_t)MetalMagi2Dit::om_i8_layer_bytes(
+          *ws, p.cfg.layers[i], p.cfg);
+    }
   }
   std::lock_guard<std::mutex> lk(mu);
   memo[preview_dir] = p;
@@ -147,7 +162,8 @@ dit_plan(const std::string& preview_dir, const TpShare& share,
   auto ws = WeightSet::open(preview_dir, nullptr);
   if (ws == nullptr) { return false; }
   DitPlan p = whole;
-  p.cfg = c;
+  // As the rank runs: its MoE heads its own (rank_local).
+  p.cfg = MetalMagi2Dit::rank_local(c);
   for (int t = -1; t <= 3; ++t) {
     MetalMagi2Dit::Config ct = c;
     ct.i8_tier = t;
@@ -158,6 +174,19 @@ dit_plan(const std::string& preview_dir, const TpShare& share,
   for (std::size_t i = 0; i < c.layers.size(); ++i) {
     if (!c.moe[i]) { continue; }
     p.expert_layer = MetalMagi2Dit::expert_layer_bytes(*ws, c.layers[i], c);
+    p.staging =
+        (std::size_t)MetalMagi2Dit::staging_bytes(*ws, c.layers[i], c);
+    p.group_slot_heads = MetalMagi2Dit::stream_heads(p.cfg, p.expert_layer);
+    p.group_slot = (std::size_t)MetalMagi2Dit::slot_bytes(
+        *ws, c.layers[i], c, p.group_slot_heads);
+    if (c.base) {
+      MetalMagi2Dit::Config ci = c;
+      ci.i8_tier = 1;
+      p.staging_i8 =
+          (std::size_t)MetalMagi2Dit::staging_bytes(*ws, c.layers[i], ci);
+      p.om_layer =
+          (std::size_t)MetalMagi2Dit::om_i8_layer_bytes(*ws, c.layers[i], c);
+    }
     break;
   }
   if (whole.moe_layers > 0 && p.expert_layer == 0) { return false; }
@@ -168,10 +197,22 @@ dit_plan(const std::string& preview_dir, const TpShare& share,
 }
 
 std::size_t
+DitPlan::stage(int tier) const
+{
+  MetalMagi2Dit::Config c = cfg;
+  c.i8_tier = tier;
+  return MetalMagi2Dit::om_i8_experts(c, tier >= 0) ? staging_i8 : staging;
+}
+
+std::size_t
 DitPlan::held_expert(int tier) const
 {
   MetalMagi2Dit::Config c = cfg;
   c.i8_tier = tier;
+  // MAGI-2's experts in int8 (a bf16 checkpoint's converted at load).
+  if (MetalMagi2Dit::om_i8_experts(c, tier >= 0) && om_layer != 0) {
+    return om_layer;
+  }
   // The effective tier is -1 without matrix cores: >= 0, they are here
   // (VPIPE_MAGI2_I8_EXPERTS=1 at tier -1 is plan-blind: booked as read).
   return MetalMagi2Dit::i8_experts(c, tier >= 0)
@@ -182,7 +223,10 @@ DitPlan::held_expert(int tier) const
 std::size_t
 dit_floor_bytes(const DitPlan& p, int tier)
 {
-  return p.trunk(tier) + (p.moe_layers > 0 ? 2 * p.expert_layer : 0);
+  return p.trunk(tier) +
+         (p.moe_layers > 0
+              ? (std::size_t)p.slots() * p.slot() + p.stage(tier)
+              : 0);
 }
 
 std::size_t
@@ -232,9 +276,11 @@ resident_moe_for(const DitPlan& p, std::size_t room, int tier)
   // Held in int8, every layer is read through one staging set as read.
   const std::size_t stage = held != p.expert_layer ? p.expert_layer : 0;
   if (room >= all + stage) { return -1; }
-  // The two slots come out of the room first.
-  if (room <= 2 * p.expert_layer) { return 0; }
-  const int n = (int)((room - 2 * p.expert_layer) / held);
+  // The ring's slots come out of the room first.
+  const std::size_t ring =
+      (std::size_t)p.slots() * p.slot() + p.stage(tier);
+  if (room <= ring) { return 0; }
+  const int n = (int)((room - ring) / held);
   return std::min(n, p.moe_layers - 1);
 }
 
@@ -250,8 +296,16 @@ retention_room(
     (void)phase;
     beside = std::max(beside, bytes > own ? bytes - own : 0);
   }
-  const std::size_t used =
-      model_memory::kStreamHeadroom + beside + p.trunk(tier);
+  // MAGI-2 keeps a QUARTER of the box free. Its streamed layers are read
+  // ahead in full (no read is waited for with the ring), so a held layer
+  // saves only its own ~0.6 s a step; past the line the rest pay for it.
+  // MEASURED, M5 Ultra 256 GB, 896x512x250, one step: 4 layers held
+  // (60 GB left at the peak) 326 s, streamed layers 8.4 s; 6 held (15 GB
+  // left) 442 s, streamed layers 12.3 s, no read waited for either way.
+  const std::size_t headroom =
+      p.cfg.base ? std::max(model_memory::kStreamHeadroom, ram / 4)
+                 : model_memory::kStreamHeadroom;
+  const std::size_t used = headroom + beside + p.trunk(tier);
   return ram > used ? ram - used : 0;
 }
 
@@ -376,6 +430,158 @@ refine_scratch_bytes(const RefinerPlan& p, const RefineAsk& ask, int frames,
          7 * lat;
 }
 
+// ---- RefineRunner ----------------------------------------------------------
+
+RefineRunner::RefineRunner(const SessionContextIntf* session,
+                           metal_compute::MetalCompute* mc,
+                           std::string refiner_dir, const Accel& accel,
+                           const TpShare& tp, std::string log)
+    : _session(session), _mc(mc), _dir(std::move(refiner_dir)),
+      _accel(accel), _tp(tp), _log(std::move(log))
+{}
+
+RefineRunner::~RefineRunner()
+{
+  if (!_refiner) { return; }
+  _refiner.reset();
+  if (_session == nullptr) { return; }
+  if (auto* sv = _session->services()) {
+    if (auto* mgr = sv->generative_model_manager()) {
+      mgr->drop_weights(_dir);
+    }
+  }
+}
+
+std::uint64_t
+RefineRunner::resident_bytes() const
+{
+  return _refiner ? _refiner->resident_bytes() : 0;
+}
+
+void
+RefineRunner::release_scratch()
+{
+  if (_refiner) { _refiner->release_scratch(); }
+}
+
+void
+RefineRunner::end_tp_generation()
+{
+  if (_refiner) { _refiner->end_tp_generation(); }
+}
+
+bool
+RefineRunner::load_(std::string* err)
+{
+  RefinerPlan rp;
+  if (!refiner_plan(_dir, &rp)) {
+    *err = "cannot read the refiner's shapes under " + _dir;
+    return false;
+  }
+  auto ws = open_weight_set(_dir, _session);
+  if (ws == nullptr) {
+    *err = "cannot open " + _dir;
+    return false;
+  }
+  MetalMagi2Refiner::Config rc = rp.cfg;
+  rc.i8_tier = _accel.i8_tier;
+  rc.autotune = _accel.autotune;
+  rc.sage = _accel.sage;
+  // A rank holds the refiner's share at the first stage's fractions.
+  rc.tp = MetalMagi2Refiner::share_at(rp.cfg, _tp);
+  _refiner = MetalMagi2Refiner::load(ws, _mc, rc, err);
+  if (!_refiner) { return false; }
+  if (_session != nullptr && rc.tp.active()) {
+    _session->log_normal(fmt(
+        "{}: the refiner's share on rank {}: query heads [{}, {}) of {}, "
+        "MLP rows [{}, {}) of {}", _log, rc.tp.rank, rc.tp.head0,
+        rc.tp.head1, rp.cfg.n_q, rc.tp.ffn0, rc.tp.ffn1, rp.cfg.mlp_inter));
+  }
+  if (_session != nullptr) {
+    _session->log_normal(fmt(
+        "{}: refiner, {} layers at {} wide ({} q / {} kv heads), {} MB "
+        "held; {}, {}; int8 GEMMs {}; SageAttention {}", _log,
+        rp.cfg.layers.size(), rp.cfg.hidden, rp.cfg.n_q, rp.cfg.n_kv,
+        _refiner->resident_bytes() >> 20,
+        _refiner->uses_mma() ? "matmul2d GEMMs" : "steel GEMMs",
+        _refiner->uses_nax_attention() ? "matrix-core window attention"
+                                       : "steel window attention",
+        tier_name(_refiner->i8_tier()),
+        !_refiner->sage_on() ? "off"
+        : rc.sage.pv8        ? "int8 QK and P*V"
+                             : "int8 QK"));
+  }
+  return true;
+}
+
+bool
+RefineRunner::run(MetalMagi2Dit& dit, const VideoGenRequest& req,
+                  const RefineAsk& ra, const std::vector<float>& video,
+                  int T, int h, int w, const float* cond, int cond_rows,
+                  const float* neg, int neg_rows, int steps_done,
+                  int total_steps, const std::shared_ptr<TpChannel>& ch,
+                  const std::function<bool()>& stop,
+                  std::vector<float>* out, std::string* err)
+{
+  dit.release_scratch();
+  if (!_refiner && !load_(err)) { return false; }
+  if (_session != nullptr) {
+    _session->log_normal(fmt(
+        "{}: refining to {}x{} ({}x{} cells, {} latent frames at {} fps): "
+        "{} steps at shift {}, guidance {}", _log, ra.grid_w() * kGrid,
+        ra.grid_h() * kGrid, ra.grid_w(), ra.grid_h(),
+        refine_latent_frames(T), kRefineFps, ra.steps, ra.shift,
+        ra.guidance));
+  }
+  RefineRequest rr;
+  rr.T = T;
+  rr.h = h;
+  rr.w = w;
+  rr.latent = video.data();
+  rr.H = ra.grid_h();
+  rr.W = ra.grid_w();
+  rr.steps = ra.steps;
+  rr.shift = ra.shift;
+  rr.guidance = ra.guidance;
+  // The re-noise is drawn from a generator of its own: the release's
+  // continues CUDA's global one, which no CPU draw reproduces.
+  rr.seed = req.seed + 1;
+  rr.cond = cond;
+  rr.cond_rows = cond_rows;
+  rr.neg = neg_rows > 0 ? neg : nullptr;
+  rr.neg_rows = neg_rows > 0 ? neg_rows : 0;
+  if (req.progress) {
+    rr.progress = [&req, steps_done, total_steps](int s, int) {
+      return req.progress(steps_done + s, total_steps);
+    };
+  }
+  // Its layers on the first stage's scale, so the stage's bar -- steps x
+  // the first DiT's layers -- keeps one denominator through both stages.
+  if (req.block_progress) {
+    const int dl = (int)dit.config().layers.size();
+    _refiner->set_block_progress([&req, dl](int done, int total) {
+      const int d = total > 0 ? (int)((long)done * dl / total) : done;
+      return req.block_progress(d, dl);
+    });
+  }
+  // A RANK: the clip's channel from the first DiT to the refiner, at the
+  // exchange count it reached on every rank alike.
+  if (_tp.active()) {
+    const std::uint64_t seq = dit.tp_seq();
+    dit.end_tp_generation();
+    if (!ch || !_refiner->begin_tp_generation(ch, stop, seq, err)) {
+      if (err != nullptr && err->empty()) {
+        *err = "tensor parallel: no channel for the refine";
+      }
+      return false;
+    }
+  }
+  const bool ok = run_refine(*_refiner, rr, out, err);
+  _refiner->set_block_progress({});
+  _refiner->release_scratch();
+  return ok;
+}
+
 namespace {
 
 float
@@ -397,6 +603,25 @@ cfg_real_(const FlexData* mc, const char* key, double def)
   return v.is_int() ? (double)v.as_int(0) : v.as_real(def);
 }
 
+}  // namespace
+
+int
+request_steps(const FlexData* model_config, int req_steps,
+              const FlexData* req_extra, int def)
+{
+  const double s = cfg_real_(model_config, "steps", 0.0);
+  if (s > 0) { return (int)s; }
+  bool said = true;
+  if (req_extra != nullptr && req_extra->is_object()) {
+    auto o = req_extra->as_object();
+    const std::string k(gen_request::kStepsSaid);
+    if (o.contains(k)) { said = o.at(k).as_bool(true); }
+  }
+  return said && req_steps > 0 ? req_steps : def;
+}
+
+namespace {
+
 class Magi2Generator final : public VideoGenerator,
                              public VideoHeldBySource,
                              public VideoTpClip {
@@ -409,7 +634,6 @@ class Magi2Generator final : public VideoGenerator,
         _accel(accel), _tp(tp)
   {}
 
-  ~Magi2Generator() override { drop_refiner_(); }
 
   int latent_channels() const override { return kVideoChannels; }
   int spatial_compression() const override { return kSpatialStride; }
@@ -488,10 +712,8 @@ class Magi2Generator final : public VideoGenerator,
                           std::max(h, w))());
       }
     }
-    const double steps_cfg = cfg_real_(req.model_config, "steps", 0.0);
-    const int steps = steps_cfg > 0 ? (int)steps_cfg
-                      : req.steps > 0 ? req.steps
-                                      : kPreviewSteps;
+    const int steps = request_steps(req.model_config, req.steps,
+                                    req.borrowed_extra, kPreviewSteps);
     const RefineAsk ra = refine_ask(req.model_config);
     if ((ra.width > 0 || ra.height > 0) && !ra.on()) {
       return refuse(fmt("refine_width / refine_height {}x{}: give both, "
@@ -586,8 +808,15 @@ class Magi2Generator final : public VideoGenerator,
     }
     if (ra.on()) {
       std::vector<float> refined;
-      if (!refine_(req, ra, video, T, h, w, cond, req.cond_rows - figs, neg,
-                   steps, total_steps, &refined, &err)) {
+      if (!_refiner) {
+        _refiner = std::make_unique<RefineRunner>(
+            _session, _mc, _layout.refiner, _accel, _tp, "magi2");
+      }
+      if (!_refiner->run(*_dit, req, ra, video, T, h, w, cond.data(),
+                         req.cond_rows - figs,
+                         neg.empty() ? nullptr : neg.data(),
+                         neg.empty() ? 0 : req.neg_rows, steps,
+                         total_steps, _tp_ch, _tp_stop, &refined, &err)) {
         return err.empty() ? false : refuse(err);
       }
       const int To = refine_latent_frames(T);
@@ -675,130 +904,6 @@ class Magi2Generator final : public VideoGenerator,
   }
 
  private:
-  // The second stage: the preview's latent refined on the asked grid.
-  // The preview DiT's scratch goes first; the refiner loads at the first
-  // refine (through the manager) and stays with the generator.
-  bool
-  refine_(const VideoGenRequest& req, const RefineAsk& ra,
-          const std::vector<float>& video, int T, int h, int w,
-          const std::vector<float>& cond, int cond_rows,
-          const std::vector<float>& neg, int steps_done, int total_steps,
-          std::vector<float>* out, std::string* err)
-  {
-    _dit->release_scratch();
-    if (!_refiner) {
-      RefinerPlan rp;
-      if (!refiner_plan(_layout.refiner, &rp)) {
-        *err = "cannot read the refiner's shapes under " + _layout.refiner;
-        return false;
-      }
-      auto ws = open_weight_set(_layout.refiner, _session);
-      if (ws == nullptr) {
-        *err = "cannot open " + _layout.refiner;
-        return false;
-      }
-      MetalMagi2Refiner::Config rc = rp.cfg;
-      rc.i8_tier = _accel.i8_tier;
-      rc.autotune = _accel.autotune;
-      rc.sage = _accel.sage;
-      // A rank holds the refiner's share at the preview's fractions.
-      rc.tp = MetalMagi2Refiner::share_at(rp.cfg, _tp);
-      _refiner = MetalMagi2Refiner::load(ws, _mc, rc, err);
-      if (!_refiner) { return false; }
-      if (_session != nullptr && rc.tp.active()) {
-        _session->log_normal(fmt(
-            "magi2: the refiner's share on rank {}: query heads [{}, {}) "
-            "of {}, MLP rows [{}, {}) of {}", rc.tp.rank, rc.tp.head0,
-            rc.tp.head1, rp.cfg.n_q, rc.tp.ffn0, rc.tp.ffn1,
-            rp.cfg.mlp_inter));
-      }
-      if (_session != nullptr) {
-        _session->log_normal(fmt(
-            "magi2: refiner, {} layers at {} wide ({} q / {} kv heads), "
-            "{} MB held; {}, {}; int8 GEMMs {}; SageAttention {}",
-            rp.cfg.layers.size(), rp.cfg.hidden, rp.cfg.n_q, rp.cfg.n_kv,
-            _refiner->resident_bytes() >> 20,
-            _refiner->uses_mma() ? "matmul2d GEMMs" : "steel GEMMs",
-            _refiner->uses_nax_attention() ? "matrix-core window attention"
-                                           : "steel window attention",
-            tier_name(_refiner->i8_tier()),
-            !_refiner->sage_on() ? "off"
-            : rc.sage.pv8        ? "int8 QK and P*V"
-                                 : "int8 QK"));
-      }
-    }
-    if (_session != nullptr) {
-      _session->log_normal(fmt(
-          "magi2: refining to {}x{} ({}x{} cells, {} latent frames at {} "
-          "fps): {} steps at shift {}, guidance {}",
-          ra.grid_w() * kGrid, ra.grid_h() * kGrid, ra.grid_w(),
-          ra.grid_h(), refine_latent_frames(T), kRefineFps, ra.steps,
-          ra.shift, ra.guidance));
-    }
-    RefineRequest rr;
-    rr.T = T;
-    rr.h = h;
-    rr.w = w;
-    rr.latent = video.data();
-    rr.H = ra.grid_h();
-    rr.W = ra.grid_w();
-    rr.steps = ra.steps;
-    rr.shift = ra.shift;
-    rr.guidance = ra.guidance;
-    // The re-noise is drawn from a generator of its own: the release's
-    // continues CUDA's global one, which no CPU draw reproduces.
-    rr.seed = req.seed + 1;
-    rr.cond = cond.data();
-    rr.cond_rows = cond_rows;
-    rr.neg = neg.empty() ? nullptr : neg.data();
-    rr.neg_rows = neg.empty() ? 0 : (int)(neg.size() / _refiner->config()
-                                                        .text_c);
-    if (req.progress) {
-      rr.progress = [&req, steps_done, total_steps](int s, int) {
-        return req.progress(steps_done + s, total_steps);
-      };
-    }
-    // Its layers on the preview's scale, so the stage's bar -- steps x
-    // the preview's layers -- keeps one denominator through both stages.
-    if (req.block_progress) {
-      const int dl = (int)_dit->config().layers.size();
-      _refiner->set_block_progress([&req, dl](int done, int total) {
-        const int d = total > 0 ? (int)((long)done * dl / total) : done;
-        return req.block_progress(d, dl);
-      });
-    }
-    // A RANK: the clip's channel from the preview DiT to the refiner, at
-    // the exchange count the preview reached on every rank alike.
-    if (_tp.active()) {
-      const std::uint64_t seq = _dit->tp_seq();
-      _dit->end_tp_generation();
-      if (!_tp_ch ||
-          !_refiner->begin_tp_generation(_tp_ch, _tp_stop, seq, err)) {
-        if (err != nullptr && err->empty()) {
-          *err = "tensor parallel: no channel for the refine";
-        }
-        return false;
-      }
-    }
-    const bool ok = run_refine(*_refiner, rr, out, err);
-    _refiner->set_block_progress({});
-    _refiner->release_scratch();
-    return ok;
-  }
-
-  void
-  drop_refiner_()
-  {
-    if (!_refiner) { return; }
-    _refiner.reset();
-    if (_session == nullptr) { return; }
-    if (auto* sv = _session->services()) {
-      if (auto* mgr = sv->generative_model_manager()) {
-        mgr->drop_weights(_layout.refiner);
-      }
-    }
-  }
-
   std::unique_ptr<MetalMagi2Dit> _dit;
   const SessionContextIntf* _session = nullptr;
   metal_compute::MetalCompute* _mc = nullptr;
@@ -809,7 +914,7 @@ class Magi2Generator final : public VideoGenerator,
   TpShare _tp;
   std::shared_ptr<TpChannel> _tp_ch;
   std::function<bool()> _tp_stop;
-  std::unique_ptr<MetalMagi2Refiner> _refiner;
+  std::unique_ptr<RefineRunner> _refiner;
   bool _said_length = false;
 };
 
@@ -829,9 +934,10 @@ class Magi2VideoFamily final : public VideoModelFamily,
   }
 
   // ---- VideoTensorParallel: the preview DiT split across hosts ---------
-  // A share's heads are the attention's and its feed-forward rows count
-  // EXPERTS -- of each MoE head's (MetalMagi2Dit::Config::tp).
-  bool tp_widths(const std::string& root, int* n_heads, int* n_ffn,
+  // A share's heads are the attention's and its feed-forward counts MoE
+  // HEADS, each held whole (MetalMagi2Dit::Config::tp).
+  bool tp_widths(const std::string& root,
+                 const FlexData* /*model_config*/, int* n_heads, int* n_ffn,
                  std::string* err) const override
   {
     Layout l;
@@ -843,7 +949,7 @@ class Magi2VideoFamily final : public VideoModelFamily,
       return false;
     }
     *n_heads = p.cfg.n_q;
-    *n_ffn = p.cfg.moe_experts;
+    *n_ffn = p.cfg.moe_heads;
     return true;
   }
   std::unique_ptr<VideoGenerator>
@@ -920,8 +1026,10 @@ class Magi2VideoFamily final : public VideoModelFamily,
     return true;
   }
 
-  std::size_t decode_working_bytes(const std::string& root, int width,
-                                   int height, int frames) const override
+  std::size_t decode_working_bytes(const std::string& root,
+                                   const FlexData* /*model_config*/,
+                                   int width, int height,
+                                   int frames) const override
   {
     Layout l;
     std::size_t scratch = 0;
@@ -1150,6 +1258,7 @@ class Magi2VideoFamily final : public VideoModelFamily,
     const std::size_t ram = model_memory::phys_ram();
     MetalMagi2Dit::Config cfg = p.cfg;
     cfg.i8_tier = acc.i8_tier;
+    cfg.i8_all_rows = acc.i8_all_rows;
     cfg.autotune = acc.autotune;
     cfg.sage = acc.sage;
     cfg.sol = acc.sol;
@@ -1231,11 +1340,11 @@ class Magi2VideoFamily final : public VideoModelFamily,
         MetalMagi2Dit::Share sh;
         MetalMagi2Dit::share_of(cfg, &sh, nullptr);
         args.session->log_normal(fmt(
-            "magi2: rank {} of {}: query heads [{}, {}) of {}, experts [{}, "
-            "{}) of each MoE head's {}, the dense MLPs at the same share; "
-            "two partial sums a layer exchanged with the other ranks",
-            share.rank, share.ranks, sh.h0, sh.h1, cfg.n_q, sh.e0, sh.e1,
-            cfg.moe_experts));
+            "magi2: rank {} of {}: query heads [{}, {}) of {}, MoE heads "
+            "[{}, {}) of {} (every expert of each), the dense MLPs at the "
+            "same share; two partial sums a layer exchanged with the other "
+            "ranks", share.rank, share.ranks, sh.h0, sh.h1, cfg.n_q, sh.mh0,
+            sh.mh1, cfg.moe_heads_total()));
       }
     }
     return std::make_unique<Magi2Generator>(std::move(dit), args.session,

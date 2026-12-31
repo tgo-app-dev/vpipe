@@ -7,8 +7,12 @@
 
 #include "minitest.h"
 
+#include "apple-silicon/metal-compute/buffer-view.h"
 #include "apple-silicon/metal-compute/command-stream.h"
+#include "apple-silicon/metal-compute/compute-encoder.h"
+#include "apple-silicon/metal-compute/compute-library.h"
 #include "apple-silicon/metal-compute/metal-compute.h"
+#include "apple-silicon/metal-compute/shared-buffer.h"
 #include "common/flex-data.h"
 #include "common/perf-flops-doc.h"
 #include "common/perf-flops.h"
@@ -249,6 +253,106 @@ TEST(perf_flops, gpu_tally_credits_when_the_buffer_retires)
   tally.gemm(2, 3, 4);
   tally.flush(none);
   EXPECT_TRUE(pf::totals(pf::kGpu).flops - t1.flops == 2ull * 2 * 3 * 4);
+}
+
+// A command buffer is ONE credit over the GPU's own time for it: two
+// flushes hung on one buffer, credited by each handler's clock, came out
+// as the first over the whole stretch since the last credit and the
+// second over nothing -- MAGI-2's held layer and the streamed layer after
+// it, the buffer left open while the next experts were read, read 50 and
+// 500 TFLOP/s on a GPU of 265 (reported 2026-12-30). A buffer left open
+// while the CPU waits is not credited over the wait. And open_buffer()
+// names the open buffer; submit() hands it to the GPU and goes on.
+TEST(perf_flops, a_buffer_is_one_credit_over_its_gpu_time)
+{
+  Session sess;
+  metal_compute::MetalCompute* mc = sess.metal_compute();
+  if (mc == nullptr || !mc->valid()) { return; }
+  metal_compute::ComputeLibrary lib = mc->load_library("saxpy");
+  if (!lib.valid()) { return; }
+  metal_compute::ComputeFunction fn = lib.function("saxpy");
+  if (!fn.valid()) { return; }
+  constexpr std::size_t N = 1u << 20;
+  metal_compute::SharedBuffer x = mc->make_shared_buffer(N * 4);
+  metal_compute::SharedBuffer y = mc->make_shared_buffer(N * 4);
+  ASSERT_TRUE(!x.empty() && !y.empty());
+  metal_compute::BufferView v{};
+  v.dtype = metal_compute::DType::F32;
+  v.rank = 1;
+  v.shape[0] = (std::int64_t)N;
+  v.strides[0] = 1;
+  x.set_view(v);
+  y.set_view(v);
+  metal_compute::CommandStream stream = mc->make_command_stream();
+  ASSERT_TRUE(stream.valid());
+  auto saxpy = [&](metal_compute::ComputeEncoder& enc) {
+    enc.set_function(fn);
+    enc.set_buffer_view(0, x, 1);
+    enc.set_buffer_view(2, y, 3);
+    enc.set_constant(4, 1.0f);
+    enc.dispatch({(unsigned)N, 1, 1}, {256, 1, 1});
+  };
+  // The weak imports resolve against this host (command-stream-buffers/1).
+  EXPECT_TRUE(metal_compute::CommandStream::buffer_timing_available());
+  genai::GpuFlopsTally tally;
+  tally.begin();
+  // The buffer's number holds while it is open.
+  const std::uint64_t b0 = stream.open_buffer();
+  EXPECT_TRUE(b0 > 0);
+  EXPECT_TRUE(stream.open_buffer() == b0);
+  // One buffer committed: the next batch's buffer follows the last's.
+  const pf::Totals w0 = pf::totals(pf::kGpu);
+  { auto e = stream.begin_compute(); saxpy(e); }
+  tally.gemm(16, 16, 16);
+  tally.flush(stream);
+  ASSERT_TRUE(stream.commit().wait_ok());
+  ASSERT_TRUE(settle_(pf::kGpu, 2ull * 16 * 16 * 16, w0.flops));
+
+  const pf::Totals t0 = pf::totals(pf::kGpu);
+  const std::uint64_t b1 = stream.open_buffer();
+  EXPECT_TRUE(b1 == b0 + 1);
+  { auto e = stream.begin_compute(); saxpy(e); }
+  tally.gemm(64, 64, 64);
+  tally.flush(stream);
+  const std::uint64_t wait0 = pf::now_ns();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const std::uint64_t wait1 = pf::now_ns();
+  { auto e = stream.begin_compute(); saxpy(e); }
+  tally.gemm(32, 32, 32);
+  tally.flush(stream);
+  EXPECT_TRUE(stream.open_buffer() == b1);
+  ASSERT_TRUE(stream.commit().wait_ok());
+  const std::uint64_t want = 2ull * 64 * 64 * 64 + 2ull * 32 * 32 * 32;
+  EXPECT_TRUE(settle_(pf::kGpu, want, t0.flops));
+  const pf::Totals t1 = pf::totals(pf::kGpu);
+  EXPECT_TRUE(t1.flops - t0.flops == want);
+  EXPECT_TRUE(t1.records - t0.records == 1);   // one credit, not two
+  EXPECT_TRUE(t1.latest_ns >= wait1);
+  // Nothing over the wait, the buffer open and uncommitted.
+  std::vector<double> bins(26);
+  pf::series(pf::kGpu, wait1 - 20 * kMs, 10 * kMs, bins.size(),
+             bins.data());
+  EXPECT_TRUE(wait1 - wait0 >= 280 * kMs);
+  EXPECT_TRUE(sum_(bins) == 0.0);
+
+  // submit(): the work so far to the GPU, a fresh buffer to go on in.
+  const std::uint64_t b2 = stream.open_buffer();
+  EXPECT_TRUE(b2 > b1);
+  {
+    auto e = stream.begin_compute();
+    saxpy(e);
+    const long n = e.dispatch_count();
+    stream.submit(e);
+    EXPECT_TRUE(e.valid());
+    // The count goes on (MAGI-2's read_ok tells "nothing since" by it and
+    // the buffer together); the buffer is the next one, until it commits.
+    EXPECT_TRUE(e.dispatch_count() == n);
+    EXPECT_TRUE(stream.open_buffer() == b2 + 1);
+    EXPECT_TRUE(stream.open_buffer() == b2 + 1);
+    saxpy(e);
+    EXPECT_TRUE(e.dispatch_count() == n + 1);
+  }
+  ASSERT_TRUE(stream.commit().wait_ok());
 }
 
 // Sol's exact half: counted at the previous forward's keep ratio, and

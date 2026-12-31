@@ -2274,7 +2274,8 @@ private:
 // One graph -- source, text-chat, sink -- on `sess`, as a host runs a
 // turn: the turn record, or null.
 FlexData
-run_conversation_turn_(Session& sess, const char* path, const string& beat)
+run_conversation_turn_(Session& sess, const char* path, const string& beat,
+                       int max_new_tokens = 96)
 {
   Pipeline pl("chat-conversation", &sess);
   auto src = make_unique<ObjectBeatSource>(
@@ -2287,7 +2288,7 @@ run_conversation_turn_(Session& sess, const char* path, const string& beat)
     auto o = cfg.as_object();
     o.insert("hf_dir", FlexData::make_string(path));
     o.insert("compute_dtype", FlexData::make_string("f16"));
-    o.insert("max_new_tokens", FlexData::make_int(96));
+    o.insert("max_new_tokens", FlexData::make_int(max_new_tokens));
     o.insert("page_tokens", FlexData::make_int(16));
     o.insert("max_pages", FlexData::make_int(512));
     o.insert("keep_loaded", FlexData::make_real(60.0));
@@ -2353,6 +2354,50 @@ conv_beat_(const vector<string>& msgs, const string& key,
 }
 
 }  // namespace
+
+// A conversation taken back after another on the same warm model: Muse
+// Glimmer's DFlash 2 drafter follows one context, so it no longer follows
+// the first -- whose next turn came back empty, "length", its whole
+// budget said spent (an agent "cut off at its limit of 32,768 tokens"
+// every turn once another chat had run). Now that turn decodes without
+// the drafter and ends on its stop. Env VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH
+// (the GGUF; its DFlash 2 drafter beside it or in dflash/).
+TEST(text_chat_stage, metal_chat_muse_glimmer_conversation_after_another) {
+  const char* path = std::getenv("VPIPE_MUSE_GLIMMER_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  Session sess;
+  sess.set_ui_delegate(std::make_unique<SilentUi>());
+  const int kBudget = 600;
+  vector<string> a = {msg_("user", "My name is Ada. Reply with just: OK")};
+  const FlexData a1 = run_conversation_turn_(
+      sess, path, conv_beat_(a, "conv-a", ""), kBudget);
+  std::printf("[conversation.muse] a1: '%s' finish=%s decoded=%lld\n",
+              field_(a1, "text").c_str(), field_(a1, "finish").c_str(),
+              (long long)int_field_(a1, "decoded"));
+  ASSERT_TRUE(field_(a1, "finish") == "stop");
+  // another conversation on the warm model: the drafter follows it now
+  vector<string> b = {msg_("user", "Name three colours, one a line.")};
+  const FlexData b1 = run_conversation_turn_(
+      sess, path, conv_beat_(b, "conv-b", ""), kBudget);
+  std::printf("[conversation.muse] b1: '%s' finish=%s\n",
+              field_(b1, "text").c_str(), field_(b1, "finish").c_str());
+  EXPECT_TRUE(field_(b1, "finish") == "stop");
+  // the first again, its context kept: reused, answered, stopped
+  a.push_back(msg_("assistant", field_(a1, "text")));
+  a.push_back(msg_("user", "What is my name? One word."));
+  const FlexData a2 = run_conversation_turn_(
+      sess, path, conv_beat_(a, "conv-a", ""), kBudget);
+  std::printf("[conversation.muse] a2: '%s' finish=%s restored=%s "
+              "decoded=%lld\n", field_(a2, "text").c_str(),
+              field_(a2, "finish").c_str(), field_(a2, "restored").c_str(),
+              (long long)int_field_(a2, "decoded"));
+  EXPECT_TRUE(field_(a2, "restored") == "memory");
+  EXPECT_TRUE(field_(a2, "finish") == "stop");
+  EXPECT_TRUE(field_(a2, "text").find("Ada") != string::npos);
+  EXPECT_TRUE(int_field_(a2, "decoded") < kBudget);
+  EXPECT_TRUE(sess.drop_chat_context("conv-a").code == 0);
+  EXPECT_TRUE(sess.drop_chat_context("conv-b").code == 0);
+}
 
 TEST(text_chat_stage, metal_chat_conversation_kept_saved_read_back) {
   const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");

@@ -27,6 +27,15 @@ Expander::load(MetalCompute* mc)
   _i8_rot = _lib.function("i8_convrot_dequant");
   _w4a8   = _lib.function("w4a8_convrot_dequant");
   _nvfp4  = _lib.function("nvfp4_dequant");
+  if (_w4a8.valid()) {
+    _w4a4_cb = mc->make_shared_buffer(16 * sizeof(float));
+    _unit_srel = mc->make_shared_buffer(16);
+    if (!_w4a4_cb.empty() && !_unit_srel.empty()) {
+      auto* t = static_cast<float*>(_w4a4_cb.contents());
+      for (int i = 0; i < 16; ++i) { t[i] = (float)(i < 8 ? i : i - 16); }
+      std::memset(_unit_srel.contents(), 0x38, 16);   // E4M3 1.0
+    }
+  }
   return valid();
 }
 
@@ -66,7 +75,10 @@ Expander::encode(ComputeEncoder& enc, const Codes& w, const SharedBuffer& dst,
     if (!nvfp4_valid() || !w.scaled() || w.s_rel == nullptr ||
         K % 16 != 0 || w.codes->byte_size() < n / 2 ||
         w.s_rel->byte_size() < sbytes ||
-        w.scale->byte_size() < (w.per_row ? N : 1) * sizeof(float) ||
+        w.scale->byte_size() <
+            (w.scale_span > 0 ? n / w.scale_span : w.per_row ? N : 1) *
+                sizeof(float) ||
+        (w.scale_span > 0 && n % w.scale_span != 0) ||
         (pq && w.pre_quant->byte_size() < K * sizeof(float))) {
       return false;
     }
@@ -75,7 +87,9 @@ Expander::encode(ComputeEncoder& enc, const Codes& w, const SharedBuffer& dst,
     enc.set_buffer(1, dst);
     enc.set_constant(2, (std::uint32_t)n);
     enc.set_buffer(3, *w.scale);
-    enc.set_constant(4, (std::uint32_t)(w.per_row ? K : n));
+    enc.set_constant(4, (std::uint32_t)(w.scale_span > 0 ? w.scale_span
+                                        : w.per_row      ? K
+                                                         : n));
     enc.set_constant(5, (std::uint32_t)K);
     enc.set_buffer(6, *w.s_rel);
     // The pre_quant slot is bound either way; without one it is not read.
@@ -90,6 +104,31 @@ Expander::encode(ComputeEncoder& enc, const Codes& w, const SharedBuffer& dst,
     // Nibbles, two a byte; the int8 pass after the decode (a 1024-element
     // threadgroup, whole rotation groups -- 1 when unrotated).
     const int g = w.rot_group > 0 ? w.rot_group : 1;
+    if (w.w4a4) {
+      // Signed int4: the table and a unit relative scale for every
+      // element (a group the whole call).
+      if (!w4a8_valid() || _w4a4_cb.empty() || !w.scaled() ||
+          K % 2 != 0 || w.codes->byte_size() < n / 2 ||
+          w.scale->byte_size() < N * sizeof(float) ||
+          (w.rot_group > 0 &&
+           (!convrot_group_ok(w.rot_group) || K % w.rot_group != 0))) {
+        return false;
+      }
+      enc.set_function(_w4a8);
+      enc.set_buffer(0, *w.codes);
+      enc.set_buffer(1, dst);
+      enc.set_constant(2, (std::uint32_t)n);
+      enc.set_buffer(3, *w.scale);
+      enc.set_constant(4, (std::uint32_t)K);
+      enc.set_constant(5, (std::uint32_t)g);
+      enc.set_buffer(6, _unit_srel);
+      enc.set_buffer(7, _w4a4_cb);
+      enc.set_constant(8, 0xFFFFFFFFu);
+      enc.set_constant(9, 1u);
+      enc.dispatch({(unsigned)((n + 1023) / 1024 * 256), 1, 1},
+                   {256, 1, 1});
+      return true;
+    }
     if (!w4a8_valid() || !w.scaled() || w.s_rel == nullptr ||
         w.qgroup <= 0 || K % 2 != 0 || K % (std::size_t)w.qgroup != 0 ||
         w.codes->byte_size() < n / 2 ||
@@ -251,8 +290,9 @@ w4a8_host_(const MetalLlamaWeights& w, const std::string& name,
            std::string* err)
 {
   const auto* ti = w.info(name);
-  const auto* ri = w.info(x.s_rel);
-  if (ti == nullptr || ri == nullptr || ti->shape.size() != 2) {
+  const auto* ri = x.w4a4 ? nullptr : w.info(x.s_rel);
+  if (ti == nullptr || (ri == nullptr && !x.w4a4) ||
+      ti->shape.size() != 2) {
     if (err != nullptr) { *err = "'" + name + "' is not a W4A8 tensor"; }
     return false;
   }
@@ -264,16 +304,26 @@ w4a8_host_(const MetalLlamaWeights& w, const std::string& name,
     }
     return false;
   }
-  std::vector<std::uint8_t> codes((std::size_t)ti->nbytes),
-      sr((std::size_t)ri->nbytes);
+  std::vector<std::uint8_t> codes((std::size_t)ti->nbytes);
+  std::vector<std::uint8_t> sr;
   std::vector<float> cb, scale;
+  int qgroup = x.qgroup;
+  if (x.w4a4) {
+    // Signed int4: the two's-complement table, every relative scale 1.
+    qgroup = 16;
+    sr.assign(rows * cols / 16, 0x38);
+    cb.resize(16);
+    for (int i = 0; i < 16; ++i) { cb[i] = (float)(i < 8 ? i : i - 16); }
+  } else {
+    sr.resize((std::size_t)ri->nbytes);
+  }
   if (!w.read_into(name, codes.data(), codes.size()) ||
-      !w.read_into(x.s_rel, sr.data(), sr.size()) ||
+      (!x.w4a4 && !w.read_into(x.s_rel, sr.data(), sr.size())) ||
       !read_scale(w, x, rows, &scale, err)) {
     if (err != nullptr && err->empty()) { *err = "cannot read " + name; }
     return false;
   }
-  if (!x.codebook.empty()) {
+  if (!x.w4a4 && !x.codebook.empty()) {
     cb.resize(16);
     if (!w.read_into(x.codebook, cb.data(), 16 * sizeof(float))) {
       if (err != nullptr) { *err = "cannot read '" + x.codebook + "'"; }
@@ -281,7 +331,7 @@ w4a8_host_(const MetalLlamaWeights& w, const std::string& name,
     }
   }
   decode_w4a8_bf16(codes.data(), sr.data(), cb.empty() ? nullptr : cb.data(),
-                   scale, rows, cols, x.qgroup, x.rot_group, dst);
+                   scale, rows, cols, qgroup, x.rot_group, dst);
   return true;
 }
 

@@ -5,6 +5,7 @@
 #include "generative-models/minimax-h3/metal-minimax-h3-video-vae.h"
 #include "generative-models/minimax-h3/minimax-h3-image.h"
 #include "generative-models/minimax-h3/minimax-h3-text-encoder.h"
+#include "generative-models/magi2/magi2-layout.h"
 #include "generative-models/minimax-h3/p-h3-image.h"
 #include "stages/model-detect.h"
 #include "stages/model-registry.h"
@@ -249,9 +250,26 @@ problem(const SessionContextIntf* session, const Parts& parts,
   return {};
 }
 
+FlexData
+resolved_bag(const SessionContextIntf* session, const Parts& parts)
+{
+  FlexData out = FlexData::make_object();
+  auto put = [&](std::string_view k, const std::string& v) {
+    if (v.empty()) { return; }
+    out.as_object().insert_or_assign(
+        std::string(k), FlexData::make_string(resolved_(session, v)));
+  };
+  put(kTextEncoderDir, parts.text_encoder);
+  put(kVideoVaeDir, parts.video_vae);
+  put(kAudioVaeDir, parts.audio_vae);
+  return out;
+}
+
 std::string
 passed_over(const Parts& parts, const std::string& root)
 {
+  // MAGI-2's base model reads the keys as its own parts (magi2-parts/1).
+  if (genai::magi2::is_base_root(root)) { return {}; }
   std::string keys;
   auto add = [&](std::string_view k) {
     if (!keys.empty()) { keys += ", "; }

@@ -43,6 +43,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <optional>
 #include <string>
 #include <vector>
@@ -169,6 +170,32 @@ public:
   // Forget every cached context position.
   void reset();
 
+  // The context cache as SEVERAL conversations' (a host interleaving the
+  // decodes of many clients): `key` names one; switching keeps the
+  // current cache aside and brings `key`'s back, or starts a fresh one.
+  // At most max_contexts() are kept aside (0 by default: one cache,
+  // reset at every switch), the least recently used forgotten (its
+  // buffers reused). Before the first call the cache is
+  // nobody's. True when `key`'s cache was kept; false when it starts
+  // empty. Nothing encoded may still be on its way to the cache being
+  // put aside when this is called (a caller flushes its owed ingest).
+  bool select_context(std::uint64_t key);
+  // Forget `key`'s cache (the current one is reset and left unnamed).
+  void drop_context(std::uint64_t key);
+  void set_max_contexts(int n);
+  int  max_contexts() const noexcept;
+  // The most block rows one forward drafts (encode_draft_many's T).
+  int  max_rows() const noexcept;
+  // Bytes of the caches kept aside (inside resident_bytes()).
+  std::size_t kept_context_bytes() const noexcept;
+  // One conversation's cache, as this drafter holds it.
+  std::size_t cache_bytes() const noexcept;
+  // One conversation's context cache, by the config and the cap of a
+  // full-attention layer (Options::max_context): what each conversation
+  // select_context keeps aside holds.
+  static std::size_t context_cache_bytes(const DFlashConfig& c,
+                                         int max_context);
+
   // Project `rows` context positions into every layer's cache. `taps`
   // holds the target's layer outputs LAYER-MAJOR: [n_taps][tap_rows][H]
   // in the TARGET's dtype (what its tap capture writes); rows
@@ -188,6 +215,24 @@ public:
                     const metal_compute::SharedBuffer& out_ids,
                     int out_off);
 
+  // SEVERAL conversations' blocks in ONE forward: segment g's L_g ids at
+  // rows [r0_g, r0_g + L_g) of `block_ids` (r0 the sum of the L before
+  // it, at most max_rows() in all), its drafts to out_ids[out_off ..). The
+  // projections read the weights once for every row; each segment's
+  // attention reads its own conversation's cache (`key`, which must be
+  // the current one or kept aside: select each first) and the RoPE, the
+  // convolution and the selector stay within it. False (nothing encoded)
+  // when a key has no cache or the rows do not fit.
+  struct DraftSeg {
+    std::uint64_t key = 0;
+    int L = 0, pos0 = 0, out_off = 0;
+  };
+  bool encode_draft_many(metal_compute::ComputeEncoder&    enc,
+                         DFlashTarget&                      target,
+                         const metal_compute::SharedBuffer& block_ids,
+                         std::span<const DraftSeg>          segs,
+                         const metal_compute::SharedBuffer& out_ids);
+
   // A block's ids for `anchor` at block length L: [anchor, mask, ...].
   void fill_block_ids(std::int32_t* dst, std::int32_t anchor, int L) const;
 
@@ -202,6 +247,26 @@ public:
   // choice's share of the softmax over its position's candidate scores,
   // f32 [L - 1], readable once that draft has run (empty otherwise).
   const metal_compute::SharedBuffer& last_confidence() const noexcept;
+  // DFlash 2's selector, for a caller scoring candidates under other
+  // parents (a draft tree): the last encode_draft's projected hidden
+  // rows [L - 1, rank] and the codebooks [V, rank], all bf16 -- a
+  // candidate b after a at position p scores cval[p][b] +
+  // sum_r pred_cb[a][r] hp[p][r] succ_cb[b][r] (empty on DFlash v1).
+  const metal_compute::SharedBuffer& last_selector_hidden() const noexcept;
+  const metal_compute::SharedBuffer& predecessor_codebook() const noexcept;
+  const metal_compute::SharedBuffer& successor_codebook() const noexcept;
+  // A DRAFT TREE off the last draft's candidates (DFlash 2): the rows
+  // whose candidates start at cand_row (a block's first draft position;
+  // positions cand_row .. cand_row + R - 1), up to `rows` nodes with the
+  // anchor -- each candidate scored under its parent by the selector
+  // (cval + pred[a] hp[p] succ[b], softmax over the 16 a position keeps),
+  // grown best first by path probability, laid out depth first with each
+  // node's likeliest child first (so the selector's chain is rows 0..).
+  // Out: the drafts in row order (rows 1..) and each row's parent (row 0
+  // the anchor, parent -1). False: no selector, or nothing to grow.
+  bool build_tree(std::int32_t anchor, int rows, int cand_row, int R,
+                  std::vector<std::int32_t>* toks,
+                  std::vector<int>* parent) const;
   // Bisecting aid: when on, encode_draft also copies the block residual
   // after every layer into debug_layers() [n_layers][L][H].
   void set_debug_layers(bool on);

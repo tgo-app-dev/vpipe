@@ -1,0 +1,101 @@
+{
+  "id": "shot-detect-people",
+  "stages": [
+    {
+      "id": "load-video",
+      "type": "load-video",
+      "iports": [],
+      "config": {
+        "input_url": "input.mp4",
+        "enable_audio": false
+      }
+    },
+    {
+      "id": "video-to-rgb",
+      "type": "video-to-rgb",
+      "iports": [
+        {
+          "src": "load-video",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "output_dtype": "u8"
+      }
+    },
+    {
+      "id": "yolo-detection",
+      "type": "yolo-detection",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "model_path": "yolox_l_1024x640",
+        "confidence_threshold": 0.3
+      }
+    },
+    {
+      "id": "byte-track",
+      "type": "byte-track",
+      "iports": [
+        {
+          "src": "yolo-detection",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "person-reid",
+      "type": "person-reid",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        },
+        {
+          "src": "byte-track",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "hf_dir": "lakeAGI/PersonViTReID-msmt-vitb",
+        "emit_embeddings": false
+      }
+    },
+    {
+      "id": "shot-detect",
+      "type": "shot-detect",
+      "iports": [
+        {
+          "src": "video-to-rgb",
+          "oport": 0
+        },
+        {
+          "src": "person-reid",
+          "oport": 0
+        }
+      ],
+      "config": {}
+    },
+    {
+      "id": "save-text",
+      "type": "save-text",
+      "iports": [
+        {
+          "src": "shot-detect",
+          "oport": 0
+        }
+      ],
+      "config": {
+        "path": "shots-with-people.jsonl",
+        "format": "json"
+      }
+    }
+  ],
+  "subpipelines": [],
+  "aux": {}
+}

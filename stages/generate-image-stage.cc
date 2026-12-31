@@ -9433,14 +9433,16 @@ batch_latent_floats_(const std::string& family, long long w, long long h)
 }
 
 // The latents a FlowSampler keeps between steps: UniPC's history (order
-// + 2), DPM++ 2M's one, none for the rest. A family with a loop of its
-// own keeps none either.
+// + 2), DPM++ 2M's one, er_sde's four (its x0 and difference history, and
+// within a step its noise and the next difference), none for the rest. A
+// family with a loop of its own keeps none either.
 long long
 batch_sampler_history_(const genai::FlowSamplerSpec& samp)
 {
   const std::string& m = samp.method;
   if (m == "unipc") { return (long long)std::max(1, samp.order) + 2; }
   if (m.rfind("dpmpp_2m", 0) == 0) { return 1; }
+  if (m == "er_sde") { return 4; }
   return 0;
 }
 

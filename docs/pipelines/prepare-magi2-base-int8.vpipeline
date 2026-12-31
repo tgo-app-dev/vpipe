@@ -1,0 +1,32 @@
+{
+  "id": "prepare-magi2-base-int8",
+  "stages": [
+    {
+      "id": "fetch-magi2",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "sand-ai/MAGI-2",
+        "model_variant": "release",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    },
+    {
+      "id": "quant-int8",
+      "type": "model-quantize",
+      "iports": [ { "src": "fetch-magi2", "oport": 0 } ],
+      "config": {
+        "src_model": "sand-ai/MAGI-2",
+        "output_name": "local/MAGI-2-int8",
+        "format": "int8_convrot",
+        "bits": 8,
+        "skip_existing": true
+      }
+    }
+  ],
+  "subpipelines": []
+}

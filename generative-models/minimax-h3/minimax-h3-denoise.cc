@@ -1,6 +1,7 @@
 #include "generative-models/minimax-h3/minimax-h3-denoise.h"
 
 #include "generative-models/minimax-h3/minimax-h3-scheduler.h"
+#include "generative-models/krea2/er-sde.h"
 #include "generative-models/shared/motion-cache.h"
 #include "generative-models/shared/sage-attention.h"
 #include "generative-models/spec-keys.h"
@@ -118,6 +119,7 @@ step_update_name(StepUpdate u)
     case StepUpdate::kRenoise:      return "renoise";
     case StepUpdate::kResMultistep: return "res_multistep";
     case StepUpdate::kVelocity:     return "velocity";
+    case StepUpdate::kErSde:        return "er_sde";
   }
   return "auto";
 }
@@ -159,16 +161,18 @@ sampler_choice_from_spec(const FlexData& spec, SamplerChoice* out,
     }
   } else if (m == k::kResMultistep) {
     out->update = StepUpdate::kResMultistep;
+  } else if (m == k::kErSde) {
+    out->update = StepUpdate::kErSde;
   } else if (m == k::kHeun || m == k::kDpmpp2m || m == k::kDpmppSde ||
              m == "dpm++_2m" || m == "dpm++_sde") {
     return no(fmt("'{}' is not one minimax-h3 runs: it runs euler, dmd "
-                  "(re-noising) and res_multistep, one forward a step "
-                  "each{}", m,
+                  "(re-noising), res_multistep and er_sde, one forward a "
+                  "step each{}", m,
                   m == k::kDpmpp2m || m == "dpm++_2m"
                       ? "" : " -- this one takes two")());
   } else {
     return no(fmt("'{}' is not one minimax-h3 runs: it runs euler, dmd "
-                  "(re-noising) and res_multistep", m)());
+                  "(re-noising), res_multistep and er_sde", m)());
   }
   return true;
 }
@@ -191,7 +195,8 @@ std::size_t
 denoise_host_bytes(const minimax_h3::PackedLayout& L,
                    const MetalMiniMaxH3Transformer::Config& cfg,
                    bool motion_cache, bool preview,
-                   const std::vector<DialBranch>* dials)
+                   const std::vector<DialBranch>* dials,
+                   StepUpdate update)
 {
   const std::size_t v =
       (std::size_t)L.num_video_rows * (std::size_t)cfg.video_patch_elems();
@@ -205,6 +210,9 @@ denoise_host_bytes(const minimax_h3::PackedLayout& L,
   if (dials != nullptr && dial_branches_share_a_step(*dials)) {
     n += v + a;
   }
+  // er_sde: each modality's last x0 and first difference, the new
+  // difference while a step forms it, and the x0 it is handed.
+  if (update == StepUpdate::kErSde) { n += 4 * v + 3 * a; }
   return n * sizeof(float);
 }
 
@@ -346,6 +354,24 @@ denoise(const DenoiseRequest& req, std::string* err)
                 "reference + generated rows");
   }
   if (nvid <= 0) { return fail("denoise: nothing to generate"); }
+  // A per-frame strength: rows a latent frame.
+  const int fs_frames = (int)req.frame_strength.size();
+  int fs_tpf = 0;
+  if (fs_frames > 0) {
+    if (req.refine_sigmas.empty() || req.refine_clean == nullptr ||
+        req.refine_noise == nullptr) {
+      return fail("denoise: a per-frame strength needs a refine, its "
+                  "clean latent and its noise");
+    }
+    if (nvid % fs_frames != 0) {
+      return fail(fmt("denoise: {} per-frame strengths do not divide the "
+                      "{} generated video rows", fs_frames, nvid)());
+    }
+    if (!req.layout_changes.empty()) {
+      return fail("denoise: a per-frame strength beside a layout change");
+    }
+    fs_tpf = nvid / fs_frames;
+  }
   // The layouts this one becomes: the same request less conditioning
   // video rows, checked before anything is spent.
   {
@@ -444,11 +470,17 @@ denoise(const DenoiseRequest& req, std::string* err)
       res_ms = true;
       break;
     case StepUpdate::kVelocity:
+    case StepUpdate::kErSde:
       renoise = false;
       res_ms = false;
       break;
   }
+  const bool er_sde = req.update == StepUpdate::kErSde;
   const bool vel_form = req.update == StepUpdate::kVelocity;
+  if (fs_frames > 0 && (renoise || res_ms || two_time)) {
+    return fail("denoise: a per-frame strength needs Euler or er_sde (not "
+                "a re-noising sampler, res_multistep or a flow map)");
+  }
   if (req.step_heads && req.dit->step_heads() <= 0) {
     return fail("denoise: per-step heads asked for and the DiT has none "
                 "(set_step_heads)");
@@ -463,7 +495,8 @@ denoise(const DenoiseRequest& req, std::string* err)
   // so Euler lands where it was trained to; read as an instantaneous
   // velocity (an x0 estimate, a multistep's history) it lands elsewhere.
   if (two_time && (req.update == StepUpdate::kRenoise ||
-                   req.update == StepUpdate::kResMultistep)) {
+                   req.update == StepUpdate::kResMultistep ||
+                   req.update == StepUpdate::kErSde)) {
     return fail(fmt("denoise: a flow-map adapter ({}) steps by its jump, "
                     "Euler; it cannot run {}", fm != nullptr ? fm->version
                                                              : "live",
@@ -474,7 +507,8 @@ denoise(const DenoiseRequest& req, std::string* err)
   // release grid's Euler steps (anyflow2_live).
   if (req.dit->anyflow2_live() &&
       (req.update == StepUpdate::kRenoise ||
-       req.update == StepUpdate::kResMultistep)) {
+       req.update == StepUpdate::kResMultistep ||
+       req.update == StepUpdate::kErSde)) {
     return fail(fmt("denoise: AnyFlow 2.0 steps by Euler on its grid; it "
                     "cannot run {}", step_update_name(req.update))());
   }
@@ -904,6 +938,28 @@ denoise(const DenoiseRequest& req, std::string* err)
     out->resize(n);
     for (float& v : *out) { v = rn_nd(rn_rng); }
   };
+  // er_sde (ComfyUI's): x0 = x + sigma v off the velocity, then the
+  // solver's update over the grid's sigmas (a first sigma of 1 offset to
+  // its 1e-4 point at the scheduler's shift; the model was asked at the
+  // grid's own), fresh noise but on the last step. A per-frame
+  // strength's blend reaches it through the velocity (x0 blended).
+  genai::ErSdeStepper er_v, er_a;
+  std::vector<float> er_x0;
+  auto er_step = [&](const MiniMaxH3Scheduler& sch,
+                     genai::ErSdeStepper& er, const std::vector<float>& vel,
+                     int i, float* x, bool last,
+                     std::vector<float>* noise) -> bool {
+    std::vector<double> sg(sch.sigmas().begin(), sch.sigmas().end());
+    sg = genai::er_sde_offset_first(std::move(sg), sch.shift());
+    const double si = sch.sigmas()[(std::size_t)i];
+    er_x0.resize(vel.size());
+    for (std::size_t k = 0; k < vel.size(); ++k) {
+      er_x0[k] = (float)(x[k] + si * vel[k]);
+    }
+    if (!last) { draw(noise, vel.size()); }
+    return er.step(i, sg, x, er_x0.data(), last ? nullptr : noise->data(),
+                   vel.size());
+  };
   // A DEV PROBE of Sol-Attn's routing, step by step and TEACHER-FORCED:
   // VPIPE_H3_SOL_PROBE="diag:1,1.5,2;exact:1.5,1.75,2" runs every step
   // dense (the trajectory the run keeps), then the same step's input
@@ -1012,6 +1068,7 @@ denoise(const DenoiseRequest& req, std::string* err)
         renoise ? "RE-NOISED (x0 at each sigma, then fresh noise to the "
                   "next)"
         : res_ms ? "by res_multistep"
+        : er_sde ? "by er_sde"
         : vel_form ? "by Euler in its velocity form"
         : refine ? "by the refine's plain Euler"
                  : "by Euler";
@@ -1160,6 +1217,25 @@ denoise(const DenoiseRequest& req, std::string* err)
     float* vx = req.video + (std::size_t)ncond * PE;
     float* ax = req.audio + (std::size_t)ncaud * AC;
     const double sigma_v = sv.sigmas()[(std::size_t)i];
+    // A per-frame strength: each frame pulled toward the clean latent
+    // re-noised to this step's sigma, before anything reads the state.
+    if (fs_frames > 0) {
+      const float sg = (float)sigma_v;
+      for (int f = 0; f < fs_frames; ++f) {
+        const float m = std::clamp(req.frame_strength[(std::size_t)f],
+                                   0.0f, 1.0f);
+        if (m >= 1.0f) {
+          continue;
+        }
+        const std::size_t a0 = (std::size_t)f * fs_tpf * PE;
+        const std::size_t a1 = a0 + (std::size_t)fs_tpf * PE;
+        for (std::size_t k = a0; k < a1; ++k) {
+          const float held = (1.0f - sg) * req.refine_clean[k] +
+                             sg * req.refine_noise[k];
+          vx[k] = m * vx[k] + (1.0f - m) * held;
+        }
+      }
+    }
     // The dial branches live this step, and whether one runs alone.
     const std::vector<std::size_t> live = live_at(i);
     const bool alone = alone_at(live);
@@ -1432,6 +1508,24 @@ denoise(const DenoiseRequest& req, std::string* err)
             ? perf_flops::totals(perf_flops::kGpu).flops
             : 0;
 
+    // ...and the velocity as the clean estimate is blended:
+    // x0' = m x0 + (1 - m) clean, x0 = x + sigma v.
+    if (fs_frames > 0 && sigma_v > 0.0) {
+      const float inv = (float)(1.0 / sigma_v);
+      for (int f = 0; f < fs_frames; ++f) {
+        const float m = std::clamp(req.frame_strength[(std::size_t)f],
+                                   0.0f, 1.0f);
+        if (m >= 1.0f) {
+          continue;
+        }
+        const std::size_t a0 = (std::size_t)f * fs_tpf * PE;
+        const std::size_t a1 = a0 + (std::size_t)fs_tpf * PE;
+        for (std::size_t k = a0; k < a1; ++k) {
+          vel_v[k] = m * vel_v[k] +
+                     (1.0f - m) * (req.refine_clean[k] - vx[k]) * inv;
+        }
+      }
+    }
     // Step ONLY the generated tail. The conditioning rows lead the video
     // block precisely so this is a contiguous slice -- writing them
     // would dissolve the anchors the model is being asked to interpolate
@@ -1477,6 +1571,7 @@ denoise(const DenoiseRequest& req, std::string* err)
                                     vlast ? nullptr : rn_v.data(),
                                     vel.size())
           : res_ms ? sv.step_res(vel.data(), i, vx, vel.size(), &vprev)
+          : er_sde ? er_step(sv, er_v, vel, i, vx, vlast, &rn_v)
           : vel_form ? sv.step_velocity(vel.data(), i, vx, vel.size())
           : refine ? sv.step_plain(vel.data(), i, vx, vel.size())
                    : sv.step(vel.data(), i, vx, vel.size());
@@ -1521,6 +1616,7 @@ denoise(const DenoiseRequest& req, std::string* err)
                                     alast ? nullptr : rn_a.data(),
                                     vel.size())
           : res_ms ? sa.step_res(vel.data(), i, ax, vel.size(), &aprev)
+          : er_sde ? er_step(sa, er_a, vel, i, ax, alast, &rn_a)
           : vel_form ? sa.step_velocity(vel.data(), i, ax, vel.size())
                    : sa.step(vel.data(), i, ax, vel.size());
       if (!aok) {
@@ -1585,6 +1681,7 @@ denoise(const DenoiseRequest& req, std::string* err)
     req.report->renoise  = renoise;
     req.report->update   = renoise ? StepUpdate::kRenoise
                            : res_ms ? StepUpdate::kResMultistep
+                           : er_sde ? StepUpdate::kErSde
                            : vel_form ? StepUpdate::kVelocity
                                       : StepUpdate::kEuler;
     req.report->video_sigmas = sv.sigmas();

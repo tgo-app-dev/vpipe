@@ -157,6 +157,72 @@ kernel void sam3_ln(
   }
 }
 
+// The residual add and the next LayerNorm in one pass (the ViT's x f32
+// += y f16, then y16 = ln(x)): each thread keeps its D / 256 values of
+// the row in registers, so x is read once and written once. The same f32
+// sum, mean and variance in the same order as sam3_add then sam3_ln --
+// bit for bit. D <= 2048.
+//   0:x 1:y 2:w 3:b 4:n 5:D 6:eps   grid (256, rows) tg 256
+kernel void sam3_add_ln(
+    device float*       x   [[buffer(0)]],
+    const device elt*   y   [[buffer(1)]],
+    const device float* w   [[buffer(2)]],
+    const device float* b   [[buffer(3)]],
+    device elt*         n   [[buffer(4)]],
+    constant int&       D   [[buffer(5)]],
+    constant float&     eps [[buffer(6)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint  lid  [[thread_index_in_threadgroup]],
+    uint  sid  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+  threadgroup float part[8];
+  const ulong r0 = (ulong)tg.y * (ulong)D;
+  device float* xr = x + r0;
+  const device elt* yr = y + r0;
+  float v[8];
+  float s = 0.0f;
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; ++k) {
+    const int c = (int)lid + k * 256;
+    if (c < D) {
+      v[k] = xr[c] + float(yr[c]);
+      xr[c] = v[k];
+      s += v[k];
+    } else {
+      v[k] = 0.0f;
+    }
+  }
+  s = simd_sum(s);
+  if (lane == 0) { part[sid] = s; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int i = 0; i < 8; ++i) { tot += part[i]; }
+  const float mean = tot / (float)D;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float q = 0.0f;
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; ++k) {
+    const int c = (int)lid + k * 256;
+    if (c < D) {
+      const float d = v[k] - mean;
+      q += d * d;
+    }
+  }
+  q = simd_sum(q);
+  if (lane == 0) { part[sid] = q; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float vt = 0.0f;
+  for (int i = 0; i < 8; ++i) { vt += part[i]; }
+  const float r = rsqrt(vt / (float)D + eps);
+  device elt* nr = n + r0;
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; ++k) {
+    const int c = (int)lid + k * 256;
+    if (c < D) { nr[c] = elt((v[k] - mean) * r * w[c] + b[c]); }
+  }
+}
+
 // The ViT's axial rope on q and k in place: rows of q|k|v [T, 3 D], 16
 // heads of 64; pairs (2j, 2j + 1) rotated by the table's angle at the
 // token's position -- `global` 0 its place in its window (table [576,
@@ -243,6 +309,21 @@ kernel void sam3_cvt(
                      : float(((const device elt*)ab)[gid]);
   if (hasb != 0) { v += float(b[gid]); }
   out[gid] = elt(v);
+}
+
+// y[r, c] += b[c] over the rows the grid spans (y and b at their
+// offsets): the ANE's q / k / v rows, whose matmul takes no bias.
+//   0:y 1:b 2:N 3:rows   grid (N, rows)
+kernel void sam3_bias_rows(
+    device elt*       y    [[buffer(0)]],
+    const device elt* b    [[buffer(1)]],
+    constant uint&    N    [[buffer(2)]],
+    constant uint&    rows [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  if (gid.x >= N || gid.y >= rows) { return; }
+  device elt* p = y + (ulong)gid.y * N + gid.x;
+  *p = elt(float(*p) + float(b[gid.x]));
 }
 
 // In place: mode 0 GELU (exact, erf), 1 ReLU.

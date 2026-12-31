@@ -182,13 +182,16 @@ class Ops {
   // windows). Null (the default): nothing counted.
   void set_flops(GpuFlopsTally* t) noexcept { _flops = t; }
 
-  // y[M, N] = x[M, K] W[N, K]^T (+ b). Byte offsets on x and y.
-  void gemm(metal_compute::ComputeEncoder& enc,
+  // y[M, N] = x[M, K] W[N, K]^T (+ b). Byte offsets on x and y. With
+  // `gelu`, the exact GELU after the bias in the same pass (one rounding)
+  // where the route has such a tile; the answer says whether it did --
+  // false leaves y unactivated, for the caller's own pass.
+  bool gemm(metal_compute::ComputeEncoder& enc,
             const metal_compute::SharedBuffer& x, std::size_t x_off,
             const metal_compute::SharedBuffer& w,
             const metal_compute::SharedBuffer* b,
             const metal_compute::SharedBuffer& y, std::size_t y_off,
-            int M, int N, int K) const;
+            int M, int N, int K, bool gelu = false) const;
 
   // A 3x3 conv over a channel-last [H * W, Cin] map into [OH * OW, Cout],
   // weights [Cout, 9 * Cin] (tap-major), through the shared gather conv:
@@ -303,10 +306,12 @@ class Ops {
   // y[M, N] = x[M, K] W^T + b through the projection's route: a held
   // layout's tier GEMM, the accurate tier's per-call quantization where it
   // takes the shape, else the dense GEMM. Byte offsets on x and y.
-  void proj(metal_compute::ComputeEncoder& enc,
+  // `gelu` as gemm()'s: fused only on a dense route (an int8 one leaves
+  // y unactivated and answers false).
+  bool proj(metal_compute::ComputeEncoder& enc,
             const metal_compute::SharedBuffer& x, std::size_t x_off,
             const Proj& p, const metal_compute::SharedBuffer& y,
-            std::size_t y_off, int M) const;
+            std::size_t y_off, int M, bool gelu = false) const;
   // SEVERAL projections of ONE input (q, k and v): where every one holds
   // the layout at one group, the activation is quantized once and each
   // GEMM reads it; otherwise each takes proj()'s route. Byte offsets.
@@ -490,6 +495,8 @@ class Ops {
       _lib_rms, _lib_lwa, _lib_attn;
   metal_compute::ComputeFunction _fn_gemm, _fn_gemm_bn64, _fn_gemm_mma,
       _fn_gemm_mma_wide, _fn_gemm_mma_b, _fn_gemm_mma_wide_b, _fn_bias_rows,
+      _fn_gemm_gelu, _fn_gemm_bn64_gelu, _fn_gemm_mma_bg,
+      _fn_gemm_mma_wide_bg,
       _fn_conv_s2_silu, _fn_conv_s1_silu, _fn_conv_s1, _fn_conv_s2,
       _fn_lwa64, _fn_lwa128;
   // The steel cross-attention, by (queries aligned, keys aligned), and
@@ -510,7 +517,10 @@ class Ops {
 // ANE split's overlap is gone): read the split, not the total.
 class Profile {
  public:
-  explicit Profile(const char* what);
+  // On when `env` (VPIPE_RELAYVSR_PROFILE by default) is set non-zero.
+  explicit Profile(const char* what,
+                   const char* env = "VPIPE_RELAYVSR_PROFILE",
+                   const char* model = "RelayVSR");
   bool on() const noexcept { return _on; }
   // Everything encoded since the last mark (or the start), charged to `cat`.
   void mark(metal_compute::ComputeEncoder& enc, const char* cat);
@@ -530,6 +540,7 @@ class Profile {
   void add_(const char* cat);
   bool _on = false;
   std::string _what;
+  std::string _model;
   std::vector<Bucket> _b;
   double _t = 0.0;
 };

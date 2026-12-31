@@ -241,9 +241,11 @@ AudioVaeDecodeStage::declare_resources() const
       genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
   // The registry, not `_vae_family`: this is const and runs before
   // ensure_loaded_ has latched anything.
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+  if (const auto f = genai::claim_with_parts(
           session(), root, vae_dir,
-          resolve_model(session(), _hf_dir).model_type)) {
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleAudio,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     // The AUDIO one. A family that generates a soundtrack ships two
     // VAEs in two files, and declare_resources() below answers for the
     // VIDEO decode -- so delegating to it here declared the video VAE
@@ -304,10 +306,12 @@ AudioVaeDecodeStage::declare_memory() const
   StageMemory m;
   if (_hf_dir.empty()) { return m; }
   const std::string root = resolve_model_dir(session(), _hf_dir);
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+  if (const auto f = genai::claim_with_parts(
           session(), root,
           genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root),
-          resolve_model(session(), _hf_dir).model_type)) {
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleAudio,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     m.holdings = f->declare_holdings(root,
                                      genai::VaeModelFamily::kRoleAudio);
     if (!m.holdings.empty()) {
@@ -338,9 +342,11 @@ AudioVaeDecodeStage::vae_dir_for_release_() const
   }
   const std::string root = resolve_model_dir(session(), _hf_dir);
   const std::string h3 = genai::MetalMiniMaxH3AudioVae::resolve_vae_dir(root);
-  if (genai::VaeModelFamily* f = genai::VaeModelRegistry::get().claim_for(
+  if (const auto f = genai::claim_with_parts(
           session(), root, h3,
-          resolve_model(session(), _hf_dir).model_type)) {
+          resolve_model(session(), _hf_dir).model_type,
+          genai::VaeModelFamily::kRoleAudio,
+          minimax_h3_parts::resolved_bag(session(), _h3_parts))) {
     const std::string a =
         f->vae_path(root, genai::VaeModelFamily::kRoleAudio);
     if (!a.empty()) { return a; }
@@ -430,9 +436,14 @@ AudioVaeDecodeStage::ensure_loaded_()
   // `vae/*audio-vae*.safetensors` with the config in `__metadata__`.
   if (!_family_probed) {
     _family_probed = true;
-    _vae_family = genai::VaeModelRegistry::get().claim_for(
+    // Through the stage's part keys where the family reads its parts
+    // apart (MAGI-2's EAR VAE: audio_vae_dir).
+    _vae_family_ref = genai::claim_with_parts(
         session(), root, vae_dir,
-        resolve_model(session(), _hf_dir).model_type);
+        resolve_model(session(), _hf_dir).model_type,
+        genai::VaeModelFamily::kRoleAudio,
+        minimax_h3_parts::resolved_bag(session(), _h3_parts));
+    _vae_family = _vae_family_ref.get();
   }
   if (_vae_family != nullptr) {
     _family = std::string(_vae_family->tag());

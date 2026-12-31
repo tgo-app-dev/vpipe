@@ -20,6 +20,7 @@
 #include "stages/call-stage.h"
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -981,10 +982,16 @@ PipelineRuntime::launch_()
             big = &h;
           }
         }
-        stage_owners[mem.size() - 1] = memory_owner(
-            big != nullptr ? std::string_view(big->source)
-                           : std::string_view(),
-            s->type_name());
+        // the checkpoint as the model manager names it (its canonical
+        // path), so a stage's buffers and its model's load sit under one
+        // dir in the memory report whatever spelling the graph used
+        std::string src;
+        if (big != nullptr) {
+          std::error_code ec;
+          const auto c = std::filesystem::canonical(big->source, ec);
+          src = ec ? big->source : c.string();
+        }
+        stage_owners[mem.size() - 1] = memory_owner(src, s->type_name());
       }
       if (any) {
         // KEPT for the launch, not computed and dropped. Half of what

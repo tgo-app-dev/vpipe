@@ -1071,6 +1071,33 @@ I8GemmContext::quantize_token_convrot(ComputeEncoder& enc,
 }
 
 bool
+I8GemmContext::fast_act_scratch(int M, int K, int gc, SharedBuffer* codes,
+                                SharedBuffer* scales)
+{
+  _fq_m = _fq_k = _fq_gc = 0;
+  if (fast_fns_(gc, K) == nullptr || M <= 0 || K <= 0 ||
+      !group_fits_(K, gc, _tok_rot) || codes == nullptr ||
+      scales == nullptr) {
+    return false;
+  }
+  const std::size_t cb = (std::size_t)M * K;
+  const std::size_t sb = fast_scale_bytes(M, K, gc);
+  auto need = [&](SharedBuffer& b, std::size_t bytes) {
+    if (b.empty() || b.byte_size() < bytes) {
+      b = _mc->make_shared_buffer(bytes);
+    }
+    return !b.empty();
+  };
+  if (!need(_xq, cb) || !need(_as, sb)) { return false; }
+  *codes = _xq.subview(0, cb);
+  *scales = _as.subview(0, sb);
+  _fq_m = M;
+  _fq_k = K;
+  _fq_gc = gc;
+  return true;
+}
+
+bool
 I8GemmContext::gemm_fast_quantized(ComputeEncoder& enc,
                                    const SharedBuffer& codes,
                                    const SharedBuffer& scales, int gc,

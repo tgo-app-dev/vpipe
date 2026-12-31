@@ -1,6 +1,7 @@
 #include "generative-models/llama3/metal-llama-weights.h"
 
 #include "generative-models/krea2/krea2-native-checkpoint.h"
+#include "generative-models/magi2/magi2-layout.h"
 #include "generative-models/minimax-h3/minimax-h3-diffusers-layout.h"
 #include "generative-models/shared/fp8-layout.h"
 
@@ -409,6 +410,9 @@ namespace {
 //                              a MiniMax-H3 DiT ComfyUI saved: its
 //                              `model.diffusion_model.` prefix dropped
 //                              (single files)
+//   magi2::translate_comfy_prefix
+//                              a MAGI-2 base DiT ComfyUI saved: its
+//                              prefix dropped (single files and shards)
 //   fp8::translate_torchao     torchao's `_weight_qdata`/`_weight_scale`
 //                              FP8 spelling -> the comfy_quant one
 //   minimax_h3::translate_diffusers
@@ -425,6 +429,8 @@ translate_names_(std::optional<MetalLlamaWeights>& w, bool single_file)
     (void)krea2::translate_native(*w);
     (void)minimax_h3::translate_comfy_prefix(*w);
   }
+  // MAGI-2's base DiT, shards too (a sharded save of a ComfyUI file).
+  (void)magi2::translate_comfy_prefix(*w);
   (void)fp8::translate_torchao(*w);
   (void)minimax_h3::translate_diffusers(*w);
   (void)minimax_h3::translate_diffusers_vae(*w);

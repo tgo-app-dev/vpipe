@@ -216,7 +216,8 @@ public:
     return nullptr;
   }
   // VideoTensorParallel
-  bool tp_widths(const std::string&, int* n_heads, int* n_ffn,
+  bool tp_widths(const std::string&, const FlexData*, int* n_heads,
+                 int* n_ffn,
                  std::string*) const override
   {
     *n_heads = kHeads;
@@ -259,8 +260,8 @@ public:
   {
     return false;
   }
-  std::size_t decode_working_bytes(const std::string&, int, int,
-                                   int) const override
+  std::size_t decode_working_bytes(const std::string&, const FlexData*,
+                                   int, int, int) const override
   {
     return 0;
   }

@@ -1213,8 +1213,8 @@ TEST(generate_video, family_generic_surface)
   EXPECT_TRUE(std::string(sp.iports[8].name) == "ref_audio_rows");
   EXPECT_TRUE(std::string(sp.iports[9].name) == "model_config");
   EXPECT_TRUE(std::string(sp.iports[10].name) == "audio_conditioning");
-  EXPECT_TRUE(sp.iports.size() == 20);
-  if (sp.iports.size() == 20) {
+  EXPECT_TRUE(sp.iports.size() == 22);
+  if (sp.iports.size() == 22) {
     // A MiniMax-H3 refine's clip (Open-H3-Regenerate-2K).
     EXPECT_TRUE(std::string(sp.iports[11].name) == "init_latent");
     // A MiniMax-H3 guide: latent frames and their soundtrack, pinned.
@@ -1231,6 +1231,10 @@ TEST(generate_video, family_generic_surface)
     // Pictures pinned at frames, and a soundtrack held.
     EXPECT_TRUE(std::string(sp.iports[18].name) == "pin_latents");
     EXPECT_TRUE(std::string(sp.iports[19].name) == "soundtrack_latent");
+    // MAGI-2 base's references (magi2-references' list).
+    EXPECT_TRUE(std::string(sp.iports[20].name) == "references");
+    // A per-frame refine strength (face-track's, FaceRefine).
+    EXPECT_TRUE(std::string(sp.iports[21].name) == "frame_strength");
   }
   // The tag is the whole compatibility check between a config source and
   // this port: the composer offers a source only if it matches.
@@ -1893,6 +1897,71 @@ TEST(video_ref_encoder, a_port_in_attach_latent_reads_as_a_latent)
   }
   std::printf("[video_ref_encoder] attach_latent: the port's beat is a "
               "latent that attaches; unnamed, a float clip is refused\n");
+}
+
+// CodecOPSD's keys (docs/MINIMAX-H3.md "Fewer reference tokens"): each
+// checked at config, and `audio: silent` carried to the DiT's
+// parameters (generate-video holds the soundtrack's rows at zero).
+TEST(video_ref_encoder, the_codec_pruning_keys_are_checked)
+{
+  Session sess;
+  auto make = [&](std::initializer_list<std::pair<const char*, FlexData>>
+                      kv) {
+    auto cfg = FlexData::make_object();
+    for (const auto& [k, v] : kv) { cfg.as_object().insert_or_assign(k, v); }
+    return cfg;
+  };
+  auto ok = [&](const FlexData& cfg) {
+    VideoRefEncoderStage st(&sess, "r", vector<InEdge>{}, cfg);
+    return st.config_error().empty();
+  };
+  EXPECT_TRUE(ok(make({{"codec_pruning", FlexData::make_string("auto")},
+                       {"codec_video_drop", FlexData::make_real(0.7)},
+                       {"codec_video_drop_select",
+                        FlexData::make_string("exact")},
+                       {"reference_sizing",
+                        FlexData::make_string("codecopsd")},
+                       {"output_width", FlexData::make_int(832)},
+                       {"output_height", FlexData::make_int(480)}})));
+  for (const char* m : {"off", "exact", "estimate"}) {
+    EXPECT_TRUE(ok(make({{"codec_pruning", FlexData::make_string(m)}})));
+  }
+  EXPECT_FALSE(ok(make({{"codec_pruning", FlexData::make_string("on")}})));
+  EXPECT_FALSE(ok(make({{"codec_video_drop", FlexData::make_real(1.0)}})));
+  EXPECT_FALSE(ok(make({{"codec_video_drop_select",
+                         FlexData::make_string("min")}})));
+  EXPECT_FALSE(ok(make({{"reference_sizing",
+                         FlexData::make_string("small")}})));
+  // The output size is said whole or not at all.
+  EXPECT_FALSE(ok(make({{"output_width", FlexData::make_int(832)}})));
+  {
+    MiniMaxH3ModelConfigStage s(
+        &sess, "hc", vector<InEdge>{},
+        make({{"audio", FlexData::make_string("silent")}}));
+    EXPECT_TRUE(s.config_error().empty());
+    EXPECT_TRUE(genai::MetalMiniMaxH3Transformer::GenerationParams::
+                    from_flex(s.resolved_config())
+                        .silent_audio);
+    MiniMaxH3ModelConfigStage g(&sess, "hg", vector<InEdge>{},
+                                FlexData::make_object());
+    EXPECT_FALSE(genai::MetalMiniMaxH3Transformer::GenerationParams::
+                     from_flex(g.resolved_config())
+                         .silent_audio);
+    MiniMaxH3ModelConfigStage b(
+        &sess, "hb", vector<InEdge>{},
+        make({{"audio", FlexData::make_string("loud")}}));
+    EXPECT_FALSE(b.config_error().empty());
+  }
+  // `all_modes_trained` reaches the DiT's parameters with no ControlNet
+  // set (it had ridden inside the ControlNet's keys).
+  for (const char* v : {"on", "off"}) {
+    MiniMaxH3ModelConfigStage s(
+        &sess, "ha", vector<InEdge>{},
+        make({{"all_modes_trained", FlexData::make_string(v)}}));
+    EXPECT_TRUE(genai::MetalMiniMaxH3Transformer::GenerationParams::
+                    from_flex(s.resolved_config())
+                        .all_modes_trained == (std::string(v) == "on"));
+  }
 }
 
 TEST(video_ref_encoder, references_may_be_empty_but_must_be_paths)

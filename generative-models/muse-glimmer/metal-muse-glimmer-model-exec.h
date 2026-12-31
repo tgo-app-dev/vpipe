@@ -11,10 +11,15 @@
 // output is the plain decode's).
 
 #include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
+#include "generative-models/qwen3/copy-index.h"
+#include "generative-models/context-io.h"
 #include "generative-models/model-exec.h"
 #include "generative-models/speculative-decode.h"
+#include "generative-models/spec-batch-ext.h"
 #include "generative-models/i8-prefill-tier.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -28,7 +33,10 @@ namespace vpipe::metal_compute { class MetalCompute; }
 namespace vpipe::genai {
 
 class MetalMuseGlimmerModelExec : public ModelExec, public SpecDecodeExt,
-                                  private I8PrefillTierExt {
+                                  public SpecBatchExt,
+                                  public DrafterContextsExt,
+                                  private I8PrefillTierExt,
+                                  private ContextIoExt {
 public:
   // `gguf` the model's file; `page_tokens` / `max_pages` size the paged
   // K/V (LoadSpec). `drafter` a DFlash 2 drafter to attach (its file or a
@@ -40,6 +48,13 @@ public:
                          const std::string&           drafter = {});
 
   void* query_extension(std::string_view id) noexcept override;
+  // ContextIoExt: a context written out and read back (its K/V pages and
+  // length through the ContextManager; the drafter's cache for it is
+  // not kept -- a read-back context drafts from its next tokens on).
+  bool export_context(ContextId ctx,
+                      const ContextManager::ByteSink& out) override;
+  bool import_context(ContextId ctx,
+                      const ContextManager::ByteSource& in) override;
   void set_i8_gemm(bool on) override
   {
     if (_model != nullptr) { _model->set_i8_gemm(on); }
@@ -55,6 +70,20 @@ public:
                       std::string* err) override;
   bool generate(const SpecDecodeRequest& rq,
                 SpecDecodeResult* out) override;
+  // SpecBatchExt: every turn's drafts in one command buffer, one forward
+  // verifying them all (each row a decode row).
+  int max_rows() const override;
+  void set_drafter_contexts(int n) override;
+  // A draft TREE of `rows` rows (2..16) a round for a request whose
+  // block is not pinned (0: a chain; VPIPE_MUSE_TREE sets the default,
+  // 16 unset): DFlash 2's candidates grown best first, verified as decode
+  // rows at their depths. A pinned block drafts a chain of it.
+  void set_tree_rows(int rows) { _tree_rows = std::clamp(rows, 0, 16); }
+  int  tree_rows() const noexcept { return _tree_rows; }
+  std::size_t drafter_context_bytes() const override;
+  bool spec_round_batch(LmSpecTurn* turns, int n,
+                        const std::function<bool(std::int32_t)>& is_stop,
+                        int block) override;
 
   bool valid() const noexcept override { return _model != nullptr; }
   bool owns_kv() const noexcept override { return true; }
@@ -108,6 +137,14 @@ private:
   std::int32_t pick_();            // suppress, then argmax _logits
   // suppress, then argmax a row of `v` (vocab wide)
   std::int32_t pick_row_(std::vector<float>& v, int row) const;
+  // A draft tree off the last draft's candidates (DFlash 2's selector
+  // scores under each parent, grown best first by path probability) to
+  // `rows` rows, the anchor first: toks[i] / parent[i] for rows 1.. (a
+  // depth-first order, each node's likeliest child first, so the chain
+  // the selector would walk is the first rows). False: no tree.
+  bool build_tree_(std::int32_t anchor, int rows, int cand_row, int R,
+                   std::vector<std::int32_t>* toks,
+                   std::vector<int>* parent) const;
 
   // How many drafts a round asks for when the request leaves it open: the
   // count k of the most expected tokens a millisecond, E(k) / cost(k),
@@ -134,8 +171,35 @@ private:
     // a round of `nd` drafts took `ms` and kept `kept` of them
     void note(int nd, double ms, int kept);
     double expect(int k) const;
+    // the drafts' fate alone (a batched round's turn: its cost is the
+    // batch's)
+    void note_shares(int nd, int kept);
   };
   DraftChoice _choice;
+  int _tree_rows = [] {
+    const char* e = std::getenv("VPIPE_MUSE_TREE");
+    return e != nullptr ? std::clamp(std::atoi(e), 0, 16) : 16;
+  }();
+  // Rounds of n turns verified together: the drafts' fate is the text's
+  // (pooled in _choice), the cost the width's -- a round's ms at each
+  // count measured, fitted a + b k between them; index n.
+  struct BatchCost {
+    double ms[DraftChoice::kArms] = {};
+    int n[DraftChoice::kArms] = {};
+    long rounds = 0;
+    int pick(const DraftChoice& shares, int most);
+    void note(int nd, double ms);
+    double est(int k) const;
+  };
+  BatchCost _bcost[MetalMuseGlimmerModel::kVerifyRows / 2 + 1];
+  // Context copy in batched rounds (spec_round_batch): a lane a context
+  // (keyed by the model's context id), its history + anchor indexed.
+  struct CopyLane {
+    CopyIndex ci;
+    int off = 0;         // rounds left sitting out after a copy kept none
+    bool paid = false;   // a copy has kept a token
+  };
+  std::unordered_map<std::uint32_t, CopyLane> _copy;
 
   const SessionContextIntf* _session = nullptr;
   metal_compute::MetalCompute* _mc = nullptr;

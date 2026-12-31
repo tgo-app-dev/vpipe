@@ -1,0 +1,20 @@
+{
+  "id": "prepare-magi2-base-refiner",
+  "stages": [
+    {
+      "id": "fetch-magi2-preview-refiner",
+      "type": "model-fetch",
+      "iports": [],
+      "config": {
+        "model_path": "sand-ai/MAGI-2-preview",
+        "model_variant": "refiner",
+        "hf_token": "",
+        "source": "",
+        "base_path": "./models",
+        "skip_existing_files": true,
+        "overwrite_existing": false
+      }
+    }
+  ],
+  "subpipelines": []
+}

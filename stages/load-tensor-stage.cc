@@ -285,5 +285,6 @@ LoadTensorStage::process(RuntimeContext& ctx)
 }
 
 VPIPE_REGISTER_STAGE(LoadTensorStage)
+VPIPE_REGISTER_SPEC(LoadTensorStage, kSpec)
 
 }  // namespace vpipe

@@ -134,6 +134,8 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         mlp-fuse-ab.cc
         metal-compute-sdpa-mma.cc
         metal-compute-gdn-mma.cc
+        gdn-chunk.cc
+        decode-attn-merge.cc
         metal-compute-binary-archive.cc
         metal-compute-concurrent.cc
         metal-compute-fence.cc
@@ -247,6 +249,8 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         dwd-ultraframe.cc
         minimax-h3-sampler.cc
         minimax-h3-pruned.cc
+        everworld-omni.cc
+        codecopsd.cc
         minimax-h3-anyflow2.cc
         hyperflow-h3-flash.cc
         minimax-h3-whole.cc
@@ -299,6 +303,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         ideogram46-pipeline.cc
         ideogram46-dit.cc
         ideogram46-stage.cc
+        magi2-base-stage.cc
         moss-image-dit.cc
         moss-image-pipeline.cc
         yue2.cc
@@ -328,6 +333,9 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         rtmw-pose.cc
         person-reid.cc
         edge-detect.cc
+        shot-detect.cc
+        face-track.cc
+  er-sde.cc
         magi2.cc
         vidu-s3-kernels.cc
         vidu-s3-media.cc
@@ -383,6 +391,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         audio-temporal-resample-stage.cc
         beat-track.cc
         text-chat-stage.cc
+        multi-chat-stage.cc
         text-to-speech-stage.cc
         visual-qa-stage.cc
         yolo-detection-stage.cc)

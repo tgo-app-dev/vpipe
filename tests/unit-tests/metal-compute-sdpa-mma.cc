@@ -1818,6 +1818,9 @@ TEST(sdpa_mma, gqa_decode_micro) {
   ComputeFunction f_vec1  = lib.function("sdpa_paged_gqa_vec1_f16");
   ComputeFunction f_vec2  = lib.function("sdpa_paged_gqa_vec2_f16");
   ComputeFunction f_merge2 = lib.function("sdpa_gqa_merge2_f16");
+  // vec2's merge as the wide sdpa_gqa_merge3 the decode set runs
+  ComputeFunction f_merge3 = lib.function("sdpa_gqa_merge3_f16");
+  const int m3_nsg = 16;
   ComputeFunction f_mma   = lib.function("sdpa_causal_mma_qhead_f16");
   ComputeFunction f_merge = lib.function("sdpa_gqa_merge_f16");
   if (!f_mb.valid() || !f_tile.valid() || !f_merge.valid()) {
@@ -1825,7 +1828,7 @@ TEST(sdpa_mma, gqa_decode_micro) {
     return;
   }
 
-  const int Smax = 256;
+  const int Smax = 1024;
   const int reps = 40;
 
   // Three regimes: e4b GLOBAL (head_dim 512, full causal, Hkv=2/G=4), e4b
@@ -2025,9 +2028,12 @@ TEST(sdpa_mma, gqa_decode_micro) {
       const unsigned BN = 4096 / D;
       enc.dispatch({BN * 32, (unsigned)Hq, 1}, {BN * 32, 1, 1});
     };
+    // One stream for every run: a new queue's first commit costs 1-5 ms,
+    // which divided by 40 dispatches had read as ~0.14 ms each (Ultra).
+    CommandStream bst = mc->make_command_stream();
     auto bench = [&](auto enc_one) {
       auto once = [&]() {
-        CommandStream st = mc->make_command_stream();
+        CommandStream& st = bst;
         { ComputeEncoder enc = st.begin_compute();
           for (int r = 0; r < reps; ++r) { enc_one(enc); } }
         st.commit().wait();
@@ -2168,6 +2174,7 @@ TEST(sdpa_mma, gqa_decode_micro) {
     // be %32). The cooperative-merge attempt at the residual MLX gap.
     if (win == 0 && D == 256 && f_vec2.valid() && f_merge2.valid()) {
       const int G = Hq / Hkv;
+      int arm = 0;   // 0 vec2 + merge2, 1 vec2 + merge3
       auto enc_vec2 = [&](ComputeEncoder& enc, int S) {
         enc.set_function(f_vec2);
         enc.set_buffer(0, qb); enc.set_buffer(1, kb); enc.set_buffer(2, vb);
@@ -2178,22 +2185,39 @@ TEST(sdpa_mma, gqa_decode_micro) {
         const int np1 = 1; enc.set_constant(12, np1); enc.set_buffer(13, ptb);
         enc.set_constant(14, S);
         enc.dispatch({32, (unsigned)Hq, (unsigned)S}, {32, (unsigned)G, 1});
-        enc.set_function(f_merge2);
+        // VPIPE_SDPA_MICRO_PASS=1|2: time pass 1 or the merge alone
+        static const int kPass = std::getenv("VPIPE_SDPA_MICRO_PASS")
+            ? std::atoi(std::getenv("VPIPE_SDPA_MICRO_PASS")) : 0;
+        if (kPass == 1) { return; }
+        const bool m3 = arm != 0;
+        enc.set_function(m3 ? f_merge3 : f_merge2);
         enc.set_buffer(0, oacc); enc.set_buffer(1, lbuf); enc.set_buffer(2, mbuf);
         enc.set_buffer(3, ob);
         enc.set_constant(4, D); enc.set_constant(5, S);
-        enc.dispatch({1024, (unsigned)Hq, 1}, {1024, 1, 1});
+        if (m3) {
+          enc.dispatch({(unsigned)D, (unsigned)(Hq * m3_nsg), 1},
+                       {32, (unsigned)m3_nsg, 1});
+        } else {
+          enc.dispatch({1024, (unsigned)Hq, 1}, {1024, 1, 1});
+        }
       };
-      for (int S : {32, 64, 128, 256}) {
-        if (S > Smax) { continue; }
-        { CommandStream st = mc->make_command_stream();
-          { ComputeEncoder enc = st.begin_compute(); enc_vec2(enc, S); }
-          st.commit().wait(); }
-        const double rel = rel_of();
-        const double ms = bench([&](ComputeEncoder& e) { enc_vec2(e, S); });
-        std::printf("[gqa-micro] %s T=%5d  vec2   S=%3d  rel=%.2e  %.4f ms  "
-                    "(%.2fx mb)\n", cfg.rt, T, S, rel, ms, ms_mb / ms);
-        EXPECT_TRUE(rel < 5e-2);
+      // vec2m3: the same with the wide merge the decode set runs
+      for (const int use_arm : {0, 1}) {
+        arm = use_arm;
+        if (arm != 0 && !f_merge3.valid()) { continue; }
+        for (int S : {32, 64, 128, 256, 512, 1024}) {
+          if (S > Smax) { continue; }
+          { CommandStream st = mc->make_command_stream();
+            { ComputeEncoder enc = st.begin_compute(); enc_vec2(enc, S); }
+            st.commit().wait(); }
+          const double rel = rel_of();
+          const double ms = bench([&](ComputeEncoder& e) { enc_vec2(e, S); });
+          static const char* kArm[2] = {"vec2   ", "vec2m3 "};
+          std::printf("[gqa-micro] %s T=%5d  %s S=%4d  rel=%.2e  %.4f ms  "
+                      "(%.2fx mb)\n", cfg.rt, T, kArm[use_arm], S, rel, ms,
+                      ms_mb / ms);
+          EXPECT_TRUE(rel < 5e-2);
+        }
       }
     }
     // MMA q-head flash-decode (8 heads/tile, needs 8|G): the depth-flat
